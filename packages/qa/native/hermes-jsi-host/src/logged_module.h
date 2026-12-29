@@ -11,6 +11,12 @@
 
 namespace openpeach {
 
+enum class ModuleStatus {
+  Implemented,
+  Partial,
+  Unavailable,
+};
+
 // Base class for genuinely implemented native modules.
 // Logs EVERY property/method requested; throws on unimplemented methods (never fakes success).
 class LoggedModuleHostObject : public jsi::HostObject {
@@ -20,10 +26,20 @@ class LoggedModuleHostObject : public jsi::HostObject {
   using ConstantBuilder = std::function<jsi::Value(jsi::Runtime&)>;
 
   LoggedModuleHostObject(HostState& state, std::string name, bool partial = false)
-      : state_(state), name_(std::move(name)), partial_(partial) {}
+      : state_(state),
+        name_(std::move(name)),
+        status_(partial ? ModuleStatus::Partial : ModuleStatus::Implemented) {}
 
-  bool isPartial() const { return partial_; }
-  void setPartial(bool partial) { partial_ = partial; }
+  LoggedModuleHostObject(HostState& state, std::string name, ModuleStatus status)
+      : state_(state), name_(std::move(name)), status_(status) {}
+
+  bool isPartial() const { return status_ == ModuleStatus::Partial; }
+  bool isUnavailable() const { return status_ == ModuleStatus::Unavailable; }
+  ModuleStatus status() const { return status_; }
+  void setPartial(bool partial) {
+    status_ = partial ? ModuleStatus::Partial : ModuleStatus::Implemented;
+  }
+  void setStatus(ModuleStatus status) { status_ = status; }
 
   void addMethod(const std::string& methodName, MethodHandler handler) {
     methods_[methodName] = std::move(handler);
@@ -70,11 +86,12 @@ class LoggedModuleHostObject : public jsi::HostObject {
       MethodHandler handler = it->second;
       std::string modName = name_;
       HostState* st = &state_;
+      bool unavail = isUnavailable();
       return jsi::Function::createFromHostFunction(
           rt,
           prop,
           0,
-          [st, modName, key, handler](
+          [st, modName, key, handler, unavail](
               jsi::Runtime& rt,
               const jsi::Value& thisVal,
               const jsi::Value* args,
@@ -84,24 +101,36 @@ class LoggedModuleHostObject : public jsi::HostObject {
               if (i > 0) oss << ", ";
               oss << jsValueSummary(rt, args[i]);
             }
-            st->logModule("method", modName, key, true, "(" + oss.str() + ")");
+            if (unavail) {
+              st->logUnavailableModule("method", modName, key + "(" + oss.str() + ")");
+            } else {
+              st->logModule("method", modName, key, true, "(" + oss.str() + ")");
+            }
             return handler(rt, thisVal, args, count);
           });
     }
-    // Unimplemented method: log and return a function that throws on call (so property inspection doesn't crash,
-    // while any actual invocation fails honestly instead of pretending success).
-    state_.logModule("method", name_, key, false, "unimplemented property/method accessed");
+    // Unimplemented method (or unmapped property on an unavailable module): log and return a function that throws on call.
+    if (isUnavailable()) {
+      state_.logUnavailableModule("method", name_, key + " (unavailable property)");
+    } else {
+      state_.logModule("method", name_, key, false, "unimplemented property/method accessed");
+    }
     std::string modName = name_;
     HostState* st = &state_;
+    bool unavail = isUnavailable();
     return jsi::Function::createFromHostFunction(
         rt,
         prop,
         0,
-        [st, modName, key](
+        [st, modName, key, unavail](
             jsi::Runtime& rt,
             const jsi::Value&,
             const jsi::Value*,
             size_t) -> jsi::Value {
+          if (unavail) {
+            st->logUnavailableModule("method", modName, key + " called -> throwing JSError");
+            throw jsi::JSError(rt, "OpenPeach JSI Host: unavailable native method " + modName + "." + key);
+          }
           st->logModule("method", modName, key, false, "called -> throwing JSError");
           throw jsi::JSError(rt, "OpenPeach JSI Host: unimplemented native method " + modName + "." + key);
         });
@@ -135,7 +164,7 @@ class LoggedModuleHostObject : public jsi::HostObject {
  protected:
   HostState& state_;
   std::string name_;
-  bool partial_ = false;
+  ModuleStatus status_ = ModuleStatus::Implemented;
   std::unordered_map<std::string, MethodHandler> methods_;
   std::unordered_map<std::string, ConstantBuilder> constants_;
   std::unordered_map<std::string, std::shared_ptr<jsi::Value>> jsOverrides_;

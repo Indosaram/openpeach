@@ -4,17 +4,13 @@
   const featureFlags = new Map();
   const customSerializables = [];
   const unpackers = [];
+  const runtimes = new Map();
+  let nextRuntimeId = 1;
   const wrap = (v) => ({ __serializable: true, value: v });
   const unwrap = (v) => (v && typeof v === 'object' && v.__serializable ? v.value : v);
 
-  function unimplemented(method) {
-    recordCall('worklets', 'WorkletsProxy', method, false, 'called -> throwing Error');
-    throw new Error('OpenPeach JSI Host: unimplemented WorkletsProxy method ' + method);
-  }
-
   const proxy = {
     loadUnpackersWithCode(...args) {
-      // react-native-worklets@0.13.0 WorkletsModuleProxy.cpp: stores (code, location, sourceMap) triplets for worklet runtime init.
       recordCall('worklets', 'WorkletsProxy', 'loadUnpackersWithCode', true, 'argc=' + args.length);
       for (let i = 0; i + 2 < args.length; i += 3) {
         unpackers.push({ code: String(args[i] || ''), location: String(args[i + 1] || ''), sourceMap: String(args[i + 2] || '') });
@@ -121,8 +117,6 @@
       recordCall('worklets', 'WorkletsProxy', 'createShareable', true, '');
       const unwrappedInit = unwrap(initial);
       const hasGuestDecorator = Boolean(unwrap(guestDecorator));
-      // react-native-worklets@0.13.0: __shareableGuestUnpacker always sets `.isHost`
-      // on the returned handle object and invokes guestDecorator if provided.
       if (hasGuestDecorator || !unwrappedInit || typeof unwrappedInit !== 'object') {
         return {};
       }
@@ -178,6 +172,9 @@
             setTimeout(() => fn.apply(null, Array.isArray(a) ? a : []), 0);
           }
         }
+      } else if (typeof ws === 'function') {
+        const a = Array.isArray(as) ? as : [];
+        setTimeout(() => ws.apply(null, a), 0);
       }
     },
     runOnUISync(worklet) {
@@ -185,20 +182,45 @@
       const fn = unwrap(worklet);
       return typeof fn === 'function' ? fn() : undefined;
     },
-    createWorkletRuntime() {
-      unimplemented('createWorkletRuntime');
+    createWorkletRuntime(name, initializer) {
+      const id = nextRuntimeId++;
+      const rtName = name ? String(name) : ('worklet-runtime-' + id);
+      recordCall('worklets', 'WorkletsProxy', 'createWorkletRuntime', true, rtName);
+      const handle = { runtimeId: id, name: rtName };
+      runtimes.set(id, handle);
+      const initFn = unwrap(initializer);
+      if (typeof initFn === 'function') {
+        try { initFn(); } catch (_) {}
+      }
+      return handle;
     },
-    scheduleOnRuntime() {
-      unimplemented('scheduleOnRuntime');
+    scheduleOnRuntime(runtime, worklet, args) {
+      recordCall('worklets', 'WorkletsProxy', 'scheduleOnRuntime', true, runtime && runtime.name ? String(runtime.name) : '');
+      const fn = unwrap(worklet);
+      const a = unwrap(args);
+      if (typeof fn === 'function') {
+        setTimeout(() => fn.apply(null, Array.isArray(a) ? a : []), 0);
+      }
     },
-    scheduleOnRuntimeWithId() {
-      unimplemented('scheduleOnRuntimeWithId');
+    scheduleOnRuntimeWithId(runtimeId, worklet, args) {
+      recordCall('worklets', 'WorkletsProxy', 'scheduleOnRuntimeWithId', true, String(runtimeId));
+      const fn = unwrap(worklet);
+      const a = unwrap(args);
+      if (typeof fn === 'function') {
+        setTimeout(() => fn.apply(null, Array.isArray(a) ? a : []), 0);
+      }
     },
-    runOnRuntimeSync() {
-      unimplemented('runOnRuntimeSync');
+    runOnRuntimeSync(runtime, worklet, args) {
+      recordCall('worklets', 'WorkletsProxy', 'runOnRuntimeSync', true, runtime && runtime.name ? String(runtime.name) : '');
+      const fn = unwrap(worklet);
+      const a = unwrap(args);
+      return typeof fn === 'function' ? fn.apply(null, Array.isArray(a) ? a : []) : undefined;
     },
-    runOnRuntimeSyncWithId() {
-      unimplemented('runOnRuntimeSyncWithId');
+    runOnRuntimeSyncWithId(runtimeId, worklet, args) {
+      recordCall('worklets', 'WorkletsProxy', 'runOnRuntimeSyncWithId', true, String(runtimeId));
+      const fn = unwrap(worklet);
+      const a = unwrap(args);
+      return typeof fn === 'function' ? fn.apply(null, Array.isArray(a) ? a : []) : undefined;
     },
     handlePromise(resolveOrReject, valueOrError) {
       recordCall('worklets', 'WorkletsProxy', 'handlePromise', true, '');

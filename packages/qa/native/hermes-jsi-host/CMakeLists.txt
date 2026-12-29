@@ -5,6 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(APPLE)
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
+
 set(HERMES_SRC_DIR "" CACHE PATH "Path to facebook/hermes source tree")
 set(HERMES_BUILD_DIR "" CACHE PATH "Path to built facebook/hermes build directory")
 
@@ -31,6 +37,10 @@ find_library(JSI_LIB
 )
 
 find_package(SQLite3 REQUIRED)
+find_package(CURL REQUIRED)
+if(NOT APPLE)
+  find_package(OpenSSL REQUIRED)
+endif()
 
 set(EMBEDDED_JS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_js_gen.h")
 file(GLOB EMBEDDED_JS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/js/*.js")
@@ -47,12 +57,25 @@ add_custom_command(
   COMMENT "Embedding JS bootstrap files into embedded_js_gen.h"
 )
 
+if(APPLE)
+  set(SYSTEM_BRIDGE_SRC src/macos_system_bridge.mm)
+  set_source_files_properties(src/macos_system_bridge.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+  )
+else()
+  set(SYSTEM_BRIDGE_SRC src/portable_system_bridge.cpp)
+endif()
+
 add_executable(openpeach-hermes-jsi-host
   src/main.cpp
   src/host_state.cpp
   src/fabric_ui_manager.cpp
   src/core_modules.cpp
+  src/network_modules.cpp
+  src/storage_crypto_modules.cpp
+  src/device_ui_modules.cpp
   src/third_party_modules.cpp
+  ${SYSTEM_BRIDGE_SRC}
   src/runtime_setup.cpp
   src/report.cpp
   "${EMBEDDED_JS_HEADER}"
@@ -71,7 +94,26 @@ target_link_libraries(openpeach-hermes-jsi-host PRIVATE
   "${HERMESVM_LIB}"
   "${JSI_LIB}"
   SQLite::SQLite3
+  CURL::libcurl
 )
+
+if(APPLE)
+  target_link_libraries(openpeach-hermes-jsi-host PRIVATE
+    "-framework AppKit"
+    "-framework AudioToolbox"
+    "-framework AuthenticationServices"
+    "-framework AVFoundation"
+    "-framework CoreAudio"
+    "-framework CoreGraphics"
+    "-framework Foundation"
+    "-framework ImageIO"
+    "-framework UniformTypeIdentifiers"
+    "-framework UserNotifications"
+    "-framework WebKit"
+  )
+else()
+  target_link_libraries(openpeach-hermes-jsi-host PRIVATE OpenSSL::Crypto)
+endif()
 
 set_target_properties(openpeach-hermes-jsi-host PROPERTIES
   BUILD_RPATH "${HERMES_BUILD_DIR}/lib;${HERMES_BUILD_DIR}/jsi"

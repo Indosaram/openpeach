@@ -1,5 +1,8 @@
 #include "fabric_ui_manager.h"
+#include "runtime_setup.h"
 
+#include <chrono>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -255,7 +258,33 @@ jsi::Value FabricUIManagerHostObject::get(jsi::Runtime& rt, const jsi::PropNameI
           const bool replaceProps = (method == "cloneNodeWithNewProps" || method == "cloneNodeWithNewChildrenAndProps");
           const bool replaceChildren = (method == "cloneNodeWithNewChildren" || method == "cloneNodeWithNewChildrenAndProps");
           if (replaceProps && count > 1 && args[1].isObject()) {
-            propsJson = jsValueToJson(rt, args[1]);
+            if (!propsJson.empty() && propsJson != "{}") {
+              try {
+                jsi::Object jsonObj = rt.global().getPropertyAsObject(rt, "JSON");
+                jsi::Value prevParsed = jsonObj.getPropertyAsFunction(rt, "parse")
+                                            .callWithThis(rt, jsonObj, jsi::String::createFromUtf8(rt, propsJson));
+                if (prevParsed.isObject()) {
+                  jsi::Object merged = prevParsed.getObject(rt);
+                  jsi::Object diffObj = args[1].getObject(rt);
+                  jsi::Array keys = diffObj.getPropertyNames(rt);
+                  size_t n = keys.size(rt);
+                  for (size_t i = 0; i < n; ++i) {
+                    jsi::String k = keys.getValueAtIndex(rt, i).getString(rt);
+                    jsi::Value v = diffObj.getProperty(rt, k);
+                    if (!v.isUndefined()) {
+                      merged.setProperty(rt, k, std::move(v));
+                    }
+                  }
+                  propsJson = jsValueToJson(rt, jsi::Value(rt, merged));
+                } else {
+                  propsJson = jsValueToJson(rt, args[1]);
+                }
+              } catch (...) {
+                propsJson = jsValueToJson(rt, args[1]);
+              }
+            } else {
+              propsJson = jsValueToJson(rt, args[1]);
+            }
           }
           auto cloned = std::make_shared<ShadowNodeHostObject>(handle, reactTag, viewName, rootTag, std::move(propsJson));
           if (prev) {
@@ -473,6 +502,196 @@ bool dispatchPendingFabricEvents(jsi::Runtime& rt, HostState& state) {
     }
   }
   return true;
+}
+
+namespace {
+
+std::shared_ptr<ShadowNodeHostObject> findNodeByTestIdRecursive(
+    const std::shared_ptr<ShadowNodeHostObject>& node,
+    const std::string& needle) {
+  if (!node) return nullptr;
+  if (node->propsJson.find(needle) != std::string::npos) return node;
+  for (const auto& c : node->children) {
+    auto found = findNodeByTestIdRecursive(c, needle);
+    if (found) return found;
+  }
+  return nullptr;
+}
+
+std::shared_ptr<ShadowNodeHostObject> findNodeByTestId(const HostState& state, const std::string& testId) {
+  auto it = state.committedRoots.find(1);
+  if (it == state.committedRoots.end()) return nullptr;
+  std::string needle = "\"testID\":\"" + jsonEscape(testId) + "\"";
+  for (const auto& root : it->second) {
+    auto found = findNodeByTestIdRecursive(root, needle);
+    if (found) return found;
+  }
+  return nullptr;
+}
+
+bool treeContainsSubstringRecursive(const std::shared_ptr<ShadowNodeHostObject>& node, const std::string& needle) {
+  if (!node) return false;
+  if (node->propsJson.find(needle) != std::string::npos) return true;
+  for (const auto& c : node->children) {
+    if (treeContainsSubstringRecursive(c, needle)) return true;
+  }
+  return false;
+}
+
+bool treeContainsSubstring(const HostState& state, const std::string& needle) {
+  auto it = state.committedRoots.find(1);
+  if (it == state.committedRoots.end()) return false;
+  for (const auto& root : it->second) {
+    if (treeContainsSubstringRecursive(root, needle)) return true;
+  }
+  return false;
+}
+
+void dispatchFabricEventNow(jsi::Runtime& rt,
+                            HostState& state,
+                            const std::shared_ptr<ShadowNodeHostObject>& node,
+                            const std::string& eventName,
+                            jsi::Object payload) {
+  if (!node || !node->eventTarget || !state.fabricEventHandler) return;
+  try {
+    state.logUi("Fabric", "dispatchEvent",
+                "tag=" + std::to_string(node->reactTag) + ", event=\"" + eventName + "\"");
+    ++state.dispatchedFabricEvents;
+    state.fabricEventHandler->call(
+        rt,
+        jsi::Value(rt, *node->eventTarget),
+        jsi::String::createFromUtf8(rt, eventName),
+        std::move(payload));
+    rt.drainMicrotasks();
+  } catch (const jsi::JSError& e) {
+    std::string msg = "Fabric interact event (" + eventName + ") error: " + e.getMessage();
+    state.exceptions.push_back(msg);
+    std::cerr << "[FabricInteractError] " << msg << "\n";
+  }
+}
+
+} // namespace
+
+void runInteractionScript(jsi::Runtime& rt, HostState& state, const std::string& scriptPath) {
+  std::ifstream in(scriptPath);
+  if (!in) {
+    std::cerr << "[Interact] Cannot open script: " << scriptPath << "\n";
+    return;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  std::string raw = ss.str();
+  if (raw.empty()) return;
+
+  jsi::Object jsonObj = rt.global().getPropertyAsObject(rt, "JSON");
+  jsi::Function parseFn = jsonObj.getPropertyAsFunction(rt, "parse");
+  jsi::Value parsed = parseFn.callWithThis(rt, jsonObj, jsi::String::createFromUtf8(rt, raw));
+  if (!parsed.isObject() || !parsed.getObject(rt).isArray(rt)) return;
+  jsi::Array actions = parsed.getObject(rt).getArray(rt);
+  size_t len = actions.size(rt);
+
+  auto getStr = [&](const jsi::Object& o, const char* key) -> std::string {
+    if (!o.hasProperty(rt, key)) return "";
+    jsi::Value v = o.getProperty(rt, key);
+    return v.isString() ? v.getString(rt).utf8(rt) : "";
+  };
+  auto getInt = [&](const jsi::Object& o, const char* key, int defVal) -> int {
+    if (!o.hasProperty(rt, key)) return defVal;
+    jsi::Value v = o.getProperty(rt, key);
+    return v.isNumber() ? static_cast<int>(v.getNumber()) : defVal;
+  };
+
+  for (size_t i = 0; i < len; ++i) {
+    jsi::Value item = actions.getValueAtIndex(rt, i);
+    if (!item.isObject()) continue;
+    jsi::Object act = item.getObject(rt);
+    std::string type = getStr(act, "type");
+    std::string testID = getStr(act, "testID");
+    std::string text = getStr(act, "text");
+    int waitMs = getInt(act, "waitMs", 5000);
+    int maxTicks = getInt(act, "maxTicks", 128);
+    std::string waitForText = getStr(act, "waitForText");
+    std::string waitForAbsentText = getStr(act, "waitForAbsentText");
+
+    if (type == "typeText") {
+      auto node = findNodeByTestId(state, testID);
+      if (node) {
+        {
+          jsi::Object p(rt);
+          p.setProperty(rt, "target", node->reactTag);
+          dispatchFabricEventNow(rt, state, node, "topFocus", std::move(p));
+        }
+        {
+          jsi::Object p(rt);
+          p.setProperty(rt, "target", node->reactTag);
+          p.setProperty(rt, "text", jsi::String::createFromUtf8(rt, text));
+          p.setProperty(rt, "eventCount", 1);
+          dispatchFabricEventNow(rt, state, node, "topChange", std::move(p));
+        }
+        drainTimers(rt, state, maxTicks);
+      }
+    } else if (type == "submit") {
+      auto node = findNodeByTestId(state, testID);
+      if (node) {
+        {
+          jsi::Object p(rt);
+          p.setProperty(rt, "target", node->reactTag);
+          p.setProperty(rt, "text", jsi::String::createFromUtf8(rt, text));
+          dispatchFabricEventNow(rt, state, node, "topSubmitEditing", std::move(p));
+        }
+        {
+          jsi::Object p(rt);
+          p.setProperty(rt, "target", node->reactTag);
+          p.setProperty(rt, "text", jsi::String::createFromUtf8(rt, text));
+          dispatchFabricEventNow(rt, state, node, "topEndEditing", std::move(p));
+        }
+        drainTimers(rt, state, maxTicks);
+      }
+    } else if (type == "tap") {
+      auto node = findNodeByTestId(state, testID);
+      if (node) {
+        // Dispatch gesture handler state sequence if a handler is attached to this node
+        for (const auto& kv : state.gestureHandlers) {
+          if (kv.second.attachedView == node->reactTag) {
+            int hTag = kv.second.handlerTag;
+            const std::pair<int, int> transitions[] = {{0, 2}, {2, 4}, {4, 5}};
+            for (const auto& tr : transitions) {
+              jsi::Object p(rt);
+              p.setProperty(rt, "handlerTag", hTag);
+              p.setProperty(rt, "oldState", tr.first);
+              p.setProperty(rt, "state", tr.second);
+              p.setProperty(rt, "pointerInside", true);
+              p.setProperty(rt, "numberOfPointers", 1);
+              dispatchFabricEventNow(rt, state, node, "topGestureHandlerStateChange", std::move(p));
+            }
+          }
+        }
+        // Also dispatch topPress for Pressable/Touchable/Button targets
+        {
+          jsi::Object p(rt);
+          p.setProperty(rt, "target", node->reactTag);
+          dispatchFabricEventNow(rt, state, node, "topPress", std::move(p));
+        }
+        drainTimers(rt, state, maxTicks);
+      }
+    } else if (type == "wait") {
+      auto start = std::chrono::steady_clock::now();
+      while (true) {
+        drainTimers(rt, state, maxTicks);
+        bool textOk = !waitForText.empty() && treeContainsSubstring(state, waitForText);
+        bool absentOk = !waitForAbsentText.empty() && !treeContainsSubstring(state, waitForAbsentText);
+        if (textOk || absentOk) break;
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+        if (elapsed >= waitMs) break;
+        std::unique_lock<std::mutex> lk(state.asyncEventMutex);
+        state.asyncEventCv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
+          return !state.pendingDeviceEvents.empty();
+        });
+      }
+    }
+  }
 }
 
 std::string serializeCommittedTreeJson(const HostState& state, int rootTag) {

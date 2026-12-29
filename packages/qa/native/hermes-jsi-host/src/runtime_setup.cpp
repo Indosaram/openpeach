@@ -171,9 +171,18 @@ void installReactNativeGlobals(jsi::Runtime& rt, HostState& state, NativeModuleR
             std::string name = args[0].getString(rt).utf8(rt);
             auto mod = registry.get(name);
             if (mod) {
-              if (mod->isPartial()) state.partialModulesHit.insert(name);
-              state.logModule("turbo", name, "", true, mod->isPartial() ? "[PARTIAL]" : "");
+              if (mod->isUnavailable()) {
+                state.logUnavailableModule("turbo", name, "[UNAVAILABLE]");
+              } else {
+                if (mod->isPartial()) state.partialModulesHit.insert(name);
+                state.logModule("turbo", name, "", true, mod->isPartial() ? "[PARTIAL]" : "");
+              }
               return jsi::Object::createFromHostObject(rt, mod);
+            }
+            std::string absentReason;
+            if (registry.isAbsentUnavailable(name, &absentReason)) {
+              state.logUnavailableModule("turbo", name, absentReason.empty() ? "[UNAVAILABLE -> null]" : absentReason);
+              return jsi::Value::null();
             }
             state.logModule("turbo", name, "", false, "returning null");
             return jsi::Value::null();
@@ -237,6 +246,51 @@ void installReactNativeGlobals(jsi::Runtime& rt, HostState& state, NativeModuleR
 }
 
 void drainTimers(jsi::Runtime& rt, HostState& state, int maxTicks) {
+  auto flushDeviceEvents = [&rt, &state]() -> bool {
+    std::vector<PendingDeviceEvent> events;
+    {
+      std::lock_guard<std::mutex> lk(state.asyncEventMutex);
+      events.swap(state.pendingDeviceEvents);
+    }
+    if (events.empty()) return false;
+    jsi::Object jsonObj = rt.global().getPropertyAsObject(rt, "JSON");
+    jsi::Function parseFn = jsonObj.getPropertyAsFunction(rt, "parse");
+    jsi::Value bridgeVal = rt.global().getProperty(rt, "__fbBatchedBridge");
+    bool hasBridge = bridgeVal.isObject() && bridgeVal.getObject(rt).hasProperty(rt, "callFunctionReturnFlushedQueue");
+    for (const auto& ev : events) {
+      try {
+        jsi::Value parsed = parseFn.callWithThis(
+            rt, jsonObj, jsi::String::createFromUtf8(rt, ev.argsJson));
+        if (ev.eventName == "__openpeachExpoFetchDone") {
+          jsi::Value cbVal = rt.global().getProperty(rt, "__openpeachOnExpoFetchDone");
+          if (cbVal.isObject() && cbVal.asObject(rt).isFunction(rt)) {
+            cbVal.asObject(rt).asFunction(rt).call(rt, std::move(parsed));
+          }
+          rt.drainMicrotasks();
+          continue;
+        }
+        if (!hasBridge) continue;
+        jsi::Object bridge = bridgeVal.getObject(rt);
+        jsi::Function callFn = bridge.getPropertyAsFunction(rt, "callFunctionReturnFlushedQueue");
+        jsi::Array emitArgs(rt, 2);
+        emitArgs.setValueAtIndex(rt, 0, jsi::String::createFromUtf8(rt, ev.eventName));
+        emitArgs.setValueAtIndex(rt, 1, std::move(parsed));
+        callFn.callWithThis(
+            rt,
+            bridge,
+            jsi::String::createFromUtf8(rt, "RCTDeviceEventEmitter"),
+            jsi::String::createFromUtf8(rt, "emit"),
+            std::move(emitArgs));
+      } catch (const jsi::JSError& e) {
+        std::string msg = std::string("DeviceEventEmitter(") + ev.eventName + ") error: " + e.getMessage();
+        state.exceptions.push_back(msg);
+        std::cerr << "[DeviceEventError] " << msg << "\n";
+      }
+      rt.drainMicrotasks();
+    }
+    return true;
+  };
+
   auto flushImmediates = [&rt, &state]() -> bool {
     size_t prevUi = state.uiCalls.size();
     size_t prevMods = state.moduleLogs.size();
@@ -265,9 +319,15 @@ void drainTimers(jsi::Runtime& rt, HostState& state, int maxTicks) {
            state.pendingFabricEvents.size() != prevEvents;
   };
 
+  int netWaitLoops = 0;
   for (int tick = 0; tick < maxTicks; ++tick) {
     rt.drainMicrotasks();
     if (state.hasFatalRunAppException) break;
+
+    if (flushDeviceEvents()) {
+      if (state.hasFatalRunAppException) break;
+      continue;
+    }
 
     if (flushImmediates()) {
       if (state.hasFatalRunAppException) break;
@@ -289,11 +349,28 @@ void drainTimers(jsi::Runtime& rt, HostState& state, int maxTicks) {
         bestIdx = static_cast<int>(i);
       }
     }
-    if (bestIdx < 0) break;
+    const double now = state.nowMs();
+    if (state.activeNetworkOps.load() > 0 &&
+        (bestIdx < 0 || state.timers[bestIdx].dueMs > now) &&
+        netWaitLoops < 300) {
+      double waitDouble = (bestIdx >= 0) ? std::min(50.0, state.timers[bestIdx].dueMs - now) : 50.0;
+      long waitMs = std::max(1L, static_cast<long>(std::ceil(waitDouble)));
+      std::unique_lock<std::mutex> lk(state.asyncEventMutex);
+      state.asyncEventCv.wait_for(lk, std::chrono::milliseconds(waitMs), [&]() {
+        return !state.pendingDeviceEvents.empty() || state.activeNetworkOps.load() == 0;
+      });
+      ++netWaitLoops;
+      --tick;
+      continue;
+    }
+    if (state.openWebSockets.load() > 0 && (bestIdx < 0 || state.timers[bestIdx].dueMs > now)) {
+      break;
+    }
+    if (bestIdx < 0 || state.timers[bestIdx].dueMs - now > 5000.0) {
+      break;
+    }
 
     TimerEntry entry = state.timers[bestIdx];
-    // Event-driven startup bound: do not fast-forward past long-horizon background timers (>5s).
-    if (entry.dueMs - state.nowMs() > 5000.0) break;
     if (entry.interval) {
       state.timers[bestIdx].dueMs = entry.dueMs + std::max(entry.delayMs, 16.0);
     } else {

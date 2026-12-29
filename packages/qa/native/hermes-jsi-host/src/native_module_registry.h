@@ -27,6 +27,18 @@ class NativeModuleRegistry {
     modules_[name] = std::move(mod);
   }
 
+  // Register a module that is genuinely absent on this platform/APK (returns null, logged as unavailable).
+  void registerAbsentUnavailable(const std::string& name, std::string reason = "") {
+    absentUnavailable_[name] = std::move(reason);
+  }
+
+  bool isAbsentUnavailable(const std::string& name, std::string* reasonOut = nullptr) const {
+    auto it = absentUnavailable_.find(name);
+    if (it == absentUnavailable_.end()) return false;
+    if (reasonOut) *reasonOut = it->second;
+    return true;
+  }
+
   jsi::Object buildBatchedBridgeConfig(jsi::Runtime& rt) const {
     jsi::Object cfg(rt);
     jsi::Array remoteModules(rt, moduleOrder_.size());
@@ -46,11 +58,15 @@ class NativeModuleRegistry {
 
  private:
   void registerCoreModules();
+  void registerNetworkModules();
+  void registerStorageCryptoModules();
+  void registerDeviceUiModules();
   void registerThirdPartyModules();
 
   HostState& state_;
   std::vector<std::string> moduleOrder_;
   std::unordered_map<std::string, std::shared_ptr<LoggedModuleHostObject>> modules_;
+  std::unordered_map<std::string, std::string> absentUnavailable_;
 };
 
 class NativeModuleProxyHostObject : public jsi::HostObject {
@@ -68,9 +84,18 @@ class NativeModuleProxyHostObject : public jsi::HostObject {
     std::string name = prop.utf8(rt);
     auto mod = registry_.get(name);
     if (mod) {
-      if (mod->isPartial()) state_.partialModulesHit.insert(name);
-      state_.logModule(kind_, name, "", true, mod->isPartial() ? "[PARTIAL]" : "");
+      if (mod->isUnavailable()) {
+        state_.logUnavailableModule(kind_, name, "[UNAVAILABLE]");
+      } else {
+        if (mod->isPartial()) state_.partialModulesHit.insert(name);
+        state_.logModule(kind_, name, "", true, mod->isPartial() ? "[PARTIAL]" : "");
+      }
       return jsi::Object::createFromHostObject(rt, mod);
+    }
+    std::string absentReason;
+    if (registry_.isAbsentUnavailable(name, &absentReason)) {
+      state_.logUnavailableModule(kind_, name, absentReason.empty() ? "[UNAVAILABLE -> null]" : absentReason);
+      return returnUndefined_ ? jsi::Value::undefined() : jsi::Value::null();
     }
     state_.logModule(kind_, name, "", false, returnUndefined_ ? "returning undefined" : "returning null");
     return returnUndefined_ ? jsi::Value::undefined() : jsi::Value::null();

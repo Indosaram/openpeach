@@ -94,6 +94,7 @@ export interface HermesJsiHostReport {
     moduleRequests: number;
     implementedModulesHit: number;
     partialModules?: number;
+    unavailableModules?: number;
     unimplementedModules: number;
     unimplementedMethods: number;
     noopCalls?: number;
@@ -107,6 +108,7 @@ export interface HermesJsiHostReport {
   };
   implementedModulesHit: string[];
   partialModules?: string[];
+  unavailableModules?: string[];
   unimplementedModules: string[];
   unimplementedMethods: string[];
   noopCalls?: HermesJsiNoopCall[];
@@ -199,6 +201,9 @@ export interface HermesVmRunOptions {
   screenshotOutPath?: string;
   sceneOutPath?: string;
   treeOutPath?: string;
+  interactScriptPath?: string;
+  nextTreeOutPath?: string;
+  systemBoundaryPath?: string;
   storageDir?: string;
   hermesBin?: string;
   useJsiHost?: boolean;
@@ -219,6 +224,7 @@ export interface HermesVmRunResult {
   durationMs: number;
   scene: HermesScenePayload | null;
   fabricTree?: FabricCommittedTree | null;
+  nextFabricTree?: FabricCommittedTree | null;
   jsiReport?: HermesJsiHostReport | null;
   nodeCount: number;
   interactiveCount: number;
@@ -255,6 +261,45 @@ function spawnSyncText(cmd: string[], timeoutMs = 15000): {
   }
 }
 
+async function spawnAsyncText(cmd: string[], timeoutMs = 30000): Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}> {
+  try {
+    const proc = Bun.spawn(cmd, {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc.kill();
+      } catch {
+        // already exited
+      }
+    }, timeoutMs);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    clearTimeout(timer);
+    return {
+      exitCode: timedOut ? -1 : exitCode,
+      stdout,
+      stderr: timedOut ? `${stderr}\nProcess timed out after ${timeoutMs}ms` : stderr,
+    };
+  } catch (err) {
+    return {
+      exitCode: -1,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 function probeJsiHostBinary(binPath: string): HermesJsiHostInfo | null {
   if (!binPath || !fs.existsSync(binPath)) return null;
   const res = spawnSyncText([binPath, '--version'], 5000);
@@ -277,6 +322,13 @@ export function findAllHermesJsiHosts(customJsiHostBin?: string): HermesJsiHostI
   if (customJsiHostBin) candidates.push(customJsiHostBin);
   if (process.env.OPENPEACH_HERMES_JSI_HOST_BIN) {
     candidates.push(process.env.OPENPEACH_HERMES_JSI_HOST_BIN);
+  }
+  const localBuild = path.resolve(
+    import.meta.dir,
+    '../../../.omo/work/jsi-host-build-local/openpeach-hermes-jsi-host',
+  );
+  if (fs.existsSync(localBuild)) {
+    candidates.push(localBuild);
   }
 
   const toolsRoot = path.join(os.homedir(), '.openpeach', 'tools', 'hermes');
@@ -1789,13 +1841,51 @@ function convertFabricShadowNodeToSceneInput(
   const children: SceneNodeInput[] = [];
   if (viewName === 'RNSScreenStack') {
     const rawChildren = node.children ?? [];
+    const activeScreens: Array<{ index: number; opaque: boolean }> = [];
+    for (let i = 0; i < rawChildren.length; i++) {
+      const child = rawChildren[i]!;
+      if (child.viewName !== 'RNSScreen') continue;
+      const childProps = child.props ?? {};
+      if (childProps.activityState === 0) continue;
+      const pres = typeof childProps.stackPresentation === 'string' ? childProps.stackPresentation : 'push';
+      const opaque =
+        pres !== 'transparentModal' &&
+        pres !== 'containedTransparentModal' &&
+        pres !== 'formSheet' &&
+        pres !== 'pageSheet';
+      activeScreens.push({ index: i, opaque });
+    }
+    let topOpaqueIndex = -1;
+    for (let j = activeScreens.length - 1; j >= 0; j--) {
+      if (activeScreens[j]!.opaque) {
+        topOpaqueIndex = activeScreens[j]!.index;
+        break;
+      }
+    }
     let screenIndex = 0;
-    for (const child of rawChildren) {
+    for (let i = 0; i < rawChildren.length; i++) {
+      const child = rawChildren[i]!;
       const isScreen = child.viewName === 'RNSScreen';
+      if (isScreen && (child.props ?? {}).activityState === 0) continue;
       const childCtx = isScreen ? { ...ctx, canGoBack: screenIndex > 0 } : ctx;
       if (isScreen) screenIndex++;
       const converted = convertFabricShadowNodeToSceneInput(child, nextSafeArea, childCtx);
-      if (converted) children.push(converted);
+      if (converted) {
+        if (isScreen) {
+          if (!converted.style) converted.style = {};
+          if (converted.style.position === undefined) {
+            converted.style.position = 'absolute';
+            converted.style.top = 0;
+            converted.style.right = 0;
+            converted.style.bottom = 0;
+            converted.style.left = 0;
+          }
+          if (topOpaqueIndex > i) {
+            converted.style.opacity = 0;
+          }
+        }
+        children.push(converted);
+      }
     }
   } else if (viewName === 'RNSScreen') {
     const rawChildren = node.children ?? [];
@@ -2109,6 +2199,18 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       fs.mkdirSync(path.dirname(absReport), { recursive: true });
       hostCmd.push('--json-report', absReport);
     }
+    if (options.interactScriptPath) {
+      hostCmd.push('--interact', path.resolve(options.interactScriptPath));
+    }
+    if (options.systemBoundaryPath) {
+      hostCmd.push('--system-boundary', path.resolve(options.systemBoundaryPath));
+    }
+    let absNextTreePath: string | null = null;
+    if (options.nextTreeOutPath) {
+      absNextTreePath = path.resolve(options.nextTreeOutPath);
+      fs.mkdirSync(path.dirname(absNextTreePath), { recursive: true });
+      hostCmd.push('--next-tree-out', absNextTreePath);
+    }
 
     let tmpTreeDir: string | null = null;
     let absTreePath: string;
@@ -2122,6 +2224,7 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
     hostCmd.push('--tree-out', absTreePath);
 
     let fabricTree: FabricCommittedTree | null = null;
+    let nextFabricTree: FabricCommittedTree | null = null;
     let screenshotPath: string | null = null;
     let screenshotBytes = 0;
     let sceneNodeCount = 0;
@@ -2129,12 +2232,19 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
 
     let exec: { exitCode: number; stdout: string; stderr: string };
     try {
-      exec = spawnSyncText(hostCmd, options.timeoutMs ?? 30000);
+      exec = await spawnAsyncText(hostCmd, options.timeoutMs ?? 30000);
       if (fs.existsSync(absTreePath)) {
         try {
           fabricTree = JSON.parse(fs.readFileSync(absTreePath, 'utf-8')) as FabricCommittedTree;
         } catch {
           fabricTree = null;
+        }
+      }
+      if (absNextTreePath && fs.existsSync(absNextTreePath)) {
+        try {
+          nextFabricTree = JSON.parse(fs.readFileSync(absNextTreePath, 'utf-8')) as FabricCommittedTree;
+        } catch {
+          nextFabricTree = null;
         }
       }
     } finally {
@@ -2144,12 +2254,13 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
     }
 
     const jsiReport = parseJsiHostReport(exec.stdout);
+    const activeTree = nextFabricTree && nextFabricTree.nodeCount > 0 ? nextFabricTree : fabricTree;
 
-    if (fabricTree && fabricTree.nodeCount > 0) {
+    if (activeTree && activeTree.nodeCount > 0) {
       if (absApk) {
         loadApkFonts(absApk);
       }
-      const sceneInput = convertFabricTreeToSceneInput(fabricTree, {
+      const sceneInput = convertFabricTreeToSceneInput(activeTree, {
         width,
         height,
         scale,
@@ -2159,7 +2270,7 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
         apkPath: absApk,
       });
       const counts = countSceneInputNodes(sceneInput);
-      sceneNodeCount = fabricTree.nodeCount;
+      sceneNodeCount = activeTree.nodeCount;
       interactiveCount = counts.interactive;
 
       if (options.screenshotOutPath) {
@@ -2211,6 +2322,7 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       durationMs: Date.now() - startedAt,
       scene: null,
       fabricTree,
+      nextFabricTree,
       jsiReport,
       nodeCount: sceneNodeCount > 0 ? sceneNodeCount : (jsiReport?.counts.uiCalls ?? 0),
       interactiveCount,

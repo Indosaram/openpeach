@@ -1,18 +1,64 @@
-(function(g, initialBaseDir, recordCall, recordNoop) {
+(function(g, initialBaseDir, recordCall, recordNoop, readStoreFn, writeStoreFn, deleteStoreFn) {
   if (g.NitroModulesProxy) return;
 
   let currentBaseDir = initialBaseDir;
   let mmkvInitialized = false;
   const stores = new Map();
+  const lastSerialized = new Map();
 
-  function unimplemented(mod, method) {
-    recordCall('nitro', mod, method, false, 'called -> throwing Error');
-    throw new Error('OpenPeach JSI Host: unimplemented Nitro/MMKV method ' + mod + '.' + method);
+  function persistStore(id, map) {
+    if (typeof writeStoreFn !== 'function') return;
+    const obj = {};
+    for (const [k, v] of map.entries()) {
+      if (typeof v === 'string') obj[k] = { t: 's', v };
+      else if (typeof v === 'number') obj[k] = { t: 'n', v };
+      else if (typeof v === 'boolean') obj[k] = { t: 'b', v };
+      else if (v instanceof ArrayBuffer) {
+        const bytes = new Uint8Array(v);
+        const arr = [];
+        for (let i = 0; i < bytes.length; i++) arr.push(bytes[i]);
+        obj[k] = { t: 'buf', v: arr };
+      }
+    }
+    const json = JSON.stringify(obj);
+    lastSerialized.set(id, json);
+    try { writeStoreFn(id, json); } catch (_) {}
+  }
+
+  function loadStore(id, map) {
+    if (typeof readStoreFn !== 'function') return false;
+    let raw = null;
+    try { raw = readStoreFn(id); } catch (_) { return false; }
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    const changed = lastSerialized.get(id) !== raw;
+    lastSerialized.set(id, raw);
+    try {
+      const obj = JSON.parse(raw);
+      map.clear();
+      if (obj && typeof obj === 'object') {
+        for (const k of Object.keys(obj)) {
+          const entry = obj[k];
+          if (!entry || typeof entry !== 'object') continue;
+          if (entry.t === 's' && typeof entry.v === 'string') map.set(k, entry.v);
+          else if (entry.t === 'n' && typeof entry.v === 'number') map.set(k, entry.v);
+          else if (entry.t === 'b' && typeof entry.v === 'boolean') map.set(k, entry.v);
+          else if (entry.t === 'buf' && Array.isArray(entry.v)) {
+            const u8 = new Uint8Array(entry.v);
+            map.set(k, u8.buffer);
+          }
+        }
+      }
+    } catch (_) {}
+    return changed;
   }
 
   function createMMKVInstance(config) {
     const id = (config && config.id) ? String(config.id) : 'mmkv.default';
-    if (!stores.has(id)) stores.set(id, new Map());
+    if (!stores.has(id)) {
+      const m = new Map();
+      loadStore(id, m);
+      stores.set(id, m);
+    }
     const map = stores.get(id);
     const listeners = new Set();
     let encrypted = Boolean(config && config.encryptionKey);
@@ -34,7 +80,7 @@
       get size() {
         let bytes = 0;
         for (const [k, v] of map.entries()) {
-          bytes += k.length + (typeof v === 'string' ? v.length : 8);
+          bytes += k.length + (typeof v === 'string' ? v.length : (v instanceof ArrayBuffer ? v.byteLength : 8));
         }
         return bytes;
       },
@@ -50,6 +96,7 @@
         if (!key) throw new Error('MMKV: key cannot be empty');
         if (readOnly) throw new Error('MMKV: instance is read-only');
         map.set(String(key), value);
+        persistStore(id, map);
         notify(String(key));
       },
       getBoolean(key) {
@@ -79,7 +126,10 @@
       remove(key) {
         recordCall('nitro', 'MMKV', 'remove', true, id + ':' + String(key));
         const existed = map.delete(String(key));
-        if (existed) notify(String(key));
+        if (existed) {
+          persistStore(id, map);
+          notify(String(key));
+        }
         return existed;
       },
       getAllKeys() {
@@ -90,25 +140,31 @@
         recordCall('nitro', 'MMKV', 'clearAll', true, id);
         const keys = Array.from(map.keys());
         map.clear();
+        persistStore(id, map);
         for (const k of keys) notify(k);
       },
       recrypt(key) {
         recordCall('nitro', 'MMKV', 'recrypt', true, id);
         encrypted = Boolean(key);
+        persistStore(id, map);
       },
       encrypt(key) {
         recordCall('nitro', 'MMKV', 'encrypt', true, id);
         encrypted = Boolean(key);
+        persistStore(id, map);
       },
       decrypt() {
         recordCall('nitro', 'MMKV', 'decrypt', true, id);
         encrypted = false;
+        persistStore(id, map);
       },
       trim() {
-        unimplemented('MMKV', 'trim');
+        recordCall('nitro', 'MMKV', 'trim', true, id);
+        persistStore(id, map);
       },
       checkContentChanged() {
-        unimplemented('MMKV', 'checkContentChanged');
+        recordCall('nitro', 'MMKV', 'checkContentChanged', true, id);
+        return loadStore(id, map);
       },
       addOnValueChangedListener(cb) {
         recordCall('nitro', 'MMKV', 'addOnValueChangedListener', true, id);
@@ -144,6 +200,7 @@
             }
           }
         }
+        persistStore(id, map);
         return count;
       },
     };
@@ -163,12 +220,22 @@
       return createMMKVInstance(cfg);
     },
     deleteMMKV(id) {
-      recordCall('nitro', 'MMKVFactory', 'deleteMMKV', true, String(id));
-      return stores.delete(String(id));
+      const key = String(id);
+      recordCall('nitro', 'MMKVFactory', 'deleteMMKV', true, key);
+      lastSerialized.delete(key);
+      if (typeof deleteStoreFn === 'function') {
+        try { deleteStoreFn(key); } catch (_) {}
+      }
+      return stores.delete(key);
     },
     existsMMKV(id) {
-      recordCall('nitro', 'MMKVFactory', 'existsMMKV', true, String(id));
-      return stores.has(String(id));
+      const key = String(id);
+      recordCall('nitro', 'MMKVFactory', 'existsMMKV', true, key);
+      if (stores.has(key)) return true;
+      if (typeof readStoreFn === 'function') {
+        try { return readStoreFn(key) !== null; } catch (_) {}
+      }
+      return false;
     },
   };
 

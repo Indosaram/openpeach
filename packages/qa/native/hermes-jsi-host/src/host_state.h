@@ -2,14 +2,20 @@
 
 #include <jsi/jsi.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "macos_system_bridge.h"
 
 namespace openpeach {
 
@@ -55,6 +61,9 @@ struct HostConfig {
   std::string jsonReportPath;
   std::string treeOutPath;
   std::string storageDir;
+  std::string interactPath;
+  std::string nextTreeOutPath;
+  std::string systemBoundaryPath;
   // Device metrics are supplied by the runner from packages/core/src/device-presets.ts.
   // No typed-in phone dimensions or insets here.
   double width = 0.0;
@@ -131,6 +140,20 @@ struct BugsnagState {
   bool sessionPaused = false;
 };
 
+struct PendingDeviceEvent {
+  std::string eventName;
+  std::string argsJson; // JSON array of arguments passed to RCTDeviceEventEmitter.emit(eventName, ...args)
+};
+
+struct PendingGestureOp {
+  std::string op; // create, attach, setConfig, updateConfig, configureRelations, drop
+  int handlerTag = 0;
+  std::string handlerName;
+  int viewTag = -1;
+  int actionType = 0;
+  std::string payload;
+};
+
 struct HostState {
   HostConfig config;
   std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
@@ -140,9 +163,31 @@ struct HostState {
   std::vector<std::string> jsLogs;
   std::vector<std::string> exceptions;
   std::unordered_set<std::string> unimplementedModules;
+  std::unordered_set<std::string> unavailableModules;
   std::unordered_set<std::string> implementedModulesHit;
   std::unordered_set<std::string> partialModulesHit;
   std::unordered_set<std::string> unimplementedMethods;
+
+  // Async event bridge for libcurl Networking / WebSocketModule
+  std::mutex asyncEventMutex;
+  std::condition_variable asyncEventCv;
+  std::vector<PendingDeviceEvent> pendingDeviceEvents;
+  std::atomic<int> activeNetworkOps{0};
+  std::atomic<int> openWebSockets{0};
+  std::shared_ptr<MacSystemBoundary> systemBoundary;
+  std::atomic<bool> shuttingDown{false};
+
+  // Shared HTTP cookie jar (url/host -> name -> value) shared by Networking + RNCookieManager
+  std::mutex cookieMutex;
+  std::unordered_map<std::string, std::unordered_map<std::string, std::string>> cookieJar;
+
+  // Shared Blob store (blobId -> raw bytes) shared by BlobModule + Networking + WebSocketModule
+  std::mutex blobMutex;
+  std::unordered_map<std::string, std::vector<uint8_t>> blobStore;
+
+  // Pending gesture handler operations queued until RNGestureHandlerModule.flushOperations()
+  std::vector<PendingGestureOp> pendingGestureOps;
+  bool backPressInvoked = false;
 
   // Legitimate no-op calls recorded with module, method, source reason, and count.
   std::map<std::pair<std::string, std::string>, NoopCallRecord> noopCalls;
@@ -183,13 +228,19 @@ struct HostState {
   // Real in-memory state for BugsnagReactNative
   BugsnagState bugsnag;
 
-  // Real in-memory state for Worklets / SSLPinning / NetInfo / KeepAwake / SystemUI
+  // Real in-memory state for Worklets / SSLPinning / NetInfo / KeepAwake / SystemUI / Focus / Responder
   bool workletsInstalled = false;
   bool workletsStarted = false;
   std::unordered_map<std::string, std::string> sslCertificates;
   std::string netInfoConfig;
   std::unordered_set<std::string> keepAwakeTags;
   std::string systemUiBackgroundColor;
+  int focusedInputTag = -1;
+  bool keyboardVisible = false;
+  bool keyboardTranslucent = false;
+  int accessibilityFocusTag = -1;
+  int jsResponderTag = -1;
+  bool jsResponderBlockNative = false;
 
   // Execution phase tracking for honest levels
   bool inRunApplication = false;
@@ -225,6 +276,12 @@ struct HostState {
                  const std::string& method,
                  bool implemented,
                  const std::string& detail = "");
+
+  void logUnavailableModule(const std::string& kind,
+                            const std::string& module,
+                            const std::string& detail = "");
+
+  void pushDeviceEvent(const std::string& eventName, const std::string& argsJson);
 
   void recordNoop(const std::string& module,
                   const std::string& method,

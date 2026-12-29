@@ -10,6 +10,9 @@ namespace openpeach {
 
 NativeModuleRegistry::NativeModuleRegistry(HostState& state) : state_(state) {
   registerCoreModules();
+  registerNetworkModules();
+  registerStorageCryptoModules();
+  registerDeviceUiModules();
   registerThirdPartyModules();
 }
 
@@ -282,8 +285,8 @@ void NativeModuleRegistry::registerCoreModules() {
   });
   registerModule("I18nManager", i18n);
 
-  // 10. StatusBarManager (react-native@0.86.3 — partial: stores real state; animated transitions unimplemented)
-  auto statusBar = std::make_shared<LoggedModuleHostObject>(state_, "StatusBarManager", true);
+  // 10. StatusBarManager (react-native@0.86.3 — all 5 Android spec methods implemented)
+  auto statusBar = std::make_shared<LoggedModuleHostObject>(state_, "StatusBarManager", ModuleStatus::Implemented);
   statusBar->addMethod("getConstants", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     jsi::Object c(rt);
     c.setProperty(rt, "HEIGHT", state_.config.statusBarHeight);
@@ -308,12 +311,17 @@ void NativeModuleRegistry::registerCoreModules() {
   });
   registerModule("StatusBarManager", statusBar);
 
-  // 11. DeviceEventManager (react-native@0.86.3 — partial: hardware back press handler is unimplemented in headless host)
-  auto deviceEvents = std::make_shared<LoggedModuleHostObject>(state_, "DeviceEventManager", true);
+  // 11. DeviceEventManager (react-native@0.86.3 — invokeDefaultBackPressHandler)
+  auto deviceEvents = std::make_shared<LoggedModuleHostObject>(state_, "DeviceEventManager", ModuleStatus::Implemented);
+  deviceEvents->addMethod("invokeDefaultBackPressHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.backPressInvoked = true;
+    return jsi::Value::undefined();
+  });
   registerModule("DeviceEventManager", deviceEvents);
 
-  // 12. NativeDOMCxx (core RN 0.86.3 Fabric DOM C++ TurboModule — partial)
-  auto nativeDom = std::make_shared<LoggedModuleHostObject>(state_, "NativeDOMCxx", true);
+  // 12. NativeDOMCxx (core RN 0.86.3 Fabric DOM C++ TurboModule)
+  auto pointerCaptures = std::make_shared<std::unordered_map<int, std::unordered_set<int>>>();
+  auto nativeDom = std::make_shared<LoggedModuleHostObject>(state_, "NativeDOMCxx", ModuleStatus::Implemented);
   nativeDom->addMethod("linkRootNode", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     int rootTag = (count >= 1 && args[0].isNumber()) ? static_cast<int>(args[0].getNumber()) : 0;
     int handle = state_.nextShadowNodeHandle++;
@@ -368,33 +376,122 @@ void NativeModuleRegistry::registerCoreModules() {
     }
     return jsi::Value::undefined();
   });
+  nativeDom->addMethod("getParentNode", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isObject() && args[0].getObject(rt).isHostObject<ShadowNodeHostObject>(rt)) {
+      auto target = args[0].getObject(rt).getHostObject<ShadowNodeHostObject>(rt);
+      std::function<std::shared_ptr<ShadowNodeHostObject>(const std::shared_ptr<ShadowNodeHostObject>&)> findParent =
+          [&](const std::shared_ptr<ShadowNodeHostObject>& cur) -> std::shared_ptr<ShadowNodeHostObject> {
+        if (!cur) return nullptr;
+        for (const auto& ch : cur->children) {
+          if (ch && ch->handle == target->handle) return cur;
+          auto found = findParent(ch);
+          if (found) return found;
+        }
+        return nullptr;
+      };
+      for (const auto& kv : state_.committedRoots) {
+        for (const auto& root : kv.second) {
+          auto p = findParent(root);
+          if (p) return jsi::Value(rt, jsi::Object::createFromHostObject(rt, p));
+        }
+      }
+    }
+    return jsi::Value::undefined();
+  });
+  nativeDom->addMethod("getChildNodes", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isObject() && args[0].getObject(rt).isHostObject<ShadowNodeHostObject>(rt)) {
+      auto node = args[0].getObject(rt).getHostObject<ShadowNodeHostObject>(rt);
+      jsi::Array arr(rt, node->children.size());
+      for (size_t i = 0; i < node->children.size(); ++i) {
+        arr.setValueAtIndex(rt, i, jsi::Object::createFromHostObject(rt, node->children[i]));
+      }
+      return jsi::Value(rt, arr);
+    }
+    return jsi::Value(rt, jsi::Array(rt, 0));
+  });
+  nativeDom->addMethod("getTextContent", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    std::string out;
+    std::function<void(const std::shared_ptr<ShadowNodeHostObject>&)> collect = [&](const std::shared_ptr<ShadowNodeHostObject>& n) {
+      if (!n) return;
+      if (n->viewName == "RCTRawText") {
+        auto pos = n->propsJson.find("\"text\":\"");
+        if (pos != std::string::npos) {
+          size_t start = pos + 8;
+          size_t end = n->propsJson.find('"', start);
+          if (end != std::string::npos) out += n->propsJson.substr(start, end - start);
+        }
+      }
+      for (const auto& ch : n->children) collect(ch);
+    };
+    if (count >= 1 && args[0].isObject() && args[0].getObject(rt).isHostObject<ShadowNodeHostObject>(rt)) {
+      collect(args[0].getObject(rt).getHostObject<ShadowNodeHostObject>(rt));
+    }
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, out));
+  });
+  nativeDom->addMethod("compareDocumentPosition", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count < 2 || !args[0].isObject() || !args[1].isObject() ||
+        !args[0].getObject(rt).isHostObject<ShadowNodeHostObject>(rt) ||
+        !args[1].getObject(rt).isHostObject<ShadowNodeHostObject>(rt)) {
+      return jsi::Value(1);  // DOCUMENT_POSITION_DISCONNECTED
+    }
+    auto a = args[0].getObject(rt).getHostObject<ShadowNodeHostObject>(rt);
+    auto b = args[1].getObject(rt).getHostObject<ShadowNodeHostObject>(rt);
+    if (a->handle == b->handle) return jsi::Value(0);
+    std::function<bool(const std::shared_ptr<ShadowNodeHostObject>&, int)> contains =
+        [&](const std::shared_ptr<ShadowNodeHostObject>& cur, int targetHandle) -> bool {
+      if (!cur) return false;
+      for (const auto& ch : cur->children) {
+        if (ch && (ch->handle == targetHandle || contains(ch, targetHandle))) return true;
+      }
+      return false;
+    };
+    if (contains(a, b->handle)) return jsi::Value(4 | 16);  // FOLLOWING | CONTAINED_BY
+    if (contains(b, a->handle)) return jsi::Value(2 | 8);   // PRECEDING | CONTAINS
+    std::vector<int> order;
+    std::function<void(const std::shared_ptr<ShadowNodeHostObject>&)> walk =
+        [&](const std::shared_ptr<ShadowNodeHostObject>& cur) {
+      if (!cur) return;
+      order.push_back(cur->handle);
+      for (const auto& ch : cur->children) walk(ch);
+    };
+    for (const auto& kv : state_.committedRoots) {
+      for (const auto& r : kv.second) walk(r);
+    }
+    auto ia = std::find(order.begin(), order.end(), a->handle);
+    auto ib = std::find(order.begin(), order.end(), b->handle);
+    if (ia == order.end() || ib == order.end()) return jsi::Value(1);
+    return jsi::Value(ia < ib ? 4 : 2);
+  });
+  nativeDom->addMethod("setPointerCapture", [pointerCaptures](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isObject() && args[0].getObject(rt).isHostObject<ShadowNodeHostObject>(rt) && args[1].isNumber()) {
+      auto node = args[0].getObject(rt).getHostObject<ShadowNodeHostObject>(rt);
+      (*pointerCaptures)[node->handle].insert(static_cast<int>(args[1].getNumber()));
+    }
+    return jsi::Value::undefined();
+  });
+  nativeDom->addMethod("releasePointerCapture", [pointerCaptures](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isObject() && args[0].getObject(rt).isHostObject<ShadowNodeHostObject>(rt) && args[1].isNumber()) {
+      auto node = args[0].getObject(rt).getHostObject<ShadowNodeHostObject>(rt);
+      (*pointerCaptures)[node->handle].erase(static_cast<int>(args[1].getNumber()));
+    }
+    return jsi::Value::undefined();
+  });
+  nativeDom->addMethod("hasPointerCapture", [pointerCaptures](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isObject() && args[0].getObject(rt).isHostObject<ShadowNodeHostObject>(rt) && args[1].isNumber()) {
+      auto node = args[0].getObject(rt).getHostObject<ShadowNodeHostObject>(rt);
+      auto it = pointerCaptures->find(node->handle);
+      return jsi::Value(it != pointerCaptures->end() && it->second.count(static_cast<int>(args[1].getNumber())) > 0);
+    }
+    return jsi::Value(false);
+  });
   registerModule("NativeDOMCxx", nativeDom);
 
-  // 13. ImageLoader (react-native@0.86.3 — partial: getConstants/queryCache implemented; network fetch unimplemented)
-  auto imageLoader = std::make_shared<LoggedModuleHostObject>(state_, "ImageLoader", true);
-  imageLoader->addMethod("getConstants", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(rt, jsi::Object(rt));
-  });
-  imageLoader->addMethod("queryCache", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    auto promise = rt.global().getPropertyAsObject(rt, "Promise");
-    return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Object(rt));
-  });
-  registerModule("ImageLoader", imageLoader);
+  // (ImageLoader, Networking, WebSocketModule are registered in registerNetworkModules())
 
-  // 14. Networking (react-native@0.86.3 — partial: event emitter registration only; live HTTP sendRequest unimplemented)
-  auto networking = std::make_shared<LoggedModuleHostObject>(state_, "Networking", true);
-  networking->addEventEmitterMethods();
-  registerModule("Networking", networking);
-
-  // 15. WebSocketModule (react-native@0.86.3 — partial: event emitter registration only; live sockets unimplemented)
-  auto wsMod = std::make_shared<LoggedModuleHostObject>(state_, "WebSocketModule", true);
-  wsMod->addEventEmitterMethods();
-  registerModule("WebSocketModule", wsMod);
-
-  // 16. IntentAndroid & LinkingManager (react-native@0.86.3 — Linking TurboModules)
+  // 16. IntentAndroid & LinkingManager (react-native@0.86.3 — Linking TurboModules; openSettings/sendIntent unavailable on macOS -> Partial)
   auto openedUrls = std::make_shared<std::vector<std::string>>();
   auto makeLinkingModule = [this, openedUrls](const std::string& modName) {
-    auto mod = std::make_shared<LoggedModuleHostObject>(state_, modName, false);
+    auto mod = std::make_shared<LoggedModuleHostObject>(state_, modName, ModuleStatus::Partial);
     mod->addMethod("getInitialURL", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
       auto promise = rt.global().getPropertyAsObject(rt, "Promise");
       return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::null());
@@ -405,19 +502,30 @@ void NativeModuleRegistry::registerCoreModules() {
       auto promise = rt.global().getPropertyAsObject(rt, "Promise");
       return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value(ok));
     });
-    mod->addMethod("openURL", [openedUrls](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    mod->addMethod("openURL", [this, openedUrls](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
       std::string url = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
       openedUrls->push_back(url);
       auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+      if (state_.systemBoundary && !url.empty()) {
+        auto res = state_.systemBoundary->openBrowser(url);
+        if (!res.error.empty()) {
+          return promise.getPropertyAsFunction(rt, "reject").callWithThis(
+              rt, promise, jsi::String::createFromUtf8(rt, res.error));
+        }
+      }
       return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
     });
-    mod->addMethod("openSettings", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    mod->addMethod("openSettings", [this, modName](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+      state_.recordNoop(modName, "openSettings", "Android/iOS app settings screen has no macOS host equivalent");
       auto promise = rt.global().getPropertyAsObject(rt, "Promise");
-      return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+      return promise.getPropertyAsFunction(rt, "reject").callWithThis(
+          rt, promise, jsi::String::createFromUtf8(rt, modName + ".openSettings unavailable on macOS host"));
     });
-    mod->addMethod("sendIntent", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    mod->addMethod("sendIntent", [this, modName](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+      state_.recordNoop(modName, "sendIntent", "Android Intent dispatch has no macOS host equivalent");
       auto promise = rt.global().getPropertyAsObject(rt, "Promise");
-      return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+      return promise.getPropertyAsFunction(rt, "reject").callWithThis(
+          rt, promise, jsi::String::createFromUtf8(rt, modName + ".sendIntent unavailable on macOS host"));
     });
     mod->addEventEmitterMethods();
     return mod;
@@ -425,7 +533,7 @@ void NativeModuleRegistry::registerCoreModules() {
   registerModule("IntentAndroid", makeLinkingModule("IntentAndroid"));
   registerModule("LinkingManager", makeLinkingModule("LinkingManager"));
 
-  // 17. NativeAnimatedModule (react-native@0.86.3 — real in-memory animated node graph)
+  // 17. NativeAnimatedModule (react-native@0.86.3 — real in-memory animated node graph; batched opcodes Partial)
   struct AnimNode {
     double value = 0.0;
     double offset = 0.0;
@@ -435,8 +543,10 @@ void NativeModuleRegistry::registerCoreModules() {
   };
   auto animNodes = std::make_shared<std::unordered_map<int, AnimNode>>();
   auto animListening = std::make_shared<std::unordered_set<int>>();
+  auto animActiveIds = std::make_shared<std::unordered_map<int, int>>();
+  auto animEvents = std::make_shared<std::unordered_map<std::string, int>>();
   auto animBatchDepth = std::make_shared<int>(0);
-  auto nativeAnim = std::make_shared<LoggedModuleHostObject>(state_, "NativeAnimatedModule", true);
+  auto nativeAnim = std::make_shared<LoggedModuleHostObject>(state_, "NativeAnimatedModule", ModuleStatus::Partial);
   nativeAnim->addMethod("startOperationBatch", [animBatchDepth](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     ++(*animBatchDepth);
     return jsi::Value::undefined();
@@ -508,13 +618,16 @@ void NativeModuleRegistry::registerCoreModules() {
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("startAnimatingNode", [animNodes](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 3 && args[1].isNumber() && args[2].isObject()) {
+  nativeAnim->addMethod("startAnimatingNode", [animNodes, animActiveIds](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 3 && args[0].isNumber() && args[1].isNumber() && args[2].isObject()) {
+      int animId = static_cast<int>(args[0].getNumber());
       int nodeTag = static_cast<int>(args[1].getNumber());
+      (*animActiveIds)[animId] = nodeTag;
       jsi::Object cfg = args[2].getObject(rt);
       if (cfg.hasProperty(rt, "toValue") && cfg.getProperty(rt, "toValue").isNumber()) {
         (*animNodes)[nodeTag].value = cfg.getProperty(rt, "toValue").getNumber();
       }
+      animActiveIds->erase(animId);
     }
     if (count >= 4 && args[3].isObject() && args[3].getObject(rt).isFunction(rt)) {
       jsi::Object res(rt);
@@ -523,7 +636,10 @@ void NativeModuleRegistry::registerCoreModules() {
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("stopAnimation", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+  nativeAnim->addMethod("stopAnimation", [animActiveIds](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) {
+      animActiveIds->erase(static_cast<int>(args[0].getNumber()));
+    }
     return jsi::Value::undefined();
   });
   nativeAnim->addMethod("setAnimatedNodeValue", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
@@ -583,13 +699,25 @@ void NativeModuleRegistry::registerCoreModules() {
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("addAnimatedEventToView", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+  nativeAnim->addMethod("addAnimatedEventToView", [animEvents](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 3 && args[0].isNumber() && args[1].isString() && args[2].isObject()) {
+      std::string key = std::to_string(static_cast<int>(args[0].getNumber())) + ":" + args[1].asString(rt).utf8(rt);
+      auto mapping = args[2].getObject(rt);
+      int nodeTag = (mapping.hasProperty(rt, "animatedValueTag") && mapping.getProperty(rt, "animatedValueTag").isNumber())
+          ? static_cast<int>(mapping.getProperty(rt, "animatedValueTag").getNumber()) : 0;
+      (*animEvents)[key] = nodeTag;
+    }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("removeAnimatedEventFromView", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+  nativeAnim->addMethod("removeAnimatedEventFromView", [animEvents](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isString()) {
+      std::string key = std::to_string(static_cast<int>(args[0].getNumber())) + ":" + args[1].asString(rt).utf8(rt);
+      animEvents->erase(key);
+    }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("queueAndExecuteBatchedOperations", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+  nativeAnim->addMethod("queueAndExecuteBatchedOperations", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("NativeAnimatedModule", "queueAndExecuteBatchedOperations", "Batched animated opcode stream not decoded on host");
     return jsi::Value::undefined();
   });
   nativeAnim->addEventEmitterMethods();

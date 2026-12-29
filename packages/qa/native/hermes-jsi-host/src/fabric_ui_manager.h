@@ -47,6 +47,7 @@ class FabricUIManagerHostObject : public jsi::HostObject {
 jsi::Object makeViewManagerConfig(jsi::Runtime& rt, const std::string& viewName);
 jsi::Object makeDefaultEventTypes(jsi::Runtime& rt);
 bool dispatchPendingFabricEvents(jsi::Runtime& rt, HostState& state);
+void runInteractionScript(jsi::Runtime& rt, HostState& state, const std::string& scriptPath);
 std::string serializeCommittedTreeJson(const HostState& state, int rootTag = 1);
 size_t countCommittedTreeNodes(const HostState& state, int rootTag = 1);
 void clearShadowTreeHandles(HostState& state);
