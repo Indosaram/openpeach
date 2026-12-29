@@ -15,6 +15,7 @@ import {
   inspectHbcSections,
   loadApkFonts,
   normalizeFabricColor,
+  prefetchRemoteFabricImages,
   readHbcHeader,
   resolveAndroidDrawableFromApk,
   runHermesBytecode,
@@ -1684,8 +1685,284 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
         expect(res.jsiReport?.counts.noopCalls).toBeGreaterThanOrEqual(3);
         const noopKeys = (res.jsiReport?.noopCalls ?? []).map((n) => `${n.module}.${n.method}`);
         expect(noopKeys).toContain('KeyboardController.preload');
+        expect(noopKeys).toContain('KeyboardController.setTranslucent');
         expect(noopKeys).toContain('ExpoWebBrowser.warmUpAsync');
         expect(noopKeys).toContain('RNCallKeep.endAllCalls');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+
+  test('prefetchRemoteFabricImages downloads HTTP image and draws it via Skia renderer', async () => {
+    const { computeLayout, installSkiaTextMeasurer, renderSceneWithSkia } = await import(
+      '../../../core/src/index.ts'
+    );
+    const { applyReactNativeFlexLayout, roundLayoutTreeToPixelGrid } = await import(
+      '../../../react-native/src/rn-flex-layout.ts'
+    );
+    // Solid red 1x1 PNG (RGBA 255, 0, 0, 255)
+    const redPng = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082',
+      'hex',
+    );
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return new Response(redPng, { headers: { 'content-type': 'image/png' } });
+      },
+    });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-remote-img-'));
+    try {
+      const url = `http://127.0.0.1:${server.port}/logo.png`;
+      const tree = {
+        rootTag: 1,
+        committedRootCount: 1,
+        nodeCount: 2,
+        viewport: { width: 100, height: 100, scale: 1 },
+        children: [
+          {
+            reactTag: 2,
+            viewName: 'ViewManagerAdapter_ExpoImage',
+            rootTag: 1,
+            props: {
+              source: [{ uri: url }],
+              width: 60,
+              height: 60,
+              contentFit: 'cover',
+            },
+            children: [],
+          },
+        ],
+      };
+      const remoteImages = await prefetchRemoteFabricImages(tree, tmpDir);
+      expect(remoteImages.has(url)).toBe(true);
+      expect(fs.existsSync(remoteImages.get(url)!)).toBe(true);
+
+      const scene = convertFabricTreeToSceneInput(tree, {
+        width: 100,
+        height: 100,
+        scale: 1,
+        platform: 'android',
+        remoteImages,
+      });
+      const imgNode = scene.children?.[0];
+      expect(imgNode?.type).toBe('Image');
+      expect(imgNode?.imagePath).toBe(remoteImages.get(url));
+
+      await installSkiaTextMeasurer();
+      const layout = computeLayout(scene, { x: 0, y: 0, width: 100, height: 100 });
+      applyReactNativeFlexLayout(layout, { x: 0, y: 0, width: 100, height: 100 });
+      roundLayoutTreeToPixelGrid(layout, 1);
+      const rendered = await renderSceneWithSkia(layout, { width: 100, height: 100, scale: 1 });
+      expect(rendered.png.length).toBeGreaterThan(100);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!HAS_JSI_HOST)(
+    'NativeAnimatedModule.queueAndExecuteBatchedOperations matches equivalent single calls with 0 noopCalls',
+    async () => {
+      const jsiHost = DETECTED_JSI_HOST!;
+      const tc = findHermesToolchain(BUILT_HERMES_V98_BIN) ?? findHermesToolchain();
+      expect(tc).not.toBeNull();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-anim-batch-'));
+      const storageDir = path.join(tmpDir, 'storage');
+
+      const jsSource = `
+      var g = globalThis;
+      var anim = g.__turboModuleProxy('NativeAnimatedModule');
+      var results = {};
+
+      // Single-call path: nodes 10, 11, 12
+      anim.createAnimatedNode(10, { type: 'value', value: 10, offset: 2 });
+      anim.createAnimatedNode(11, { type: 'value', value: 5, offset: 0 });
+      anim.createAnimatedNode(12, { type: 'value', value: 40, offset: 5 });
+      anim.connectAnimatedNodes(10, 11);
+      anim.setAnimatedNodeValue(10, 20);
+      anim.setAnimatedNodeOffset(10, 3);
+      anim.flattenAnimatedNodeOffset(10);
+      anim.startAnimatingNode(1, 11, { type: 'timing', toValue: 7, duration: 100 }, function() {});
+      anim.extractAnimatedNodeOffset(12);
+      anim.setAnimatedNodeValue(12, 10);
+      anim.getValue(10, function(v) { results.single10 = v; });
+      anim.getValue(11, function(v) { results.single11 = v; });
+      anim.getValue(12, function(v) { results.single12 = v; });
+      anim.dropAnimatedNode(12);
+      anim.getValue(12, function(v) { results.single12AfterDrop = v; });
+
+      // Batched path: nodes 20, 21, 22 using React Native NativeAnimatedModule.java BatchExecutionOpCodes
+      // 1=CREATE, 3=GET_VALUE, 6=CONNECT, 8=START_ANIM, 10=SET_VALUE, 11=SET_OFFSET, 12=FLATTEN, 13=EXTRACT, 17=DROP
+      anim.queueAndExecuteBatchedOperations([
+        1, 20, { type: 'value', value: 10, offset: 2 },
+        1, 21, { type: 'value', value: 5, offset: 0 },
+        1, 22, { type: 'value', value: 40, offset: 5 },
+        6, 20, 21,
+        10, 20, 20,
+        11, 20, 3,
+        12, 20,
+        8, 2, 21, { type: 'timing', toValue: 7, duration: 100 }, function() {},
+        13, 22,
+        10, 22, 10,
+        3, 20, function(v) { results.batch20 = v; },
+        3, 21, function(v) { results.batch21 = v; },
+        3, 22, function(v) { results.batch22 = v; },
+        17, 22,
+        3, 22, function(v) { results.batch22AfterDrop = v; },
+      ]);
+
+      g.AppRegistry = {
+        getAppKeys: function() { return ['AnimBatchApp']; },
+        runApplication: function(_k, params) {
+          var ui = g.nativeFabricUIManager;
+          var node = ui.createNode(2, 'RCTView', params.rootTag, results, {});
+          var cs = ui.createChildSet(params.rootTag);
+          ui.appendChildToSet(cs, node);
+          ui.completeRoot(params.rootTag, cs);
+        },
+      };
+      `;
+
+      try {
+        const hbcPath = path.join(tmpDir, 'anim-batch.hbc');
+        await compileJsToHbc(jsSource, hbcPath, { hermesBin: tc!.hermesBin });
+        const res = await runHermesBytecode({
+          hbcPath,
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          storageDir,
+          timeoutMs: 15000,
+        });
+        expect(res.success).toBe(true);
+        expect(res.jsiReport?.counts.noopCalls).toBe(0);
+        const props = res.fabricTree?.children?.[0]?.props as Record<string, unknown> | undefined;
+        expect(props?.single10).toBe(23);
+        expect(props?.single11).toBe(7);
+        expect(props?.single12).toBe(55);
+        expect(props?.single12AfterDrop).toBe(0);
+        expect(props?.batch20).toBe(props?.single10);
+        expect(props?.batch21).toBe(props?.single11);
+        expect(props?.batch22).toBe(props?.single12);
+        expect(props?.batch22AfterDrop).toBe(props?.single12AfterDrop);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+
+  test.skipIf(!HAS_JSI_HOST)(
+    'KeyboardController.viewPositionInWindow computes committed frame, InCallManager/VoipModule use injected boundary, and stored-only methods record noopCalls',
+    async () => {
+      const jsiHost = DETECTED_JSI_HOST!;
+      const tc = findHermesToolchain(BUILT_HERMES_V98_BIN) ?? findHermesToolchain();
+      expect(tc).not.toBeNull();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-rcm-final-'));
+      const storageDir = path.join(tmpDir, 'storage');
+      const boundaryPath = path.join(tmpDir, 'boundary.json');
+      fs.writeFileSync(
+        boundaryPath,
+        JSON.stringify({
+          audio: { wiredHeadsetPluggedIn: false, defaultOutputName: 'InjectedSpeaker' },
+        }),
+        'utf-8',
+      );
+
+      const jsSource = `
+      var g = globalThis;
+      var tp = g.__turboModuleProxy;
+      var results = {};
+
+      g.AppRegistry = {
+        getAppKeys: function() { return ['FinalVerifyApp']; },
+        runApplication: function(_k, params) {
+          var ui = g.nativeFabricUIManager;
+          // Commit a parent (paddingLeft: 16, paddingTop: 40) + child (marginLeft: 10, marginTop: 20, width: 120, height: 48)
+          var child = ui.createNode(42, 'RCTView', params.rootTag, { marginLeft: 10, marginTop: 20, width: 120, height: 48 }, {});
+          var parent = ui.createNode(41, 'RCTView', params.rootTag, { paddingLeft: 16, paddingTop: 40, width: 300, height: 200 }, {});
+          ui.appendChild(parent, child);
+          var rootCs = ui.createChildSet(params.rootTag);
+          ui.appendChildToSet(rootCs, parent);
+          ui.completeRoot(params.rootTag, rootCs);
+
+          // 1. KeyboardController.viewPositionInWindow on committed tag 42
+          tp('KeyboardController').viewPositionInWindow(42).then(function(pos) {
+            results.kbX = pos.x;
+            results.kbY = pos.y;
+            results.kbW = pos.width;
+            results.kbH = pos.height;
+          });
+
+          // 2. InCallManager keepScreenOn + ringtone/ringback + VoipModule ringback (through injected boundary)
+          var icm = tp('InCallManager');
+          icm.setKeepScreenOn(true);
+          icm.setKeepScreenOn(false);
+          icm.startRingtone('_DEFAULT_');
+          icm.stopRingtone();
+          icm.startRingback('_DTMF_');
+          icm.stopRingback();
+          var voip = tp('VoipModule');
+          voip.startRingback();
+          voip.stopRingback();
+          results.callsDone = true;
+
+          // 3. Stored-only methods must record noopCalls
+          tp('AccessibilityInfo').setAccessibilityFocus(42);
+          tp('RNGestureHandlerModule').handleSetJSResponder(42, true);
+          tp('RNGestureHandlerModule').handleClearJSResponder();
+          tp('BlobModule').addNetworkingHandler();
+          tp('BlobModule').addWebSocketHandler(1);
+          tp('BlobModule').removeWebSocketHandler(1);
+          tp('ImageLoader').abortRequest(99);
+
+          setTimeout(function() {
+            var outNode = ui.createNode(99, 'RCTView', params.rootTag, results, {});
+            var outCs = ui.createChildSet(params.rootTag);
+            ui.appendChildToSet(outCs, outNode);
+            ui.completeRoot(params.rootTag, outCs);
+          }, 150);
+        },
+      };
+      `;
+
+      try {
+        const hbcPath = path.join(tmpDir, 'rcm-final.hbc');
+        await compileJsToHbc(jsSource, hbcPath, { hermesBin: tc!.hermesBin });
+        const res = await runHermesBytecode({
+          hbcPath,
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          storageDir,
+          systemBoundaryPath: boundaryPath,
+          timeoutMs: 15000,
+        });
+        expect(res.success).toBe(true);
+        const props = res.fabricTree?.children?.[0]?.props as Record<string, unknown> | undefined;
+        expect(props?.kbX).toBe(26);
+        expect(props?.kbY).toBe(60);
+        expect(props?.kbW).toBe(120);
+        expect(props?.kbH).toBe(48);
+        expect(props?.callsDone).toBe(true);
+
+        const noopKeys = (res.jsiReport?.noopCalls ?? []).map((n) => `${n.module}.${n.method}`);
+        expect(noopKeys).toContain('AccessibilityInfo.setAccessibilityFocus');
+        expect(noopKeys).toContain('RNGestureHandlerModule.handleSetJSResponder');
+        expect(noopKeys).toContain('RNGestureHandlerModule.handleClearJSResponder');
+        expect(noopKeys).toContain('BlobModule.addNetworkingHandler');
+        expect(noopKeys).toContain('BlobModule.addWebSocketHandler');
+        expect(noopKeys).toContain('BlobModule.removeWebSocketHandler');
+        expect(noopKeys).toContain('ImageLoader.abortRequest');
+        // None of KeyboardController.viewPositionInWindow, InCallManager, or VoipModule ringback should be noop
+        expect(noopKeys).not.toContain('KeyboardController.viewPositionInWindow');
+        expect(noopKeys).not.toContain('InCallManager.setKeepScreenOn');
+        expect(noopKeys).not.toContain('InCallManager.startRingtone');
+        expect(noopKeys).not.toContain('InCallManager.startRingback');
+        expect(noopKeys).not.toContain('VoipModule.startRingback');
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }

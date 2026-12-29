@@ -145,19 +145,17 @@ std::string randomUuidV4() {
 } // namespace
 
 void NativeModuleRegistry::registerDeviceUiModules() {
-  // 1. RNGestureHandlerModule (react-native-gesture-handler@3.3.0 — real queued ops flushed by flushOperations!)
-  auto rngh = std::make_shared<LoggedModuleHostObject>(state_, "RNGestureHandlerModule", ModuleStatus::Implemented);
+  // 1. RNGestureHandlerModule (react-native-gesture-handler@3.3.0 — real queued ops flushed by flushOperations; JS responder handoff Partial)
+  auto rngh = std::make_shared<LoggedModuleHostObject>(state_, "RNGestureHandlerModule", ModuleStatus::Partial);
   rngh->addMethod("install", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value(true);
   });
-  rngh->addMethod("handleSetJSResponder", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    state_.jsResponderTag = (count >= 1 && args[0].isNumber()) ? static_cast<int>(args[0].getNumber()) : -1;
-    state_.jsResponderBlockNative = (count >= 2 && args[1].isBool()) ? args[1].getBool() : false;
+  rngh->addMethod("handleSetJSResponder", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("RNGestureHandlerModule", "handleSetJSResponder", "No native touch gesture recognizer consumes JS responder handoff on host");
     return jsi::Value::undefined();
   });
   rngh->addMethod("handleClearJSResponder", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    state_.jsResponderTag = -1;
-    state_.jsResponderBlockNative = false;
+    state_.recordNoop("RNGestureHandlerModule", "handleClearJSResponder", "No native touch gesture recognizer consumes JS responder handoff on host");
     return jsi::Value::undefined();
   });
   rngh->addMethod("createGestureHandler", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
@@ -682,7 +680,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
 
   // 6. AccessibilityInfo & AccessibilityManager
   auto announcements = std::make_shared<std::vector<std::string>>();
-  auto a11yInfo = std::make_shared<LoggedModuleHostObject>(state_, "AccessibilityInfo", ModuleStatus::Implemented);
+  auto a11yInfo = std::make_shared<LoggedModuleHostObject>(state_, "AccessibilityInfo", ModuleStatus::Partial);
   auto boolCallbackFalse = [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 1 && args[0].isObject() && args[0].getObject(rt).isFunction(rt)) {
       args[0].getObject(rt).asFunction(rt).call(rt, jsi::Value(false));
@@ -706,15 +704,13 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     if (count >= 1 && args[0].isString()) announcements->push_back(args[0].asString(rt).utf8(rt));
     return jsi::Value::undefined();
   });
-  a11yInfo->addMethod("setAccessibilityFocus", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) {
-      state_.accessibilityFocusTag = static_cast<int>(args[0].getNumber());
-    }
+  a11yInfo->addMethod("setAccessibilityFocus", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("AccessibilityInfo", "setAccessibilityFocus", "No screen-reader accessibility focus bridge on host");
     return jsi::Value::undefined();
   });
   registerModule("AccessibilityInfo", a11yInfo);
 
-  auto a11yMgr = std::make_shared<LoggedModuleHostObject>(state_, "AccessibilityManager", ModuleStatus::Implemented);
+  auto a11yMgr = std::make_shared<LoggedModuleHostObject>(state_, "AccessibilityManager", ModuleStatus::Partial);
   auto iosA11yFalse = [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 2 && args[1].isObject() && args[1].getObject(rt).isFunction(rt)) {
       args[1].getObject(rt).asFunction(rt).call(rt, jsi::Value(false));
@@ -733,10 +729,8 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     if (count >= 1 && args[0].isString()) announcements->push_back(args[0].asString(rt).utf8(rt));
     return jsi::Value::undefined();
   });
-  a11yMgr->addMethod("setAccessibilityFocus", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) {
-      state_.accessibilityFocusTag = static_cast<int>(args[0].getNumber());
-    }
+  a11yMgr->addMethod("setAccessibilityFocus", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("AccessibilityManager", "setAccessibilityFocus", "No screen-reader accessibility focus bridge on host");
     return jsi::Value::undefined();
   });
   registerModule("AccessibilityManager", a11yMgr);
@@ -792,8 +786,8 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     state_.recordNoop("KeyboardController", "preload", "Soft keyboard IME view preloading has no macOS host equivalent");
     return jsi::Value::undefined();
   });
-  kbCtrl->addMethod("setTranslucent", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isBool()) state_.keyboardTranslucent = args[0].getBool();
+  kbCtrl->addMethod("setTranslucent", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("KeyboardController", "setTranslucent", "Android translucent status/navigation bar mode has no macOS host effect");
     return jsi::Value::undefined();
   });
   kbCtrl->addMethod("setFocusTo", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
@@ -852,12 +846,16 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     return jsi::Value::undefined();
   });
   kbCtrl->addMethod("viewPositionInWindow", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    state_.recordNoop("KeyboardController", "viewPositionInWindow", "Native window coordinates require host layout pass");
+    int targetTag = (count >= 1 && args[0].isNumber()) ? static_cast<int>(args[0].getNumber()) : -1;
+    double fx = 0.0, fy = 0.0, fw = 0.0, fh = 0.0;
+    if (targetTag >= 0) {
+      computeShadowNodeWindowFrame(state_, targetTag, fx, fy, fw, fh);
+    }
     jsi::Object pos(rt);
-    pos.setProperty(rt, "x", 0.0);
-    pos.setProperty(rt, "y", 0.0);
-    pos.setProperty(rt, "width", count >= 1 && args[0].isNumber() ? state_.config.width : 0.0);
-    pos.setProperty(rt, "height", 0.0);
+    pos.setProperty(rt, "x", fx);
+    pos.setProperty(rt, "y", fy);
+    pos.setProperty(rt, "width", fw);
+    pos.setProperty(rt, "height", fh);
     return resolvePromise(rt, std::move(pos));
   });
   kbCtrl->addEventEmitterMethods();
@@ -1430,16 +1428,28 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   auto expoHaptics = makeExpoMod("ExpoHaptics", ModuleStatus::Implemented);
   expoHaptics->addMethod("impactAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     std::string style = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "medium";
-    if (state_.systemBoundary) state_.systemBoundary->performHaptic("impact:" + style);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->performHaptic("impact:" + style);
+    } else {
+      state_.recordNoop("ExpoHaptics", "impactAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, jsi::Value::undefined());
   });
   expoHaptics->addMethod("notificationAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     std::string type = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "success";
-    if (state_.systemBoundary) state_.systemBoundary->performHaptic("notification:" + type);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->performHaptic("notification:" + type);
+    } else {
+      state_.recordNoop("ExpoHaptics", "notificationAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, jsi::Value::undefined());
   });
   expoHaptics->addMethod("selectionAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    if (state_.systemBoundary) state_.systemBoundary->performHaptic("selection");
+    if (state_.systemBoundary) {
+      state_.systemBoundary->performHaptic("selection");
+    } else {
+      state_.recordNoop("ExpoHaptics", "selectionAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, jsi::Value::undefined());
   });
   registerModule("ExpoHaptics", expoHaptics);
@@ -1456,6 +1466,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   expoWebBrowser->addMethod("openBrowserAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     std::string url = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
     if (!state_.systemBoundary) {
+      state_.recordNoop("ExpoWebBrowser", "openBrowserAsync", "MacSystemBoundary not initialized");
       return rejectPromise(rt, "ERR_WEB_BROWSER", "System boundary not initialized");
     }
     auto r = state_.systemBoundary->openBrowser(url);
@@ -1468,6 +1479,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     std::string url = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
     std::string redirectUrl = (count >= 2 && args[1].isString()) ? args[1].asString(rt).utf8(rt) : "";
     if (!state_.systemBoundary) {
+      state_.recordNoop("ExpoWebBrowser", "openAuthSessionAsync", "MacSystemBoundary not initialized");
       return rejectPromise(rt, "ERR_WEB_BROWSER", "System boundary not initialized");
     }
     auto r = state_.systemBoundary->openAuthSession(url, redirectUrl);
@@ -1478,13 +1490,21 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     return resolvePromise(rt, std::move(res));
   });
   expoWebBrowser->addMethod("dismissBrowser", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    if (state_.systemBoundary) state_.systemBoundary->dismissBrowser();
+    if (state_.systemBoundary) {
+      state_.systemBoundary->dismissBrowser();
+    } else {
+      state_.recordNoop("ExpoWebBrowser", "dismissBrowser", "MacSystemBoundary not initialized");
+    }
     jsi::Object res(rt);
     res.setProperty(rt, "type", jsi::String::createFromUtf8(rt, "dismiss"));
     return resolvePromise(rt, std::move(res));
   });
   expoWebBrowser->addMethod("dismissAuthSession", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    if (state_.systemBoundary) state_.systemBoundary->dismissAuthSession();
+    if (state_.systemBoundary) {
+      state_.systemBoundary->dismissAuthSession();
+    } else {
+      state_.recordNoop("ExpoWebBrowser", "dismissAuthSession", "MacSystemBoundary not initialized");
+    }
     jsi::Object res(rt);
     res.setProperty(rt, "type", jsi::String::createFromUtf8(rt, "dismiss"));
     return resolvePromise(rt, std::move(res));
@@ -1506,6 +1526,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   auto expoDocPicker = makeExpoMod("ExpoDocumentPicker", ModuleStatus::Implemented);
   expoDocPicker->addMethod("getDocumentAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (!state_.systemBoundary) {
+      state_.recordNoop("ExpoDocumentPicker", "getDocumentAsync", "MacSystemBoundary not initialized");
       return rejectPromise(rt, "ERR_DOCUMENT_PICKER", "System boundary not initialized");
     }
     bool multiple = false;
@@ -1558,7 +1579,10 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   auto cropPicker = std::make_shared<LoggedModuleHostObject>(state_, "RNCImageCropPicker", ModuleStatus::Implemented);
   cropPicker->addEventEmitterMethods();
   cropPicker->addMethod("openPicker", [this, cropTmpDir, buildPickedImageObj](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (!state_.systemBoundary) return rejectPromise(rt, "E_PICKER_ERROR", "System boundary not initialized");
+    if (!state_.systemBoundary) {
+      state_.recordNoop("RNCImageCropPicker", "openPicker", "MacSystemBoundary not initialized");
+      return rejectPromise(rt, "E_PICKER_ERROR", "System boundary not initialized");
+    }
     bool multiple = false;
     bool cropping = false;
     int cropW = 0, cropH = 0;
@@ -1599,7 +1623,10 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     return resolvePromise(rt, buildPickedImageObj(rt, prepareFile(r.files[0])));
   });
   cropPicker->addMethod("openCamera", [this, cropTmpDir, buildPickedImageObj](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    if (!state_.systemBoundary) return rejectPromise(rt, "E_NO_CAMERA_PERMISSION", "System boundary not initialized");
+    if (!state_.systemBoundary) {
+      state_.recordNoop("RNCImageCropPicker", "openCamera", "MacSystemBoundary not initialized");
+      return rejectPromise(rt, "E_NO_CAMERA_PERMISSION", "System boundary not initialized");
+    }
     auto r = state_.systemBoundary->captureCameraPhoto(cropTmpDir());
     if (!r.ok) {
       return rejectPromise(rt, r.errorCode.empty() ? "E_NO_CAMERA_PERMISSION" : r.errorCode,
@@ -1651,7 +1678,12 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   auto webViewMod = std::make_shared<LoggedModuleHostObject>(state_, "RNCWebViewModule", ModuleStatus::Implemented);
   webViewMod->addEventEmitterMethods();
   webViewMod->addMethod("isFileUploadSupported", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    bool supported = state_.systemBoundary ? state_.systemBoundary->webViewIsFileUploadSupported() : false;
+    bool supported = false;
+    if (state_.systemBoundary) {
+      supported = state_.systemBoundary->webViewIsFileUploadSupported();
+    } else {
+      state_.recordNoop("RNCWebViewModule", "isFileUploadSupported", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, jsi::Value(supported));
   });
   webViewMod->addMethod("shouldStartLoadWithLockIdentifier", [webViewLoadLocks](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
@@ -1661,7 +1693,10 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     return jsi::Value::undefined();
   });
   webViewMod->addMethod("loadAndEval", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (!state_.systemBoundary) return rejectPromise(rt, "E_WEBVIEW", "System boundary not initialized");
+    if (!state_.systemBoundary) {
+      state_.recordNoop("RNCWebViewModule", "loadAndEval", "MacSystemBoundary not initialized");
+      return rejectPromise(rt, "E_WEBVIEW", "System boundary not initialized");
+    }
     std::string urlOrHtml = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
     bool isHtml = (count >= 2 && args[1].isBool()) ? args[1].getBool() : false;
     std::string js = (count >= 3 && args[2].isString()) ? args[2].asString(rt).utf8(rt) : "";
@@ -1689,38 +1724,124 @@ void NativeModuleRegistry::registerDeviceUiModules() {
         route = "EARPIECE";
       }
     }
-    if (state_.systemBoundary) state_.systemBoundary->chooseAudioRoute(route);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->chooseAudioRoute(route);
+    } else {
+      state_.recordNoop("InCallManager", "start", "MacSystemBoundary not initialized");
+    }
     return jsi::Value::undefined();
   });
   inCall->addMethod("stop", [this, inCallSessionActive](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     *inCallSessionActive = false;
-    if (state_.systemBoundary) state_.systemBoundary->setMicrophoneMute(false);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->setMicrophoneMute(false);
+      state_.systemBoundary->setKeepScreenOn(false);
+    } else {
+      state_.recordNoop("InCallManager", "stop", "MacSystemBoundary not initialized");
+    }
     return jsi::Value::undefined();
   });
   inCall->addMethod("setSpeakerphoneOn", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     bool on = (count >= 1 && args[0].isBool()) ? args[0].getBool() : true;
-    if (state_.systemBoundary) state_.systemBoundary->setSpeakerphoneOn(on);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->setSpeakerphoneOn(on);
+    } else {
+      state_.recordNoop("InCallManager", "setSpeakerphoneOn", "MacSystemBoundary not initialized");
+    }
     return jsi::Value::undefined();
   });
   inCall->addMethod("setForceSpeakerphoneOn", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     bool on = (count >= 1 && args[0].isBool()) ? args[0].getBool() : true;
-    if (state_.systemBoundary) state_.systemBoundary->setSpeakerphoneOn(on);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->setSpeakerphoneOn(on);
+    } else {
+      state_.recordNoop("InCallManager", "setForceSpeakerphoneOn", "MacSystemBoundary not initialized");
+    }
     return jsi::Value::undefined();
   });
   inCall->addMethod("setMicrophoneMute", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     bool muted = (count >= 1 && args[0].isBool()) ? args[0].getBool() : false;
-    if (state_.systemBoundary) state_.systemBoundary->setMicrophoneMute(muted);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->setMicrophoneMute(muted);
+    } else {
+      state_.recordNoop("InCallManager", "setMicrophoneMute", "MacSystemBoundary not initialized");
+    }
+    return jsi::Value::undefined();
+  });
+  inCall->addMethod("setKeepScreenOn", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    bool on = (count >= 1 && args[0].isBool()) ? args[0].getBool() : false;
+    if (state_.systemBoundary) {
+      state_.systemBoundary->setKeepScreenOn(on);
+    } else {
+      state_.recordNoop("InCallManager", "setKeepScreenOn", "MacSystemBoundary not initialized");
+    }
+    return jsi::Value::undefined();
+  });
+  inCall->addMethod("startRingtone", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    std::string tone = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "Ping";
+    if (tone.empty() || tone == "_DEFAULT_" || tone == "_BUNDLE_") tone = "Ping";
+    if (state_.systemBoundary) {
+      std::string err;
+      state_.systemBoundary->playSound(tone, err);
+    } else {
+      state_.recordNoop("InCallManager", "startRingtone", "MacSystemBoundary not initialized");
+    }
+    return jsi::Value::undefined();
+  });
+  inCall->addMethod("stopRingtone", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    if (state_.systemBoundary) {
+      state_.systemBoundary->stopSound();
+    } else {
+      state_.recordNoop("InCallManager", "stopRingtone", "MacSystemBoundary not initialized");
+    }
+    return jsi::Value::undefined();
+  });
+  inCall->addMethod("startRingback", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    std::string tone = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "Tink";
+    if (tone.empty() || tone == "_DEFAULT_" || tone == "_BUNDLE_") tone = "Tink";
+    if (state_.systemBoundary) {
+      std::string err;
+      state_.systemBoundary->playSound(tone, err);
+    } else {
+      state_.recordNoop("InCallManager", "startRingback", "MacSystemBoundary not initialized");
+    }
+    return jsi::Value::undefined();
+  });
+  inCall->addMethod("stopRingback", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    if (state_.systemBoundary) {
+      state_.systemBoundary->stopSound();
+    } else {
+      state_.recordNoop("InCallManager", "stopRingback", "MacSystemBoundary not initialized");
+    }
+    return jsi::Value::undefined();
+  });
+  inCall->addMethod("turnScreenOn", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("InCallManager", "turnScreenOn", "Android proximity screen-on wake has no macOS equivalent");
+    return jsi::Value::undefined();
+  });
+  inCall->addMethod("turnScreenOff", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("InCallManager", "turnScreenOff", "Android proximity screen-off wake lock has no macOS equivalent");
     return jsi::Value::undefined();
   });
   inCall->addMethod("chooseAudioRoute", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     std::string req = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "SPEAKER_PHONE";
-    std::string chosen = state_.systemBoundary ? state_.systemBoundary->chooseAudioRoute(req) : "NONE";
+    std::string chosen = "NONE";
+    if (state_.systemBoundary) {
+      chosen = state_.systemBoundary->chooseAudioRoute(req);
+    } else {
+      state_.recordNoop("InCallManager", "chooseAudioRoute", "MacSystemBoundary not initialized");
+    }
     jsi::Object res(rt);
     res.setProperty(rt, "route", jsi::String::createFromUtf8(rt, chosen));
     return resolvePromise(rt, std::move(res));
   });
   inCall->addMethod("getIsWiredHeadsetPluggedIn", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    auto info = state_.systemBoundary ? state_.systemBoundary->getAudioDeviceInfo() : AudioDeviceInfo{};
+    AudioDeviceInfo info{};
+    if (state_.systemBoundary) {
+      info = state_.systemBoundary->getAudioDeviceInfo();
+    } else {
+      state_.recordNoop("InCallManager", "getIsWiredHeadsetPluggedIn", "MacSystemBoundary not initialized");
+    }
     jsi::Object res(rt);
     res.setProperty(rt, "isWiredHeadsetPluggedIn", info.wiredHeadsetPluggedIn);
     return resolvePromise(rt, std::move(res));
@@ -1752,17 +1873,29 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   soundMgr->addEventEmitterMethods();
   soundMgr->addMethod("playTouchSound", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     std::string err;
-    if (state_.systemBoundary) state_.systemBoundary->playSound("Tink", err);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->playSound("Tink", err);
+    } else {
+      state_.recordNoop("SoundManager", "playTouchSound", "MacSystemBoundary not initialized");
+    }
     return jsi::Value::undefined();
   });
   soundMgr->addMethod("play", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     std::string name = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "Tink";
     std::string err;
-    if (state_.systemBoundary) state_.systemBoundary->playSound(name, err);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->playSound(name, err);
+    } else {
+      state_.recordNoop("SoundManager", "play", "MacSystemBoundary not initialized");
+    }
     return jsi::Value::undefined();
   });
   soundMgr->addMethod("stop", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    if (state_.systemBoundary) state_.systemBoundary->stopSound();
+    if (state_.systemBoundary) {
+      state_.systemBoundary->stopSound();
+    } else {
+      state_.recordNoop("SoundManager", "stop", "MacSystemBoundary not initialized");
+    }
     return jsi::Value::undefined();
   });
   registerModule("SoundManager", soundMgr);
@@ -1777,18 +1910,37 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     return res;
   };
   expoCamera->addMethod("getCameraPermissionsAsync", [this, buildCameraPerm](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    std::string st = state_.systemBoundary ? state_.systemBoundary->getCameraPermissionStatus() : "denied";
+    std::string st = "denied";
+    if (state_.systemBoundary) {
+      st = state_.systemBoundary->getCameraPermissionStatus();
+    } else {
+      state_.recordNoop("ExpoCamera", "getCameraPermissionsAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, buildCameraPerm(rt, st));
   });
   expoCamera->addMethod("requestCameraPermissionsAsync", [this, buildCameraPerm](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    std::string st = state_.systemBoundary ? state_.systemBoundary->getCameraPermissionStatus() : "denied";
+    std::string st = "denied";
+    if (state_.systemBoundary) {
+      st = state_.systemBoundary->getCameraPermissionStatus();
+    } else {
+      state_.recordNoop("ExpoCamera", "requestCameraPermissionsAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, buildCameraPerm(rt, st));
   });
   expoCamera->addMethod("isAvailableAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    return resolvePromise(rt, jsi::Value(state_.systemBoundary ? state_.systemBoundary->hasCameraDevice() : false));
+    bool avail = false;
+    if (state_.systemBoundary) {
+      avail = state_.systemBoundary->hasCameraDevice();
+    } else {
+      state_.recordNoop("ExpoCamera", "isAvailableAsync", "MacSystemBoundary not initialized");
+    }
+    return resolvePromise(rt, jsi::Value(avail));
   });
   expoCamera->addMethod("takePictureAsync", [this, cropTmpDir](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    if (!state_.systemBoundary) return rejectPromise(rt, "E_NO_CAMERA_PERMISSION", "System boundary not initialized");
+    if (!state_.systemBoundary) {
+      state_.recordNoop("ExpoCamera", "takePictureAsync", "MacSystemBoundary not initialized");
+      return rejectPromise(rt, "E_NO_CAMERA_PERMISSION", "System boundary not initialized");
+    }
     auto r = state_.systemBoundary->captureCameraPhoto(cropTmpDir());
     if (!r.ok) {
       return rejectPromise(rt, r.errorCode.empty() ? "E_NO_CAMERA_PERMISSION" : r.errorCode,
@@ -1825,29 +1977,52 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   };
   auto expoNotifPerms = makeExpoMod("ExpoNotificationPermissionsModule", ModuleStatus::Implemented);
   expoNotifPerms->addMethod("getPermissionsAsync", [this, buildNotifPermObj](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    auto p = state_.systemBoundary ? state_.systemBoundary->getNotificationPermissions() : NotifPermResult{};
+    NotifPermResult p{};
+    if (state_.systemBoundary) {
+      p = state_.systemBoundary->getNotificationPermissions();
+    } else {
+      state_.recordNoop("ExpoNotificationPermissionsModule", "getPermissionsAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, buildNotifPermObj(rt, p));
   });
   expoNotifPerms->addMethod("requestPermissionsAsync", [this, buildNotifPermObj](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    auto p = state_.systemBoundary ? state_.systemBoundary->requestNotificationPermissions() : NotifPermResult{};
+    NotifPermResult p{};
+    if (state_.systemBoundary) {
+      p = state_.systemBoundary->requestNotificationPermissions();
+    } else {
+      state_.recordNoop("ExpoNotificationPermissionsModule", "requestPermissionsAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, buildNotifPermObj(rt, p));
   });
   registerModule("ExpoNotificationPermissionsModule", expoNotifPerms);
 
   auto expoNotifPres = makeExpoMod("ExpoNotificationPresenter", ModuleStatus::Implemented);
   expoNotifPres->addMethod("getPresentedNotificationsAsync", [this, buildNotifObj](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    auto items = state_.systemBoundary ? state_.systemBoundary->getPresentedNotifications() : std::vector<NotifItem>{};
+    std::vector<NotifItem> items;
+    if (state_.systemBoundary) {
+      items = state_.systemBoundary->getPresentedNotifications();
+    } else {
+      state_.recordNoop("ExpoNotificationPresenter", "getPresentedNotificationsAsync", "MacSystemBoundary not initialized");
+    }
     jsi::Array arr(rt, items.size());
     for (size_t i = 0; i < items.size(); ++i) arr.setValueAtIndex(rt, i, buildNotifObj(rt, items[i]));
     return resolvePromise(rt, std::move(arr));
   });
   expoNotifPres->addMethod("dismissNotificationAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     std::string id = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
-    if (state_.systemBoundary) state_.systemBoundary->dismissNotification(id);
+    if (state_.systemBoundary) {
+      state_.systemBoundary->dismissNotification(id);
+    } else {
+      state_.recordNoop("ExpoNotificationPresenter", "dismissNotificationAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, jsi::Value::undefined());
   });
   expoNotifPres->addMethod("dismissAllNotificationsAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    if (state_.systemBoundary) state_.systemBoundary->dismissAllNotifications();
+    if (state_.systemBoundary) {
+      state_.systemBoundary->dismissAllNotifications();
+    } else {
+      state_.recordNoop("ExpoNotificationPresenter", "dismissAllNotificationsAsync", "MacSystemBoundary not initialized");
+    }
     return resolvePromise(rt, jsi::Value::undefined());
   });
   registerModule("ExpoNotificationPresenter", expoNotifPres);
@@ -1856,7 +2031,11 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   expoNotifEmitter->addMethod("getLastNotificationResponse", [this, buildNotifObj](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     NotifItem item;
     std::string actionId;
-    if (state_.systemBoundary && state_.systemBoundary->getLastNotificationResponse(item, actionId)) {
+    if (!state_.systemBoundary) {
+      state_.recordNoop("ExpoNotificationsEmitter", "getLastNotificationResponse", "MacSystemBoundary not initialized");
+      return jsi::Value::null();
+    }
+    if (state_.systemBoundary->getLastNotificationResponse(item, actionId)) {
       jsi::Object resp(rt);
       resp.setProperty(rt, "actionIdentifier", jsi::String::createFromUtf8(rt, actionId));
       resp.setProperty(rt, "notification", buildNotifObj(rt, item));
@@ -1878,7 +2057,10 @@ void NativeModuleRegistry::registerDeviceUiModules() {
 
   auto expoNotifSched = makeExpoMod("ExpoNotificationScheduler", ModuleStatus::Partial);
   expoNotifSched->addMethod("scheduleNotificationAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (!state_.systemBoundary) return rejectPromise(rt, "ERR_NOTIFICATIONS", "System boundary not initialized");
+    if (!state_.systemBoundary) {
+      state_.recordNoop("ExpoNotificationScheduler", "scheduleNotificationAsync", "MacSystemBoundary not initialized");
+      return rejectPromise(rt, "ERR_NOTIFICATIONS", "System boundary not initialized");
+    }
     NotifItem item;
     item.identifier = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : randomUuidV4();
     if (count >= 2 && args[1].isObject()) {
@@ -1999,7 +2181,8 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   });
   registerModule("NotifeeApiModule", notifeeMod);
 
-  auto voipMod = makeUnavail("VoipModule");
+  auto voipMod = std::make_shared<LoggedModuleHostObject>(state_, "VoipModule", ModuleStatus::Partial);
+  voipMod->addEventEmitterMethods();
   // Exact NativeVoipSpec signatures from Rocket.Chat APK classes.dex:
   voipMod->addMethod("getInitialEvents", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value::null();
@@ -2010,8 +2193,23 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     return jsi::Value::null();
   });
   voipMod->addMethod("setSpeakerOn", makeNoopPromise("VoipModule", "setSpeakerOn", "VoIP Telecom service absent on macOS"));
-  voipMod->addMethod("startRingback", makeNoopPromise("VoipModule", "startRingback", "VoIP Telecom service absent on macOS"));
-  voipMod->addMethod("stopRingback", makeNoopPromise("VoipModule", "stopRingback", "VoIP Telecom service absent on macOS"));
+  voipMod->addMethod("startRingback", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    if (state_.systemBoundary) {
+      std::string err;
+      state_.systemBoundary->playSound("Tink", err);
+    } else {
+      state_.recordNoop("VoipModule", "startRingback", "MacSystemBoundary not initialized");
+    }
+    return resolvePromise(rt, jsi::Value::undefined());
+  });
+  voipMod->addMethod("stopRingback", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    if (state_.systemBoundary) {
+      state_.systemBoundary->stopSound();
+    } else {
+      state_.recordNoop("VoipModule", "stopRingback", "MacSystemBoundary not initialized");
+    }
+    return resolvePromise(rt, jsi::Value::undefined());
+  });
   voipMod->addMethod("startVoipCallService", makeNoopPromise("VoipModule", "startVoipCallService", "VoIP Telecom service absent on macOS"));
   voipMod->addMethod("stopVoipCallService", makeNoopVoid("VoipModule", "stopVoipCallService", "VoIP Telecom service absent on macOS"));
   voipMod->addMethod("stopNativeDDPClient", makeNoopVoid("VoipModule", "stopNativeDDPClient", "VoIP Telecom service absent on macOS"));

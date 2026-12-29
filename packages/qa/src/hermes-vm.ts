@@ -1078,18 +1078,27 @@ function extractFabricStyle(
   if (paddingLeft !== undefined) style.paddingLeft = paddingLeft;
   if (paddingRight !== undefined) style.paddingRight = paddingRight;
 
-  // Colors & borders
+  // Colors & borders (preserve per-side borderWidth/borderColor so Skia draws only specified edges)
   const bg = normalizeFabricColor(props.backgroundColor);
   if (bg !== undefined) style.backgroundColor = bg;
   const color = normalizeFabricColor(props.color);
   if (color !== undefined) style.color = color;
-  const borderColor =
-    normalizeFabricColor(props.borderColor) ??
-    normalizeFabricColor(props.borderTopColor) ??
-    normalizeFabricColor(props.borderBottomColor);
+  const borderColor = normalizeFabricColor(props.borderColor);
   if (borderColor !== undefined) style.borderColor = borderColor;
+  const borderTopColor = normalizeFabricColor(props.borderTopColor);
+  if (borderTopColor !== undefined) style.borderTopColor = borderTopColor;
+  const borderRightColor = normalizeFabricColor(props.borderRightColor ?? props.borderEndColor);
+  if (borderRightColor !== undefined) style.borderRightColor = borderRightColor;
+  const borderBottomColor = normalizeFabricColor(props.borderBottomColor);
+  if (borderBottomColor !== undefined) style.borderBottomColor = borderBottomColor;
+  const borderLeftColor = normalizeFabricColor(props.borderLeftColor ?? props.borderStartColor);
+  if (borderLeftColor !== undefined) style.borderLeftColor = borderLeftColor;
   setNum('borderRadius', props.borderRadius);
-  setNum('borderWidth', props.borderWidth ?? props.borderTopWidth ?? props.borderBottomWidth);
+  setNum('borderWidth', props.borderWidth);
+  setNum('borderTopWidth', props.borderTopWidth);
+  setNum('borderRightWidth', props.borderRightWidth ?? props.borderEndWidth);
+  setNum('borderBottomWidth', props.borderBottomWidth);
+  setNum('borderLeftWidth', props.borderLeftWidth ?? props.borderStartWidth);
 
   // Typography
   if (typeof props.fontFamily === 'string' && props.fontFamily.length > 0) {
@@ -1381,25 +1390,161 @@ export function loadApkFonts(apkPath: string): string[] {
   return registered;
 }
 
+const FABRIC_IMAGE_VIEW_NAMES = new Set([
+  'RCTImageView',
+  'ViewManagerAdapter_ExpoImage',
+  'ExpoImage',
+  'FastImageView',
+]);
+
+function extractFabricImageSource(props: Record<string, unknown>): {
+  uri?: string;
+  headers?: Record<string, string>;
+} {
+  const src = props.source ?? props.src;
+  const extractObj = (obj: Record<string, unknown>) => {
+    const uri = typeof obj.uri === 'string' ? obj.uri : undefined;
+    let headers: Record<string, string> | undefined;
+    if (obj.headers && typeof obj.headers === 'object' && !Array.isArray(obj.headers)) {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj.headers as Record<string, unknown>)) {
+        if (typeof v === 'string') out[k] = v;
+      }
+      if (Object.keys(out).length > 0) headers = out;
+    }
+    return { uri, headers };
+  };
+  if (typeof src === 'string') return { uri: src };
+  if (Array.isArray(src) && src.length > 0 && src[0] && typeof src[0] === 'object') {
+    return extractObj(src[0] as Record<string, unknown>);
+  }
+  if (src && typeof src === 'object') {
+    return extractObj(src as Record<string, unknown>);
+  }
+  return {};
+}
+
+function sniffImageExtension(bytes: Uint8Array, contentType: string | null): string | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return '.png';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return '.jpg';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return '.webp';
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38
+  ) {
+    return '.gif';
+  }
+  const ct = (contentType ?? '').toLowerCase();
+  if (ct.includes('image/png')) return '.png';
+  if (ct.includes('image/jpeg') || ct.includes('image/jpg')) return '.jpg';
+  if (ct.includes('image/webp')) return '.webp';
+  if (ct.includes('image/gif')) return '.gif';
+  return null;
+}
+
+/**
+ * Prefetches any remote `http://` / `https://` images referenced by image nodes in a
+ * committed Fabric shadow tree to a local disk cache so Skia can decode and draw them.
+ */
+export async function prefetchRemoteFabricImages(
+  tree: FabricCommittedTree,
+  cacheDir?: string,
+): Promise<Map<string, string>> {
+  const toFetch = new Map<string, Record<string, string> | undefined>();
+  const walk = (node: FabricShadowNode) => {
+    if (FABRIC_IMAGE_VIEW_NAMES.has(node.viewName)) {
+      const { uri, headers } = extractFabricImageSource(node.props ?? {});
+      if (uri && (uri.startsWith('http://') || uri.startsWith('https://')) && !toFetch.has(uri)) {
+        toFetch.set(uri, headers);
+      }
+    }
+    for (const child of node.children ?? []) {
+      walk(child);
+    }
+  };
+  for (const child of tree.children ?? []) {
+    walk(child);
+  }
+
+  const resolved = new Map<string, string>();
+  if (toFetch.size === 0) return resolved;
+
+  const rootDir = cacheDir
+    ? path.resolve(cacheDir)
+    : path.join(os.tmpdir(), 'openpeach-remote-images');
+  fs.mkdirSync(rootDir, { recursive: true });
+
+  await Promise.all(
+    Array.from(toFetch.entries()).map(async ([uri, headers]) => {
+      const hash = crypto.createHash('sha256').update(uri).digest('hex').slice(0, 24);
+      for (const ext of ['.png', '.jpg', '.webp', '.gif']) {
+        const existing = path.join(rootDir, `${hash}${ext}`);
+        if (fs.existsSync(existing) && fs.statSync(existing).size > 0) {
+          resolved.set(uri, existing);
+          return;
+        }
+      }
+      try {
+        const resp = await fetch(uri, {
+          redirect: 'follow',
+          headers,
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!resp.ok) return;
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        if (bytes.byteLength === 0) return;
+        const ext = sniffImageExtension(bytes, resp.headers.get('content-type'));
+        if (!ext) return;
+        const outPath = path.join(rootDir, `${hash}${ext}`);
+        fs.writeFileSync(outPath, bytes);
+        resolved.set(uri, outPath);
+      } catch {
+        // Network error or timeout: leave unresolved so layout continues without crashing
+      }
+    }),
+  );
+
+  return resolved;
+}
+
 function extractFabricImagePath(
   props: Record<string, unknown>,
   baseDir?: string,
   apkPath?: string,
   resourceExtractDir?: string,
+  remoteImages?: Map<string, string>,
 ): string | undefined {
-  const src = props.source ?? props.src;
-  let uri: string | undefined;
-  if (typeof src === 'string') {
-    uri = src;
-  } else if (Array.isArray(src) && src.length > 0 && src[0] && typeof src[0] === 'object') {
-    const first = src[0] as Record<string, unknown>;
-    if (typeof first.uri === 'string') uri = first.uri;
-  } else if (src && typeof src === 'object') {
-    const obj = src as Record<string, unknown>;
-    if (typeof obj.uri === 'string') uri = obj.uri;
-  }
+  const { uri } = extractFabricImageSource(props);
   if (!uri) return undefined;
   if (uri.startsWith('data:')) return uri;
+  if (uri.startsWith('http://') || uri.startsWith('https://')) {
+    return remoteImages?.get(uri);
+  }
   const stripped = uri.startsWith('file://') ? uri.slice('file://'.length) : uri;
   if (fs.existsSync(stripped)) return stripped;
   if (baseDir) {
@@ -1446,6 +1591,7 @@ interface FabricConvertContext {
   baseDir?: string;
   apkPath?: string;
   resourceExtractDir?: string;
+  remoteImages?: Map<string, string>;
 }
 
 /**
@@ -1756,24 +1902,36 @@ function convertFabricShadowNodeToSceneInput(
   }
 
   // Image views
-  if (
-    viewName === 'RCTImageView' ||
-    viewName === 'ViewManagerAdapter_ExpoImage' ||
-    viewName === 'ExpoImage' ||
-    viewName === 'FastImageView'
-  ) {
-    const imagePath = extractFabricImagePath(props, ctx.baseDir, ctx.apkPath, ctx.resourceExtractDir);
+  if (FABRIC_IMAGE_VIEW_NAMES.has(viewName)) {
+    const imagePath = extractFabricImagePath(
+      props,
+      ctx.baseDir,
+      ctx.apkPath,
+      ctx.resourceExtractDir,
+      ctx.remoteImages,
+    );
     const imgTint = normalizeFabricColor(props.tintColor);
     if (imgTint !== undefined) {
       style.contentsTintColor = imgTint;
     }
+    const rawFit = typeof props.contentFit === 'string'
+      ? props.contentFit
+      : typeof props.resizeMode === 'string'
+        ? props.resizeMode
+        : undefined;
+    const contentMode: 'cover' | 'contain' | 'fill' =
+      rawFit === 'cover'
+        ? 'cover'
+        : rawFit === 'fill' || rawFit === 'stretch'
+          ? 'fill'
+          : 'contain';
     return {
       type: 'Image',
       testID,
       accessibilityLabel,
       accessibilityRole,
       imagePath,
-      contentMode: 'contain',
+      contentMode,
       style,
       children: [],
     };
@@ -1946,6 +2104,7 @@ export function convertFabricTreeToSceneInput(
     baseDir?: string;
     apkPath?: string;
     resourceExtractDir?: string;
+    remoteImages?: Map<string, string>;
   },
 ): SceneNodeInput {
   const width = options?.width ?? tree.viewport.width;
@@ -1958,6 +2117,7 @@ export function convertFabricTreeToSceneInput(
     baseDir: options?.baseDir,
     apkPath: options?.apkPath,
     resourceExtractDir: options?.resourceExtractDir,
+    remoteImages: options?.remoteImages,
   };
   const children: SceneNodeInput[] = [];
   for (const child of tree.children ?? []) {
@@ -2260,6 +2420,7 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       if (absApk) {
         loadApkFonts(absApk);
       }
+      const remoteImages = await prefetchRemoteFabricImages(activeTree);
       const sceneInput = convertFabricTreeToSceneInput(activeTree, {
         width,
         height,
@@ -2268,6 +2429,7 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
         safeArea,
         baseDir: path.dirname(absHbc),
         apkPath: absApk,
+        remoteImages,
       });
       const counts = countSceneInputNodes(sceneInput);
       sceneNodeCount = activeTree.nodeCount;

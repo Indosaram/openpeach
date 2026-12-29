@@ -1005,8 +1005,8 @@ void NativeModuleRegistry::registerNetworkModules() {
   wsMod->addEventEmitterMethods();
   registerModule("WebSocketModule", wsMod);
 
-  // 3. BlobModule (react-native@0.86.3 — real in-memory byte buffer store)
-  auto blobMod = std::make_shared<LoggedModuleHostObject>(state_, "BlobModule", ModuleStatus::Implemented);
+  // 3. BlobModule (react-native@0.86.3 — real in-memory byte buffer store; networking/ws blob interceptors Partial)
+  auto blobMod = std::make_shared<LoggedModuleHostObject>(state_, "BlobModule", ModuleStatus::Partial);
   blobMod->addConstant("BLOB_URI_SCHEME", [](jsi::Runtime& rt) {
     return jsi::Value(rt, jsi::String::createFromUtf8(rt, "content"));
   });
@@ -1062,18 +1062,16 @@ void NativeModuleRegistry::registerNetworkModules() {
     }
     return jsi::Value::undefined();
   });
-  auto blobNetInstalled = std::make_shared<bool>(false);
-  auto blobWsHandlers = std::make_shared<std::unordered_set<int>>();
-  blobMod->addMethod("addNetworkingHandler", [blobNetInstalled](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    *blobNetInstalled = true;
+  blobMod->addMethod("addNetworkingHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("BlobModule", "addNetworkingHandler", "Networking blob response interceptor not wired into Networking.sendRequest");
     return jsi::Value::undefined();
   });
-  blobMod->addMethod("addWebSocketHandler", [blobWsHandlers](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) blobWsHandlers->insert(static_cast<int>(args[0].getNumber()));
+  blobMod->addMethod("addWebSocketHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("BlobModule", "addWebSocketHandler", "WebSocket binary-to-blob frame interceptor not wired into WebSocketModule");
     return jsi::Value::undefined();
   });
-  blobMod->addMethod("removeWebSocketHandler", [blobWsHandlers](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) blobWsHandlers->erase(static_cast<int>(args[0].getNumber()));
+  blobMod->addMethod("removeWebSocketHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("BlobModule", "removeWebSocketHandler", "WebSocket binary-to-blob frame interceptor not wired into WebSocketModule");
     return jsi::Value::undefined();
   });
   blobMod->addMethod("sendOverSocket", [this, wsSockets, wsMutex](
@@ -1345,6 +1343,7 @@ void NativeModuleRegistry::registerNetworkModules() {
   sslPinning->addMethod("pickCertificate", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     auto promise = rt.global().getPropertyAsObject(rt, "Promise");
     if (!state_.systemBoundary) {
+      state_.recordNoop("SSLPinning", "pickCertificate", "MacSystemBoundary not initialized");
       jsi::Object err(rt);
       err.setProperty(rt, "code", jsi::String::createFromUtf8(rt, "E_PICKER_UNAVAILABLE"));
       err.setProperty(rt, "message", jsi::String::createFromUtf8(rt, "System boundary not initialized"));
@@ -1369,8 +1368,8 @@ void NativeModuleRegistry::registerNetworkModules() {
   });
   registerModule("SSLPinning", sslPinning);
 
-  // 7. ImageLoader (react-native@0.86.3 — real file/HTTP fetch + PNG/JPEG/GIF/WebP dimension parser)
-  auto imageLoader = std::make_shared<LoggedModuleHostObject>(state_, "ImageLoader", ModuleStatus::Implemented);
+  // 7. ImageLoader (react-native@0.86.3 — real file/HTTP fetch + PNG/JPEG/GIF/WebP dimension parser; abortRequest Partial)
+  auto imageLoader = std::make_shared<LoggedModuleHostObject>(state_, "ImageLoader", ModuleStatus::Partial);
   imageLoader->addMethod("getConstants", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value(rt, jsi::Object(rt));
   });
@@ -1453,9 +1452,8 @@ void NativeModuleRegistry::registerNetworkModules() {
     auto promise = rt.global().getPropertyAsObject(rt, "Promise");
     return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, std::move(res));
   });
-  auto abortedImageReqs = std::make_shared<std::unordered_set<int>>();
-  imageLoader->addMethod("abortRequest", [abortedImageReqs](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) abortedImageReqs->insert(static_cast<int>(args[0].getNumber()));
+  imageLoader->addMethod("abortRequest", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    state_.recordNoop("ImageLoader", "abortRequest", "Synchronous image fetches cannot be aborted in flight");
     return jsi::Value::undefined();
   });
   registerModule("ImageLoader", imageLoader);

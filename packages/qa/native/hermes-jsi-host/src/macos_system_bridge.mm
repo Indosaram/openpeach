@@ -6,6 +6,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
@@ -861,6 +862,36 @@ class RealMacSystemBoundary final : public MacSystemBoundary {
     return route;
   }
 
+  ~RealMacSystemBoundary() override {
+    if (keepScreenAssertionActive_) {
+      IOPMAssertionRelease(keepScreenAssertionId_);
+      keepScreenAssertionActive_ = false;
+    }
+  }
+
+  bool setKeepScreenOn(bool on) override {
+    if (on) {
+      if (!keepScreenAssertionActive_) {
+        IOReturn kr = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep,
+            kIOPMAssertionLevelOn,
+            CFSTR("OpenPeach InCallManager.setKeepScreenOn"),
+            &keepScreenAssertionId_);
+        keepScreenAssertionActive_ = (kr == kIOReturnSuccess);
+        recordCall("setKeepScreenOn", "true", keepScreenAssertionActive_ ? "assertion-created" : "assertion-failed");
+        return keepScreenAssertionActive_;
+      }
+      recordCall("setKeepScreenOn", "true", "already-active");
+      return true;
+    }
+    if (keepScreenAssertionActive_) {
+      IOPMAssertionRelease(keepScreenAssertionId_);
+      keepScreenAssertionActive_ = false;
+    }
+    recordCall("setKeepScreenOn", "false", "assertion-released");
+    return true;
+  }
+
   HapticsResult performHaptic(const std::string& style) override {
     HapticsResult res;
     @autoreleasepool {
@@ -886,6 +917,8 @@ class RealMacSystemBoundary final : public MacSystemBoundary {
   NSSound* activeSound_ = nil;
   bool speakerOn_ = true;
   bool micMuted_ = false;
+  IOPMAssertionID keepScreenAssertionId_ = 0;
+  bool keepScreenAssertionActive_ = false;
 };
 
 // ============================================================================
@@ -1199,6 +1232,12 @@ class InjectedMacSystemBoundary final : public MacSystemBoundary {
     return route;
   }
 
+  bool setKeepScreenOn(bool on) override {
+    keepScreenOn_ = on;
+    recordCall("setKeepScreenOn", on ? "true" : "false", "injected");
+    return true;
+  }
+
   HapticsResult performHaptic(const std::string& style) override {
     NSDictionary* h = [cfg_ objectForKey:@"haptics"];
     bool sup = ![h isKindOfClass:[NSDictionary class]] || [h objectForKey:@"supported"] == nil ||
@@ -1214,6 +1253,7 @@ class InjectedMacSystemBoundary final : public MacSystemBoundary {
   int notifSeq_ = 0;
   bool speakerOn_ = true;
   bool micMuted_ = false;
+  bool keepScreenOn_ = false;
 };
 
 std::shared_ptr<MacSystemBoundary> createRealMacSystemBoundary() {
