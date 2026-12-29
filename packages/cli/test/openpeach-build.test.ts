@@ -445,6 +445,7 @@ describe('openpeach build — Self-Contained Static Export', () => {
     const wsAttempts: string[] = [];
 
     const server = Bun.serve({
+      hostname: '127.0.0.1',
       port: 0,
       fetch(req) {
         const url = new URL(req.url);

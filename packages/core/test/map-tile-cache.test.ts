@@ -54,6 +54,7 @@ describe('resolveMapTile request dedupe', () => {
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-map-dedupe-'));
   let hits = 0;
   const server = Bun.serve({
+    hostname: '127.0.0.1',
     port: 0,
     fetch() {
       hits += 1;

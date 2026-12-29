@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createRebuildScheduler } from '../src/rebuild-scheduler.ts';
 
-const server = Bun.serve({ port: 0, fetch: () => new Response('dev-server-alive') });
+const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('dev-server-alive') });
 
 afterAll(() => {
   server.stop(true);

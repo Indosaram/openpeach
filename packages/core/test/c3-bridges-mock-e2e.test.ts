@@ -219,6 +219,7 @@ describe('Todo 16 — C3 Bridges, Mock Control Panel, and Live Tile MapView Chro
 
       // Local mock upstream HTTP tile server (zero external network dependency)
       const mockTileServer = Bun.serve({
+        hostname: '127.0.0.1',
         port: 0,
         async fetch(req) {
           const url = new URL(req.url);

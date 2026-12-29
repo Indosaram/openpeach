@@ -94,6 +94,8 @@ export interface NativeStatusBarOptions {
   style?: 'light' | 'dark';
   /** Number of active cellular bars (0-4, default 4). */
   cellularBars?: number;
+  /** Number of active Wi-Fi levels (0-3, default 3). */
+  wifiBars?: number;
 }
 
 export interface NativeZeroVmOptions {
@@ -647,6 +649,7 @@ export async function compositeIOSStatusBarOnPng(
     batteryLevel,
     charging,
     cellularBars: options?.cellularBars,
+    wifiBars: options?.wifiBars,
   });
   const layoutTree = computeLayout(statusBarNode, {
     x: 0,

@@ -93,6 +93,71 @@ export function resolveSFSymbolPath(name: string | undefined): string | undefine
   return SF_SYMBOLS[name];
 }
 
+/**
+ * Real-device status bar geometry measured directly from iPhone 12 Pro (`iPhone13,3`, iOS 26.6
+ * build 23G71, 1170x2532 @3x) captures in `.omo/evidence/real-device-2026-12/iphone12pro/{first,second,third}.png`.
+ * Applies strictly to the `iphone-12-pro` preset; other presets are not given these coordinates
+ * without direct measurement evidence.
+ */
+export const IPHONE_12_PRO_STATUS_BAR_MEASUREMENT = {
+  source: 'real-device captures (.omo/evidence/real-device-2026-12/iphone12pro/{first,second,third}.png)',
+  presetId: 'iphone-12-pro',
+  modelIdentifier: 'iPhone13,3',
+  osVersion: '26.6',
+  build: '23G71',
+  scale: 3,
+  nativePx: { width: 1170, height: 2532 },
+  statusBarHeightPx: 141,
+  time: {
+    firstPngRectPx: { left: 93, top: 57, width: 127, height: 35 },
+    secondPngRectPx: { left: 93, top: 57, width: 127, height: 35 },
+    thirdPngRectPx: { left: 93, top: 57, width: 127, height: 35 },
+    boxPt: { left: 24.0, top: 15.5, width: 56.0, height: 22.0 },
+    fontSizePt: 15.5,
+    letterSpacingPt: -0.35,
+  },
+  cellular: {
+    barWidthPx: 9,
+    barStepPx: 14,
+    baseLeftPx: 907,
+    bottomYPx: 91,
+    barHeightsPx: [12, 18, 26, 34] as readonly [number, number, number, number],
+    cornerRadiusPt: 1.0,
+    litBarsInCaptures: 3,
+    inactiveAlphaOnDark: 0.2,
+  },
+  wifi: {
+    rectPx: { left: 975, top: 55, width: 48, height: 36 },
+    wedgeRectPx: { left: 17, top: 26, width: 14, height: 10 },
+    midArcRectPx: { left: 9, top: 13, width: 30, height: 11 },
+    outerArcRectPx: { left: 0, top: 1, width: 48, height: 15 },
+    litBarsInCaptures: 2,
+    inactiveAlphaOnDark: 0.2,
+  },
+  battery: {
+    bodyRectPx: { left: 1040, top: 55, width: 68, height: 38 },
+    cornerRadiusPt: 3.67,
+    capRectPx: { left: 1111, top: 68, width: 4, height: 12 },
+    capCornerRadiusPt: 0.67,
+    labelRectPx: { left: 1047, top: 62, width: 38, height: 24 },
+    labelBoxPt: { left: 1.33, top: 0.0, width: 14.0, fontSizePt: 11.2, letterSpacingPt: -0.5 },
+    boltRectPx: { left: 1088, top: 63, width: 15, height: 24 },
+    levelInCaptures: 60,
+    chargingInCaptures: true,
+    trackAlphaOnDark: 0.3,
+  },
+} as const;
+
+/** Pointed-wedge bottom sector + two concentric annular arcs for iOS 3-level Wi-Fi indicator. */
+const IOS_WIFI_BAND_PATHS = [
+  // Level 1: pointed bottom wedge (45-deg sides meeting at bottom apex)
+  'M 8.00 11.83 L 5.70 9.53 A 3.25 3.25 0 0 1 10.30 9.53 Z',
+  // Level 2: middle arc
+  'M 2.81 6.55 A 7.40 7.40 0 0 1 13.19 6.55 L 11.61 8.16 A 5.15 5.15 0 0 0 4.39 8.16 Z',
+  // Level 3: outer arc
+  'M -0.09 3.59 A 11.55 11.55 0 0 1 16.09 3.59 L 14.52 5.20 A 9.30 9.30 0 0 0 1.48 5.20 Z',
+] as const;
+
 export interface IOSStatusBarOptions {
   device?: DevicePresetId | DevicePreset;
   width?: number;
@@ -107,6 +172,51 @@ export interface IOSStatusBarOptions {
   charging?: boolean;
   /** Number of active cellular signal bars (0-4, default 4). */
   cellularBars?: number;
+  /** Number of active Wi-Fi signal levels (0-3, default 3). When omitted on Dynamic Island defaults, preserves the single-path `wifi.light` glyph. */
+  wifiBars?: number;
+}
+
+function buildWifiBandNode(params: {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  fg: string;
+  inactiveFg: string;
+  activeWifiBars: number;
+  prefix: string;
+}): SceneNodeInput {
+  const { left, top, width, height, fg, inactiveFg, activeWifiBars, prefix } = params;
+  const m = IPHONE_12_PRO_STATUS_BAR_MEASUREMENT.wifi;
+  const sx = width / (m.rectPx.width / 3);
+  const sy = height / (m.rectPx.height / 3);
+  const bandRects = [m.wedgeRectPx, m.midArcRectPx, m.outerArcRectPx];
+  return {
+    type: 'View',
+    testID: `${prefix}-wifi`,
+    style: {
+      position: 'absolute',
+      left,
+      top,
+      width,
+      height,
+    },
+    children: bandRects.map(
+      (rect, idx): SceneNodeInput => ({
+        type: 'View',
+        testID: `${prefix}-wifi-band-${idx}`,
+        svgPath: IOS_WIFI_BAND_PATHS[idx],
+        style: {
+          position: 'absolute',
+          left: (rect.left / 3) * sx,
+          top: (rect.top / 3) * sy,
+          width: (rect.width / 3) * sx,
+          height: (rect.height / 3) * sy,
+          color: idx < activeWifiBars ? fg : inactiveFg,
+        },
+      })
+    ),
+  };
 }
 
 function buildBatteryNodesForLevel(params: {
@@ -119,12 +229,32 @@ function buildBatteryNodesForLevel(params: {
   batteryLevel: number;
   charging: boolean;
   prefix: string;
+  borderRadius?: number;
+  capGap?: number;
+  capWidth?: number;
+  capHeight?: number;
+  capBorderRadius?: number;
+  trackAlphaLight?: number;
+  labelBox?: {
+    left: number;
+    top: number;
+    width: number;
+    fontSize: number;
+    letterSpacing: number;
+  };
+  boltBox?: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  };
 }): SceneNodeInput[] {
   const { batX, batY, batW, batH, fg, style, charging, prefix } = params;
   const level = Math.max(0, Math.min(100, Math.round(params.batteryLevel)));
   const batteryGreen = '#34C759';
   const lowRed = '#FF3B30';
-  const trackColor = style === 'light' ? 'rgba(255, 255, 255, 0.32)' : 'rgba(0, 0, 0, 0.28)';
+  const trackAlphaLight = params.trackAlphaLight ?? 0.32;
+  const trackColor = style === 'light' ? `rgba(255, 255, 255, ${trackAlphaLight})` : 'rgba(0, 0, 0, 0.28)';
   const fillColor = charging ? batteryGreen : level <= 20 ? lowRed : fg;
   const labelColor = charging || level <= 20
     ? '#FFFFFF'
@@ -133,6 +263,11 @@ function buildBatteryNodesForLevel(params: {
       : '#FFFFFF';
   const fillW = Math.round(((batW * level) / 100) * 100) / 100;
   const capColor = level >= 100 ? fillColor : trackColor;
+  const borderRadius = params.borderRadius ?? 4.0;
+  const capGap = params.capGap ?? 1.0;
+  const capWidth = params.capWidth ?? 1.67;
+  const capHeight = params.capHeight ?? 4.33;
+  const capBorderRadius = params.capBorderRadius ?? 0.85;
 
   const pillChildren: SceneNodeInput[] = [];
   if (fillW > 0) {
@@ -149,6 +284,11 @@ function buildBatteryNodesForLevel(params: {
       },
     });
   }
+  const labelLeft = charging ? (params.labelBox?.left ?? 0.5) : 0;
+  const labelTop = params.labelBox?.top ?? 0.5;
+  const labelWidth = charging ? (params.labelBox?.width ?? batW - 5.5) : batW;
+  const labelFontSize = params.labelBox?.fontSize ?? 10.0;
+  const labelLetterSpacing = params.labelBox?.letterSpacing ?? -0.4;
   pillChildren.push({
     type: 'Text',
     testID: `${prefix}-battery-level`,
@@ -156,14 +296,14 @@ function buildBatteryNodesForLevel(params: {
     allowFontScaling: false,
     style: {
       position: 'absolute',
-      left: charging ? 0.5 : 0,
-      top: 0.5,
-      width: charging ? batW - 5.5 : batW,
-      height: batH,
+      left: labelLeft,
+      top: labelTop,
+      width: labelWidth,
+      height: batH + 2,
       fontFamily: 'SF Pro',
-      fontSize: 10.0,
+      fontSize: labelFontSize,
       fontWeight: '700',
-      letterSpacing: -0.4,
+      letterSpacing: labelLetterSpacing,
       textAlign: 'center',
       color: labelColor,
     },
@@ -176,10 +316,10 @@ function buildBatteryNodesForLevel(params: {
         'M 5.3 0.0 L 6.1 0.0 L 4.4 5.2 L 8.0 5.2 L 7.7 6.8 L 2.7 13.0 L 2.0 13.0 L 3.7 7.6 L 0.0 7.6 L 0.3 6.0 Z',
       style: {
         position: 'absolute',
-        left: batW - 7.5,
-        top: 1.5,
-        width: 5.5,
-        height: batH - 3.0,
+        left: params.boltBox?.left ?? batW - 7.5,
+        top: params.boltBox?.top ?? 1.5,
+        width: params.boltBox?.width ?? 5.5,
+        height: params.boltBox?.height ?? batH - 3.0,
         color: '#FFFFFF',
       },
     });
@@ -195,7 +335,7 @@ function buildBatteryNodesForLevel(params: {
         top: batY,
         width: batW,
         height: batH,
-        borderRadius: 4.0,
+        borderRadius,
         backgroundColor: trackColor,
         overflow: 'hidden',
       },
@@ -206,11 +346,11 @@ function buildBatteryNodesForLevel(params: {
       testID: `${prefix}-battery-cap`,
       style: {
         position: 'absolute',
-        left: batX + batW + 1.0,
-        top: batY + (batH - 4.33) / 2,
-        width: 1.67,
-        height: 4.33,
-        borderRadius: 0.85,
+        left: batX + batW + capGap,
+        top: batY + (batH - capHeight) / 2,
+        width: capWidth,
+        height: capHeight,
+        borderRadius: capBorderRadius,
         backgroundColor: capColor,
       },
     },
@@ -234,11 +374,132 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
     options.cellularBars !== undefined
       ? Math.max(0, Math.min(4, Math.round(options.cellularBars)))
       : 4;
+  const activeWifiBars =
+    options.wifiBars !== undefined
+      ? Math.max(0, Math.min(3, Math.round(options.wifiBars)))
+      : 3;
   const fg = style === 'light' ? '#FFFFFF' : '#000000';
   const inactiveFg =
     style === 'light' ? 'rgba(255, 255, 255, 0.35)' : 'rgba(0, 0, 0, 0.3)';
 
-  // Derive notch-ear layout directly from the device preset's cutout and status bar height.
+  // Measured real-device iPhone 12 Pro status bar layout (strictly scoped to `iphone-12-pro`).
+  if (preset.id === 'iphone-12-pro') {
+    const m = IPHONE_12_PRO_STATUS_BAR_MEASUREMENT;
+    const s = m.scale;
+    const rightDelta = width - preset.width;
+    const measuredInactiveFg =
+      style === 'light'
+        ? `rgba(255, 255, 255, ${m.cellular.inactiveAlphaOnDark})`
+        : 'rgba(0, 0, 0, 0.2)';
+    const prefix = style === 'light' ? 'ios-status' : 'status-bar';
+
+    const batX = m.battery.bodyRectPx.left / s + rightDelta;
+    const batY = m.battery.bodyRectPx.top / s;
+    const batW = m.battery.bodyRectPx.width / s;
+    const batH = m.battery.bodyRectPx.height / s;
+    const capGap = (m.battery.capRectPx.left - (m.battery.bodyRectPx.left + m.battery.bodyRectPx.width)) / s;
+
+    const batteryNodes = buildBatteryNodesForLevel({
+      batX,
+      batY,
+      batW,
+      batH,
+      fg,
+      style,
+      batteryLevel: options.batteryLevel ?? 100,
+      charging: options.charging ?? false,
+      prefix,
+      borderRadius: m.battery.cornerRadiusPt,
+      capGap,
+      capWidth: m.battery.capRectPx.width / s,
+      capHeight: m.battery.capRectPx.height / s,
+      capBorderRadius: m.battery.capCornerRadiusPt,
+      trackAlphaLight: m.battery.trackAlphaOnDark,
+      labelBox: {
+        left: m.battery.labelBoxPt.left,
+        top: m.battery.labelBoxPt.top,
+        width: m.battery.labelBoxPt.width,
+        fontSize: m.battery.labelBoxPt.fontSizePt,
+        letterSpacing: m.battery.labelBoxPt.letterSpacingPt,
+      },
+      boltBox: {
+        left: (m.battery.boltRectPx.left - m.battery.bodyRectPx.left) / s,
+        top: (m.battery.boltRectPx.top - m.battery.bodyRectPx.top) / s,
+        width: m.battery.boltRectPx.width / s,
+        height: m.battery.boltRectPx.height / s,
+      },
+    });
+
+    const useAbsolute =
+      options.position !== undefined
+        ? options.position === 'absolute'
+        : style === 'light' && options.colorScheme === undefined;
+
+    return {
+      type: 'View',
+      testID: 'ios-status-bar',
+      style: {
+        ...(useAbsolute ? { position: 'absolute', left: 0, top: 0 } : {}),
+        width,
+        height: statusBarHeight,
+        backgroundColor: 'transparent',
+      },
+      children: [
+        {
+          type: 'Text',
+          testID: `${prefix}-time`,
+          text: time,
+          allowFontScaling: false,
+          style: {
+            position: 'absolute',
+            left: m.time.boxPt.left,
+            top: m.time.boxPt.top,
+            width: m.time.boxPt.width,
+            height: m.time.boxPt.height,
+            fontFamily: 'SF Pro',
+            fontSize: m.time.fontSizePt,
+            fontWeight: '600',
+            letterSpacing: m.time.letterSpacingPt,
+            textAlign: 'center',
+            color: fg,
+          },
+        },
+        ...m.cellular.barHeightsPx.map(
+          (bhPx, idx): SceneNodeInput => ({
+            type: 'View',
+            testID:
+              style === 'light'
+                ? `ios-status-cell-${idx}`
+                : idx === 0
+                  ? 'status-bar-cellular'
+                  : `status-bar-cellular-${idx}`,
+            style: {
+              position: 'absolute',
+              left: (m.cellular.baseLeftPx + idx * m.cellular.barStepPx) / s + rightDelta,
+              top: (m.cellular.bottomYPx - bhPx) / s,
+              width: m.cellular.barWidthPx / s,
+              height: bhPx / s,
+              backgroundColor: idx < activeCellularBars ? fg : measuredInactiveFg,
+              borderRadius: m.cellular.cornerRadiusPt,
+            },
+          })
+        ),
+        buildWifiBandNode({
+          left: m.wifi.rectPx.left / s + rightDelta,
+          top: m.wifi.rectPx.top / s,
+          width: m.wifi.rectPx.width / s,
+          height: m.wifi.rectPx.height / s,
+          fg,
+          inactiveFg: measuredInactiveFg,
+          activeWifiBars,
+          prefix,
+        }),
+        ...batteryNodes,
+      ],
+    };
+  }
+
+  // Derive notch-ear layout directly from the device preset's cutout and status bar height for any unmeasured notch preset.
   if (preset.cutout.kind === 'notch') {
     const leftEarWidth = preset.cutout.left;
     const rightEarStart = preset.cutout.left + preset.cutout.width;
@@ -454,19 +715,30 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
           },
         })
       ),
-      {
-        type: 'View',
-        testID: 'ios-status-wifi',
-        svgPath: SF_SYMBOLS['wifi.light'],
-        style: {
-          position: 'absolute',
-          left: width - 88.33,
-          top: 25.67,
-          width: 18.33,
-          height: 13.33,
-          color: fg,
-        },
-      },
+      options.wifiBars !== undefined
+        ? buildWifiBandNode({
+            left: width - 88.33,
+            top: 25.67,
+            width: 18.33,
+            height: 13.33,
+            fg,
+            inactiveFg,
+            activeWifiBars,
+            prefix: 'ios-status',
+          })
+        : {
+            type: 'View',
+            testID: 'ios-status-wifi',
+            svgPath: SF_SYMBOLS['wifi.light'],
+            style: {
+              position: 'absolute',
+              left: width - 88.33,
+              top: 25.67,
+              width: 18.33,
+              height: 13.33,
+              color: fg,
+            },
+          },
       ...batteryChildren,
     ];
 
@@ -608,19 +880,30 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
           },
         })
       ),
-      {
-        type: 'View',
-        testID: 'status-bar-wifi',
-        svgPath: SF_SYMBOLS['wifi.light'],
-        style: {
-          position: 'absolute',
-          left: width - 88.33,
-          top: 25.67,
-          width: 18.33,
-          height: 13.33,
-          color: '#000000',
-        },
-      },
+      options.wifiBars !== undefined
+        ? buildWifiBandNode({
+            left: width - 88.33,
+            top: 25.67,
+            width: 18.33,
+            height: 13.33,
+            fg: '#000000',
+            inactiveFg,
+            activeWifiBars,
+            prefix: 'status-bar',
+          })
+        : {
+            type: 'View',
+            testID: 'status-bar-wifi',
+            svgPath: SF_SYMBOLS['wifi.light'],
+            style: {
+              position: 'absolute',
+              left: width - 88.33,
+              top: 25.67,
+              width: 18.33,
+              height: 13.33,
+              color: '#000000',
+            },
+          },
       ...darkBatteryChildren,
     ],
   };
@@ -1239,6 +1522,7 @@ export interface DeviceChromeOptions {
   batteryLevel?: number;
   charging?: boolean;
   cellularBars?: number;
+  wifiBars?: number;
   includeCutout?: boolean;
   includeHomeIndicator?: boolean;
   zIndex?: number;
@@ -1665,6 +1949,7 @@ export function buildDeviceStatusBar(options: DeviceChromeOptions = {}): SceneNo
     batteryLevel: options.batteryLevel,
     charging: options.charging,
     cellularBars: options.cellularBars,
+    wifiBars: options.wifiBars,
   });
 }
 

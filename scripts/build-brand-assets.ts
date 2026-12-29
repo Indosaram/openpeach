@@ -109,6 +109,7 @@ p{margin:0 0 30px;font-size:${Math.round(height * 0.037)}px;line-height:1.45;col
 
 const pages = new Map<string, string>();
 const server = Bun.serve({
+  hostname: '127.0.0.1',
   port: 0,
   fetch(req) {
     const { pathname } = new URL(req.url);
