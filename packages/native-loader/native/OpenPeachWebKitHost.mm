@@ -1398,25 +1398,61 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
             @"    try { if (frames[i].contentDocument) freezeInfinite(frames[i].contentDocument); } catch (_) {}"
             @"  }"
             @"};"
+            @"const countFinite = (doc) => {"
+            @"  if (!doc || typeof doc.getAnimations !== 'function') return 0;"
+            @"  let n = 0;"
+            @"  const anims = doc.getAnimations({ subtree: true });"
+            @"  for (let i = 0; i < anims.length; i++) {"
+            @"    const a = anims[i];"
+            @"    if (!a || a.playState !== 'running') continue;"
+            @"    const t = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;"
+            @"    if (!t) continue;"
+            @"    if (Number.isFinite(t.iterations) && Number.isFinite(t.activeDuration) && t.activeDuration > 0 && t.activeDuration < 10000) n++;"
+            @"  }"
+            @"  const frames = doc.querySelectorAll ? doc.querySelectorAll('iframe') : [];"
+            @"  for (let i = 0; i < frames.length; i++) {"
+            @"    try { if (frames[i].contentDocument) n += countFinite(frames[i].contentDocument); } catch (_) {}"
+            @"  }"
+            @"  return n;"
+            @"};"
             @"freezeInfinite(document);"
-            @"return await new Promise((resolve) => {"
+            @"await new Promise((resolve) => {"
             @"  let done = false;"
             @"  const finish = () => { if (!done) { done = true; resolve(true); } };"
             @"  setTimeout(finish, 250);"
             @"  requestAnimationFrame(() => requestAnimationFrame(finish));"
-            @"});";
+            @"});"
+            @"freezeInfinite(document);"
+            @"return {"
+            @"  mutSeq: typeof window.__openpeachMutSeq === 'number' ? window.__openpeachMutSeq : 0,"
+            @"  activeFiniteAnims: countFinite(document),"
+            @"};";
+        NSInteger expectedMutSeq = mutSeq;
         [wv callAsyncJavaScript:prepareSnapJs
                       arguments:nil
                         inFrame:nil
                  inContentWorld:[WKContentWorld pageWorld]
               completionHandler:^(id _Nullable rafResult, NSError * _Nullable rafErr) {
-                  (void)rafResult;
                   if (self->_completed) return;
                   if (rafErr) {
                       self->_checkInFlight = NO;
                       self->_lastStatus = [NSString stringWithFormat:@"pre-snapshot flush error: %@", rafErr.localizedDescription];
                       [self scheduleRetryForWebView:wv delayMs:120];
                       return;
+                  }
+                  if ([rafResult isKindOfClass:[NSDictionary class]]) {
+                      NSDictionary *post = (NSDictionary *)rafResult;
+                      NSInteger postMutSeq = [post[@"mutSeq"] integerValue];
+                      NSInteger postFinite = [post[@"activeFiniteAnims"] integerValue];
+                      if (postMutSeq != expectedMutSeq || postFinite > 0) {
+                          self->_checkInFlight = NO;
+                          self->_stableChecks = 0;
+                          self->_lastDomSignature = nil;
+                          self->_lastStatus = [NSString stringWithFormat:@"DOM/animation changed during pre-snapshot flush (mutSeq %ld->%ld, activeFiniteAnims=%ld)",
+                                               (long)expectedMutSeq, (long)postMutSeq, (long)postFinite];
+                          [self scheduleRetryForWebView:wv delayMs:80];
+                          return;
+                      }
                   }
                   [self attemptSnapshotOnWebView:wv];
               }];

@@ -28,6 +28,13 @@ const TEST_DYLIB_DIR = path.join(WORKTREE_SCRATCH, 'native-loader-test-dylib');
 const EVIDENCE_DIR = path.join(TEST_WORK_ROOT, 'evidence');
 const BLACKGEMINI_IPA =
   '/Users/indo/code/project/BlackGemini/src-tauri/gen/apple/build/arm64/BlackGemini.ipa';
+const DETERMINISTIC_TEST_STATUS_BAR = {
+  time: '9:41',
+  batteryLevel: 100,
+  charging: true,
+  wifiBars: 3,
+  cellularBars: 4,
+} as const;
 
 afterAll(() => {
   fs.rmSync(TEST_WORK_ROOT, { recursive: true, force: true });
@@ -367,6 +374,7 @@ int main(int argc, char * argv[]) {
       workDir: path.join(EVIDENCE_DIR, 'taocompat-workdir'),
       device: 'ipad-pro-11',
       captureWindowPngPath: capturePng,
+      statusBar: DETERMINISTIC_TEST_STATUS_BAR,
       timeoutMs: 15000,
     });
 
@@ -475,6 +483,7 @@ int main(int argc, char * argv[]) {
       dylibOutDir: TEST_DYLIB_DIR,
       workDir,
       captureWindowPngPath: capturePng,
+      statusBar: DETERMINISTIC_TEST_STATUS_BAR,
       timeoutMs: 25000,
     });
 
@@ -1238,13 +1247,12 @@ int main(int argc, char *argv[]) {
 
     const capturePng = path.join(EVIDENCE_DIR, 'settled-capture.png');
     const capturePng2 = path.join(EVIDENCE_DIR, 'settled-capture-2.png');
-    const settledStatusBar = { time: '9:41', batteryLevel: 100, charging: true } as const;
     const result = await rewriteAndRunMachOZeroVm({
       ipaOrBinaryPath: ipaPath,
       dylibOutDir: TEST_DYLIB_DIR,
       workDir: path.join(EVIDENCE_DIR, 'settled-workdir'),
       captureWindowPngPath: capturePng,
-      statusBar: settledStatusBar,
+      statusBar: DETERMINISTIC_TEST_STATUS_BAR,
       captureTimeoutMs: 12000,
       timeoutMs: 25000,
     });
@@ -1253,7 +1261,7 @@ int main(int argc, char *argv[]) {
       dylibOutDir: TEST_DYLIB_DIR,
       workDir: path.join(EVIDENCE_DIR, 'settled-workdir-2'),
       captureWindowPngPath: capturePng2,
-      statusBar: settledStatusBar,
+      statusBar: DETERMINISTIC_TEST_STATUS_BAR,
       captureTimeoutMs: 12000,
       timeoutMs: 25000,
     });
@@ -1479,6 +1487,7 @@ int main(int argc, char *argv[]) {
       workDir: path.join(EVIDENCE_DIR, 'hidden-occluded-workdir'),
       device: 'iphone-17-pro',
       captureWindowPngPath: capturePng,
+      statusBar: DETERMINISTIC_TEST_STATUS_BAR,
       captureTimeoutMs: 6000,
       timeoutMs: 15000,
     });
@@ -1533,6 +1542,8 @@ int main(int argc, char *argv[]) {
       time: '23:28',
       batteryLevel: 60,
       charging: true,
+      wifiBars: 2,
+      cellularBars: 3,
     });
     expect(applied).toBe(true);
 
