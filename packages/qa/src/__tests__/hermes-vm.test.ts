@@ -21,7 +21,13 @@ import {
 } from '../hermes-vm.ts';
 
 const EVIDENCE_DIR = path.resolve(process.cwd(), '.omo/evidence/hermes-vm');
-const BUILT_JSI_HOST_BIN = path.resolve(process.cwd(), '.omo/work/jsi-host-build/openpeach-hermes-jsi-host');
+const LOCAL_JSI_HOST_BIN = path.resolve(
+  process.cwd(),
+  '.omo/work/jsi-host-build-local/openpeach-hermes-jsi-host',
+);
+const BUILT_JSI_HOST_BIN = fs.existsSync(LOCAL_JSI_HOST_BIN)
+  ? LOCAL_JSI_HOST_BIN
+  : path.resolve(process.cwd(), '.omo/work/jsi-host-build/openpeach-hermes-jsi-host');
 const BUILT_HERMES_V98_BIN = path.resolve(process.cwd(), '.omo/work/hermes-v98-build/bin/hermes');
 const ROCKETCHAT_BUNDLE_PATH = path.resolve(
   process.cwd(),
@@ -1135,4 +1141,555 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
     expect(iosNode?.style?.fontTraits).toBe(2);
     expect(iosNode?.style?.fontSize).toBe(13);
   });
+
+  test('RNSScreenStack renders the topmost opaque screen and next-screen PNG differs from first screen', async () => {
+    const { computeLayout, installSkiaTextMeasurer, renderSceneWithSkia, resolveDevicePreset } = await import(
+      '../../../core/src/index.ts'
+    );
+    const { applyReactNativeFlexLayout, roundLayoutTreeToPixelGrid } = await import(
+      '../../../react-native/src/rn-flex-layout.ts'
+    );
+    const device = resolveDevicePreset('galaxy-note20');
+    const { width, height, scale, safeArea } = device;
+
+    const firstTree = {
+      rootTag: 1,
+      viewport: { width, height, scale },
+      committedRootCount: 1,
+      nodeCount: 4,
+      children: [
+        {
+          reactTag: 2,
+          viewName: 'RNSScreenStack',
+          rootTag: 1,
+          props: { flex: 1 },
+          children: [
+            {
+              reactTag: 3,
+              viewName: 'RNSScreen',
+              rootTag: 1,
+              props: { activityState: 2, stackPresentation: 'push' },
+              children: [
+                {
+                  reactTag: 4,
+                  viewName: 'RCTView',
+                  rootTag: 1,
+                  props: { flex: 1, backgroundColor: '#CC2222' },
+                  children: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const nextTree = {
+      rootTag: 1,
+      viewport: { width, height, scale },
+      committedRootCount: 1,
+      nodeCount: 6,
+      children: [
+        {
+          reactTag: 2,
+          viewName: 'RNSScreenStack',
+          rootTag: 1,
+          props: { flex: 1 },
+          children: [
+            firstTree.children[0]!.children[0]!,
+            {
+              reactTag: 5,
+              viewName: 'RNSScreen',
+              rootTag: 1,
+              props: { activityState: 2, stackPresentation: 'push' },
+              children: [
+                {
+                  reactTag: 6,
+                  viewName: 'RCTView',
+                  rootTag: 1,
+                  props: { flex: 1, backgroundColor: '#1D74F5' },
+                  children: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const firstScene = convertFabricTreeToSceneInput(firstTree, { width, height, scale, platform: 'android', safeArea });
+    const nextScene = convertFabricTreeToSceneInput(nextTree, { width, height, scale, platform: 'android', safeArea });
+
+    // Lower screen under an opaque pushed screen must be hidden (opacity 0); top screen visible.
+    const nextStackChildren = nextScene.children?.[0]?.children ?? [];
+    expect(nextStackChildren.length).toBe(2);
+    expect(nextStackChildren[0]?.style?.opacity).toBe(0);
+    expect(nextStackChildren[1]?.style?.opacity).not.toBe(0);
+    expect(nextStackChildren[1]?.style?.position).toBe('absolute');
+
+    const uninstall = await installSkiaTextMeasurer({ scale });
+    try {
+      const vp = { x: 0, y: 0, width, height };
+      const renderTree = async (sceneInput: ReturnType<typeof convertFabricTreeToSceneInput>) => {
+        const layout = roundLayoutTreeToPixelGrid(
+          applyReactNativeFlexLayout(computeLayout(sceneInput, vp, { borderBox: true }), vp),
+          scale,
+        );
+        return renderSceneWithSkia(layout, { device: device.id, width, height, scale });
+      };
+      const firstPng = (await renderTree(firstScene)).png;
+      const nextPng = (await renderTree(nextScene)).png;
+      expect(Buffer.compare(Buffer.from(firstPng), Buffer.from(nextPng))).not.toBe(0);
+    } finally {
+      uninstall();
+    }
+  });
+
+  test.skipIf(!HAS_JSI_HOST)(
+    'exercises real macOS/portable behaviour for implemented native modules (storage, db, crypto, network, device, gesture, UI, performance, feature flags) and honest unavailable reporting',
+    async () => {
+      const jsiHost = DETECTED_JSI_HOST!;
+      const tc = findHermesToolchain(BUILT_HERMES_V98_BIN) ?? findHermesToolchain();
+      expect(tc).not.toBeNull();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-mod-behav-'));
+      const storageDir = path.join(tmpDir, 'storage');
+
+      // Spin up a real local HTTP server for Networking / ImageLoader / ExpoImage / ExponentFileSystem
+      const png1x1 = Buffer.from(
+        '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf00000201010018dd8d010000000049454e44ae426082',
+        'hex',
+      );
+      const server = Bun.serve({
+        port: 0,
+        fetch(req) {
+          const url = new URL(req.url);
+          if (url.pathname === '/api/info') {
+            return new Response(JSON.stringify({ ok: true, version: '7.0.0' }), {
+              headers: {
+                'content-type': 'application/json',
+                'set-cookie': 'rc_sid=abc123; Path=/',
+              },
+            });
+          }
+          if (url.pathname === '/img.png') {
+            return new Response(png1x1, { headers: { 'content-type': 'image/png' } });
+          }
+          return new Response('not-found', { status: 404 });
+        },
+      });
+
+      const baseUrl = `http://127.0.0.1:${server.port}`;
+      const jsPath = path.join(tmpDir, 'modules-test.js');
+      fs.writeFileSync(
+        jsPath,
+        `
+        var g = globalThis;
+        var results = {};
+        var tp = g.__turboModuleProxy;
+        var nm = g.NativeModules || {};
+        var expoMods = (g.expo && g.expo.modules) || {};
+        function getMod(name) {
+          return (tp && tp(name)) || nm[name] || expoMods[name];
+        }
+
+        // 1. Storage & Database (RNCAsyncStorage, RNC_AsyncSQLiteDBStorage, PlatformLocalStorage, WMDatabaseBridge, NitroModules/MMKV, ExponentFileSystem)
+        var asyncStorage = getMod('RNCAsyncStorage');
+        asyncStorage.multiSet([['k1', '{"a":1,"nested":{"x":1}}']], function() {
+          asyncStorage.multiMerge([['k1', '{"b":2,"nested":{"y":2}}']], function() {
+            asyncStorage.multiGet(['k1'], function(_err, rows) {
+              results.asyncStorageMerged = rows && rows[0] ? JSON.parse(rows[0][1]) : null;
+            });
+          });
+        });
+
+        var sqliteStorage = getMod('RNC_AsyncSQLiteDBStorage');
+        sqliteStorage.multiSet([['sk1', 'sval']], function() {
+          sqliteStorage.multiGet(['sk1'], function(_err, rows) {
+            results.sqliteStorageVal = rows && rows[0] ? rows[0][1] : null;
+          });
+        });
+
+        var pls = getMod('PlatformLocalStorage');
+        pls.setItem('pk1', 'pval');
+        results.plsVal = pls.getItem('pk1');
+
+        var wm = getMod('WMDatabaseBridge');
+        results.wmRandomIds = typeof wm.getRandomIds === 'function' ? wm.getRandomIds() : '';
+        var wmJsi = getMod('WMDatabaseJSIBridge');
+        if (wmJsi && wmJsi.install) wmJsi.install();
+        var wmAdapter = g.nativeWatermelonCreateAdapter && g.nativeWatermelonCreateAdapter('testdb');
+        if (wmAdapter) {
+          wmAdapter.initialize('testdb', 1);
+          wmAdapter.setUpWithSchema('testdb', 'CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT);', 1);
+          wmAdapter.batch([[0, 'items', 'INSERT INTO items (id, name) VALUES (?, ?)', [['1', 'alpha']]]]);
+          results.wmRows = wmAdapter.query('items', 'SELECT id, name FROM items', []);
+        }
+
+        var nitroMod = getMod('NitroModules');
+        if (nitroMod && nitroMod.install) nitroMod.install();
+        var mmkvFactory = g.NitroModulesProxy && g.NitroModulesProxy.createHybridObject('MMKVFactory');
+        var mmkv = mmkvFactory && mmkvFactory.createMMKV({ id: 'test-mmkv' });
+        if (mmkv) {
+          mmkv.set('mk', 'mval');
+          results.mmkvVal = mmkv.getString('mk');
+          results.mmkvHas = mmkv.contains('mk');
+          mmkv.trim();
+          results.mmkvChanged = typeof mmkv.checkContentChanged === 'function';
+        }
+
+        var fsMod = getMod('ExponentFileSystem');
+        var testFileUri = 'file://${tmpDir.replace(/\\/g, '/')}/fs-test.txt';
+        fsMod.writeAsStringAsync(testFileUri, 'hello-fs', {}).then(function() {
+          return fsMod.readAsStringAsync(testFileUri, {});
+        }).then(function(txt) {
+          results.fsRead = txt;
+        });
+
+        // 2. Crypto & Keychain (SecureStorage, RNKeychainManager)
+        var sec = getMod('SecureStorage');
+        sec.getMMKVEncryptionKey().then(function(k) {
+          results.secRandLen = k ? k.length : 0;
+        });
+        var kc = getMod('RNKeychainManager');
+        kc.getSupportedBiometryType({}).then(function(bio) {
+          results.kcBiometry = bio;
+        });
+        kc.setGenericPasswordForOptions({ service: 'rc-test' }, 'alice', 's3cr3t').then(function() {
+          return kc.getGenericPasswordForOptions({ service: 'rc-test' });
+        }).then(function(creds) {
+          results.kcCreds = creds ? { u: creds.username, p: creds.password } : null;
+        });
+
+        // 3. Network, Cookies, Blob, NetInfo, ImageLoader, ExpoImage, SSLPinning
+        var netInfo = getMod('RNCNetInfo');
+        netInfo.getCurrentState(null).then(function(st) {
+          results.netInfoConnected = st && typeof st.isConnected === 'boolean' ? st.isConnected : null;
+        });
+        var blobMod = getMod('BlobModule');
+        results.blobHasConstants = !!(blobMod && blobMod.getConstants && blobMod.getConstants().BLOB_URI_SCHEME);
+        var imgLoader = getMod('ImageLoader');
+        imgLoader.getSize('${baseUrl}/img.png').then(function(sz) {
+          results.imgSize = sz;
+        });
+        var cookieMgr = getMod('RNCookieManagerAndroid');
+        cookieMgr.set('${baseUrl}', { name: 'c1', value: 'v1' }, false).then(function() {
+          return cookieMgr.get('${baseUrl}', false);
+        }).then(function(cookies) {
+          results.cookieVal = cookies && cookies.c1 ? cookies.c1.value : null;
+        });
+        var sslPin = getMod('SSLPinning');
+        sslPin.getCertificate('${baseUrl}').then(function(cert) {
+          results.sslCertNull = cert === null;
+        });
+
+        // 4. Gestures (queue + flushOperations -> 0 no-ops), DeviceInfo, ExpoDevice, Clipboard, Performance, FeatureFlags, Worklets, Reanimated
+        var gh = getMod('RNGestureHandlerModule');
+        gh.install();
+        gh.createGestureHandler('TapGestureHandler', 42, { numberOfTaps: 1 });
+        gh.attachGestureHandler(42, 10, 0);
+        gh.flushOperations();
+        results.ghInstalled = true;
+
+        var di = getMod('RNDeviceInfo');
+        results.diIsTabletType = typeof di.isTablet;
+        results.diTotalMem = di.getTotalMemorySync();
+
+        var ed = getMod('ExpoDevice');
+        results.edTotalMem = ed.totalMemory;
+
+        var clip = getMod('RNCClipboard');
+        clip.setString('copied-text');
+        clip.getString().then(function(s) { results.clipVal = s; });
+
+        var perf = getMod('NativePerformanceCxx');
+        perf.reportMark('m1', 10);
+        perf.reportMark('m2', 25);
+        results.perfNow = perf.now() >= 0;
+
+        var ff = getMod('NativeReactNativeFeatureFlagsCxx');
+        results.ffFabric = ff.useFabricInterop();
+        results.ffNativeCss = typeof ff.enableNativeCSSParsing() === 'boolean';
+
+        // 5. Honest unavailable modules (absent-from-APK -> null; hardware-absent -> unavailable error/null)
+        results.absentExpoObserve = tp('ExpoObserve');
+        var notifee = getMod('NotifeeApiModule');
+        notifee.displayNotification({}).then(function() {
+          results.notifeeRejected = false;
+        }, function() {
+          results.notifeeRejected = true;
+        });
+
+        g.AppRegistry = {
+          getAppKeys: function() { return ['ModTestApp']; },
+          runApplication: function(_k, params) {
+            setTimeout(function() {
+              var ui = g.nativeFabricUIManager;
+              var node = ui.createNode(2, 'RCTView', params.rootTag, results, {});
+              var cs = ui.createChildSet(params.rootTag);
+              ui.appendChildToSet(cs, node);
+              ui.completeRoot(params.rootTag, cs);
+            }, 300);
+          }
+        };
+        `,
+        'utf-8',
+      );
+
+      try {
+        const jsSource = fs.readFileSync(jsPath, 'utf-8');
+        const hbcPath = path.join(tmpDir, 'modules-test.hbc');
+        const compiled = await compileJsToHbc(jsSource, hbcPath, { hermesBin: tc!.hermesBin });
+        expect(compiled.byteLength).toBeGreaterThan(0);
+
+        const res = await runHermesBytecode({
+          hbcPath,
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          storageDir,
+          timeoutMs: 30000,
+        });
+
+        expect(res.success).toBe(true);
+        expect(res.jsiReport?.counts.noopCalls ?? 0).toBe(0);
+        const props = res.fabricTree?.children?.[0]?.props as Record<string, unknown> | undefined;
+        expect(props).toBeDefined();
+        expect(props?.asyncStorageMerged).toEqual({ a: 1, b: 2, nested: { x: 1, y: 2 } });
+        expect(props?.sqliteStorageVal).toBe('sval');
+        expect(props?.plsVal).toBe('pval');
+        expect(typeof props?.wmRandomIds).toBe('string');
+        expect((props?.wmRandomIds as string).length).toBeGreaterThan(0);
+        expect(props?.wmRows).toEqual([{ id: '1', name: 'alpha' }]);
+        expect(props?.mmkvVal).toBe('mval');
+        expect(props?.mmkvHas).toBe(true);
+        expect(props?.mmkvChanged).toBe(true);
+        expect(props?.fsRead).toBe('hello-fs');
+        expect(Number(props?.secRandLen)).toBeGreaterThanOrEqual(32);
+        expect(props?.kcBiometry).toBeNull();
+        expect(props?.kcCreds).toEqual({ u: 'alice', p: 's3cr3t' });
+        expect(typeof props?.netInfoConnected).toBe('boolean');
+        expect(props?.blobHasConstants).toBe(true);
+        expect(props?.imgSize).toEqual({ width: 1, height: 1 });
+        expect(props?.cookieVal).toBe('v1');
+        expect(props?.sslCertNull).toBe(true);
+        expect(props?.ghInstalled).toBe(true);
+        expect(props?.diIsTabletType).toBe('boolean');
+        expect(Number(props?.diTotalMem)).toBeGreaterThan(0);
+        expect(Number(props?.edTotalMem)).toBeGreaterThan(0);
+        expect(props?.clipVal).toBe('copied-text');
+        expect(props?.perfNow).toBe(true);
+        expect(props?.ffFabric).toBe(true);
+        expect(props?.ffNativeCss).toBe(true);
+        expect(props?.absentExpoObserve).toBeNull();
+        expect(props?.notifeeRejected).toBe(true);
+      } finally {
+        server.stop(true);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+
+  test.skipIf(!HAS_JSI_HOST)(
+    'routes macOS system-boundary modules (browser, picker, camera, webview, notifications, haptics, audio, SSLPinning) through injected boundary without opening windows or sounds',
+    async () => {
+      const jsiHost = DETECTED_JSI_HOST!;
+      const tc = findHermesToolchain(BUILT_HERMES_V98_BIN) ?? findHermesToolchain();
+      expect(tc).not.toBeNull();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-sysbound-'));
+      const storageDir = path.join(tmpDir, 'storage');
+
+      // Real 1x1 PNG file on disk so inspectImageFileMac reads genuine dimensions
+      const samplePngPath = path.join(tmpDir, 'sample.png');
+      fs.writeFileSync(
+        samplePngPath,
+        Buffer.from(
+          '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf00000201010018dd8d010000000049454e44ae426082',
+          'hex',
+        ),
+      );
+      const boundaryPath = path.join(tmpDir, 'boundary.json');
+      fs.writeFileSync(
+        boundaryPath,
+        JSON.stringify({
+          browser: { type: 'opened', redirectUrl: 'rocketchat://auth?code=ok' },
+          filePicker: { canceled: false, files: [{ path: samplePngPath, name: 'sample.png' }] },
+          camera: { hasCamera: true, permission: 'granted', photoPath: samplePngPath },
+          webView: { fileUploadSupported: true, title: 'InjectedTitle', evalResult: '42' },
+          notifications: { status: 'granted', hasBundleIdentity: true },
+          haptics: { ok: true },
+          audio: { wiredHeadsetPluggedIn: true, defaultOutputName: 'TestHeadphones' },
+        }),
+        'utf-8',
+      );
+
+      const jsPath = path.join(tmpDir, 'boundary-test.js');
+      fs.writeFileSync(
+        jsPath,
+        `
+        var g = globalThis;
+        var tp = g.__turboModuleProxy;
+        var results = {};
+
+        tp('ExpoHaptics').impactAsync('medium').then(function() { results.hapticsOk = true; });
+        tp('ExpoWebBrowser').openBrowserAsync('https://open.rocket.chat').then(function(r) { results.browserType = r && r.type; });
+        tp('ExpoDocumentPicker').getDocumentAsync({}).then(function(r) {
+          results.docCanceled = r && r.canceled;
+          results.docName = r && r.assets && r.assets[0] ? r.assets[0].name : null;
+        });
+        tp('RNCImageCropPicker').openPicker({ mediaType: 'photo' }).then(function(r) {
+          results.cropWidth = r && r.width;
+          results.cropHeight = r && r.height;
+        });
+        tp('ExpoCamera').getCameraPermissionsAsync().then(function(r) { results.camStatus = r && r.status; });
+        tp('RNCWebViewModule').isFileUploadSupported().then(function(v) { results.wvUpload = v; });
+        tp('InCallManager').getIsWiredHeadsetPluggedIn().then(function(v) { results.wiredHeadset = v && v.isWiredHeadsetPluggedIn; });
+        tp('SoundManager').play('chime');
+        results.soundPlayed = true;
+        tp('ExpoNotificationPermissionsModule').getPermissionsAsync().then(function(r) { results.notifStatus = r && r.status; });
+        tp('ExpoNotificationScheduler').scheduleNotificationAsync('n1', { title: 'Hi', body: 'There' }, null).then(function(id) {
+          results.notifId = id;
+          return tp('ExpoNotificationPresenter').getPresentedNotificationsAsync();
+        }).then(function(list) {
+          results.notifCount = Array.isArray(list) ? list.length : -1;
+        });
+        tp('SSLPinning').pickCertificate().then(function(p) { results.certPath = p; });
+
+        g.AppRegistry = {
+          getAppKeys: function() { return ['BoundApp']; },
+          runApplication: function(_k, params) {
+            setTimeout(function() {
+              var ui = g.nativeFabricUIManager;
+              var node = ui.createNode(2, 'RCTView', params.rootTag, results, {});
+              var cs = ui.createChildSet(params.rootTag);
+              ui.appendChildToSet(cs, node);
+              ui.completeRoot(params.rootTag, cs);
+            }, 200);
+          }
+        };
+        `,
+        'utf-8',
+      );
+
+      try {
+        const hbcPath = path.join(tmpDir, 'boundary-test.hbc');
+        await compileJsToHbc(fs.readFileSync(jsPath, 'utf-8'), hbcPath, { hermesBin: tc!.hermesBin });
+        const res = await runHermesBytecode({
+          hbcPath,
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          storageDir,
+          systemBoundaryPath: boundaryPath,
+          timeoutMs: 15000,
+        });
+
+        expect(res.success).toBe(true);
+        expect(res.jsiReport?.counts.noopCalls ?? -1).toBe(0);
+        const props = res.fabricTree?.children?.[0]?.props as Record<string, unknown> | undefined;
+        expect(props?.hapticsOk).toBe(true);
+        expect(props?.browserType).toBe('opened');
+        expect(props?.docCanceled).toBe(false);
+        expect(props?.docName).toBe('sample.png');
+        expect(props?.cropWidth).toBe(1);
+        expect(props?.cropHeight).toBe(1);
+        expect(props?.camStatus).toBe('granted');
+        expect(props?.wvUpload).toBe(true);
+        expect(props?.wiredHeadset).toBe(true);
+        expect(props?.soundPlayed).toBe(true);
+        expect(props?.notifStatus).toBe('granted');
+        expect(props?.notifId).toBe('n1');
+        expect(props?.notifCount).toBe(1);
+        expect(props?.certPath).toBe(samplePngPath);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+
+  test.skipIf(!HAS_JSI_HOST)(
+    'records noopCalls for unsupported native methods and runs real clipboard listener + keyboard focus state with 0 noopCalls',
+    async () => {
+      const jsiHost = DETECTED_JSI_HOST!;
+      const tc = findHermesToolchain(BUILT_HERMES_V98_BIN) ?? findHermesToolchain();
+      expect(tc).not.toBeNull();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-noop-audit-'));
+      const storageDir = path.join(tmpDir, 'storage');
+
+      const jsPath = path.join(tmpDir, 'noop-test.js');
+      fs.writeFileSync(
+        jsPath,
+        `
+        var g = globalThis;
+        var tp = g.__turboModuleProxy;
+        var results = { clipEvents: 0 };
+
+        // Hook RCTDeviceEventEmitter to observe RNCClipboard_TEXT_CHANGED
+        g.__fbBatchedBridge = {
+          callFunctionReturnFlushedQueue: function(mod, method, args) {
+            if (mod === 'RCTDeviceEventEmitter' && method === 'emit' && args && args[0] === 'RNCClipboard_TEXT_CHANGED') {
+              results.clipEvents = results.clipEvents + 1;
+            }
+          }
+        };
+
+        // 1. Real Mac-capable methods: clipboard listener + keyboard focus/dismiss/translucent
+        var clip = tp('RNCClipboard');
+        clip.setListener();
+        clip.setString('hello-clip');
+        clip.removeListener();
+
+        var kb = tp('KeyboardController');
+        kb.setTranslucent(true);
+        kb.setFocusTo('next');
+        kb.dismiss(false);
+
+        // 2. Known unsupported methods that MUST be recorded in noopCalls
+        kb.preload();
+        tp('ExpoWebBrowser').warmUpAsync();
+        tp('RNCallKeep').endAllCalls();
+
+        g.AppRegistry = {
+          getAppKeys: function() { return ['NoopAuditApp']; },
+          runApplication: function(_k, params) {
+            setTimeout(function() {
+              var ui = g.nativeFabricUIManager;
+              var node = ui.createNode(2, 'RCTView', params.rootTag, results, {});
+              var cs = ui.createChildSet(params.rootTag);
+              ui.appendChildToSet(cs, node);
+              ui.completeRoot(params.rootTag, cs);
+            }, 150);
+          }
+        };
+        `,
+        'utf-8',
+      );
+
+      try {
+        const hbcPath = path.join(tmpDir, 'noop-test.hbc');
+        await compileJsToHbc(fs.readFileSync(jsPath, 'utf-8'), hbcPath, { hermesBin: tc!.hermesBin });
+        const res = await runHermesBytecode({
+          hbcPath,
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          storageDir,
+          timeoutMs: 15000,
+        });
+
+        expect(res.success).toBe(true);
+        const props = res.fabricTree?.children?.[0]?.props as Record<string, unknown> | undefined;
+        expect(props?.clipEvents).toBeGreaterThanOrEqual(1);
+        expect(res.jsiReport?.counts.noopCalls).toBeGreaterThanOrEqual(3);
+        const noopKeys = (res.jsiReport?.noopCalls ?? []).map((n) => `${n.module}.${n.method}`);
+        expect(noopKeys).toContain('KeyboardController.preload');
+        expect(noopKeys).toContain('ExpoWebBrowser.warmUpAsync');
+        expect(noopKeys).toContain('RNCallKeep.endAllCalls');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
 });

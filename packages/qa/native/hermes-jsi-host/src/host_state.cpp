@@ -177,6 +177,23 @@ void HostState::logModule(const std::string& kind,
             << (detail.empty() ? "" : (" " + detail)) << "\n";
 }
 
+void HostState::logUnavailableModule(const std::string& kind,
+                                     const std::string& module,
+                                     const std::string& detail) {
+  moduleLogs.push_back({kind, module, "", false, detail});
+  unavailableModules.insert(module);
+  std::cerr << "[" << kind << "] " << module << " [UNAVAILABLE]"
+            << (detail.empty() ? "" : (" " + detail)) << "\n";
+}
+
+void HostState::pushDeviceEvent(const std::string& eventName, const std::string& argsJson) {
+  {
+    std::lock_guard<std::mutex> lk(asyncEventMutex);
+    pendingDeviceEvents.push_back({eventName, argsJson});
+  }
+  asyncEventCv.notify_all();
+}
+
 void HostState::recordNoop(const std::string& module,
                            const std::string& method,
                            const std::string& reason) {

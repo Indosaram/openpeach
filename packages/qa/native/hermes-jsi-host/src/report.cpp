@@ -46,10 +46,18 @@ std::string buildJsonReport(const HostState& state, uint32_t hermesHbcVersion) {
   oss << "  \"runApplicationError\": \"" << jsonEscape(state.runApplicationError) << "\",\n";
   oss << "  \"hasFatalExceptions\": " << (state.hasFatalExceptions ? "true" : "false") << ",\n";
 
+  std::unordered_set<std::string> fullImplemented;
+  for (const auto& m : state.implementedModulesHit) {
+    if (state.partialModulesHit.count(m) == 0 && state.unavailableModules.count(m) == 0) {
+      fullImplemented.insert(m);
+    }
+  }
+
   oss << "  \"counts\": {\n";
   oss << "    \"moduleRequests\": " << state.moduleLogs.size() << ",\n";
-  oss << "    \"implementedModulesHit\": " << state.implementedModulesHit.size() << ",\n";
+  oss << "    \"implementedModulesHit\": " << fullImplemented.size() << ",\n";
   oss << "    \"partialModules\": " << state.partialModulesHit.size() << ",\n";
+  oss << "    \"unavailableModules\": " << state.unavailableModules.size() << ",\n";
   oss << "    \"unimplementedModules\": " << state.unimplementedModules.size() << ",\n";
   oss << "    \"unimplementedMethods\": " << state.unimplementedMethods.size() << ",\n";
   oss << "    \"noopCalls\": " << state.totalNoopCalls << ",\n";
@@ -73,8 +81,9 @@ std::string buildJsonReport(const HostState& state, uint32_t hermesHbcVersion) {
     oss << "],\n";
   };
 
-  emitStringSet("implementedModulesHit", state.implementedModulesHit);
+  emitStringSet("implementedModulesHit", fullImplemented);
   emitStringSet("partialModules", state.partialModulesHit);
+  emitStringSet("unavailableModules", state.unavailableModules);
   emitStringSet("unimplementedModules", state.unimplementedModules);
   emitStringSet("unimplementedMethods", state.unimplementedMethods);
 
@@ -110,6 +119,17 @@ std::string buildJsonReport(const HostState& state, uint32_t hermesHbcVersion) {
   for (size_t i = 0; i < state.exceptions.size(); ++i) {
     oss << "    \"" << jsonEscape(state.exceptions[i]) << "\""
         << (i + 1 < state.exceptions.size() ? "," : "") << "\n";
+  }
+  oss << "  ],\n";
+  oss << "  \"systemBoundaryCalls\": [\n";
+  if (state.systemBoundary) {
+    auto calls = state.systemBoundary->getCallRecords();
+    for (size_t i = 0; i < calls.size(); ++i) {
+      oss << "    {\"method\":\"" << jsonEscape(calls[i].method)
+          << "\",\"args\":\"" << jsonEscape(calls[i].argsSummary)
+          << "\",\"outcome\":\"" << jsonEscape(calls[i].outcome) << "\"}"
+          << (i + 1 < calls.size() ? "," : "") << "\n";
+    }
   }
   oss << "  ]\n";
   oss << "}\n";

@@ -10,12 +10,12 @@
   const removableNodes = new Set();
   const exitingTags = new Map();
   const layoutAnimationBatches = [];
+  const cssKeyframes = new Map();
+  const cssAnimations = new Map();
+  const cssTransitions = new Map();
+  const pseudoStyles = new Map();
+  const settledUpdates = [];
   let cssEventHandler = null;
-
-  function unimplemented(method) {
-    recordCall('reanimated', 'ReanimatedProxy', method, false, 'called -> throwing Error');
-    throw new Error('OpenPeach JSI Host: unimplemented ReanimatedProxy method ' + method);
-  }
 
   g.__reanimatedModuleProxy = {
     registerEventHandler(handler, eventName, tag) {
@@ -28,9 +28,15 @@
       recordCall('reanimated', 'ReanimatedProxy', 'unregisterEventHandler', true, String(id));
       eventHandlers.delete(id);
     },
-    getViewProp(viewTag, propName) {
-      recordCall('reanimated', 'ReanimatedProxy', 'getViewProp', false, String(viewTag) + '.' + String(propName));
-      return Promise.reject(new Error('OpenPeach JSI Host: ReanimatedProxy.getViewProp not implemented'));
+    getViewProp(viewTag, propName, callback) {
+      recordCall('reanimated', 'ReanimatedProxy', 'getViewProp', true, String(viewTag) + '.' + String(propName));
+      const st = viewStyles.get(viewTag);
+      const val = (st && typeof st === 'object' && propName in st) ? st[propName] : null;
+      if (typeof callback === 'function') {
+        callback(val);
+        return undefined;
+      }
+      return Promise.resolve(val);
     },
     registerSensor(sensorType, interval, iosRef, handler) {
       const id = nextId++;
@@ -84,15 +90,42 @@
       recordCall('reanimated', 'ReanimatedProxy', 'unmarkNodeAsRemovable', true, String(tag));
       removableNodes.delete(tag);
     },
-    registerCSSKeyframes() { unimplemented('registerCSSKeyframes'); },
-    unregisterCSSKeyframes() { unimplemented('unregisterCSSKeyframes'); },
-    applyCSSAnimations() { unimplemented('applyCSSAnimations'); },
-    unregisterCSSAnimations() { unimplemented('unregisterCSSAnimations'); },
-    runCSSTransition() { unimplemented('runCSSTransition'); },
-    unregisterCSSTransition() { unimplemented('unregisterCSSTransition'); },
-    getSettledUpdates() { unimplemented('getSettledUpdates'); },
-    registerPseudoStyles() { unimplemented('registerPseudoStyles'); },
-    unregisterPseudoStyles() { unimplemented('unregisterPseudoStyles'); },
+    registerCSSKeyframes(animationName, viewName, keyframesConfig) {
+      recordCall('reanimated', 'ReanimatedProxy', 'registerCSSKeyframes', true, String(animationName));
+      cssKeyframes.set(String(animationName), { viewName, keyframesConfig });
+    },
+    unregisterCSSKeyframes(animationName, viewName) {
+      recordCall('reanimated', 'ReanimatedProxy', 'unregisterCSSKeyframes', true, String(animationName));
+      cssKeyframes.delete(String(animationName));
+    },
+    applyCSSAnimations(shadowNodeWrapper, animationUpdates) {
+      recordCall('reanimated', 'ReanimatedProxy', 'applyCSSAnimations', true, '');
+      cssAnimations.set(shadowNodeWrapper, animationUpdates);
+    },
+    unregisterCSSAnimations(viewTag) {
+      recordCall('reanimated', 'ReanimatedProxy', 'unregisterCSSAnimations', true, String(viewTag));
+      cssAnimations.delete(viewTag);
+    },
+    runCSSTransition(shadowNodeWrapper, transitionConfig) {
+      recordCall('reanimated', 'ReanimatedProxy', 'runCSSTransition', true, '');
+      cssTransitions.set(shadowNodeWrapper, transitionConfig);
+    },
+    unregisterCSSTransition(viewTag) {
+      recordCall('reanimated', 'ReanimatedProxy', 'unregisterCSSTransition', true, String(viewTag));
+      cssTransitions.delete(viewTag);
+    },
+    getSettledUpdates() {
+      recordCall('reanimated', 'ReanimatedProxy', 'getSettledUpdates', true, '');
+      return settledUpdates.splice(0, settledUpdates.length);
+    },
+    registerPseudoStyles(shadowNodeWrapper, styles) {
+      recordCall('reanimated', 'ReanimatedProxy', 'registerPseudoStyles', true, '');
+      pseudoStyles.set(shadowNodeWrapper, styles);
+    },
+    unregisterPseudoStyles(viewTag) {
+      recordCall('reanimated', 'ReanimatedProxy', 'unregisterPseudoStyles', true, String(viewTag));
+      pseudoStyles.delete(viewTag);
+    },
   };
 
   g._REANIMATED_VERSION_CPP = '4.7.1';

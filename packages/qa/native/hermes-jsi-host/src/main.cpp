@@ -110,6 +110,12 @@ int main(int argc, char** argv) {
       cfg.formFactor = argv[++i];
     } else if (arg == "--storage-dir" && i + 1 < argc) {
       cfg.storageDir = argv[++i];
+    } else if (arg == "--interact" && i + 1 < argc) {
+      cfg.interactPath = argv[++i];
+    } else if (arg == "--next-tree-out" && i + 1 < argc) {
+      cfg.nextTreeOutPath = argv[++i];
+    } else if (arg == "--system-boundary" && i + 1 < argc) {
+      cfg.systemBoundaryPath = argv[++i];
     } else if (arg == "--no-run-app") {
       cfg.runApp = false;
     } else if (arg == "--max-timer-ticks" && i + 1 < argc) {
@@ -144,6 +150,16 @@ int main(int argc, char** argv) {
   HostState state;
   state.config = cfg;
   state.colorScheme = cfg.colorScheme;
+  if (!cfg.systemBoundaryPath.empty()) {
+    std::string sbErr;
+    state.systemBoundary = createInjectedMacSystemBoundary(cfg.systemBoundaryPath, sbErr);
+    if (!state.systemBoundary) {
+      std::cerr << "Error: failed loading --system-boundary: " << sbErr << "\n";
+      return 2;
+    }
+  } else {
+    state.systemBoundary = createRealMacSystemBoundary();
+  }
 
   if (rootApi) {
     std::string sanityErr;
@@ -239,6 +255,13 @@ int main(int argc, char** argv) {
             ar.getPropertyAsFunction(*runtime, "runApplication")
                 .callWithThis(*runtime, ar, jsi::String::createFromUtf8(*runtime, targetKey), std::move(params));
             drainTimers(*runtime, state, cfg.maxTimerTicks);
+            if (!cfg.interactPath.empty() && !cfg.treeOutPath.empty() && !cfg.nextTreeOutPath.empty()) {
+              std::ofstream initialTreeOut(cfg.treeOutPath);
+              initialTreeOut << serializeCommittedTreeJson(state, 1);
+            }
+            if (!cfg.interactPath.empty()) {
+              runInteractionScript(*runtime, state, cfg.interactPath);
+            }
             runAppReturnedCleanly = true;
           } catch (const jsi::JSError& e) {
             state.recordFatalException();
@@ -282,7 +305,11 @@ int main(int argc, char** argv) {
     std::ofstream out(cfg.jsonReportPath);
     out << report;
   }
-  if (!cfg.treeOutPath.empty()) {
+  if (!cfg.nextTreeOutPath.empty()) {
+    std::ofstream nextTreeOut(cfg.nextTreeOutPath);
+    nextTreeOut << serializeCommittedTreeJson(state, 1);
+  }
+  if (!cfg.treeOutPath.empty() && (cfg.interactPath.empty() || cfg.nextTreeOutPath.empty())) {
     std::ofstream treeOut(cfg.treeOutPath);
     treeOut << serializeCommittedTreeJson(state, 1);
   }
