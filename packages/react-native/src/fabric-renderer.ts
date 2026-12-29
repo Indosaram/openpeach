@@ -335,11 +335,14 @@ function enrichSceneNodeWithFabricNode(
   if (typeof rawProps.accessibilityRole === 'string' && !sceneNode.accessibilityRole) {
     sceneNode.accessibilityRole = rawProps.accessibilityRole;
   }
-  if (typeof rawProps.onPress === 'function' && !sceneNode.onPress) {
-    sceneNode.onPress = rawProps.onPress as () => void;
+  // Run handlers like dispatched events, so their state updates are committed on return.
+  // Assigned on every read: unchanged nodes are reused and would keep an earlier render's handler.
+  const { onPress, onChangeText } = rawProps;
+  if (typeof onPress === 'function') {
+    sceneNode.onPress = (...args: unknown[]) => flushFabricSync(() => onPress(...args));
   }
-  if (typeof rawProps.onChangeText === 'function' && !sceneNode.onChangeText) {
-    sceneNode.onChangeText = rawProps.onChangeText as (text: string) => void;
+  if (typeof onChangeText === 'function') {
+    sceneNode.onChangeText = (text: string) => flushFabricSync(() => onChangeText(text));
   }
   if (
     fabricNode.viewName === 'RCTSinglelineTextInputView' ||

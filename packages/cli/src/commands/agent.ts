@@ -308,7 +308,7 @@ async function createAgentApp(
       return {
         target: 'rn',
         appName: resolvedProject.name || path.basename(resolvedDir),
-        render: () => structuredClone(result.sceneTree),
+        render: () => result.root.getSceneTree()!,
         precomputedLayout: result.layoutTree,
       };
     }
@@ -346,7 +346,7 @@ export async function createAgentSession(options: AgentSessionOptions = {}): Pro
   await installSkiaTextMeasurer();
   let loop = new FrameLoop({ renderRoot: app.render, profile: device.id });
   if (app.precomputedLayout) {
-    loop.scene = structuredClone(app.precomputedLayout);
+    loop.scene = app.precomputedLayout;
   }
   let qa = new QARunner(loop);
   let detox = createDetoxDriver(qa as unknown as QARunnerLike);
@@ -378,7 +378,7 @@ export async function createAgentSession(options: AgentSessionOptions = {}): Pro
       await installSkiaTextMeasurer();
       loop = new FrameLoop({ renderRoot: app.render, profile: device.id });
       if (app.precomputedLayout) {
-        loop.scene = structuredClone(app.precomputedLayout);
+        loop.scene = app.precomputedLayout;
       }
       qa = new QARunner(loop);
       detox = createDetoxDriver(qa as unknown as QARunnerLike);
