@@ -703,6 +703,7 @@ const DENIED_WRITE_BASENAMES_LOWER = new Set([
 const MAX_FILE_PUT_BYTES = 1024 * 1024; // 1 MB
 const MAX_CHAT_POST_BYTES = 256 * 1024; // 256 KB
 const MAX_SMALL_POST_BYTES = 16 * 1024; // 16 KB
+const MAX_PREVIEW_RESULT_BYTES = 4 * 1024 * 1024; // 4 MB
 const MAX_HISTORY_CONTENT_CHARS = 16 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -759,6 +760,471 @@ export interface StudioAgentStep {
   durationMs: number;
 }
 
+export type StudioControlOwner = 'user' | 'ai';
+
+export type StudioStreamEvent =
+  | {
+      type: 'control';
+      owner: StudioControlOwner;
+      label: string;
+      action?: string;
+    }
+  | {
+      type: 'step';
+      step: number;
+      tool: string;
+      summary: string;
+      ok: boolean;
+      status: 'running' | 'done';
+      durationMs?: number;
+    }
+  | {
+      type: 'preview_action';
+      requestId: string;
+      action: 'snapshot' | 'tap';
+      x?: number;
+      y?: number;
+      summary: string;
+    }
+  | {
+      type: 'done';
+      result: StudioChatResult & { canUndo?: boolean; undoDepth?: number };
+    }
+  | {
+      type: 'error';
+      error: string;
+    };
+
+export interface StudioPreviewActionRequest {
+  action: 'snapshot' | 'tap';
+  x?: number;
+  y?: number;
+  requestId?: string;
+}
+
+export interface StudioPreviewActionResult {
+  ok: boolean;
+  canceledByUser?: boolean;
+  timedOut?: boolean;
+  note?: string;
+  pngBase64?: string;
+  viewport?: { width: number; height: number };
+  frameNumber?: number;
+  texts?: string[];
+}
+
+export class StudioPreviewBridge {
+  private _controlOwner: StudioControlOwner = 'user';
+  private nextIdSeq = 0;
+  private readonly pending = new Map<
+    string,
+    {
+      resolve: (result: StudioPreviewActionResult) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  get controlOwner(): StudioControlOwner {
+    return this._controlOwner;
+  }
+
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  createRequestId(): string {
+    this.nextIdSeq += 1;
+    return `preview_${this.nextIdSeq}_${Date.now()}`;
+  }
+
+  setControlOwner(owner: StudioControlOwner): void {
+    this._controlOwner = owner;
+    if (owner === 'user') {
+      const entries = Array.from(this.pending.entries());
+      this.pending.clear();
+      for (const [, entry] of entries) {
+        clearTimeout(entry.timer);
+        entry.resolve({
+          ok: false,
+          canceledByUser: true,
+          note: 'User took over control',
+        });
+      }
+    }
+  }
+
+  requestPreviewAction(
+    params: StudioPreviewActionRequest,
+    broadcastFn: (payload: Record<string, unknown>) => void,
+    timeoutMs = 5000
+  ): Promise<StudioPreviewActionResult> {
+    if (this._controlOwner === 'user') {
+      return Promise.resolve({
+        ok: false,
+        canceledByUser: true,
+        note: 'User took over control',
+      });
+    }
+
+    const requestId = params.requestId?.trim() || this.createRequestId();
+
+    return new Promise<StudioPreviewActionResult>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.has(requestId)) return;
+        this.pending.delete(requestId);
+        resolve({
+          ok: false,
+          timedOut: true,
+          note: `Preview action "${params.action}" timed out after ${timeoutMs}ms`,
+        });
+      }, Math.max(1, timeoutMs));
+
+      this.pending.set(requestId, { resolve, timer });
+
+      const cmd: Record<string, unknown> = {
+        type: 'studio_preview_cmd',
+        requestId,
+        action: params.action,
+      };
+      if (params.x !== undefined) cmd.x = params.x;
+      if (params.y !== undefined) cmd.y = params.y;
+      broadcastFn(cmd);
+    });
+  }
+
+  resolveResult(requestId: string, payload: Partial<StudioPreviewActionResult>): boolean {
+    const entry = this.pending.get(requestId);
+    if (!entry) return false;
+    this.pending.delete(requestId);
+    clearTimeout(entry.timer);
+    entry.resolve({
+      ok: payload.ok ?? true,
+      ...(payload.pngBase64 !== undefined ? { pngBase64: payload.pngBase64 } : {}),
+      ...(payload.viewport !== undefined ? { viewport: payload.viewport } : {}),
+      ...(payload.frameNumber !== undefined ? { frameNumber: payload.frameNumber } : {}),
+      ...(Array.isArray(payload.texts) ? { texts: payload.texts } : {}),
+      ...(payload.note !== undefined ? { note: payload.note } : {}),
+    });
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// External Tunnel / Public Share Manager
+// ---------------------------------------------------------------------------
+
+export type TunnelProviderKind = 'cloudflared' | 'ngrok' | 'tailscale' | 'custom';
+
+export interface TunnelStatus {
+  ok: boolean;
+  active: boolean;
+  provider: TunnelProviderKind | null;
+  publicUrl: string | null;
+  availableProviders: TunnelProviderKind[];
+  error?: string;
+  installHint?: string;
+}
+
+export interface TunnelSpawnedProcess {
+  stdout?: ReadableStream<Uint8Array> | null;
+  stderr?: ReadableStream<Uint8Array> | null;
+  kill: () => void;
+  exited?: Promise<number>;
+}
+
+export interface StudioTunnelManagerOptions {
+  spawnFn?: (cmd: string[]) => TunnelSpawnedProcess;
+  whichFn?: (bin: string) => string | null;
+  env?: Record<string, string | undefined>;
+  startupTimeoutMs?: number;
+}
+
+function defaultWhichFn(bin: string): string | null {
+  if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
+    return Bun.which(bin);
+  }
+  return null;
+}
+
+function defaultTunnelSpawnFn(cmd: string[]): TunnelSpawnedProcess {
+  const proc = Bun.spawn(cmd, { stdout: 'pipe', stderr: 'pipe' });
+  return {
+    stdout: (proc.stdout as ReadableStream<Uint8Array> | null) ?? null,
+    stderr: (proc.stderr as ReadableStream<Uint8Array> | null) ?? null,
+    kill: () => {
+      try {
+        proc.kill();
+      } catch {
+        // ignore kill errors on already-exited process
+      }
+    },
+    exited: proc.exited,
+  };
+}
+
+function parseTunnelUrlFromOutput(provider: TunnelProviderKind, text: string): string | null {
+  if (provider === 'cloudflared') {
+    const m = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+    return m ? m[0] : null;
+  }
+  if (provider === 'ngrok') {
+    const m = text.match(/https:\/\/[a-z0-9.-]+\.ngrok(?:-free)?\.(?:app|io|dev)/i);
+    return m ? m[0] : null;
+  }
+  if (provider === 'tailscale') {
+    const m = text.match(/https:\/\/[a-z0-9.-]+\.ts\.net/i);
+    return m ? m[0] : null;
+  }
+  return null;
+}
+
+export class StudioTunnelManager {
+  private readonly spawnFn: (cmd: string[]) => TunnelSpawnedProcess;
+  private readonly whichFn: (bin: string) => string | null;
+  private readonly env: Record<string, string | undefined>;
+  private readonly startupTimeoutMs: number;
+
+  private active = false;
+  private provider: TunnelProviderKind | null = null;
+  private publicUrl: string | null = null;
+  private lastError: string | undefined = undefined;
+  private proc: TunnelSpawnedProcess | null = null;
+
+  constructor(options: StudioTunnelManagerOptions = {}) {
+    this.spawnFn = options.spawnFn ?? defaultTunnelSpawnFn;
+    this.whichFn = options.whichFn ?? defaultWhichFn;
+    this.env = options.env ?? process.env;
+    this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
+  }
+
+  detectAvailableProviders(): TunnelProviderKind[] {
+    const available: TunnelProviderKind[] = [];
+    if (this.env.OPENPEACH_PUBLIC_URL?.trim()) {
+      available.push('custom');
+    }
+    if (this.whichFn('cloudflared')) {
+      available.push('cloudflared');
+    }
+    if (this.whichFn('ngrok')) {
+      available.push('ngrok');
+    }
+    if (this.whichFn('tailscale')) {
+      available.push('tailscale');
+    }
+    return available;
+  }
+
+  getStatus(): TunnelStatus {
+    return {
+      ok: true,
+      active: this.active,
+      provider: this.provider,
+      publicUrl: this.publicUrl,
+      availableProviders: this.detectAvailableProviders(),
+      ...(this.lastError ? { error: this.lastError } : {}),
+    };
+  }
+
+  async start(localPort: number, preferredProvider?: string): Promise<TunnelStatus> {
+    if (this.active && this.publicUrl) {
+      return this.getStatus();
+    }
+
+    const availableProviders = this.detectAvailableProviders();
+    const customUrl = this.env.OPENPEACH_PUBLIC_URL?.trim();
+    if (customUrl && (!preferredProvider || preferredProvider === 'custom')) {
+      this.active = true;
+      this.provider = 'custom';
+      this.publicUrl = customUrl;
+      this.lastError = undefined;
+      return {
+        ok: true,
+        active: true,
+        provider: 'custom',
+        publicUrl: customUrl,
+        availableProviders,
+      };
+    }
+
+    let chosen: TunnelProviderKind | null = null;
+    if (
+      preferredProvider &&
+      (preferredProvider === 'cloudflared' || preferredProvider === 'ngrok' || preferredProvider === 'tailscale') &&
+      availableProviders.includes(preferredProvider)
+    ) {
+      chosen = preferredProvider;
+    } else if (availableProviders.includes('cloudflared')) {
+      chosen = 'cloudflared';
+    } else if (availableProviders.includes('ngrok')) {
+      chosen = 'ngrok';
+    } else if (availableProviders.includes('tailscale')) {
+      chosen = 'tailscale';
+    }
+
+    if (!chosen) {
+      this.active = false;
+      this.provider = null;
+      this.publicUrl = null;
+      this.lastError = 'No tunnel provider found';
+      return {
+        ok: false,
+        active: false,
+        provider: null,
+        publicUrl: null,
+        availableProviders: [],
+        error: 'No tunnel provider found',
+        installHint: 'brew install cloudflared',
+      };
+    }
+
+    const cmd =
+      chosen === 'cloudflared'
+        ? ['cloudflared', 'tunnel', '--url', `http://127.0.0.1:${localPort}`, '--no-autoupdate']
+        : chosen === 'ngrok'
+          ? ['ngrok', 'http', String(localPort)]
+          : ['tailscale', 'funnel', String(localPort)];
+
+    let spawned: TunnelSpawnedProcess;
+    try {
+      spawned = this.spawnFn(cmd);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = `Failed to spawn ${chosen}: ${msg}`;
+      return {
+        ok: false,
+        active: false,
+        provider: null,
+        publicUrl: null,
+        availableProviders,
+        error: this.lastError,
+      };
+    }
+
+    const foundUrl = await new Promise<string | null>((resolve) => {
+      let settled = false;
+      let buffer = '';
+      const decoder = new TextDecoder();
+
+      const finish = (url: string | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(url);
+      };
+
+      const timer = setTimeout(() => {
+        finish(null);
+      }, Math.max(10, this.startupTimeoutMs));
+
+      const consumeStream = async (stream?: ReadableStream<Uint8Array> | null) => {
+        if (!stream) return;
+        const reader = stream.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              const text = decoder.decode(value, { stream: true });
+              buffer += text;
+              if (buffer.length > 32_768) {
+                buffer = buffer.slice(-16_384);
+              }
+              const matched = parseTunnelUrlFromOutput(chosen!, buffer);
+              if (matched) {
+                finish(matched);
+              }
+            }
+          }
+        } catch {
+          // ignore stream read errors
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      const reads = [consumeStream(spawned.stdout), consumeStream(spawned.stderr)];
+      if (spawned.exited) {
+        void spawned.exited.then(() => {
+          void Promise.allSettled(reads).then(() => {
+            if (!settled) finish(null);
+          });
+        });
+      } else {
+        void Promise.allSettled(reads).then(() => {
+          if (!settled) finish(null);
+        });
+      }
+    });
+
+    if (!foundUrl) {
+      try {
+        spawned.kill();
+      } catch {
+        // ignore
+      }
+      this.active = false;
+      this.provider = null;
+      this.publicUrl = null;
+      this.proc = null;
+      this.lastError = `Timed out waiting for ${chosen} public URL`;
+      return {
+        ok: false,
+        active: false,
+        provider: null,
+        publicUrl: null,
+        availableProviders,
+        error: this.lastError,
+      };
+    }
+
+    this.active = true;
+    this.provider = chosen;
+    this.publicUrl = foundUrl;
+    this.proc = spawned;
+    this.lastError = undefined;
+
+    if (spawned.exited) {
+      void spawned.exited.then(() => {
+        if (this.proc === spawned) {
+          this.active = false;
+          this.provider = null;
+          this.publicUrl = null;
+          this.proc = null;
+        }
+      });
+    }
+
+    return {
+      ok: true,
+      active: true,
+      provider: chosen,
+      publicUrl: foundUrl,
+      availableProviders,
+    };
+  }
+
+  stop(): TunnelStatus {
+    const existing = this.proc;
+    this.proc = null;
+    if (existing) {
+      try {
+        existing.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.active = false;
+    this.provider = null;
+    this.publicUrl = null;
+    this.lastError = undefined;
+    return this.getStatus();
+  }
+}
+
 export interface StudioChatOptions {
   message: string;
   history?: StudioChatMessage[];
@@ -768,6 +1234,9 @@ export interface StudioChatOptions {
   env?: Record<string, string | undefined>;
   maxRepairAttempts?: number;
   maxAgentSteps?: number;
+  onEvent?: (ev: StudioStreamEvent) => void;
+  previewBridge?: StudioPreviewBridge;
+  broadcastFn?: (payload: Record<string, unknown>) => void;
 }
 
 export interface StudioChatResult {
@@ -867,7 +1336,9 @@ type StudioAgentToolName =
   | 'search_code'
   | 'write_file'
   | 'delete_file'
-  | 'build_and_check';
+  | 'build_and_check'
+  | 'preview_inspect'
+  | 'preview_tap';
 
 const STUDIO_AGENT_TOOL_NAMES = new Set<string>([
   'list_files',
@@ -876,6 +1347,8 @@ const STUDIO_AGENT_TOOL_NAMES = new Set<string>([
   'write_file',
   'delete_file',
   'build_and_check',
+  'preview_inspect',
+  'preview_tap',
 ]);
 
 const MAX_AGENT_READ_BYTES = 24 * 1024;
@@ -891,7 +1364,7 @@ interface OpenAiToolCall {
 }
 
 type AgentConversationMessage =
-  | { role: 'user'; content: string }
+  | { role: 'user'; content: string; imageBase64?: string }
   | { role: 'assistant'; content: string | null; tool_calls?: OpenAiToolCall[] }
   | { role: 'tool'; tool_call_id: string; name: string; content: string };
 
@@ -984,6 +1457,30 @@ const STUDIO_OPENAI_TOOLS = [
       name: 'build_and_check',
       description: 'Compile the SwiftWasm project and return compiler diagnostics if any.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'preview_inspect',
+      description: 'Inspect the live connected browser preview: captures a live snapshot, visible UI texts, viewport, and frame number.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'preview_tap',
+      description: 'Tap the live connected browser preview at normalized coordinates (x, y in 0..1) and return the updated snapshot and visible UI texts.',
+      parameters: {
+        type: 'object',
+        properties: {
+          x: { type: 'number', description: 'Normalized horizontal coordinate in 0..1' },
+          y: { type: 'number', description: 'Normalized vertical coordinate in 0..1' },
+        },
+        required: ['x', 'y'],
+        additionalProperties: false,
+      },
     },
   },
 ] as const;
@@ -1101,6 +1598,11 @@ function validateLlmBaseUrl(rawUrl: string): void {
   }
 }
 
+function stripDataUrlPrefix(base64: string): string {
+  const idx = base64.indexOf('base64,');
+  return idx !== -1 ? base64.slice(idx + 'base64,'.length).trim() : base64.trim();
+}
+
 async function callLlmProvider(
   resolved: ResolvedLlmProvider,
   systemPrompt: string,
@@ -1122,6 +1624,16 @@ async function callLlmProvider(
       }
       if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
         return { role: 'assistant', content: m.content, tool_calls: m.tool_calls };
+      }
+      if (m.role === 'user' && m.imageBase64) {
+        const cleanB64 = stripDataUrlPrefix(m.imageBase64);
+        return {
+          role: 'user',
+          content: [
+            { type: 'text', text: m.content },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${cleanB64}` } },
+          ],
+        };
       }
       return { role: m.role, content: m.content ?? '' };
     });
@@ -1186,10 +1698,28 @@ async function callLlmProvider(
         model: resolved.model,
         max_tokens: 4096,
         system: systemPrompt,
-        messages: messages.map((m) => ({
-          role: m.role === 'assistant' ? 'assistant' : 'user',
-          content: m.content ?? '',
-        })),
+        messages: messages.map((m) => {
+          if (m.role === 'user' && m.imageBase64) {
+            return {
+              role: 'user',
+              content: [
+                { type: 'text', text: m.content },
+                {
+                  type: 'image',
+                  source: {
+                    type: 'base64',
+                    media_type: 'image/png',
+                    data: stripDataUrlPrefix(m.imageBase64),
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.content ?? '',
+          };
+        }),
       }),
       ...(timeoutSignal ? { signal: timeoutSignal } : {}),
     });
@@ -1214,10 +1744,26 @@ async function callLlmProvider(
     },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: messages.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content ?? '' }],
-      })),
+      contents: messages.map((m) => {
+        if (m.role === 'user' && m.imageBase64) {
+          return {
+            role: 'user',
+            parts: [
+              { text: m.content },
+              {
+                inlineData: {
+                  mimeType: 'image/png',
+                  data: stripDataUrlPrefix(m.imageBase64),
+                },
+              },
+            ],
+          };
+        }
+        return {
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content ?? '' }],
+        };
+      }),
       generationConfig: { responseMimeType: 'application/json' },
     }),
     ...(timeoutSignal ? { signal: timeoutSignal } : {}),
@@ -1244,13 +1790,15 @@ function buildStudioSystemPrompt(projectFiles: Array<{ path: string; content: st
     'You are OpenPeach Studio AI, an autonomous multi-step iOS / SwiftUI coding agent editing a live SwiftWasm project.',
     'Supported OpenPeachSDK APIs: SwiftUI (VStack, HStack, ZStack, Text, Button, Canvas, TimelineView(.animation), DragGesture, LinearGradient, Color, @State, @Binding, Shapes), SpriteKit, Foundation, CoreGraphics.',
     'You may either:',
-    'A) Call a workspace tool by returning JSON: { "thought": "<brief reason>", "tool": "<list_files|read_file|search_code|write_file|delete_file|build_and_check>", "args": { ... } } (or using native function tool_calls when available).',
+    'A) Call a workspace tool by returning JSON: { "thought": "<brief reason>", "tool": "<list_files|read_file|search_code|write_file|delete_file|build_and_check|preview_inspect|preview_tap>", "args": { ... } } (or using native function tool_calls when available).',
     '   - list_files: {}',
     '   - read_file: { "path": "<relative/File.swift>" }',
     '   - search_code: { "query": "<substring>" }',
     '   - write_file: { "path": "<relative/File.swift>", "content": "<full file content>" }',
     '   - delete_file: { "path": "<relative/File.swift>" }',
     '   - build_and_check: {} (compiles the Swift project and returns compiler diagnostics)',
+    '   - preview_inspect: {} (captures live preview snapshot, visible UI texts, viewport, and frameNumber)',
+    '   - preview_tap: { "x": 0.5, "y": 0.5 } (taps normalized 0..1 coordinates on the live preview and returns updated snapshot + texts)',
     'B) Return your final response JSON: { "reply": "<short explanation>", "edits": [{ "path": "<relative/File.swift>", "content": "<full updated Swift file content>" }] }.',
     'Rules:',
     '1. Always return valid JSON.',
@@ -1878,7 +2426,7 @@ export class StudioSession {
 
     const resolved = resolveLlmProvider(options.providerConfig, options.env);
     if (!resolved) {
-      return {
+      const noKeyResult: StudioChatResult = {
         ok: true,
         mode: 'no-api-key',
         reply:
@@ -1889,6 +2437,22 @@ export class StudioSession {
         suggestedMods: STUDIO_QUICK_MODS,
         agentSteps: [],
       };
+      options.onEvent?.({
+        type: 'control',
+        owner: 'ai',
+        label: 'AI has control',
+        action: 'Analyzing project...',
+      });
+      options.onEvent?.({
+        type: 'control',
+        owner: 'user',
+        label: 'You have control',
+      });
+      options.onEvent?.({
+        type: 'done',
+        result: noKeyResult,
+      });
+      return noKeyResult;
     }
 
     const fetchFn = options.fetchFn ?? globalThis.fetch;
@@ -1979,13 +2543,52 @@ export class StudioSession {
       files: Array.from(unifiedSnapshotMap.values()),
     });
 
+    const formatRunningToolSummary = (call: ParsedAgentToolCall): string => {
+      if (call.tool === 'list_files') return 'Listing project files...';
+      if (call.tool === 'read_file') {
+        const p = typeof call.args.path === 'string' ? call.args.path : '';
+        return p ? `Reading ${p}...` : 'Reading file...';
+      }
+      if (call.tool === 'search_code') {
+        const q = typeof call.args.query === 'string' ? call.args.query.slice(0, 40) : '';
+        return q ? `Searching for "${q}"...` : 'Searching code...';
+      }
+      if (call.tool === 'write_file') {
+        const p = typeof call.args.path === 'string' ? call.args.path : '';
+        return p ? `Writing ${p}...` : 'Writing file...';
+      }
+      if (call.tool === 'delete_file') {
+        const p = typeof call.args.path === 'string' ? call.args.path : '';
+        return p ? `Deleting ${p}...` : 'Deleting file...';
+      }
+      if (call.tool === 'build_and_check') return 'Building SwiftWasm project...';
+      if (call.tool === 'preview_inspect') return 'Inspecting live preview...';
+      if (call.tool === 'preview_tap') {
+        const x = typeof call.args.x === 'number' ? call.args.x.toFixed(2) : '?';
+        const y = typeof call.args.y === 'number' ? call.args.y.toFixed(2) : '?';
+        return `Tapping live preview at (${x}, ${y})...`;
+      }
+      return `Running ${call.tool}...`;
+    };
+
     const executeAgentTool = async (
       call: ParsedAgentToolCall
-    ): Promise<{ result: Record<string, unknown>; ok: boolean; summary: string }> => {
+    ): Promise<{ result: Record<string, unknown>; ok: boolean; summary: string; imageBase64?: string }> => {
       const startedAt = Date.now();
+      const stepNumber = agentSteps.length + 1;
       let ok = true;
       let summary = '';
       let result: Record<string, unknown>;
+      let imageBase64: string | undefined;
+
+      options.onEvent?.({
+        type: 'step',
+        step: stepNumber,
+        tool: call.tool,
+        summary: formatRunningToolSummary(call),
+        ok: true,
+        status: 'running',
+      });
 
       try {
         if (call.tool === 'list_files') {
@@ -2050,6 +2653,109 @@ export class StudioSession {
               result = { ok: false, error: errMsg };
             }
           }
+        } else if (call.tool === 'preview_inspect') {
+          if (!options.previewBridge || !options.broadcastFn) {
+            ok = false;
+            summary = 'Preview inspect unavailable (no live preview bridge connected)';
+            result = { ok: false, error: summary };
+          } else {
+            const requestId = options.previewBridge.createRequestId();
+            options.onEvent?.({
+              type: 'preview_action',
+              requestId,
+              action: 'snapshot',
+              summary: 'Capturing live preview snapshot',
+            });
+            const snap = await options.previewBridge.requestPreviewAction(
+              { action: 'snapshot', requestId },
+              options.broadcastFn
+            );
+            if (!snap.ok) {
+              ok = false;
+              summary = snap.canceledByUser
+                ? 'Preview inspect canceled: user took over control'
+                : (snap.note ?? 'Preview inspect failed');
+              result = {
+                ok: false,
+                canceledByUser: Boolean(snap.canceledByUser),
+                timedOut: Boolean(snap.timedOut),
+                note: snap.note ?? summary,
+              };
+            } else {
+              const texts = Array.isArray(snap.texts) ? snap.texts : [];
+              const hasScreenshot = typeof snap.pngBase64 === 'string' && snap.pngBase64.length > 0;
+              if (hasScreenshot) {
+                imageBase64 = snap.pngBase64;
+              }
+              summary = `Inspected preview (frame ${snap.frameNumber ?? '?'}, ${texts.length} texts${hasScreenshot ? ', screenshot' : ''})`;
+              result = {
+                ok: true,
+                action: 'snapshot',
+                frameNumber: snap.frameNumber ?? null,
+                viewport: snap.viewport ?? null,
+                texts,
+                hasScreenshot,
+                observation: `Frame ${snap.frameNumber ?? '?'} visible texts: ${texts.slice(0, 20).join(' | ') || '(none)'}`,
+              };
+            }
+          }
+        } else if (call.tool === 'preview_tap') {
+          if (!options.previewBridge || !options.broadcastFn) {
+            ok = false;
+            summary = 'Preview tap unavailable (no live preview bridge connected)';
+            result = { ok: false, error: summary };
+          } else {
+            const rawX = call.args.x;
+            const rawY = call.args.y;
+            if (typeof rawX !== 'number' || typeof rawY !== 'number' || !Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+              throw new StudioPathError('preview_tap requires finite numeric "x" and "y" in 0..1', 400);
+            }
+            const x = Math.min(1, Math.max(0, rawX));
+            const y = Math.min(1, Math.max(0, rawY));
+            const requestId = options.previewBridge.createRequestId();
+            options.onEvent?.({
+              type: 'preview_action',
+              requestId,
+              action: 'tap',
+              x,
+              y,
+              summary: `Tapping live preview at (${x.toFixed(2)}, ${y.toFixed(2)})`,
+            });
+            const snap = await options.previewBridge.requestPreviewAction(
+              { action: 'tap', x, y, requestId },
+              options.broadcastFn
+            );
+            if (!snap.ok) {
+              ok = false;
+              summary = snap.canceledByUser
+                ? 'Preview tap canceled: user took over control'
+                : (snap.note ?? 'Preview tap failed');
+              result = {
+                ok: false,
+                canceledByUser: Boolean(snap.canceledByUser),
+                timedOut: Boolean(snap.timedOut),
+                note: snap.note ?? summary,
+              };
+            } else {
+              const texts = Array.isArray(snap.texts) ? snap.texts : [];
+              const hasScreenshot = typeof snap.pngBase64 === 'string' && snap.pngBase64.length > 0;
+              if (hasScreenshot) {
+                imageBase64 = snap.pngBase64;
+              }
+              summary = `Tapped (${x.toFixed(2)}, ${y.toFixed(2)}) -> frame ${snap.frameNumber ?? '?'}, ${texts.length} texts`;
+              result = {
+                ok: true,
+                action: 'tap',
+                x,
+                y,
+                frameNumber: snap.frameNumber ?? null,
+                viewport: snap.viewport ?? null,
+                texts,
+                hasScreenshot,
+                observation: `After tap (${x.toFixed(2)}, ${y.toFixed(2)}), frame ${snap.frameNumber ?? '?'} visible texts: ${texts.slice(0, 20).join(' | ') || '(none)'}`,
+              };
+            }
+          }
         } else {
           ok = false;
           summary = `Unknown tool: ${String(call.tool)}`;
@@ -2062,16 +2768,40 @@ export class StudioSession {
         result = { ok: false, error: errMsg };
       }
 
+      const durationMs = Math.max(0, Date.now() - startedAt);
       agentSteps.push({
-        step: agentSteps.length + 1,
+        step: stepNumber,
         tool: call.tool,
         summary,
         ok,
-        durationMs: Math.max(0, Date.now() - startedAt),
+        durationMs,
       });
 
-      return { result, ok, summary };
+      options.onEvent?.({
+        type: 'step',
+        step: stepNumber,
+        tool: call.tool,
+        summary,
+        ok,
+        status: 'done',
+        durationMs,
+      });
+
+      return { result, ok, summary, imageBase64 };
     };
+
+    let finalResult: StudioChatResult | null = null;
+    let caughtError: unknown = null;
+    let hasError = false;
+
+    options.previewBridge?.setControlOwner('ai');
+    options.broadcastFn?.({ type: 'studio_control', owner: 'ai' });
+    options.onEvent?.({
+      type: 'control',
+      owner: 'ai',
+      label: 'AI has control',
+      action: 'Analyzing project...',
+    });
 
     try {
       let parsed: ParsedLlmResponse = { reply: 'Updated your Swift project.', edits: [] };
@@ -2128,9 +2858,10 @@ export class StudioSession {
             });
           }
 
+          let lastNativeImage: { tool: string; imageBase64: string } | null = null;
           for (const tc of pendingToolCalls) {
             toolStepsUsed += 1;
-            const { result } = await executeAgentTool(tc);
+            const { result, imageBase64 } = await executeAgentTool(tc);
             if (tc.native) {
               conversation.push({
                 role: 'tool',
@@ -2138,15 +2869,27 @@ export class StudioSession {
                 name: tc.tool,
                 content: JSON.stringify(result),
               });
+              if (imageBase64) {
+                lastNativeImage = { tool: tc.tool, imageBase64 };
+              }
             } else {
               conversation.push({
                 role: 'user',
                 content: `Tool result (${tc.tool}):\n${JSON.stringify(result)}`,
+                ...(imageBase64 ? { imageBase64 } : {}),
               });
             }
             if (toolStepsUsed >= maxAgentSteps) {
               break;
             }
+          }
+
+          if (lastNativeImage) {
+            conversation.push({
+              role: 'user',
+              content: `Live preview screenshot captured by ${lastNativeImage.tool}.`,
+              imageBase64: lastNativeImage.imageBase64,
+            });
           }
 
           if (toolStepsUsed >= maxAgentSteps && !pendingToolCalls[0]!.native) {
@@ -2168,7 +2911,7 @@ export class StudioSession {
       }
 
       if (allEditedPaths.size === 0) {
-        return {
+        finalResult = {
           ok: true,
           mode: 'chat',
           provider: resolved.provider,
@@ -2178,11 +2921,9 @@ export class StudioSession {
           repairAttempts: 0,
           agentSteps,
         };
-      }
-
-      if (!options.rebuild || !dirtySinceLastBuild) {
+      } else if (!options.rebuild || !dirtySinceLastBuild) {
         this.pushSnapshot(makeTurnSnapshot());
-        return {
+        finalResult = {
           ok: true,
           mode: 'chat',
           provider: resolved.provider,
@@ -2192,72 +2933,97 @@ export class StudioSession {
           repairAttempts: 0,
           agentSteps,
         };
-      }
+      } else {
+        let attempt = 0;
+        let lastError = '';
 
-      let attempt = 0;
-      let lastError = '';
-
-      while (true) {
-        try {
-          await options.rebuild();
-          this.pushSnapshot(makeTurnSnapshot());
-          return {
-            ok: true,
-            mode: 'chat',
-            provider: resolved.provider,
-            reply: parsed.reply,
-            edits: Array.from(allEditedPaths),
-            repaired: attempt > 0 || repairedInLoop,
-            repairAttempts: attempt,
-            agentSteps,
-          };
-        } catch (err) {
-          lastError = err instanceof Error ? err.message : String(err);
-          if (attempt >= maxRepairAttempts) {
-            this.rollbackSnapshot(makeTurnSnapshot());
-            return {
-              ok: false,
-              mode: 'compile-error',
+        while (true) {
+          try {
+            await options.rebuild();
+            this.pushSnapshot(makeTurnSnapshot());
+            finalResult = {
+              ok: true,
+              mode: 'chat',
               provider: resolved.provider,
-              reply: `Compile failed after ${attempt} auto-repair ${attempt === 1 ? 'attempt' : 'attempts'}. Rolled back to your last working version.`,
-              edits: [],
-              repaired: false,
+              reply: parsed.reply,
+              edits: Array.from(allEditedPaths),
+              repaired: attempt > 0 || repairedInLoop,
               repairAttempts: attempt,
-              rolledBack: true,
-              error: lastError,
               agentSteps,
             };
-          }
+            break;
+          } catch (err) {
+            lastError = err instanceof Error ? err.message : String(err);
+            if (attempt >= maxRepairAttempts) {
+              this.rollbackSnapshot(makeTurnSnapshot());
+              finalResult = {
+                ok: false,
+                mode: 'compile-error',
+                provider: resolved.provider,
+                reply: `Compile failed after ${attempt} auto-repair ${attempt === 1 ? 'attempt' : 'attempts'}. Rolled back to your last working version.`,
+                edits: [],
+                repaired: false,
+                repairAttempts: attempt,
+                rolledBack: true,
+                error: lastError,
+                agentSteps,
+              };
+              break;
+            }
 
-          attempt += 1;
-          conversation.push({ role: 'assistant', content: lastRaw });
-          conversation.push({
-            role: 'user',
-            content: [
-              `The SwiftWasm compiler reported an error after your edit (repair attempt ${attempt}/${maxRepairAttempts}):`,
-              lastError,
-              '',
-              'Please fix the Swift compile error and return the corrected JSON { "reply": "...", "edits": [...] }.',
-            ].join('\n'),
-          });
+            attempt += 1;
+            conversation.push({ role: 'assistant', content: lastRaw });
+            conversation.push({
+              role: 'user',
+              content: [
+                `The SwiftWasm compiler reported an error after your edit (repair attempt ${attempt}/${maxRepairAttempts}):`,
+                lastError,
+                '',
+                'Please fix the Swift compile error and return the corrected JSON { "reply": "...", "edits": [...] }.',
+              ].join('\n'),
+            });
 
-          const repairSystemPrompt = buildStudioSystemPrompt(readProjectContext());
-          const repairRes = await callLlmProvider(resolved, repairSystemPrompt, conversation, fetchFn, {
-            enableTools: false,
-          });
-          lastRaw = repairRes.rawText;
-          parsed = parseLlmJsonResponse(lastRaw);
-          if (parsed.edits.length > 0) {
-            applyBatchIntoTurn(parsed.edits);
+            const repairSystemPrompt = buildStudioSystemPrompt(readProjectContext());
+            const repairRes = await callLlmProvider(resolved, repairSystemPrompt, conversation, fetchFn, {
+              enableTools: false,
+            });
+            lastRaw = repairRes.rawText;
+            parsed = parseLlmJsonResponse(lastRaw);
+            if (parsed.edits.length > 0) {
+              applyBatchIntoTurn(parsed.edits);
+            }
           }
         }
       }
     } catch (err) {
+      hasError = true;
+      caughtError = err;
       if (unifiedSnapshotMap.size > 0) {
         this.rollbackSnapshot(makeTurnSnapshot());
       }
-      throw err;
+    } finally {
+      options.previewBridge?.setControlOwner('user');
+      options.broadcastFn?.({ type: 'studio_control', owner: 'user' });
+      options.onEvent?.({
+        type: 'control',
+        owner: 'user',
+        label: 'You have control',
+      });
     }
+
+    if (hasError) {
+      options.onEvent?.({
+        type: 'error',
+        error: caughtError instanceof Error ? caughtError.message : String(caughtError),
+      });
+      throw caughtError;
+    }
+
+    options.onEvent?.({
+      type: 'done',
+      result: finalResult!,
+    });
+    return finalResult!;
   }
 }
 
@@ -2268,10 +3034,15 @@ export class StudioSession {
 export interface StudioApiHooks {
   lanUrl?: string | null;
   getLanUrl?: () => string | null;
+  port?: number;
+  getPort?: () => number;
   appName?: string;
   device?: string;
   rebuild?: (changedFile?: string) => Promise<void>;
   onReloadBroadcast?: (changedFile?: string) => void;
+  previewBridge?: StudioPreviewBridge;
+  broadcastStudioEvent?: (payload: Record<string, unknown>) => void;
+  tunnelManager?: StudioTunnelManager;
   fetchFn?: typeof fetch;
   env?: Record<string, string | undefined>;
 }
@@ -2388,6 +3159,15 @@ export async function handleStudioApiRequest(
 
   if (pathname === '/api/studio/status' && req.method === 'GET') {
     const resolvedLanUrl = hooks.getLanUrl ? hooks.getLanUrl() : (hooks.lanUrl ?? null);
+    const tunnelStatus: TunnelStatus = hooks.tunnelManager
+      ? hooks.tunnelManager.getStatus()
+      : {
+          ok: true,
+          active: false,
+          provider: null,
+          publicUrl: null,
+          availableProviders: [],
+        };
     return Response.json({
       ok: true,
       studioMode: true,
@@ -2395,6 +3175,8 @@ export async function handleStudioApiRequest(
       appName: hooks.appName ?? path.basename(session.projectDir),
       device: hooks.device ?? 'iphone-17-pro',
       lanUrl: resolvedLanUrl,
+      tunnel: tunnelStatus,
+      controlOwner: hooks.previewBridge?.controlOwner ?? 'user',
       files: session.listFiles(),
       canUndo: session.canUndo,
       undoDepth: session.undoDepth,
@@ -2406,15 +3188,31 @@ export async function handleStudioApiRequest(
 
   if (pathname === '/api/studio/qr.svg' && req.method === 'GET') {
     const resolvedLanUrl = hooks.getLanUrl ? hooks.getLanUrl() : (hooks.lanUrl ?? null);
-    const defaultTarget = resolvedLanUrl ?? url.origin;
+    const tunnelStatus = hooks.tunnelManager?.getStatus();
+    const activeTunnelUrl = tunnelStatus?.active && tunnelStatus.publicUrl ? tunnelStatus.publicUrl : null;
+    const targetParam = url.searchParams.get('target')?.trim().toLowerCase();
+
+    let defaultTarget: string | null;
+    if (targetParam === 'tunnel') {
+      if (!activeTunnelUrl) {
+        return Response.json({ ok: false, error: 'Tunnel is not active' }, { status: 400 });
+      }
+      defaultTarget = activeTunnelUrl;
+    } else if (targetParam === 'lan') {
+      defaultTarget = resolvedLanUrl ?? url.origin;
+    } else {
+      defaultTarget = activeTunnelUrl ?? resolvedLanUrl ?? url.origin;
+    }
+
     const requestedText = url.searchParams.get('text');
     let targetText = defaultTarget;
     if (requestedText !== null) {
       const allowed = new Set<string>([url.origin]);
       if (resolvedLanUrl) allowed.add(resolvedLanUrl);
+      if (activeTunnelUrl) allowed.add(activeTunnelUrl);
       if (!allowed.has(requestedText)) {
         return Response.json(
-          { ok: false, error: 'QR text parameter must match the active LAN URL or server origin' },
+          { ok: false, error: 'QR text parameter must match the active tunnel URL, LAN URL, or server origin' },
           { status: 400 }
         );
       }
@@ -2434,6 +3232,123 @@ export async function handleStudioApiRequest(
         'Cache-Control': 'no-store',
       },
     });
+  }
+
+  if (pathname === '/api/studio/tunnel/status' && req.method === 'GET') {
+    const status: TunnelStatus = hooks.tunnelManager
+      ? hooks.tunnelManager.getStatus()
+      : {
+          ok: true,
+          active: false,
+          provider: null,
+          publicUrl: null,
+          availableProviders: [],
+        };
+    return Response.json(status);
+  }
+
+  if (pathname === '/api/studio/tunnel/start' && req.method === 'POST') {
+    if (!hooks.tunnelManager) {
+      return Response.json(
+        {
+          ok: false,
+          active: false,
+          provider: null,
+          publicUrl: null,
+          availableProviders: [],
+          error: 'Tunnel manager is not configured',
+        },
+        { status: 503 }
+      );
+    }
+    let body: { provider?: string } = {};
+    const contentLen = req.headers.get('content-length');
+    if (contentLen !== '0') {
+      try {
+        const raw = await req.text();
+        if (raw.trim().length > 0) {
+          if (Buffer.byteLength(raw, 'utf8') > MAX_SMALL_POST_BYTES) {
+            return Response.json({ ok: false, error: `Payload too large (limit ${MAX_SMALL_POST_BYTES} bytes)` }, { status: 413 });
+          }
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            body = parsed as { provider?: string };
+          }
+        }
+      } catch {
+        return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+      }
+    }
+    const resolvedPort = hooks.getPort ? hooks.getPort() : (hooks.port ?? (Number(url.port) || 4173));
+    const status = await hooks.tunnelManager.start(resolvedPort, body.provider);
+    return Response.json(status);
+  }
+
+  if (pathname === '/api/studio/tunnel/stop' && req.method === 'POST') {
+    if (!hooks.tunnelManager) {
+      return Response.json({
+        ok: true,
+        active: false,
+        provider: null,
+        publicUrl: null,
+        availableProviders: [],
+      });
+    }
+    return Response.json(hooks.tunnelManager.stop());
+  }
+
+  if (pathname === '/api/studio/preview/result' && req.method === 'POST') {
+    if (!hooks.previewBridge) {
+      return Response.json({ ok: false, error: 'Preview bridge is not configured' }, { status: 503 });
+    }
+    let body: {
+      requestId?: string;
+      ok?: boolean;
+      pngBase64?: string;
+      viewport?: { width: number; height: number };
+      frameNumber?: number;
+      texts?: string[];
+      note?: string;
+    };
+    try {
+      body = await readBoundedJson(req, MAX_PREVIEW_RESULT_BYTES);
+    } catch (err) {
+      return errorResponse(err, 400);
+    }
+    if (typeof body.requestId !== 'string' || body.requestId.trim().length === 0) {
+      return Response.json({ ok: false, error: 'Missing required "requestId" string' }, { status: 400 });
+    }
+    const resolved = hooks.previewBridge.resolveResult(body.requestId.trim(), {
+      ok: body.ok ?? true,
+      pngBase64: typeof body.pngBase64 === 'string' ? body.pngBase64 : undefined,
+      viewport:
+        body.viewport &&
+        typeof body.viewport.width === 'number' &&
+        typeof body.viewport.height === 'number'
+          ? { width: body.viewport.width, height: body.viewport.height }
+          : undefined,
+      frameNumber: typeof body.frameNumber === 'number' ? body.frameNumber : undefined,
+      texts: Array.isArray(body.texts) ? body.texts.filter((t): t is string => typeof t === 'string') : undefined,
+      note: typeof body.note === 'string' ? body.note : undefined,
+    });
+    return Response.json({ ok: true, resolved });
+  }
+
+  if (pathname === '/api/studio/control' && req.method === 'POST') {
+    let body: { owner?: string; action?: string };
+    try {
+      body = await readBoundedJson<{ owner?: string; action?: string }>(req, MAX_SMALL_POST_BYTES);
+    } catch (err) {
+      return errorResponse(err, 400);
+    }
+    if (body.owner !== 'user' && body.owner !== 'ai') {
+      return Response.json({ ok: false, error: 'Field "owner" must be "user" or "ai"' }, { status: 400 });
+    }
+    const owner: StudioControlOwner = body.owner;
+    const action = typeof body.action === 'string' && body.action.trim() ? body.action.trim() : undefined;
+    hooks.previewBridge?.setControlOwner(owner);
+    hooks.broadcastStudioEvent?.({ type: 'studio_control', owner, ...(action ? { action } : {}) });
+    return Response.json({ ok: true, owner, ...(action ? { action } : {}) });
   }
 
   if (pathname === '/api/studio/files' && req.method === 'GET') {
@@ -2540,6 +3455,8 @@ export async function handleStudioApiRequest(
         rebuild: hooks.rebuild ? () => hooks.rebuild!('ai-chat') : undefined,
         fetchFn: hooks.fetchFn,
         env: hooks.env,
+        previewBridge: hooks.previewBridge,
+        broadcastFn: hooks.broadcastStudioEvent,
       });
       if (result.ok && result.edits.length > 0) {
         hooks.onReloadBroadcast?.(result.edits[0]);
@@ -2557,6 +3474,104 @@ export async function handleStudioApiRequest(
     } finally {
       session.releaseMutationLock();
     }
+  }
+
+  if (pathname === '/api/studio/chat/stream' && req.method === 'POST') {
+    let body: {
+      message?: string;
+      history?: StudioChatMessage[];
+      providerConfig?: StudioChatProviderConfig;
+    };
+    try {
+      body = await readBoundedJson<{
+        message?: string;
+        history?: StudioChatMessage[];
+        providerConfig?: StudioChatProviderConfig;
+      }>(req, MAX_CHAT_POST_BYTES);
+    } catch (err) {
+      return errorResponse(err, 400);
+    }
+    if (!session.acquireMutationLock()) {
+      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
+    }
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false;
+        let terminalEmitted = false;
+        const sendEvent = (ev: StudioStreamEvent) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`));
+          } catch {
+            closed = true;
+          }
+        };
+
+        void (async () => {
+          try {
+            await session.chat({
+              message: body.message ?? '',
+              history: body.history,
+              providerConfig: body.providerConfig,
+              rebuild: hooks.rebuild ? () => hooks.rebuild!('ai-chat') : undefined,
+              fetchFn: hooks.fetchFn,
+              env: hooks.env,
+              previewBridge: hooks.previewBridge,
+              broadcastFn: hooks.broadcastStudioEvent,
+              onEvent: (ev) => {
+                if (ev.type === 'done') {
+                  terminalEmitted = true;
+                  if (ev.result.ok && ev.result.edits.length > 0) {
+                    hooks.onReloadBroadcast?.(ev.result.edits[0]);
+                  }
+                  sendEvent({
+                    type: 'done',
+                    result: {
+                      ...ev.result,
+                      canUndo: session.canUndo,
+                      undoDepth: session.undoDepth,
+                    },
+                  });
+                  return;
+                }
+                if (ev.type === 'error') {
+                  terminalEmitted = true;
+                }
+                sendEvent(ev);
+              },
+            });
+          } catch (err) {
+            if (!terminalEmitted) {
+              sendEvent({
+                type: 'error',
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          } finally {
+            session.releaseMutationLock();
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                // ignore already-closed stream
+              }
+            }
+          }
+        })();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      },
+    });
   }
 
   if (pathname === '/api/studio/quick-mod' && req.method === 'POST') {

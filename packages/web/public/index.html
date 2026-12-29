@@ -2753,6 +2753,65 @@
       color: var(--ink-tertiary);
       text-align: center;
     }
+    .studio-tunnel-actions {
+      display: flex;
+      gap: 6px;
+      margin: 6px 0 4px;
+      align-items: center;
+      justify-content: center;
+    }
+    .studio-tunnel-btn {
+      font-size: 11px;
+      padding: 6px 10px;
+      border-radius: 8px;
+    }
+    .studio-control-bar {
+      position: fixed;
+      left: 50%;
+      bottom: max(18px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      z-index: 65;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 12px 8px 14px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #f8fafc;
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+      backdrop-filter: blur(14px);
+    }
+    .studio-control-bar[hidden] {
+      display: none !important;
+    }
+    .studio-control-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #38bdf8;
+      box-shadow: 0 0 10px #38bdf8;
+    }
+    .studio-control-action {
+      color: #94a3b8;
+      font-weight: 500;
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .studio-control-takeover-btn {
+      border: none;
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #38bdf8;
+      color: #0f172a;
+      cursor: pointer;
+    }
 
     .studio-quick-mods-wrap {
       padding: 8px 12px;
@@ -3337,6 +3396,13 @@
     <button id="btn-exit-take-over" type="button" aria-label="Return to Chat Editor">Edit in Chat</button>
     <button id="btn-take-over-undo" type="button" aria-label="Undo last edit" disabled>Undo</button>
     <button id="btn-take-over-reset" type="button" aria-label="Reset App">Reset</button>
+  </div>
+
+  <div id="studio-control-bar" class="studio-control-bar" role="status" aria-live="polite" hidden>
+    <span class="studio-control-dot" aria-hidden="true"></span>
+    <span id="studio-control-label" class="studio-control-label">AI has control</span>
+    <span id="studio-control-action" class="studio-control-action"></span>
+    <button id="studio-btn-take-control" type="button" class="studio-control-takeover-btn">Take Over</button>
   </div>
 
   <div class="workbench">
@@ -5221,6 +5287,80 @@
           } else if (browserRuntimeTarget === 'swiftui-project') {
             bootSwiftUIProject(window.__OPENPEACH_STATE__.runConfig || {}, msg.wasmUrl);
           }
+        } else if (msg.type === 'studio_control') {
+          if (iosStudioPanel && typeof iosStudioPanel.setControlOwner === 'function') {
+            iosStudioPanel.setControlOwner(msg.owner === 'ai' ? 'ai' : 'user', msg.action || null);
+          }
+        } else if (msg.type === 'studio_preview_cmd' && msg.requestId) {
+          void (async () => {
+            try {
+              if (iosStudioPanel && typeof iosStudioPanel.setControlOwner === 'function') {
+                iosStudioPanel.setControlOwner(
+                  'ai',
+                  msg.action === 'tap'
+                    ? `Tapping (${Math.round((Number(msg.x) || 0.5) * 100)}%, ${Math.round((Number(msg.y) || 0.5) * 100)}%)`
+                    : 'Inspecting live preview...'
+                );
+              }
+              if (msg.action === 'tap' && browserRuntime && typeof browserRuntime.pointerDown === 'function') {
+                const lx = Math.max(0, Math.min(LOGICAL_W, (Number(msg.x) || 0.5) * LOGICAL_W));
+                const ly = Math.max(0, Math.min(LOGICAL_H, (Number(msg.y) || 0.5) * LOGICAL_H));
+                const ts = performance.now() / 1000;
+                const dRes = browserRuntime.pointerDown(lx, ly, 99, ts);
+                if (dRes) presentBrowserResult(dRes);
+                await new Promise((r) => setTimeout(r, 60));
+                const uRes = browserRuntime.pointerUp(lx, ly, 99, ts + 0.06);
+                if (uRes) {
+                  presentBrowserResult(uRes);
+                  ensureFrameworkFrameLoop(uRes);
+                }
+                await new Promise((r) => setTimeout(r, 120));
+              }
+              const texts = [];
+              const collectTexts = (node) => {
+                if (!node || texts.length >= 40) return;
+                if (typeof node.text === 'string' && node.text.trim()) texts.push(node.text.trim());
+                if (Array.isArray(node.children)) {
+                  for (const child of node.children) collectTexts(child);
+                }
+              };
+              if (browserRuntime && typeof browserRuntime.getSnapshot === 'function') {
+                const snap = browserRuntime.getSnapshot();
+                collectTexts(snap?.scene || snap?.layoutTree || snap);
+              }
+              let pngBase64 = undefined;
+              try {
+                if (typeof canvas.toDataURL === 'function') {
+                  const dataUrl = canvas.toDataURL('image/png');
+                  if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/png;base64,')) {
+                    pngBase64 = dataUrl.slice('data:image/png;base64,'.length);
+                  }
+                }
+              } catch {}
+              await fetch('/api/studio/preview/result', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  requestId: msg.requestId,
+                  ok: true,
+                  ...(pngBase64 ? { pngBase64 } : {}),
+                  viewport: { width: LOGICAL_W, height: LOGICAL_H },
+                  frameNumber: window.__OPENPEACH_STATE__?.frameNumber || 0,
+                  texts,
+                }),
+              });
+            } catch (err) {
+              await fetch('/api/studio/preview/result', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  requestId: msg.requestId,
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              }).catch(() => {});
+            }
+          })();
         }
       };
     }
@@ -6474,6 +6614,20 @@
         },
         onTakeOverChange: () => {
           cancelAllActivePointers();
+        },
+        onSwitchDevice: (deviceId) => {
+          if (typeof deviceId !== 'string' || !deviceId) return;
+          const rtApi = window.OpenPeachBrowserRuntime;
+          const isToolbarEntry =
+            rtApi &&
+            Array.isArray(rtApi.DEVICE_TOOLBAR_PRESETS) &&
+            rtApi.DEVICE_TOOLBAR_PRESETS.some((p) => p.id === deviceId);
+          if (isToolbarEntry) {
+            if (deviceSelectEl) deviceSelectEl.value = deviceId;
+            applyToolbarDevicePreset(deviceId, activeOrientation);
+          } else {
+            void switchDevicePreset(deviceId);
+          }
         },
         onResetApp: () => {
           const resetBtn = document.getElementById('btn-reset');

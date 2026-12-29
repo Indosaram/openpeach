@@ -701,4 +701,132 @@ describe('Agent Steps Trace, Audio Mute Button, and LAN QR Popover', () => {
 
     mounted.unmount();
   });
+
+  test('streams SSE chat steps live, manages AI-has-control banner, switches iPhone/iPad, and toggles Public Tunnel', async () => {
+    const doc = new StubDocument();
+    const panelEl = doc.createElement('aside');
+    panelEl.id = 'ios-studio-panel';
+    doc.body.appendChild(panelEl);
+
+    const controlBarEl = doc.createElement('div');
+    controlBarEl.id = 'studio-control-bar';
+    controlBarEl.hidden = true;
+    const controlLabelEl = doc.createElement('span');
+    controlLabelEl.id = 'studio-control-label';
+    const controlActionEl = doc.createElement('span');
+    controlActionEl.id = 'studio-control-action';
+    const takeControlBtnEl = doc.createElement('button');
+    takeControlBtnEl.id = 'studio-btn-take-control';
+    controlBarEl.appendChild(controlLabelEl);
+    controlBarEl.appendChild(controlActionEl);
+    controlBarEl.appendChild(takeControlBtnEl);
+    doc.body.appendChild(controlBarEl);
+
+    const switchedDevices: string[] = [];
+    const controlPosts: Array<Record<string, unknown>> = [];
+    const sseBody = [
+      'event: control\ndata: {"owner":"ai","label":"AI has control","action":"Inspecting SlopeScene.swift"}\n\n',
+      'event: step\ndata: {"step":1,"tool":"read_file","summary":"Read SlopeScene.swift","ok":true,"status":"done"}\n\n',
+      'event: step\ndata: {"step":2,"tool":"preview_inspect","summary":"Verified live frame","ok":true,"status":"done"}\n\n',
+      'event: done\ndata: {"ok":true,"mode":"chat","reply":"Verified and updated live!","edits":["SlopeScene.swift"],"agentSteps":[{"step":1,"tool":"read_file","summary":"Read SlopeScene.swift","ok":true},{"step":2,"tool":"preview_inspect","summary":"Verified live frame","ok":true}],"canUndo":true,"undoDepth":1}\n\n',
+    ].join('');
+
+    const mounted = mountIosStudioPanel({
+      document: doc as unknown as Document,
+      autoRefresh: false,
+      onSwitchDevice: (d) => switchedDevices.push(d),
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u === '/api/studio/status') {
+          return jsonResponse({
+            ok: true,
+            studioMode: true,
+            appName: 'Powderline',
+            device: 'iphone-17-pro',
+            lanUrl: 'http://192.168.1.55:4173',
+            files: ['SlopeScene.swift'],
+            tunnel: { active: false, provider: null, publicUrl: null, availableProviders: ['cloudflared'] },
+          });
+        }
+        if (u === '/api/studio/chat/stream') {
+          return new Response(sseBody, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+          });
+        }
+        if (u === '/api/studio/control') {
+          controlPosts.push(JSON.parse(String(init?.body || '{}')));
+          return jsonResponse({ ok: true, owner: 'user' });
+        }
+        if (u === '/api/studio/tunnel/start') {
+          return jsonResponse({
+            ok: true,
+            active: true,
+            provider: 'cloudflared',
+            publicUrl: 'https://powderline-demo.trycloudflare.com',
+            availableProviders: ['cloudflared'],
+          });
+        }
+        if (u === '/api/studio/tunnel/stop') {
+          return jsonResponse({
+            ok: true,
+            active: false,
+            provider: null,
+            publicUrl: null,
+            availableProviders: ['cloudflared'],
+          });
+        }
+        if (u === '/api/studio/files') {
+          return jsonResponse({ ok: true, files: ['SlopeScene.swift'], canUndo: true, undoDepth: 1 });
+        }
+        return jsonResponse({ ok: true });
+      },
+    });
+
+    await mounted.controller.refreshStatus();
+
+    // 1. One-tap iPhone / iPad toggle
+    const deviceBtn = doc.getElementById('studio-btn-device')!;
+    expect(deviceBtn.textContent).toBe('iPhone');
+    deviceBtn.click();
+    expect(deviceBtn.textContent).toBe('iPad');
+    expect(switchedDevices).toEqual(['ipad-air']);
+    deviceBtn.click();
+    expect(deviceBtn.textContent).toBe('iPhone');
+    expect(switchedDevices).toEqual(['ipad-air', 'iphone-17-pro']);
+
+    // 2. "AI has control" banner + Take Over button
+    mounted.setControlOwner('ai', 'Tapping JUMP button');
+    expect(controlBarEl.hidden).toBe(false);
+    expect(controlLabelEl.textContent).toBe('AI has control');
+    expect(controlActionEl.textContent).toBe('Tapping JUMP button');
+    takeControlBtnEl.click();
+    await Promise.resolve();
+    expect(controlBarEl.hidden).toBe(true);
+    expect(controlPosts).toEqual([{ owner: 'user' }]);
+
+    // 3. SSE streaming chat updates steps & finalizes reply
+    expect(await mounted.controller.sendChat('Check the jump button')).toBe(true);
+    const lastMsg = mounted.controller.getState().messages.at(-1)!;
+    expect(lastMsg.content).toBe('Verified and updated live!');
+    expect(lastMsg.agentSteps?.map((s) => s.tool)).toEqual(['read_file', 'preview_inspect']);
+
+    // 4. One-Click Public Tunnel start/stop switches QR URL
+    const qrImg = doc.getElementById('studio-qr-img')!;
+    const qrUrl = doc.getElementById('studio-qr-url')!;
+    const tunnelBtn = doc.getElementById('studio-btn-tunnel-toggle')!;
+    expect(qrImg.getAttribute('src')).toBe('/api/studio/qr.svg');
+    tunnelBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(qrUrl.textContent).toBe('https://powderline-demo.trycloudflare.com');
+    expect(qrImg.getAttribute('src')).toBe('/api/studio/qr.svg?target=tunnel');
+    expect(tunnelBtn.textContent).toBe('Stop Public Link');
+
+    tunnelBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(qrUrl.textContent).toBe('http://192.168.1.55:4173');
+    expect(qrImg.getAttribute('src')).toBe('/api/studio/qr.svg');
+
+    mounted.unmount();
+  });
 });

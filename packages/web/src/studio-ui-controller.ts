@@ -82,6 +82,15 @@ export interface StudioChatEntry {
 
 export type StudioChatMessage = StudioChatEntry;
 
+export interface StudioTunnelStatus {
+  active: boolean;
+  provider: string | null;
+  publicUrl: string | null;
+  availableProviders: string[];
+  error?: string;
+  installHint?: string;
+}
+
 export interface StudioStatusResponse {
   ok: boolean;
   studioMode?: boolean;
@@ -95,6 +104,7 @@ export interface StudioStatusResponse {
   quickMods?: StudioQuickMod[];
   templates?: StudioGameTemplateSummary[];
   llmConfigured?: boolean;
+  tunnel?: StudioTunnelStatus;
   error?: string;
 }
 
@@ -108,6 +118,10 @@ export interface StudioUiState {
   appName: string;
   device: string;
   lanUrl: string | null;
+  controlOwner: 'user' | 'ai';
+  controlAction: string | null;
+  tunnel: StudioTunnelStatus;
+  tunnelBusy: boolean;
   buildStatus: StudioBuildStatus;
   buildStatusLabel: string;
   llmConfigured: boolean;
@@ -320,6 +334,15 @@ export class StudioUiController {
       appName: 'iOS Studio',
       device: 'iphone-17-pro',
       lanUrl: null,
+      controlOwner: 'user',
+      controlAction: null,
+      tunnel: {
+        active: false,
+        provider: null,
+        publicUrl: null,
+        availableProviders: [],
+      },
+      tunnelBusy: false,
       buildStatus: 'live',
       buildStatusLabel: 'Live',
       llmConfigured: Boolean(providerConfig.apiKey),
@@ -517,6 +540,18 @@ export class StudioUiController {
             ? data.templates
             : this.state.templates,
         llmConfigured: Boolean(data.llmConfigured) || Boolean(this.state.providerConfig.apiKey),
+        tunnel: data.tunnel
+          ? {
+              active: Boolean(data.tunnel.active),
+              provider: data.tunnel.provider ?? null,
+              publicUrl: data.tunnel.publicUrl ?? null,
+              availableProviders: Array.isArray(data.tunnel.availableProviders)
+                ? data.tunnel.availableProviders
+                : [],
+              ...(data.tunnel.error ? { error: data.tunnel.error } : {}),
+              ...(data.tunnel.installHint ? { installHint: data.tunnel.installHint } : {}),
+            }
+          : this.state.tunnel,
         error: null,
       });
       return data;
@@ -692,6 +727,128 @@ export class StudioUiController {
     }
   }
 
+  setControlOwner(owner: 'user' | 'ai', action: string | null = null): void {
+    this.setState({
+      controlOwner: owner,
+      controlAction: owner === 'ai' ? (action ?? this.state.controlAction ?? 'Working on preview...') : null,
+    });
+  }
+
+  async takeControl(): Promise<boolean> {
+    this.setState({
+      controlOwner: 'user',
+      controlAction: null,
+    });
+    try {
+      const resp = await this.fetchImpl(this.endpoint('/api/studio/control'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ owner: 'user' }),
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  setDevice(deviceId: string): void {
+    const clean = deviceId.trim();
+    if (!clean || clean === this.state.device) return;
+    this.setState({ device: clean });
+  }
+
+  toggleDevicePreset(): string {
+    const next = this.state.device.toLowerCase().includes('ipad') ? 'iphone-17-pro' : 'ipad-air';
+    this.setState({ device: next });
+    return next;
+  }
+
+  async refreshTunnelStatus(): Promise<StudioTunnelStatus | null> {
+    try {
+      const resp = await this.fetchImpl(this.endpoint('/api/studio/tunnel/status'));
+      const data = (await resp.json()) as Partial<StudioTunnelStatus> & { ok?: boolean };
+      const tunnel: StudioTunnelStatus = {
+        active: Boolean(data.active),
+        provider: data.provider ?? null,
+        publicUrl: data.publicUrl ?? null,
+        availableProviders: Array.isArray(data.availableProviders) ? data.availableProviders : [],
+        ...(data.error ? { error: data.error } : {}),
+        ...(data.installHint ? { installHint: data.installHint } : {}),
+      };
+      this.setState({ tunnel });
+      return tunnel;
+    } catch {
+      return null;
+    }
+  }
+
+  async startTunnel(provider?: string): Promise<boolean> {
+    if (this.state.tunnelBusy) return false;
+    this.setState({ tunnelBusy: true });
+    try {
+      const resp = await this.fetchImpl(this.endpoint('/api/studio/tunnel/start'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(provider ? { provider } : {}),
+      });
+      const data = (await resp.json()) as Partial<StudioTunnelStatus> & { ok?: boolean };
+      const tunnel: StudioTunnelStatus = {
+        active: Boolean(data.active),
+        provider: data.provider ?? null,
+        publicUrl: data.publicUrl ?? null,
+        availableProviders: Array.isArray(data.availableProviders) ? data.availableProviders : [],
+        ...(data.error ? { error: data.error } : {}),
+        ...(data.installHint ? { installHint: data.installHint } : {}),
+      };
+      this.setState({ tunnel, tunnelBusy: false });
+      return Boolean(data.ok && tunnel.active);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.setState({
+        tunnelBusy: false,
+        tunnel: {
+          ...this.state.tunnel,
+          active: false,
+          error: errMsg,
+        },
+      });
+      return false;
+    }
+  }
+
+  async stopTunnel(): Promise<boolean> {
+    if (this.state.tunnelBusy) return false;
+    this.setState({ tunnelBusy: true });
+    try {
+      const resp = await this.fetchImpl(this.endpoint('/api/studio/tunnel/stop'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await resp.json()) as Partial<StudioTunnelStatus> & { ok?: boolean };
+      this.setState({
+        tunnelBusy: false,
+        tunnel: {
+          active: false,
+          provider: null,
+          publicUrl: null,
+          availableProviders: Array.isArray(data.availableProviders)
+            ? data.availableProviders
+            : this.state.tunnel.availableProviders,
+        },
+      });
+      return true;
+    } catch {
+      this.setState({ tunnelBusy: false });
+      return false;
+    }
+  }
+
+  private updateMessageById(id: string, updater: (entry: StudioChatEntry) => StudioChatEntry): void {
+    const nextMessages = this.state.messages.map((m) => (m.id === id ? updater(m) : m));
+    this.setState({ messages: nextMessages });
+  }
+
   async sendChat(rawMessage: string): Promise<boolean> {
     const message = rawMessage.trim();
     if (!message || this.state.busy) return false;
@@ -728,47 +885,48 @@ export class StudioUiController {
       payload.providerConfig = providerConfig;
     }
 
-    try {
-      const resp = await this.fetchImpl(this.endpoint('/api/studio/chat'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = (await resp.json()) as {
-        ok?: boolean;
-        mode?: 'chat' | 'no-api-key' | 'compile-error';
-        reply?: string;
-        provider?: string;
-        edits?: string[];
-        repaired?: boolean;
-        repairAttempts?: number;
-        rolledBack?: boolean;
-        agentSteps?: StudioAgentStep[];
-        error?: string;
-        suggestedMods?: StudioQuickMod[];
-        canUndo?: boolean;
-        undoDepth?: number;
-      };
+    type ChatApiPayload = {
+      ok?: boolean;
+      mode?: 'chat' | 'no-api-key' | 'compile-error';
+      reply?: string;
+      provider?: string;
+      edits?: string[];
+      repaired?: boolean;
+      repairAttempts?: number;
+      rolledBack?: boolean;
+      agentSteps?: StudioAgentStep[];
+      error?: string;
+      suggestedMods?: StudioQuickMod[];
+      canUndo?: boolean;
+      undoDepth?: number;
+    };
+
+    const normalizeSteps = (raw: unknown): StudioAgentStep[] | undefined => {
+      if (!Array.isArray(raw)) return undefined;
+      return raw
+        .filter((s): s is StudioAgentStep => Boolean(s && typeof s === 'object' && typeof (s as any).tool === 'string'))
+        .map((s, idx) => ({
+          step: typeof s.step === 'number' && Number.isFinite(s.step) ? s.step : idx + 1,
+          tool: String(s.tool),
+          summary: typeof s.summary === 'string' ? s.summary : '',
+          ok: Boolean(s.ok),
+          ...(typeof s.durationMs === 'number' && Number.isFinite(s.durationMs)
+            ? { durationMs: s.durationMs }
+            : {}),
+        }));
+    };
+
+    const finalizeChatResult = async (data: ChatApiPayload, streamingMsgId: string | null): Promise<boolean> => {
       const durationMs = Math.max(1, this.now() - startedAt);
       const edits = Array.isArray(data.edits) ? data.edits : [];
-      const agentSteps: StudioAgentStep[] | undefined = Array.isArray(data.agentSteps)
-        ? data.agentSteps
-            .filter((s): s is StudioAgentStep => Boolean(s && typeof s === 'object' && typeof s.tool === 'string'))
-            .map((s, idx) => ({
-              step: typeof s.step === 'number' && Number.isFinite(s.step) ? s.step : idx + 1,
-              tool: String(s.tool),
-              summary: typeof s.summary === 'string' ? s.summary : '',
-              ok: Boolean(s.ok),
-              ...(typeof s.durationMs === 'number' && Number.isFinite(s.durationMs)
-                ? { durationMs: s.durationMs }
-                : {}),
-            }))
-        : undefined;
+      const agentSteps = normalizeSteps(data.agentSteps);
       const ok = Boolean(data.ok);
 
       this.setState({
         busy: false,
         busyLabel: null,
+        controlOwner: 'user',
+        controlAction: null,
         buildStatus: ok ? (edits.length > 0 ? 'reloaded' : 'live') : 'error',
         buildStatusLabel: ok ? (edits.length > 0 ? 'Reloaded' : 'Live') : 'Build Error',
         canUndo: data.canUndo !== undefined ? Boolean(data.canUndo) : this.state.canUndo,
@@ -780,8 +938,7 @@ export class StudioUiController {
         error: ok ? null : data.error || null,
       });
 
-      this.appendMessage({
-        role: 'assistant',
+      const finalFields = {
         content: data.reply || data.error || (ok ? 'Updated your app.' : 'Could not complete request.'),
         edits,
         durationMs,
@@ -792,7 +949,23 @@ export class StudioUiController {
         mode: data.mode || 'chat',
         error: data.error,
         provider: data.provider,
-      });
+      };
+
+      if (streamingMsgId) {
+        this.updateMessageById(streamingMsgId, (existing) => ({
+          ...existing,
+          ...finalFields,
+          agentSteps:
+            agentSteps && agentSteps.length > 0
+              ? agentSteps
+              : existing.agentSteps,
+        }));
+      } else {
+        this.appendMessage({
+          role: 'assistant',
+          ...finalFields,
+        });
+      }
 
       if (ok && edits.length > 0) {
         await this.refreshFiles();
@@ -801,21 +974,168 @@ export class StudioUiController {
         }
       }
       return ok;
+    };
+
+    let streamingMsgId: string | null = null;
+    try {
+      // 1. Prefer real-time SSE streaming endpoint (`/api/studio/chat/stream`)
+      let streamResp: Response | null = null;
+      try {
+        streamResp = await this.fetchImpl(this.endpoint('/api/studio/chat/stream'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+          },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        streamResp = null;
+      }
+
+      const ct = streamResp?.headers?.get?.('content-type') || '';
+      if (streamResp && streamResp.ok && ct.toLowerCase().includes('text/event-stream')) {
+        const streamEntry = this.appendMessage({
+          role: 'assistant',
+          content: 'AI is working on your app...',
+          agentSteps: [],
+          mode: 'chat',
+        });
+        streamingMsgId = streamEntry.id;
+
+        let finalResult: ChatApiPayload | null = null;
+        let streamError: string | null = null;
+        const liveSteps: StudioAgentStep[] = [];
+
+        const processSseBlock = (block: string) => {
+          const lines = block.split(/\r?\n/);
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          if (dataLines.length === 0) return;
+          let parsed: Record<string, any>;
+          try {
+            parsed = JSON.parse(dataLines.join('\n')) as Record<string, any>;
+          } catch {
+            return;
+          }
+
+          if (eventName === 'control') {
+            const owner = parsed.owner === 'ai' ? 'ai' : 'user';
+            const action = typeof parsed.action === 'string' ? parsed.action : (owner === 'ai' ? 'AI has control' : null);
+            this.setControlOwner(owner, action);
+          } else if (eventName === 'preview_action') {
+            const summary = typeof parsed.summary === 'string' ? parsed.summary : `AI ${parsed.action || 'inspecting'} preview...`;
+            this.setControlOwner('ai', summary);
+          } else if (eventName === 'step') {
+            const stepNum = typeof parsed.step === 'number' ? parsed.step : liveSteps.length + 1;
+            const tool = typeof parsed.tool === 'string' ? parsed.tool : 'tool';
+            const summary = typeof parsed.summary === 'string' ? parsed.summary : '';
+            const status = parsed.status === 'running' ? 'running' : 'done';
+            const stepObj: StudioAgentStep = {
+              step: stepNum,
+              tool,
+              summary: status === 'running' && summary ? `${summary}...` : summary,
+              ok: status === 'running' ? true : Boolean(parsed.ok),
+              ...(typeof parsed.durationMs === 'number' ? { durationMs: parsed.durationMs } : {}),
+            };
+            const existingIdx = liveSteps.findIndex((s) => s.step === stepNum && s.tool === tool);
+            if (existingIdx >= 0) {
+              liveSteps[existingIdx] = stepObj;
+            } else {
+              liveSteps.push(stepObj);
+            }
+            this.setState({
+              busyLabel: `${tool}: ${summary || 'running'}`,
+            });
+            if (streamingMsgId) {
+              const snapshotSteps = liveSteps.map((s) => ({ ...s }));
+              this.updateMessageById(streamingMsgId, (m) => ({
+                ...m,
+                content: `Running ${tool}...`,
+                agentSteps: snapshotSteps,
+              }));
+            }
+          } else if (eventName === 'done') {
+            finalResult = (parsed.result ?? parsed) as ChatApiPayload;
+          } else if (eventName === 'error') {
+            streamError = typeof parsed.error === 'string' ? parsed.error : 'Stream error';
+          }
+        };
+
+        let buffer = '';
+        if (streamResp.body && typeof streamResp.body.getReader === 'function') {
+          const reader = streamResp.body.getReader();
+          const decoder = new TextDecoder();
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let sepIdx = buffer.indexOf('\n\n');
+            while (sepIdx !== -1) {
+              const block = buffer.slice(0, sepIdx);
+              buffer = buffer.slice(sepIdx + 2);
+              if (block.trim()) processSseBlock(block);
+              sepIdx = buffer.indexOf('\n\n');
+            }
+          }
+          buffer += decoder.decode();
+        } else {
+          buffer = await streamResp.text();
+        }
+        for (const leftover of buffer.split(/\r?\n\r?\n/)) {
+          if (leftover.trim()) processSseBlock(leftover);
+        }
+
+        if (finalResult) {
+          return await finalizeChatResult(finalResult, streamingMsgId);
+        }
+        if (streamError) {
+          throw new Error(streamError);
+        }
+        return await finalizeChatResult({ ok: true, reply: 'Updated your app.', agentSteps: liveSteps }, streamingMsgId);
+      }
+
+      // 2. Transparent fallback to standard JSON `/api/studio/chat`
+      const resp = await this.fetchImpl(this.endpoint('/api/studio/chat'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await resp.json()) as ChatApiPayload;
+      return await finalizeChatResult(data, null);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.setState({
         busy: false,
         busyLabel: null,
+        controlOwner: 'user',
+        controlAction: null,
         buildStatus: 'error',
         buildStatusLabel: 'Build Error',
         error: errMsg,
       });
-      this.appendMessage({
-        role: 'assistant',
-        content: `Request failed: ${errMsg}`,
-        mode: 'compile-error',
-        error: errMsg,
-      });
+      if (streamingMsgId) {
+        this.updateMessageById(streamingMsgId, (m) => ({
+          ...m,
+          content: `Request failed: ${errMsg}`,
+          mode: 'compile-error',
+          error: errMsg,
+        }));
+      } else {
+        this.appendMessage({
+          role: 'assistant',
+          content: `Request failed: ${errMsg}`,
+          mode: 'compile-error',
+          error: errMsg,
+        });
+      }
       return false;
     }
   }
@@ -1104,9 +1424,11 @@ export interface MountIosStudioPanelOptions {
   takeOverUndoBtnEl?: HTMLElement | null;
   takeOverResetBtnEl?: HTMLElement | null;
   mobileBarEl?: HTMLElement | null;
+  controlBarEl?: HTMLElement | null;
   autoRefresh?: boolean;
   onOpenChange?: (open: boolean) => void;
   onTakeOverChange?: (active: boolean) => void;
+  onSwitchDevice?: (deviceId: string) => void;
   onResetApp?: () => void;
 }
 
@@ -1116,6 +1438,8 @@ export interface MountedIosStudioPanel {
   close: () => void;
   setStudioMode: (active: boolean) => void;
   setTakeOverMode: (active: boolean) => void;
+  setControlOwner: (owner: 'user' | 'ai', action?: string | null) => void;
+  setDevice: (deviceId: string) => void;
   setBuildStatus: (status: StudioBuildStatus, label?: string) => void;
   unmount: () => void;
 }
@@ -1153,6 +1477,11 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   const mobileAppNameEl = doc.getElementById('studio-mobile-app-name') as HTMLElement | null;
   const mobileBuildBadgeEl = doc.getElementById('studio-mobile-build-badge') as HTMLElement | null;
   const mobileTakeOverBtnEl = doc.getElementById('btn-mobile-take-over') as HTMLElement | null;
+  const controlBarEl =
+    options.controlBarEl ?? (doc.getElementById('studio-control-bar') as HTMLElement | null);
+  const controlLabelEl = doc.getElementById('studio-control-label') as HTMLElement | null;
+  const controlActionEl = doc.getElementById('studio-control-action') as HTMLElement | null;
+  const takeControlBtnEl = doc.getElementById('studio-btn-take-control') as HTMLButtonElement | null;
   const mobileUndoBtnEl = doc.getElementById('btn-mobile-undo') as HTMLElement | null;
 
   const clipboard: StudioClipboardLike | null =
@@ -1179,12 +1508,25 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   let tabGamesBtn: HTMLButtonElement | null = null;
   let headerUndoBtn: HTMLButtonElement | null = null;
   let headerAudioBtn: HTMLButtonElement | null = null;
+  let headerDeviceBtn: HTMLButtonElement | null = null;
   let headerQrBtn: HTMLButtonElement | null = null;
   let headerSettingsBtn: HTMLButtonElement | null = null;
   let headerCloseBtn: HTMLButtonElement | null = null;
   let statusBadgeEl: HTMLElement | null = null;
   let qrPopoverEl: HTMLElement | null = null;
+  let qrTitleEl: HTMLElement | null = null;
+  let qrImgEl: HTMLImageElement | null = null;
   let qrUrlEl: HTMLElement | null = null;
+  let tunnelToggleBtn: HTMLButtonElement | null = null;
+  let tunnelCopyBtn: HTMLButtonElement | null = null;
+  let tunnelHintEl: HTMLElement | null = null;
+  let lastQrTarget: string | null = null;
+
+  if (takeControlBtnEl) {
+    addListener(takeControlBtnEl, 'click', () => {
+      void controller.takeControl();
+    });
+  }
   let settingsDrawerEl: HTMLElement | null = null;
   let providerSelectEl: HTMLSelectElement | null = null;
   let baseUrlInputEl: HTMLInputElement | null = null;
@@ -1300,13 +1642,26 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     });
     headerActions.appendChild(headerAudioBtn);
 
+    headerDeviceBtn = doc.createElement('button');
+    headerDeviceBtn.type = 'button';
+    headerDeviceBtn.id = 'studio-btn-device';
+    headerDeviceBtn.className = 'studio-icon-btn studio-device-toggle-btn';
+    headerDeviceBtn.setAttribute('aria-label', 'Switch between iPhone and iPad preview');
+    headerDeviceBtn.setAttribute('title', 'Switch iPhone / iPad');
+    headerDeviceBtn.textContent = 'iPhone';
+    addListener(headerDeviceBtn, 'click', () => {
+      const next = controller.toggleDevicePreset();
+      options.onSwitchDevice?.(next);
+    });
+    headerActions.appendChild(headerDeviceBtn);
+
     headerQrBtn = doc.createElement('button');
     headerQrBtn.type = 'button';
     headerQrBtn.id = 'studio-btn-qr';
     headerQrBtn.className = 'studio-icon-btn';
-    headerQrBtn.setAttribute('aria-label', 'Show iPhone LAN QR Code');
+    headerQrBtn.setAttribute('aria-label', 'Show iPhone QR Code & Public Share');
     headerQrBtn.setAttribute('aria-expanded', 'false');
-    headerQrBtn.setAttribute('title', 'Open on iPhone (QR Code)');
+    headerQrBtn.setAttribute('title', 'Open on iPhone / Public Link');
     headerQrBtn.textContent = 'QR';
     addListener(headerQrBtn, 'click', () => controller.toggleQrOpen());
     headerActions.appendChild(headerQrBtn);
@@ -1335,18 +1690,18 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     header.appendChild(headerActions);
     panelEl.appendChild(header);
 
-    // 1b. Collapsible iPhone LAN QR Code Popover
+    // 1b. Collapsible iPhone LAN QR Code + One-Click Public Tunnel Popover
     qrPopoverEl = doc.createElement('section');
     qrPopoverEl.id = 'studio-qr-popover';
     qrPopoverEl.className = 'studio-qr-popover';
-    qrPopoverEl.setAttribute('aria-label', 'Open on iPhone QR Code');
+    qrPopoverEl.setAttribute('aria-label', 'Open on iPhone QR Code & Public Share');
     qrPopoverEl.hidden = true;
 
     const qrHeader = doc.createElement('div');
     qrHeader.className = 'studio-qr-header';
-    const qrTitle = doc.createElement('span');
-    qrTitle.className = 'studio-qr-title';
-    qrTitle.textContent = 'Open on iPhone (LAN)';
+    qrTitleEl = doc.createElement('span');
+    qrTitleEl.className = 'studio-qr-title';
+    qrTitleEl.textContent = 'Open on iPhone (LAN)';
     const qrCloseBtn = doc.createElement('button');
     qrCloseBtn.type = 'button';
     qrCloseBtn.id = 'studio-qr-close';
@@ -1354,19 +1709,19 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     qrCloseBtn.setAttribute('aria-label', 'Close QR Code');
     qrCloseBtn.textContent = '✕';
     addListener(qrCloseBtn, 'click', () => controller.setQrOpen(false));
-    qrHeader.appendChild(qrTitle);
+    qrHeader.appendChild(qrTitleEl);
     qrHeader.appendChild(qrCloseBtn);
     qrPopoverEl.appendChild(qrHeader);
 
     const qrImgWrap = doc.createElement('div');
     qrImgWrap.className = 'studio-qr-img-wrap';
-    const qrImg = doc.createElement('img');
-    qrImg.id = 'studio-qr-img';
-    qrImg.className = 'studio-qr-img';
-    const qrSrc = `${(options.apiBaseUrl ?? '').replace(/\/+$/, '')}/api/studio/qr.svg`;
-    qrImg.setAttribute('src', qrSrc);
-    qrImg.setAttribute('alt', 'Scan to open on iPhone');
-    qrImgWrap.appendChild(qrImg);
+    qrImgEl = doc.createElement('img');
+    qrImgEl.id = 'studio-qr-img';
+    qrImgEl.className = 'studio-qr-img';
+    const qrBaseSrc = `${(options.apiBaseUrl ?? '').replace(/\/+$/, '')}/api/studio/qr.svg`;
+    qrImgEl.setAttribute('src', qrBaseSrc);
+    qrImgEl.setAttribute('alt', 'Scan to open on iPhone');
+    qrImgWrap.appendChild(qrImgEl);
     qrPopoverEl.appendChild(qrImgWrap);
 
     qrUrlEl = doc.createElement('code');
@@ -1375,10 +1730,51 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     qrUrlEl.textContent = 'Waiting for LAN URL...';
     qrPopoverEl.appendChild(qrUrlEl);
 
-    const qrHint = doc.createElement('div');
-    qrHint.className = 'studio-qr-hint';
-    qrHint.textContent = 'Add to Home Screen in iOS Safari for fullscreen PWA';
-    qrPopoverEl.appendChild(qrHint);
+    const tunnelActions = doc.createElement('div');
+    tunnelActions.className = 'studio-tunnel-actions';
+
+    tunnelToggleBtn = doc.createElement('button');
+    tunnelToggleBtn.type = 'button';
+    tunnelToggleBtn.id = 'studio-btn-tunnel-toggle';
+    tunnelToggleBtn.className = 'studio-btn-primary studio-tunnel-btn';
+    tunnelToggleBtn.textContent = 'Start Public Link';
+    addListener(tunnelToggleBtn, 'click', () => {
+      if (controller.getState().tunnel.active) {
+        void controller.stopTunnel();
+      } else {
+        void controller.startTunnel();
+      }
+    });
+    tunnelActions.appendChild(tunnelToggleBtn);
+
+    tunnelCopyBtn = doc.createElement('button');
+    tunnelCopyBtn.type = 'button';
+    tunnelCopyBtn.id = 'studio-btn-copy-tunnel';
+    tunnelCopyBtn.className = 'studio-icon-btn';
+    tunnelCopyBtn.textContent = 'Copy URL';
+    addListener(tunnelCopyBtn, 'click', () => {
+      const st = controller.getState();
+      const targetUrl = st.tunnel.active && st.tunnel.publicUrl ? st.tunnel.publicUrl : st.lanUrl;
+      if (!targetUrl) return;
+      if (clipboard) {
+        void clipboard.writeText(targetUrl).then(() => {
+          if (tunnelCopyBtn) {
+            tunnelCopyBtn.textContent = 'Copied!';
+            setTimeout(() => {
+              if (tunnelCopyBtn) tunnelCopyBtn.textContent = 'Copy URL';
+            }, 1500);
+          }
+        });
+      }
+    });
+    tunnelActions.appendChild(tunnelCopyBtn);
+    qrPopoverEl.appendChild(tunnelActions);
+
+    tunnelHintEl = doc.createElement('div');
+    tunnelHintEl.id = 'studio-tunnel-hint';
+    tunnelHintEl.className = 'studio-qr-hint';
+    tunnelHintEl.textContent = 'Add to Home Screen in iOS Safari for fullscreen PWA';
+    qrPopoverEl.appendChild(tunnelHintEl);
 
     panelEl.appendChild(qrPopoverEl);
 
@@ -1763,6 +2159,19 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
       options.onTakeOverChange?.(state.takeOverMode);
     }
 
+    // "AI has control" floating control bar
+    if (controlBarEl) {
+      const aiActive = state.controlOwner === 'ai';
+      controlBarEl.hidden = !aiActive;
+      controlBarEl.classList.toggle('visible', aiActive);
+      if (controlLabelEl) {
+        controlLabelEl.textContent = aiActive ? 'AI has control' : 'You have control';
+      }
+      if (controlActionEl) {
+        controlActionEl.textContent = state.controlAction || '';
+      }
+    }
+
     if (!panelEl) return;
 
     // Header state
@@ -1774,15 +2183,58 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
       headerUndoBtn.disabled = !state.canUndo || state.busy;
       headerUndoBtn.textContent = state.undoDepth > 0 ? `Undo (${state.undoDepth})` : 'Undo';
     }
+    if (headerDeviceBtn) {
+      const isIpad = state.device.toLowerCase().includes('ipad');
+      headerDeviceBtn.textContent = isIpad ? 'iPad' : 'iPhone';
+      headerDeviceBtn.setAttribute('data-device', state.device);
+      headerDeviceBtn.classList.toggle('active', isIpad);
+    }
     if (headerQrBtn) {
-      headerQrBtn.classList.toggle('active', state.qrOpen);
+      headerQrBtn.classList.toggle('active', state.qrOpen || state.tunnel.active);
       headerQrBtn.setAttribute('aria-expanded', state.qrOpen ? 'true' : 'false');
     }
     if (qrPopoverEl) {
       qrPopoverEl.hidden = !state.qrOpen;
     }
+    const isTunnelActive = Boolean(state.tunnel.active && state.tunnel.publicUrl);
+    if (qrTitleEl) {
+      qrTitleEl.textContent = isTunnelActive
+        ? `Public Link (${state.tunnel.provider || 'tunnel'})`
+        : 'Open on iPhone (LAN)';
+    }
     if (qrUrlEl) {
-      qrUrlEl.textContent = state.lanUrl || 'Waiting for LAN URL...';
+      qrUrlEl.textContent = isTunnelActive
+        ? state.tunnel.publicUrl!
+        : state.lanUrl || 'Waiting for LAN URL...';
+    }
+    if (qrImgEl) {
+      const targetKey = isTunnelActive ? `tunnel:${state.tunnel.publicUrl}` : 'lan';
+      if (targetKey !== lastQrTarget) {
+        lastQrTarget = targetKey;
+        const base = `${(options.apiBaseUrl ?? '').replace(/\/+$/, '')}/api/studio/qr.svg`;
+        qrImgEl.setAttribute('src', isTunnelActive ? `${base}?target=tunnel` : base);
+      }
+    }
+    if (tunnelToggleBtn) {
+      tunnelToggleBtn.disabled = state.tunnelBusy;
+      tunnelToggleBtn.textContent = state.tunnelBusy
+        ? isTunnelActive
+          ? 'Stopping...'
+          : 'Starting Tunnel...'
+        : isTunnelActive
+          ? 'Stop Public Link'
+          : 'Start Public Link';
+    }
+    if (tunnelHintEl) {
+      if (state.tunnel.error) {
+        tunnelHintEl.textContent = state.tunnel.installHint
+          ? `${state.tunnel.error} — install: ${state.tunnel.installHint}`
+          : state.tunnel.error;
+      } else if (isTunnelActive) {
+        tunnelHintEl.textContent = 'Works from any iPhone over 5G/LTE (outside Wi-Fi)';
+      } else {
+        tunnelHintEl.textContent = 'Add to Home Screen in iOS Safari for fullscreen PWA';
+      }
     }
     if (headerSettingsBtn) {
       headerSettingsBtn.classList.toggle('active', state.settingsOpen);
@@ -2078,6 +2530,9 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     close: () => controller.setOpen(false),
     setStudioMode: (active: boolean) => controller.setStudioMode(active),
     setTakeOverMode: (active: boolean) => controller.setTakeOverMode(active),
+    setControlOwner: (owner: 'user' | 'ai', action?: string | null) =>
+      controller.setControlOwner(owner, action ?? null),
+    setDevice: (deviceId: string) => controller.setDevice(deviceId),
     setBuildStatus: (status: StudioBuildStatus, label?: string) =>
       controller.setBuildStatus(status, label),
     unmount: () => {

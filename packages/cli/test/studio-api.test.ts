@@ -6,7 +6,9 @@ import {
   STUDIO_QUICK_MODS,
   STUDIO_TEMPLATES,
   StudioPathError,
+  StudioPreviewBridge,
   StudioSession,
+  StudioTunnelManager,
   buildLanUrl,
   detectLanIpv4,
   handleStudioApiRequest,
@@ -946,5 +948,513 @@ describe('handleStudioApiRequest REST API integration', () => {
       { getLanUrl: () => lanUrl }
     );
     expect(blockedTextRes!.status).toBe(400);
+  });
+});
+
+function parseSseFrames(raw: string): Array<{ event: string; data: any }> {
+  const frames: Array<{ event: string; data: any }> = [];
+  for (const block of raw.split('\n\n')) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    let event = 'message';
+    const dataLines: string[] = [];
+    for (const line of trimmed.split('\n')) {
+      if (line.startsWith('event:')) {
+        event = line.slice('event:'.length).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice('data:'.length).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      frames.push({ event, data: JSON.parse(dataLines.join('\n')) });
+    }
+  }
+  return frames;
+}
+
+describe('Real-Time SSE Streaming & Preview Visual Self-Verification Bridge', () => {
+  test('POST /api/studio/chat/stream emits control, step (running/done), and done SSE frames in real time', async () => {
+    const projectDir = makeTempProject({
+      'Tricks.swift': 'let backflipPoints: Int = 500\n',
+    });
+    const session = new StudioSession(projectDir);
+
+    let callIdx = 0;
+    const mockFetch: typeof fetch = (async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    thought: 'Check existing file',
+                    tool: 'read_file',
+                    args: { path: 'Tricks.swift' },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (callIdx === 2) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    thought: 'Update backflipPoints to 1200',
+                    tool: 'write_file',
+                    args: { path: 'Tricks.swift', content: 'let backflipPoints: Int = 1200\n' },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  reply: 'Updated backflipPoints to 1200!',
+                  edits: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const reloaded: Array<string | undefined> = [];
+    const res = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'Set backflipPoints to 1200',
+          providerConfig: { provider: 'openai', apiKey: 'sk-stream-test' },
+        }),
+      }),
+      '/api/studio/chat/stream',
+      session,
+      {
+        fetchFn: mockFetch,
+        rebuild: async () => {},
+        onReloadBroadcast: (f) => reloaded.push(f),
+      }
+    );
+
+    expect(res!.status).toBe(200);
+    expect(res!.headers.get('content-type')).toContain('text/event-stream');
+    expect(res!.headers.get('cache-control')).toBe('no-cache');
+
+    const bodyText = await res!.text();
+    const frames = parseSseFrames(bodyText);
+
+    const controlFrames = frames.filter((f) => f.event === 'control');
+    expect(controlFrames.length).toBe(2);
+    expect(controlFrames[0]!.data).toMatchObject({
+      type: 'control',
+      owner: 'ai',
+      label: 'AI has control',
+    });
+    expect(controlFrames[1]!.data).toMatchObject({
+      type: 'control',
+      owner: 'user',
+      label: 'You have control',
+    });
+
+    const stepFrames = frames.filter((f) => f.event === 'step');
+    expect(stepFrames.map((f) => `${f.data.tool}:${f.data.status}`)).toEqual([
+      'read_file:running',
+      'read_file:done',
+      'write_file:running',
+      'write_file:done',
+    ]);
+
+    const doneFrames = frames.filter((f) => f.event === 'done');
+    expect(doneFrames.length).toBe(1);
+    expect(doneFrames[0]!.data.result.ok).toBe(true);
+    expect(doneFrames[0]!.data.result.edits).toEqual(['Tricks.swift']);
+    expect(doneFrames[0]!.data.result.canUndo).toBe(true);
+    expect(reloaded).toEqual(['Tricks.swift']);
+    expect(session.isMutating).toBe(false);
+    expect(session.readFile('Tricks.swift')).toBe('let backflipPoints: Int = 1200\n');
+  });
+
+  test('preview_inspect and preview_tap round-trip through StudioPreviewBridge + POST /api/studio/preview/result, and POST /api/studio/control cancels pending commands', async () => {
+    const projectDir = makeTempProject({
+      'ContentView.swift': 'import SwiftUI\nstruct ContentView: View { var body: some View { Button("Backflip") {} } }\n',
+    });
+    const session = new StudioSession(projectDir);
+    const previewBridge = new StudioPreviewBridge();
+    const broadcasted: Array<Record<string, unknown>> = [];
+
+    const hooks = {
+      previewBridge,
+      broadcastStudioEvent: (payload: Record<string, unknown>) => {
+        broadcasted.push(payload);
+        // Simulate connected browser preview responding via POST /api/studio/preview/result
+        if (payload.type === 'studio_preview_cmd' && typeof payload.requestId === 'string') {
+          const reqId = payload.requestId;
+          const isTap = payload.action === 'tap';
+          queueMicrotask(() => {
+            void handleStudioApiRequest(
+              new Request('http://localhost:4173/api/studio/preview/result', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  requestId: reqId,
+                  ok: true,
+                  frameNumber: isTap ? 42 : 41,
+                  viewport: { width: 393, height: 852 },
+                  texts: isTap ? ['POWDERLINE', '1000 pts', 'SUPER BACKFLIP!'] : ['POWDERLINE', '0 pts', 'Backflip'],
+                  pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+                }),
+              }),
+              '/api/studio/preview/result',
+              session,
+              hooks
+            );
+          });
+        }
+      },
+    };
+
+    const seenLlmBodies: string[] = [];
+    let callIdx = 0;
+    const mockFetch: typeof fetch = (async (_url, init) => {
+      callIdx += 1;
+      seenLlmBodies.push(String(init?.body ?? ''));
+      if (callIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    thought: 'Inspect the initial preview state.',
+                    tool: 'preview_inspect',
+                    args: {},
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (callIdx === 2) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    thought: 'Tap the Backflip button at center-bottom.',
+                    tool: 'preview_tap',
+                    args: { x: 0.5, y: 0.85 },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  reply: 'Verified live preview: tapping Backflip triggered SUPER BACKFLIP! and 1000 pts.',
+                  edits: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'Inspect the preview and test tapping Backflip',
+          providerConfig: { provider: 'openai', apiKey: 'sk-preview-test' },
+        }),
+      }),
+      '/api/studio/chat/stream',
+      session,
+      {
+        ...hooks,
+        fetchFn: mockFetch,
+      }
+    );
+
+    const frames = parseSseFrames(await res!.text());
+    const previewActions = frames.filter((f) => f.event === 'preview_action');
+    expect(previewActions.length).toBe(2);
+    expect(previewActions[0]!.data.action).toBe('snapshot');
+    expect(previewActions[1]!.data.action).toBe('tap');
+    expect(previewActions[1]!.data.x).toBe(0.5);
+    expect(previewActions[1]!.data.y).toBe(0.85);
+
+    const doneFrame = frames.find((f) => f.event === 'done');
+    expect(doneFrame!.data.result.ok).toBe(true);
+    expect(doneFrame!.data.result.agentSteps.map((s: { tool: string }) => s.tool)).toEqual([
+      'preview_inspect',
+      'preview_tap',
+    ]);
+    expect(doneFrame!.data.result.agentSteps[0].ok).toBe(true);
+    expect(doneFrame!.data.result.agentSteps[1].ok).toBe(true);
+    // Multimodal image_url should be passed to OpenAI after preview snapshot
+    expect(seenLlmBodies[1]).toContain('data:image/png;base64,');
+    expect(seenLlmBodies[2]).toContain('SUPER BACKFLIP!');
+    // Control returns to user after run
+    expect(previewBridge.controlOwner).toBe('user');
+
+    // Now verify POST /api/studio/control { owner: 'user' } cancels an in-flight preview command immediately
+    const cancelBroadcasts: Array<Record<string, unknown>> = [];
+    previewBridge.setControlOwner('ai');
+    const pendingPromise = previewBridge.requestPreviewAction(
+      { action: 'snapshot' },
+      (p) => cancelBroadcasts.push(p),
+      5000
+    );
+    expect(previewBridge.pendingCount).toBe(1);
+
+    const controlRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ owner: 'user' }),
+      }),
+      '/api/studio/control',
+      session,
+      {
+        previewBridge,
+        broadcastStudioEvent: (p) => cancelBroadcasts.push(p),
+      }
+    );
+    expect(controlRes!.status).toBe(200);
+    const canceledResult = await pendingPromise;
+    expect(canceledResult.ok).toBe(false);
+    expect(canceledResult.canceledByUser).toBe(true);
+    expect(canceledResult.note).toBe('User took over control');
+    expect(previewBridge.pendingCount).toBe(0);
+    expect(cancelBroadcasts.some((m) => m.type === 'studio_control' && m.owner === 'user')).toBe(true);
+
+    // Further preview requests while owner === 'user' immediately return canceledByUser
+    const immediateCancel = await previewBridge.requestPreviewAction(
+      { action: 'tap', x: 0.5, y: 0.5 },
+      () => {}
+    );
+    expect(immediateCancel.ok).toBe(false);
+    expect(immediateCancel.canceledByUser).toBe(true);
+  });
+});
+
+describe('StudioTunnelManager & Public Share QR', () => {
+  test('starts cloudflared tunnel, parses trycloudflare URL, exposes status/QR, and stops cleanly', async () => {
+    const projectDir = makeTempProject({ 'ContentView.swift': 'let x = 1\n' });
+    const session = new StudioSession(projectDir);
+    const lanUrl = 'http://192.168.1.42:4173';
+
+    let spawnedCmd: string[] = [];
+    let killed = false;
+    const encoder = new TextEncoder();
+
+    const tunnelManager = new StudioTunnelManager({
+      env: {},
+      whichFn: (bin) => (bin === 'cloudflared' ? '/opt/homebrew/bin/cloudflared' : null),
+      spawnFn: (cmd) => {
+        spawnedCmd = cmd;
+        const stderr = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode('INF +------------------------------------------------------------------+\n')
+            );
+            controller.enqueue(
+              encoder.encode('INF |  Your quick Tunnel has been created! Visit it at:                |\n')
+            );
+            controller.enqueue(
+              encoder.encode('INF |  https://demo-abc.trycloudflare.com                              |\n')
+            );
+          },
+        });
+        return {
+          stdout: null,
+          stderr,
+          kill: () => {
+            killed = true;
+          },
+        };
+      },
+    });
+
+    const hooks = {
+      lanUrl,
+      port: 4173,
+      tunnelManager,
+    };
+
+    // Initial GET /api/studio/tunnel/status
+    const initStatusRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/tunnel/status'),
+      '/api/studio/tunnel/status',
+      session,
+      hooks
+    );
+    expect(initStatusRes!.status).toBe(200);
+    const initStatus = (await initStatusRes!.json()) as {
+      active: boolean;
+      publicUrl: string | null;
+      availableProviders: string[];
+    };
+    expect(initStatus.active).toBe(false);
+    expect(initStatus.publicUrl).toBeNull();
+    expect(initStatus.availableProviders).toEqual(['cloudflared']);
+
+    // POST /api/studio/tunnel/start
+    const startRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/tunnel/start', { method: 'POST' }),
+      '/api/studio/tunnel/start',
+      session,
+      hooks
+    );
+    expect(startRes!.status).toBe(200);
+    const started = (await startRes!.json()) as {
+      ok: boolean;
+      active: boolean;
+      provider: string;
+      publicUrl: string;
+      availableProviders: string[];
+    };
+    expect(started.ok).toBe(true);
+    expect(started.active).toBe(true);
+    expect(started.provider).toBe('cloudflared');
+    expect(started.publicUrl).toBe('https://demo-abc.trycloudflare.com');
+    expect(spawnedCmd).toEqual([
+      'cloudflared',
+      'tunnel',
+      '--url',
+      'http://127.0.0.1:4173',
+      '--no-autoupdate',
+    ]);
+
+    // GET /api/studio/status includes tunnel state
+    const studioStatusRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/status'),
+      '/api/studio/status',
+      session,
+      hooks
+    );
+    const studioStatus = (await studioStatusRes!.json()) as {
+      tunnel: { active: boolean; publicUrl: string; provider: string };
+    };
+    expect(studioStatus.tunnel.active).toBe(true);
+    expect(studioStatus.tunnel.publicUrl).toBe('https://demo-abc.trycloudflare.com');
+    expect(studioStatus.tunnel.provider).toBe('cloudflared');
+
+    // GET /api/studio/qr.svg encodes the active tunnel URL by default, and supports ?target=lan & ?target=tunnel
+    const defaultQrRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/qr.svg'),
+      '/api/studio/qr.svg',
+      session,
+      hooks
+    );
+    const defaultQrSvg = await defaultQrRes!.text();
+    expect(defaultQrSvg).toBe(renderQrSvg('https://demo-abc.trycloudflare.com'));
+
+    const tunnelQrRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/qr.svg?target=tunnel'),
+      '/api/studio/qr.svg',
+      session,
+      hooks
+    );
+    expect(await tunnelQrRes!.text()).toBe(renderQrSvg('https://demo-abc.trycloudflare.com'));
+
+    const lanQrRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/qr.svg?target=lan'),
+      '/api/studio/qr.svg',
+      session,
+      hooks
+    );
+    expect(await lanQrRes!.text()).toBe(renderQrSvg(lanUrl));
+
+    // POST /api/studio/tunnel/stop kills child process and resets state
+    const stopRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/tunnel/stop', { method: 'POST' }),
+      '/api/studio/tunnel/stop',
+      session,
+      hooks
+    );
+    expect(stopRes!.status).toBe(200);
+    const stopped = (await stopRes!.json()) as { active: boolean; publicUrl: string | null };
+    expect(killed).toBe(true);
+    expect(stopped.active).toBe(false);
+    expect(stopped.publicUrl).toBeNull();
+
+    // After stop, default QR falls back to LAN URL and ?target=tunnel returns 400
+    const postStopQrRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/qr.svg'),
+      '/api/studio/qr.svg',
+      session,
+      hooks
+    );
+    expect(await postStopQrRes!.text()).toBe(renderQrSvg(lanUrl));
+
+    const inactiveTunnelQr = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/qr.svg?target=tunnel'),
+      '/api/studio/qr.svg',
+      session,
+      hooks
+    );
+    expect(inactiveTunnelQr!.status).toBe(400);
+  });
+
+  test('returns graceful missing-provider response with installHint when no tunnel provider is installed, and supports OPENPEACH_PUBLIC_URL override', async () => {
+    const noProviderManager = new StudioTunnelManager({
+      env: {},
+      whichFn: () => null,
+    });
+    expect(noProviderManager.detectAvailableProviders()).toEqual([]);
+
+    const startResult = await noProviderManager.start(4173);
+    expect(startResult).toEqual({
+      ok: false,
+      active: false,
+      provider: null,
+      publicUrl: null,
+      availableProviders: [],
+      error: 'No tunnel provider found',
+      installHint: 'brew install cloudflared',
+    });
+
+    const customManager = new StudioTunnelManager({
+      env: { OPENPEACH_PUBLIC_URL: 'https://studio.example.com' },
+      whichFn: () => null,
+    });
+    expect(customManager.detectAvailableProviders()).toEqual(['custom']);
+    const customStarted = await customManager.start(4173);
+    expect(customStarted.ok).toBe(true);
+    expect(customStarted.active).toBe(true);
+    expect(customStarted.provider).toBe('custom');
+    expect(customStarted.publicUrl).toBe('https://studio.example.com');
   });
 });

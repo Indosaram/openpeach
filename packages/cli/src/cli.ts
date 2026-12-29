@@ -88,7 +88,9 @@ import {
 } from './project-adapter.ts';
 import {
   STUDIO_QUICK_MODS,
+  StudioPreviewBridge,
   StudioSession,
+  StudioTunnelManager,
   buildLanUrl,
   handleStudioApiRequest,
   renderTerminalQr,
@@ -1411,6 +1413,8 @@ async function runServe(
   const bindHost = serverOptions?.host ?? '127.0.0.1';
   const studioMode = Boolean(serverOptions?.studioMode);
   const studioSession = studioMode && runContext ? new StudioSession(runContext.projectDir) : null;
+  const studioPreviewBridge = studioSession ? new StudioPreviewBridge() : null;
+  const studioTunnelManager = studioSession ? new StudioTunnelManager() : null;
   const splitSdkPack = buildSplitSdkPack({ repoRoot: REPO_ROOT });
   let activeDevice: DevicePreset = initialDevice;
   let session = await createTargetSession(initialTarget, activeDevice);
@@ -1639,9 +1643,14 @@ async function runServe(
       }
 
       if (studioSession && pathname.startsWith('/api/studio/')) {
-        const isMutatingStudioReq =
-          req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
-        if (isMutatingStudioReq) {
+        const isFileMutatingStudioReq =
+          req.method !== 'GET' &&
+          req.method !== 'HEAD' &&
+          req.method !== 'OPTIONS' &&
+          pathname !== '/api/studio/preview/result' &&
+          pathname !== '/api/studio/control' &&
+          !pathname.startsWith('/api/studio/tunnel/');
+        if (isFileMutatingStudioReq) {
           studioMutationDepth += 1;
           studioMutationActive = true;
           if (swiftDebounceTimer) {
@@ -1653,6 +1662,8 @@ async function runServe(
           const studioResp = await handleStudioApiRequest(req, pathname, studioSession, {
             lanUrl: buildLanUrl(srv.port ?? port, bindHost),
             getLanUrl: () => buildLanUrl(srv.port ?? port, bindHost),
+            port: srv.port ?? port,
+            getPort: () => srv.port ?? port,
             appName:
               runContext?.kind === 'swiftui'
                 ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
@@ -1662,6 +1673,11 @@ async function runServe(
                     ? runContext.appName
                     : path.basename(studioSession.projectDir),
             device: activeDevice.id,
+            previewBridge: studioPreviewBridge ?? undefined,
+            tunnelManager: studioTunnelManager ?? undefined,
+            broadcastStudioEvent: (payload) => {
+              srv.publish(SCENE_TOPIC, JSON.stringify(payload));
+            },
             rebuild:
               runContext?.kind === 'swiftui'
                 ? async () => {
@@ -1687,7 +1703,7 @@ async function runServe(
           });
           if (studioResp) return studioResp;
         } finally {
-          if (isMutatingStudioReq) {
+          if (isFileMutatingStudioReq) {
             if (swiftDebounceTimer) {
               clearTimeout(swiftDebounceTimer);
               swiftDebounceTimer = null;
@@ -2529,6 +2545,9 @@ async function runServe(
   }
 
   const shutdownServer = async () => {
+    if (studioTunnelManager) {
+      studioTunnelManager.stop();
+    }
     if (swiftDebounceTimer) {
       clearTimeout(swiftDebounceTimer);
       swiftDebounceTimer = null;
@@ -2627,7 +2646,7 @@ async function runServe(
     });
     const ignoredSwiftSegments = new Set(['.git', '.build', '.swiftpm', 'DerivedData', 'build']);
     swiftWatcher = fs.watch(runContext.projectDir, { recursive: true }, (_evt, rawFilename) => {
-      if (studioMutationActive) return;
+      if (studioMutationActive || studioSession?.isMutating) return;
       if (!rawFilename) return;
       const rel = String(rawFilename).split(path.sep).join('/');
       const segments = rel.split('/');
@@ -2636,7 +2655,7 @@ async function runServe(
       if (swiftDebounceTimer) clearTimeout(swiftDebounceTimer);
       swiftDebounceTimer = setTimeout(() => {
         swiftDebounceTimer = null;
-        if (studioMutationActive) return;
+        if (studioMutationActive || studioSession?.isMutating) return;
         void swiftRebuilds.request(rel);
       }, 250);
     });
