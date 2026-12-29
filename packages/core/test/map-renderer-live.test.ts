@@ -218,6 +218,7 @@ describe('Todo 15 — Live OSM/Carto MapView Tiles, Disk/IndexedDB Cache, Attrib
   beforeAll(() => {
     fs.rmSync(TEST_CACHE_DIR, { recursive: true, force: true });
     mockServer = Bun.serve({
+      hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
         const url = new URL(req.url);

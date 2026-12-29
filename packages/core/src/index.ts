@@ -225,6 +225,7 @@ export type {
 
 export {
   SF_SYMBOLS,
+  IPHONE_12_PRO_STATUS_BAR_MEASUREMENT,
   resolveSFSymbolPath,
   buildIOSStatusBar,
   buildDynamicIsland,

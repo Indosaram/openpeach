@@ -104,6 +104,7 @@ p{margin:0 0 16px;font-size:12.5px;line-height:1.5;color:#52525B;}
 }
 
 const server = Bun.serve({
+  hostname: '127.0.0.1',
   port: 0,
   fetch(req) {
     const { pathname } = new URL(req.url);

@@ -2,10 +2,16 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_DEVICE_PRESET_ID, resolveDevicePreset } from '../../../core/src/index.ts';
+import {
+  DEFAULT_DEVICE_PRESET_ID,
+  encodeRgbaToPng,
+  resolveDevicePreset,
+} from '../../../core/src/index.ts';
 import { decodePngToRgba } from '../../../qa/src/simctl-oracle.ts';
 import {
   analyzeMachOForNativeLoader,
+  compositeIOSStatusBarOnPng,
+  detectStatusBarStyleFromRgba,
   ensureOpenPeachUIKitDylib,
   rewriteAndRunMachOZeroVm,
 } from '../macho-runner.ts';
@@ -1232,11 +1238,13 @@ int main(int argc, char *argv[]) {
 
     const capturePng = path.join(EVIDENCE_DIR, 'settled-capture.png');
     const capturePng2 = path.join(EVIDENCE_DIR, 'settled-capture-2.png');
+    const settledStatusBar = { time: '9:41', batteryLevel: 100, charging: true } as const;
     const result = await rewriteAndRunMachOZeroVm({
       ipaOrBinaryPath: ipaPath,
       dylibOutDir: TEST_DYLIB_DIR,
       workDir: path.join(EVIDENCE_DIR, 'settled-workdir'),
       captureWindowPngPath: capturePng,
+      statusBar: settledStatusBar,
       captureTimeoutMs: 12000,
       timeoutMs: 25000,
     });
@@ -1245,6 +1253,7 @@ int main(int argc, char *argv[]) {
       dylibOutDir: TEST_DYLIB_DIR,
       workDir: path.join(EVIDENCE_DIR, 'settled-workdir-2'),
       captureWindowPngPath: capturePng2,
+      statusBar: settledStatusBar,
       captureTimeoutMs: 12000,
       timeoutMs: 25000,
     });
@@ -1496,4 +1505,71 @@ int main(int argc, char *argv[]) {
     expect(decoded.rgba[bIdx + 1]).toBeLessThanOrEqual(30);
     expect(decoded.rgba[bIdx + 2]).toBeLessThanOrEqual(40);
   }, 30000);
+
+  test('composites iOS status bar strictly within preset statusBarHeight and leaves web content below unchanged', async () => {
+    const preset = resolveDevicePreset('iphone-12-pro');
+    const w = preset.physicalWidth;
+    const h = preset.physicalHeight;
+    const statusPx = Math.round(preset.statusBarHeight * preset.scale);
+
+    // 1. Dark background -> auto-detects 'light' (white glyphs), 0px changed below statusPx
+    const darkRgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        darkRgba[i] = y < statusPx ? 11 : (x % 251);
+        darkRgba[i + 1] = y < statusPx ? 11 : (y % 251);
+        darkRgba[i + 2] = y < statusPx ? 12 : ((x + y) % 251);
+        darkRgba[i + 3] = 255;
+      }
+    }
+    expect(detectStatusBarStyleFromRgba(darkRgba, w, h, statusPx)).toBe('light');
+
+    const darkPngPath = path.join(EVIDENCE_DIR, 'statusbar-dark-test.png');
+    fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+    fs.writeFileSync(darkPngPath, await encodeRgbaToPng(darkRgba, w, h));
+
+    const applied = await compositeIOSStatusBarOnPng(darkPngPath, preset, {
+      time: '23:28',
+      batteryLevel: 60,
+      charging: true,
+    });
+    expect(applied).toBe(true);
+
+    const after = await decodePngToRgba(new Uint8Array(fs.readFileSync(darkPngPath)));
+    let barChanged = 0;
+    let belowChanged = 0;
+    let greenPixels = 0;
+    let whitePixels = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const diff =
+          after.rgba[i] !== darkRgba[i] ||
+          after.rgba[i + 1] !== darkRgba[i + 1] ||
+          after.rgba[i + 2] !== darkRgba[i + 2];
+        if (diff) {
+          if (y < statusPx) {
+            barChanged++;
+            if ((after.rgba[i + 1] ?? 0) > (after.rgba[i] ?? 0) + 50) greenPixels++;
+            if ((after.rgba[i] ?? 0) > 200 && (after.rgba[i + 1] ?? 0) > 200 && (after.rgba[i + 2] ?? 0) > 200) {
+              whitePixels++;
+            }
+          } else {
+            belowChanged++;
+          }
+        }
+      }
+    }
+    expect(barChanged).toBeGreaterThan(3000);
+    expect(whitePixels).toBeGreaterThan(1500);
+    expect(greenPixels).toBeGreaterThan(400);
+    expect(belowChanged).toBe(0);
+
+    // 2. Light background -> auto-detects 'dark' (dark glyphs)
+    const lightRgba = new Uint8Array(w * h * 4);
+    lightRgba.fill(245);
+    for (let i = 3; i < lightRgba.length; i += 4) lightRgba[i] = 255;
+    expect(detectStatusBarStyleFromRgba(lightRgba, w, h, statusPx)).toBe('dark');
+  }, 20000);
 });

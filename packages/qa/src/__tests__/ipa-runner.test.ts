@@ -239,4 +239,58 @@ describe('ipa-runner: universal execution modes', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('propagates non-default device width into RN status bar and Fabric viewport', async () => {
+    const { resolveDevicePreset } = await import('../../../core/src/device-presets.ts');
+    const ipad = resolveDevicePreset('ipad-pro-11');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-ipa-viewport-'));
+    try {
+      const jsBundle = `
+        const React = require('react');
+        const { View, Text, AppRegistry } = require('react-native');
+        function ViewportApp() {
+          return React.createElement(
+            View,
+            { style: { flex: 1, backgroundColor: '#FFFFFF' } },
+            React.createElement(Text, { testID: 'vp-label' }, 'Viewport check')
+          );
+        }
+        AppRegistry.registerComponent('ViewportApp', () => ViewportApp);
+      `;
+      const ipaPath = path.join(dir, 'ViewportApp.ipa');
+      fs.writeFileSync(
+        ipaPath,
+        createZipArchive({
+          'Payload/ViewportApp.app/Info.plist': makeXmlPlist({
+            CFBundleIdentifier: 'com.openpeach.viewportapp',
+            CFBundleDisplayName: 'Viewport App',
+          }),
+          'Payload/ViewportApp.app/main.jsbundle': jsBundle,
+        })
+      );
+
+      const session = await createIpaInteractiveSession(ipaPath, { device: ipad.id });
+      try {
+        expect(session.device.width).toBe(ipad.width);
+        const layout = session.loop.step(0).scene;
+        const findByTestId = (node: typeof layout, id: string): typeof layout | null => {
+          if (node.testID === id) return node;
+          for (const child of node.children ?? []) {
+            const hit = findByTestId(child, id);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        const statusBar = findByTestId(layout, 'ios-status-bar');
+        expect(statusBar).not.toBeNull();
+        expect(statusBar!.modelRect.width).toBe(ipad.width);
+        const maxChildX = Math.max(...statusBar!.children.map((c) => c.modelRect.x));
+        expect(maxChildX).toBeGreaterThan(ipad.width - 100);
+      } finally {
+        session.cleanup();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

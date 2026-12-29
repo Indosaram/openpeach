@@ -413,12 +413,19 @@ export async function runIpaLiveServer(
   let streamSeq = 1;
 
   const isWebView = session.executionMode === 'webview-bundle' && session.webBundleDir;
-  let pluginsConfig: Record<string, unknown> = {};
+  const pluginsConfig: Record<string, Record<string, unknown>> = {};
   if (session.capacitorConfigPath) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(session.capacitorConfigPath, 'utf8'));
-      if (parsed && typeof parsed.plugins === 'object' && parsed.plugins !== null) {
-        pluginsConfig = parsed.plugins as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(fs.readFileSync(session.capacitorConfigPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && 'plugins' in parsed) {
+        const rawPlugins = (parsed as { plugins?: unknown }).plugins;
+        if (rawPlugins && typeof rawPlugins === 'object' && !Array.isArray(rawPlugins)) {
+          for (const [key, value] of Object.entries(rawPlugins)) {
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+              pluginsConfig[key] = value as Record<string, unknown>;
+            }
+          }
+        }
       }
     } catch {
       // ignore
