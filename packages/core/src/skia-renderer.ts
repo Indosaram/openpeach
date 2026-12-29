@@ -66,6 +66,7 @@ import {
   type CoreTextSpan,
 } from './ffi.ts';
 import { computeSfSymbolDrawRect } from './sf-symbol-placement.ts';
+import { resolveAppleSystemTracking } from './sf-pro-tracking.ts';
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-system-font.ts';
 import { getPreferredLanguages } from './skia-text-measurer.ts';
 import {
@@ -438,27 +439,6 @@ function resolveNumericFontWeight(weight: string | number | undefined): number {
   if (w === 'black' || w === 900 || w === '900') return 900;
   const num = Number(w);
   return Number.isFinite(num) ? Math.min(900, Math.max(100, num)) : 400;
-}
-
-/**
- * Apple CoreText `UIFont.systemFont(ofSize:)` optical tracking table for SF Pro.
- * Applied when no explicit `letterSpacing` is provided and the system SF Pro font is used.
- */
-function resolveAppleSystemTracking(fontSize: number): number | undefined {
-  if (fontSize <= 9.5) return 0.17;
-  if (fontSize <= 10.5) return 0.12;
-  if (fontSize <= 11.5) return 0.06;
-  if (fontSize <= 12) return undefined;
-  if (fontSize <= 13.5) return -0.08;
-  if (fontSize <= 14.5) return -0.15;
-  if (fontSize <= 15.5) return -0.23;
-  if (fontSize <= 16.5) return -0.31;
-  if (fontSize <= 17.5) return -0.43;
-  if (fontSize <= 20.5) return -0.45;
-  if (fontSize <= 23.5) return -0.26;
-  if (fontSize <= 27.5) return 0.36;
-  if (fontSize <= 33.5) return 0.38;
-  return 0.4;
 }
 
 function buildSkiaParagraph(
