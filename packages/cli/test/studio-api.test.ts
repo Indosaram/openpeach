@@ -1458,3 +1458,347 @@ describe('StudioTunnelManager & Public Share QR', () => {
     expect(customStarted.publicUrl).toBe('https://studio.example.com');
   });
 });
+
+describe('Multimodal Vision Self-Verification (OpenAI, Anthropic, Gemini)', () => {
+  const TINY_PNG =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  test('delivers Vision image payloads with mimeType across OpenAI (detail: high), Anthropic (image.source), and Gemini (inlineData)', async () => {
+    const providers: Array<{
+      name: 'openai' | 'anthropic' | 'gemini';
+      mimeType: 'image/png' | 'image/jpeg';
+      makeToolResp: () => Response;
+      makeFinalResp: () => Response;
+      assertVisionBody: (body: Record<string, unknown>) => void;
+    }> = [
+      {
+        name: 'openai',
+        mimeType: 'image/jpeg',
+        makeToolResp: () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({ thought: 'Inspect visually', tool: 'preview_inspect', args: {} }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          ),
+        makeFinalResp: () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({ reply: 'OpenAI Vision verified.', edits: [] }) } }],
+            }),
+            { status: 200 }
+          ),
+        assertVisionBody: (body) => {
+          const msgs = body.messages as Array<{ role: string; content: unknown }>;
+          const imgMsg = msgs.find((m) => Array.isArray(m.content));
+          expect(imgMsg).toBeDefined();
+          const parts = imgMsg!.content as Array<Record<string, unknown>>;
+          const imgPart = parts.find((p) => p.type === 'image_url') as
+            | { image_url: { url: string; detail: string } }
+            | undefined;
+          expect(imgPart).toBeDefined();
+          expect(imgPart!.image_url.url).toBe(`data:image/jpeg;base64,${TINY_PNG}`);
+          expect(imgPart!.image_url.detail).toBe('high');
+        },
+      },
+      {
+        name: 'anthropic',
+        mimeType: 'image/png',
+        makeToolResp: () =>
+          new Response(
+            JSON.stringify({
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ thought: 'Inspect visually', tool: 'preview_inspect', args: {} }),
+                },
+              ],
+            }),
+            { status: 200 }
+          ),
+        makeFinalResp: () =>
+          new Response(
+            JSON.stringify({
+              content: [{ type: 'text', text: JSON.stringify({ reply: 'Anthropic Vision verified.', edits: [] }) }],
+            }),
+            { status: 200 }
+          ),
+        assertVisionBody: (body) => {
+          const msgs = body.messages as Array<{ role: string; content: unknown }>;
+          const imgMsg = msgs.find((m) => Array.isArray(m.content));
+          expect(imgMsg).toBeDefined();
+          const parts = imgMsg!.content as Array<Record<string, unknown>>;
+          const imgPart = parts.find((p) => p.type === 'image') as
+            | { source: { type: string; media_type: string; data: string } }
+            | undefined;
+          expect(imgPart).toBeDefined();
+          expect(imgPart!.source).toEqual({
+            type: 'base64',
+            media_type: 'image/png',
+            data: TINY_PNG,
+          });
+        },
+      },
+      {
+        name: 'gemini',
+        mimeType: 'image/jpeg',
+        makeToolResp: () =>
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({ thought: 'Inspect visually', tool: 'preview_inspect', args: {} }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          ),
+        makeFinalResp: () =>
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [{ text: JSON.stringify({ reply: 'Gemini Vision verified.', edits: [] }) }],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          ),
+        assertVisionBody: (body) => {
+          const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+          const imgContent = contents.find((c) => c.parts.some((p) => 'inlineData' in p));
+          expect(imgContent).toBeDefined();
+          const inlinePart = imgContent!.parts.find((p) => 'inlineData' in p) as {
+            inlineData: { mimeType: string; data: string };
+          };
+          expect(inlinePart.inlineData).toEqual({
+            mimeType: 'image/jpeg',
+            data: TINY_PNG,
+          });
+        },
+      },
+    ];
+
+    for (const p of providers) {
+      const projectDir = makeTempProject({
+        'App.swift': 'import SwiftUI\nstruct AppView: View { var body: some View { Text("Hello") } }\n',
+      });
+      const session = new StudioSession(projectDir);
+      const previewBridge = new StudioPreviewBridge();
+      const capturedBodies: Array<Record<string, unknown>> = [];
+      let callCount = 0;
+
+      const result = await session.chat({
+        message: 'Check the preview visually',
+        providerConfig: { provider: p.name, apiKey: `key-${p.name}` },
+        previewBridge,
+        broadcastFn: (payload) => {
+          if (payload.type === 'studio_preview_cmd' && typeof payload.requestId === 'string') {
+            queueMicrotask(() => {
+              previewBridge.resolveResult(payload.requestId as string, {
+                ok: true,
+                pngBase64: TINY_PNG,
+                mimeType: p.mimeType,
+                imageDimensions: { width: 250, height: 540 },
+                viewport: { width: 393, height: 852 },
+                frameNumber: 12,
+                texts: ['Hello'],
+              });
+            });
+          }
+        },
+        fetchFn: (async (_url, init) => {
+          callCount += 1;
+          capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return callCount === 1 ? p.makeToolResp() : p.makeFinalResp();
+        }) as unknown as typeof fetch,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(capturedBodies.length).toBe(2);
+      p.assertVisionBody(capturedBodies[1]!);
+    }
+  });
+
+  test('triggers live preview reload on build_and_check before preview_inspect and compacts older screenshots beyond latest 2', async () => {
+    const projectDir = makeTempProject({
+      'SlopeScene.swift': 'let riderOffset: Double = 150.0\n',
+    });
+    const session = new StudioSession(projectDir);
+    const previewBridge = new StudioPreviewBridge();
+    const eventsOrder: string[] = [];
+    let snapIdx = 0;
+    const seenRequests: Array<Record<string, unknown>> = [];
+    let llmTurn = 0;
+
+    const result = await session.chat({
+      message: 'Fix rider offset and visually verify',
+      providerConfig: { provider: 'openai', apiKey: 'sk-vision-loop' },
+      previewBridge,
+      previewReloadSettleMs: 0,
+      rebuild: async () => {
+        eventsOrder.push('rebuild');
+      },
+      onReloadBroadcast: (changedFile) => {
+        eventsOrder.push(`reload:${changedFile}`);
+      },
+      broadcastFn: (payload) => {
+        if (payload.type === 'studio_preview_cmd' && typeof payload.requestId === 'string') {
+          snapIdx += 1;
+          const idx = snapIdx;
+          eventsOrder.push(`inspect:${idx}`);
+          queueMicrotask(() => {
+            previewBridge.resolveResult(payload.requestId as string, {
+              ok: true,
+              pngBase64: `${TINY_PNG}`,
+              mimeType: 'image/png',
+              imageDimensions: { width: 248, height: 540 },
+              viewport: { width: 393, height: 852 },
+              frameNumber: idx * 10,
+              texts: [`frame-${idx}`],
+            });
+          });
+        }
+      },
+      fetchFn: (async (_url, init) => {
+        llmTurn += 1;
+        seenRequests.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        if (llmTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      thought: 'Inspect initial broken frame',
+                      tool: 'preview_inspect',
+                      args: {},
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (llmTurn === 2) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      thought: 'Fix riderOffset to 0.0',
+                      tool: 'write_file',
+                      args: { path: 'SlopeScene.swift', content: 'let riderOffset: Double = 0.0\n' },
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (llmTurn === 3) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      thought: 'Build and reload preview before visual check',
+                      tool: 'build_and_check',
+                      args: {},
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (llmTurn === 4) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      thought: 'Inspect reloaded preview',
+                      tool: 'preview_inspect',
+                      args: {},
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (llmTurn === 5) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      thought: 'Tap to verify jump animation',
+                      tool: 'preview_tap',
+                      args: { x: 0.2, y: 0.85 },
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    reply: 'Fixed riderOffset and verified visually across 3 screenshots.',
+                    edits: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(session.readFile('SlopeScene.swift')).toBe('let riderOffset: Double = 0.0\n');
+    // Verify build_and_check reloaded the browser preview BEFORE the 2nd preview_inspect!
+    expect(eventsOrder).toEqual(['inspect:1', 'rebuild', 'reload:SlopeScene.swift', 'inspect:2', 'inspect:3']);
+
+    // On turn 6 (after 3 screenshots), only the latest 2 screenshots should remain as image_url blocks
+    const lastReq = seenRequests[seenRequests.length - 1]!;
+    const lastMsgs = lastReq.messages as Array<{ role: string; content: unknown }>;
+    const imageMsgs = lastMsgs.filter((m) => Array.isArray(m.content));
+    expect(imageMsgs.length).toBe(2);
+    const omittedMsg = lastMsgs.find(
+      (m) => typeof m.content === 'string' && m.content.includes('[earlier screenshot omitted')
+    );
+    expect(omittedMsg).toBeDefined();
+  });
+});
+

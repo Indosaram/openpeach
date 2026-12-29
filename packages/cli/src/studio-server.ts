@@ -808,6 +808,8 @@ export interface StudioPreviewActionResult {
   timedOut?: boolean;
   note?: string;
   pngBase64?: string;
+  mimeType?: 'image/png' | 'image/jpeg';
+  imageDimensions?: { width: number; height: number };
   viewport?: { width: number; height: number };
   frameNumber?: number;
   texts?: string[];
@@ -900,6 +902,8 @@ export class StudioPreviewBridge {
     entry.resolve({
       ok: payload.ok ?? true,
       ...(payload.pngBase64 !== undefined ? { pngBase64: payload.pngBase64 } : {}),
+      ...(payload.mimeType !== undefined ? { mimeType: payload.mimeType } : {}),
+      ...(payload.imageDimensions !== undefined ? { imageDimensions: payload.imageDimensions } : {}),
       ...(payload.viewport !== undefined ? { viewport: payload.viewport } : {}),
       ...(payload.frameNumber !== undefined ? { frameNumber: payload.frameNumber } : {}),
       ...(Array.isArray(payload.texts) ? { texts: payload.texts } : {}),
@@ -1230,6 +1234,8 @@ export interface StudioChatOptions {
   history?: StudioChatMessage[];
   providerConfig?: StudioChatProviderConfig;
   rebuild?: () => Promise<void>;
+  onReloadBroadcast?: (changedFile: string) => void;
+  previewReloadSettleMs?: number;
   fetchFn?: typeof fetch;
   env?: Record<string, string | undefined>;
   maxRepairAttempts?: number;
@@ -1364,7 +1370,7 @@ interface OpenAiToolCall {
 }
 
 type AgentConversationMessage =
-  | { role: 'user'; content: string; imageBase64?: string }
+  | { role: 'user'; content: string; imageBase64?: string; imageMimeType?: 'image/png' | 'image/jpeg' }
   | { role: 'assistant'; content: string | null; tool_calls?: OpenAiToolCall[] }
   | { role: 'tool'; tool_call_id: string; name: string; content: string };
 
@@ -1603,14 +1609,43 @@ function stripDataUrlPrefix(base64: string): string {
   return idx !== -1 ? base64.slice(idx + 'base64,'.length).trim() : base64.trim();
 }
 
+const MAX_RETAINED_VISION_IMAGES = 2;
+
+function compactConversationImages(
+  messages: AgentConversationMessage[],
+  maxImages: number = MAX_RETAINED_VISION_IMAGES
+): AgentConversationMessage[] {
+  const imageIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.role === 'user' && m.imageBase64) {
+      imageIndices.push(i);
+    }
+  }
+  if (imageIndices.length <= maxImages) {
+    return messages;
+  }
+  const keepSet = new Set(imageIndices.slice(-maxImages));
+  return messages.map((m, idx) => {
+    if (m.role === 'user' && m.imageBase64 && !keepSet.has(idx)) {
+      return {
+        role: 'user',
+        content: `${m.content}\n[earlier screenshot omitted to preserve context window]`,
+      };
+    }
+    return m;
+  });
+}
+
 async function callLlmProvider(
   resolved: ResolvedLlmProvider,
   systemPrompt: string,
-  messages: AgentConversationMessage[],
+  rawMessages: AgentConversationMessage[],
   fetchFn: typeof fetch,
   options: { enableTools?: boolean } = {}
 ): Promise<LlmCallResult> {
   validateLlmBaseUrl(resolved.baseUrl);
+  const messages = compactConversationImages(rawMessages);
   const timeoutSignal =
     typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
       ? AbortSignal.timeout(60_000)
@@ -1627,11 +1662,12 @@ async function callLlmProvider(
       }
       if (m.role === 'user' && m.imageBase64) {
         const cleanB64 = stripDataUrlPrefix(m.imageBase64);
+        const mime = m.imageMimeType ?? 'image/png';
         return {
           role: 'user',
           content: [
             { type: 'text', text: m.content },
-            { type: 'image_url', image_url: { url: `data:image/png;base64,${cleanB64}` } },
+            { type: 'image_url', image_url: { url: `data:${mime};base64,${cleanB64}`, detail: 'high' } },
           ],
         };
       }
@@ -1708,7 +1744,7 @@ async function callLlmProvider(
                   type: 'image',
                   source: {
                     type: 'base64',
-                    media_type: 'image/png',
+                    media_type: m.imageMimeType ?? 'image/png',
                     data: stripDataUrlPrefix(m.imageBase64),
                   },
                 },
@@ -1752,7 +1788,7 @@ async function callLlmProvider(
               { text: m.content },
               {
                 inlineData: {
-                  mimeType: 'image/png',
+                  mimeType: m.imageMimeType ?? 'image/png',
                   data: stripDataUrlPrefix(m.imageBase64),
                 },
               },
@@ -1796,14 +1832,15 @@ function buildStudioSystemPrompt(projectFiles: Array<{ path: string; content: st
     '   - search_code: { "query": "<substring>" }',
     '   - write_file: { "path": "<relative/File.swift>", "content": "<full file content>" }',
     '   - delete_file: { "path": "<relative/File.swift>" }',
-    '   - build_and_check: {} (compiles the Swift project and returns compiler diagnostics)',
-    '   - preview_inspect: {} (captures live preview snapshot, visible UI texts, viewport, and frameNumber)',
-    '   - preview_tap: { "x": 0.5, "y": 0.5 } (taps normalized 0..1 coordinates on the live preview and returns updated snapshot + texts)',
+    '   - build_and_check: {} (compiles the Swift project, reloads the live preview on success, and returns compiler diagnostics)',
+    '   - preview_inspect: {} (captures a live visual screenshot image + visible UI texts, viewport, and frameNumber from the connected preview)',
+    '   - preview_tap: { "x": 0.5, "y": 0.5 } (taps normalized 0..1 coordinates on the live preview and returns the updated screenshot image + texts)',
     'B) Return your final response JSON: { "reply": "<short explanation>", "edits": [{ "path": "<relative/File.swift>", "content": "<full updated Swift file content>" }] }.',
     'Rules:',
     '1. Always return valid JSON.',
     '2. Only edit relative .swift/.json paths inside the project. Never modify Package.swift or Package.resolved.',
     '3. Ensure code compiles cleanly with Swift 6 / SwiftWasm and OpenPeachSDK.',
+    '4. Visual self-verification: after build_and_check succeeds on visual, layout, theme, or gameplay edits, call preview_inspect (and preview_tap to verify interactive controls when relevant) to inspect the rendered screenshot. Check for overlapping HUD/text, clipping, floating sprites, broken contrast, or blank canvas. If you spot a visual defect, fix it with write_file, rebuild with build_and_check, and re-verify before replying.',
     '',
     'Current project Swift files:',
     fileListing || '(empty project)',
@@ -2573,13 +2610,20 @@ export class StudioSession {
 
     const executeAgentTool = async (
       call: ParsedAgentToolCall
-    ): Promise<{ result: Record<string, unknown>; ok: boolean; summary: string; imageBase64?: string }> => {
+    ): Promise<{
+      result: Record<string, unknown>;
+      ok: boolean;
+      summary: string;
+      imageBase64?: string;
+      imageMimeType?: 'image/png' | 'image/jpeg';
+    }> => {
       const startedAt = Date.now();
       const stepNumber = agentSteps.length + 1;
       let ok = true;
       let summary = '';
       let result: Record<string, unknown>;
       let imageBase64: string | undefined;
+      let imageMimeType: 'image/png' | 'image/jpeg' | undefined;
 
       options.onEvent?.({
         type: 'step',
@@ -2642,8 +2686,23 @@ export class StudioSession {
               if (sawBuildFailureInLoop) {
                 repairedInLoop = true;
               }
-              summary = 'Build succeeded';
-              result = { ok: true };
+              let previewReloaded = false;
+              if (allEditedPaths.size > 0 && options.onReloadBroadcast) {
+                const editedList = Array.from(allEditedPaths);
+                options.onReloadBroadcast(editedList[editedList.length - 1] ?? 'App.swift');
+                previewReloaded = true;
+                const settleMs =
+                  typeof options.previewReloadSettleMs === 'number'
+                    ? Math.max(0, options.previewReloadSettleMs)
+                    : options.previewBridge
+                      ? 350
+                      : 0;
+                if (settleMs > 0) {
+                  await new Promise((r) => setTimeout(r, settleMs));
+                }
+              }
+              summary = previewReloaded ? 'Build succeeded (preview reloaded)' : 'Build succeeded';
+              result = { ok: true, previewReloaded };
             } catch (buildErr) {
               const errMsg = buildErr instanceof Error ? buildErr.message : String(buildErr);
               ok = false;
@@ -2686,13 +2745,21 @@ export class StudioSession {
               const hasScreenshot = typeof snap.pngBase64 === 'string' && snap.pngBase64.length > 0;
               if (hasScreenshot) {
                 imageBase64 = snap.pngBase64;
+                imageMimeType = snap.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png';
               }
-              summary = `Inspected preview (frame ${snap.frameNumber ?? '?'}, ${texts.length} texts${hasScreenshot ? ', screenshot' : ''})`;
+              const dimLabel = snap.imageDimensions
+                ? `${snap.imageDimensions.width}x${snap.imageDimensions.height}`
+                : snap.viewport
+                  ? `${snap.viewport.width}x${snap.viewport.height}`
+                  : '';
+              summary = `Inspected preview (frame ${snap.frameNumber ?? '?'}, ${texts.length} texts${hasScreenshot ? `, ${dimLabel || 'vision'} screenshot` : ''})`;
               result = {
                 ok: true,
                 action: 'snapshot',
                 frameNumber: snap.frameNumber ?? null,
                 viewport: snap.viewport ?? null,
+                imageDimensions: snap.imageDimensions ?? null,
+                mimeType: hasScreenshot ? imageMimeType : null,
                 texts,
                 hasScreenshot,
                 observation: `Frame ${snap.frameNumber ?? '?'} visible texts: ${texts.slice(0, 20).join(' | ') || '(none)'}`,
@@ -2741,8 +2808,9 @@ export class StudioSession {
               const hasScreenshot = typeof snap.pngBase64 === 'string' && snap.pngBase64.length > 0;
               if (hasScreenshot) {
                 imageBase64 = snap.pngBase64;
+                imageMimeType = snap.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png';
               }
-              summary = `Tapped (${x.toFixed(2)}, ${y.toFixed(2)}) -> frame ${snap.frameNumber ?? '?'}, ${texts.length} texts`;
+              summary = `Tapped (${x.toFixed(2)}, ${y.toFixed(2)}) -> frame ${snap.frameNumber ?? '?'}, ${texts.length} texts${hasScreenshot ? ', vision screenshot' : ''}`;
               result = {
                 ok: true,
                 action: 'tap',
@@ -2750,6 +2818,8 @@ export class StudioSession {
                 y,
                 frameNumber: snap.frameNumber ?? null,
                 viewport: snap.viewport ?? null,
+                imageDimensions: snap.imageDimensions ?? null,
+                mimeType: hasScreenshot ? imageMimeType : null,
                 texts,
                 hasScreenshot,
                 observation: `After tap (${x.toFixed(2)}, ${y.toFixed(2)}), frame ${snap.frameNumber ?? '?'} visible texts: ${texts.slice(0, 20).join(' | ') || '(none)'}`,
@@ -2787,7 +2857,7 @@ export class StudioSession {
         durationMs,
       });
 
-      return { result, ok, summary, imageBase64 };
+      return { result, ok, summary, imageBase64, imageMimeType };
     };
 
     let finalResult: StudioChatResult | null = null;
@@ -2858,10 +2928,14 @@ export class StudioSession {
             });
           }
 
-          let lastNativeImage: { tool: string; imageBase64: string } | null = null;
+          let lastNativeImage: {
+            tool: string;
+            imageBase64: string;
+            imageMimeType?: 'image/png' | 'image/jpeg';
+          } | null = null;
           for (const tc of pendingToolCalls) {
             toolStepsUsed += 1;
-            const { result, imageBase64 } = await executeAgentTool(tc);
+            const { result, imageBase64, imageMimeType } = await executeAgentTool(tc);
             if (tc.native) {
               conversation.push({
                 role: 'tool',
@@ -2870,13 +2944,13 @@ export class StudioSession {
                 content: JSON.stringify(result),
               });
               if (imageBase64) {
-                lastNativeImage = { tool: tc.tool, imageBase64 };
+                lastNativeImage = { tool: tc.tool, imageBase64, imageMimeType };
               }
             } else {
               conversation.push({
                 role: 'user',
                 content: `Tool result (${tc.tool}):\n${JSON.stringify(result)}`,
-                ...(imageBase64 ? { imageBase64 } : {}),
+                ...(imageBase64 ? { imageBase64, imageMimeType } : {}),
               });
             }
             if (toolStepsUsed >= maxAgentSteps) {
@@ -2887,8 +2961,9 @@ export class StudioSession {
           if (lastNativeImage) {
             conversation.push({
               role: 'user',
-              content: `Live preview screenshot captured by ${lastNativeImage.tool}.`,
+              content: `Live preview screenshot captured by ${lastNativeImage.tool}. Inspect it visually for layout, contrast, clipping, sprite alignment, or gameplay bugs before deciding whether to edit or finish.`,
               imageBase64: lastNativeImage.imageBase64,
+              imageMimeType: lastNativeImage.imageMimeType,
             });
           }
 
@@ -3305,6 +3380,8 @@ export async function handleStudioApiRequest(
       requestId?: string;
       ok?: boolean;
       pngBase64?: string;
+      mimeType?: string;
+      imageDimensions?: { width: number; height: number };
       viewport?: { width: number; height: number };
       frameNumber?: number;
       texts?: string[];
@@ -3321,6 +3398,13 @@ export async function handleStudioApiRequest(
     const resolved = hooks.previewBridge.resolveResult(body.requestId.trim(), {
       ok: body.ok ?? true,
       pngBase64: typeof body.pngBase64 === 'string' ? body.pngBase64 : undefined,
+      mimeType: body.mimeType === 'image/jpeg' ? 'image/jpeg' : body.mimeType === 'image/png' ? 'image/png' : undefined,
+      imageDimensions:
+        body.imageDimensions &&
+        typeof body.imageDimensions.width === 'number' &&
+        typeof body.imageDimensions.height === 'number'
+          ? { width: body.imageDimensions.width, height: body.imageDimensions.height }
+          : undefined,
       viewport:
         body.viewport &&
         typeof body.viewport.width === 'number' &&
@@ -3453,6 +3537,7 @@ export async function handleStudioApiRequest(
         history: body.history,
         providerConfig: body.providerConfig,
         rebuild: hooks.rebuild ? () => hooks.rebuild!('ai-chat') : undefined,
+        onReloadBroadcast: hooks.onReloadBroadcast,
         fetchFn: hooks.fetchFn,
         env: hooks.env,
         previewBridge: hooks.previewBridge,
@@ -3516,6 +3601,7 @@ export async function handleStudioApiRequest(
               history: body.history,
               providerConfig: body.providerConfig,
               rebuild: hooks.rebuild ? () => hooks.rebuild!('ai-chat') : undefined,
+              onReloadBroadcast: hooks.onReloadBroadcast,
               fetchFn: hooks.fetchFn,
               env: hooks.env,
               previewBridge: hooks.previewBridge,

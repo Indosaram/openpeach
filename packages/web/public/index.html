@@ -5283,9 +5283,13 @@
           }
           if (browserRuntimeTarget === 'landmarks-wasm') {
             browserRuntimeCache.delete('landmarks-wasm');
-            switchTargetPlatform('landmarks-wasm', { wasmUrl: msg.wasmUrl });
+            window.__OPENPEACH_STATE__.swiftReloadPromise = Promise.resolve(
+              switchTargetPlatform('landmarks-wasm', { wasmUrl: msg.wasmUrl })
+            ).catch(() => {});
           } else if (browserRuntimeTarget === 'swiftui-project') {
-            bootSwiftUIProject(window.__OPENPEACH_STATE__.runConfig || {}, msg.wasmUrl);
+            window.__OPENPEACH_STATE__.swiftReloadPromise = Promise.resolve(
+              bootSwiftUIProject(window.__OPENPEACH_STATE__.runConfig || {}, msg.wasmUrl)
+            ).catch(() => {});
           }
         } else if (msg.type === 'studio_control') {
           if (iosStudioPanel && typeof iosStudioPanel.setControlOwner === 'function') {
@@ -5302,6 +5306,12 @@
                     : 'Inspecting live preview...'
                 );
               }
+              if (window.__OPENPEACH_STATE__?.swiftReloadPromise) {
+                await Promise.race([
+                  window.__OPENPEACH_STATE__.swiftReloadPromise,
+                  new Promise((r) => setTimeout(r, 4000)),
+                ]);
+              }
               if (msg.action === 'tap' && browserRuntime && typeof browserRuntime.pointerDown === 'function') {
                 const lx = Math.max(0, Math.min(LOGICAL_W, (Number(msg.x) || 0.5) * LOGICAL_W));
                 const ly = Math.max(0, Math.min(LOGICAL_H, (Number(msg.y) || 0.5) * LOGICAL_H));
@@ -5316,6 +5326,7 @@
                 }
                 await new Promise((r) => setTimeout(r, 120));
               }
+              await new Promise((r) => requestAnimationFrame(() => r()));
               const texts = [];
               const collectTexts = (node) => {
                 if (!node || texts.length >= 40) return;
@@ -5324,16 +5335,112 @@
                   for (const child of node.children) collectTexts(child);
                 }
               };
+              let latestSnap = null;
               if (browserRuntime && typeof browserRuntime.getSnapshot === 'function') {
-                const snap = browserRuntime.getSnapshot();
-                collectTexts(snap?.scene || snap?.layoutTree || snap);
+                latestSnap = browserRuntime.getSnapshot();
+                collectTexts(latestSnap?.scene || latestSnap?.layoutTree || latestSnap);
+              }
+              // Re-render synchronously right before canvas capture so WebGL (preserveDrawingBuffer: false)
+              // has a fresh, non-cleared drawing buffer in the exact same JS turn.
+              if (latestSnap) {
+                presentBrowserResult(latestSnap);
+              } else if (lastBrowserResult) {
+                presentBrowserResult(lastBrowserResult);
               }
               let pngBase64 = undefined;
+              let mimeType = 'image/png';
+              let imageDimensions = undefined;
               try {
-                if (typeof canvas.toDataURL === 'function') {
-                  const dataUrl = canvas.toDataURL('image/png');
+                const encodeSourceToBase64 = (source, srcW, srcH) => {
+                  const maxEdge = 540;
+                  const scale = Math.min(1, maxEdge / Math.max(srcW, srcH, 1));
+                  const dstW = Math.max(1, Math.round(srcW * scale));
+                  const dstH = Math.max(1, Math.round(srcH * scale));
+                  const offscreen = document.createElement('canvas');
+                  offscreen.width = dstW;
+                  offscreen.height = dstH;
+                  const octx = offscreen.getContext('2d');
+                  if (!octx) return null;
+                  octx.imageSmoothingEnabled = true;
+                  octx.imageSmoothingQuality = 'high';
+                  octx.drawImage(source, 0, 0, dstW, dstH);
+                  let outMime = 'image/png';
+                  let dataUrl = offscreen.toDataURL('image/png');
                   if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/png;base64,')) {
-                    pngBase64 = dataUrl.slice('data:image/png;base64,'.length);
+                    let b64 = dataUrl.slice('data:image/png;base64,'.length);
+                    if (b64.length > 360000) {
+                      const jpgUrl = offscreen.toDataURL('image/jpeg', 0.85);
+                      if (typeof jpgUrl === 'string' && jpgUrl.startsWith('data:image/jpeg;base64,')) {
+                        b64 = jpgUrl.slice('data:image/jpeg;base64,'.length);
+                        outMime = 'image/jpeg';
+                      }
+                    }
+                    return { b64, mimeType: outMime, dims: { width: dstW, height: dstH } };
+                  }
+                  return null;
+                };
+
+                if (worker) {
+                  const capReqId = `studio-cap-${msg.requestId}-${Date.now()}`;
+                  const workerCapture = await new Promise((resolve) => {
+                    const prevHandler = window.__OPENPEACH_ON_CAPTURE_RESULT__;
+                    const timer = setTimeout(() => {
+                      window.__OPENPEACH_ON_CAPTURE_RESULT__ = prevHandler;
+                      resolve(null);
+                    }, 2500);
+                    window.__OPENPEACH_ON_CAPTURE_RESULT__ = (capMsg) => {
+                      if (capMsg && capMsg.requestId === capReqId) {
+                        clearTimeout(timer);
+                        window.__OPENPEACH_ON_CAPTURE_RESULT__ = prevHandler;
+                        resolve(capMsg);
+                        return;
+                      }
+                      if (typeof prevHandler === 'function') prevHandler(capMsg);
+                    };
+                    worker.postMessage({
+                      type: 'capture_png',
+                      requestId: capReqId,
+                      frameNumber: window.__OPENPEACH_STATE__?.frameNumber || 0,
+                    });
+                  });
+
+                  if (workerCapture && workerCapture.ok) {
+                    const blob =
+                      workerCapture.blob instanceof Blob
+                        ? workerCapture.blob
+                        : workerCapture.pngBytes
+                          ? new Blob([workerCapture.pngBytes], { type: 'image/png' })
+                          : null;
+                    if (blob) {
+                      if (typeof createImageBitmap === 'function') {
+                        const bitmap = await createImageBitmap(blob);
+                        const encoded = encodeSourceToBase64(bitmap, bitmap.width, bitmap.height);
+                        bitmap.close?.();
+                        if (encoded) {
+                          pngBase64 = encoded.b64;
+                          mimeType = encoded.mimeType;
+                          imageDimensions = encoded.dims;
+                        }
+                      }
+                      if (!pngBase64) {
+                        const buf = await blob.arrayBuffer();
+                        const bytes = new Uint8Array(buf);
+                        let bin = '';
+                        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                        pngBase64 = btoa(bin);
+                        mimeType = 'image/png';
+                        imageDimensions = { width: Math.round(LOGICAL_W), height: Math.round(LOGICAL_H) };
+                      }
+                    }
+                  }
+                } else {
+                  const srcW = canvas.width || Math.round(LOGICAL_W) || 393;
+                  const srcH = canvas.height || Math.round(LOGICAL_H) || 852;
+                  const encoded = encodeSourceToBase64(canvas, srcW, srcH);
+                  if (encoded) {
+                    pngBase64 = encoded.b64;
+                    mimeType = encoded.mimeType;
+                    imageDimensions = encoded.dims;
                   }
                 }
               } catch {}
@@ -5343,7 +5450,8 @@
                 body: JSON.stringify({
                   requestId: msg.requestId,
                   ok: true,
-                  ...(pngBase64 ? { pngBase64 } : {}),
+                  ...(pngBase64 ? { pngBase64, mimeType } : {}),
+                  ...(imageDimensions ? { imageDimensions } : {}),
                   viewport: { width: LOGICAL_W, height: LOGICAL_H },
                   frameNumber: window.__OPENPEACH_STATE__?.frameNumber || 0,
                   texts,
