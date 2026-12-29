@@ -92,6 +92,8 @@ struct SlopeRenderer {
     private let w: Double
     private let h: Double
     private let scale: Double
+    private let anchorX: Double
+    private let anchorY: Double
     private var palette: ScenePalette { Self.palette }
 
     init(engine: PowderlineEngine, size: CGSize) {
@@ -99,16 +101,19 @@ struct SlopeRenderer {
         self.size = size
         self.w = Double(size.width)
         self.h = Double(size.height)
-        // 870 world points tall at rest, so iPhone and iPad frame the same slice of mountain.
-        self.scale = Double(size.height) / 870.0 * engine.zoom
+        // 720 world points tall at rest, so iPhone and iPad frame the same slice of mountain.
+        self.scale = Double(size.height) / 720.0 * engine.zoom
+        // The rider pulls ahead of the camera when accelerating and drops back when braking.
+        self.anchorX = w * (0.29 + 0.10 * max(-0.6, min(0.8, engine.rush)))
+        self.anchorY = h * 0.60 + sin(engine.time * 62) * 9 * engine.jolt * scale
     }
 
     private func point(_ x: Double, _ y: Double) -> CGPoint {
-        CGPoint(x: (x - engine.riderX) * scale + w * 0.30, y: (y - engine.cameraY) * scale + h * 0.60)
+        CGPoint(x: (x - engine.riderX) * scale + anchorX, y: (y - engine.cameraY) * scale + anchorY)
     }
 
     private func worldX(_ screenX: Double) -> Double {
-        (screenX - w * 0.30) / scale + engine.riderX
+        (screenX - anchorX) / scale + engine.riderX
     }
 
     private func circle(_ center: CGPoint, _ radius: Double) -> CGRect {
@@ -124,9 +129,9 @@ struct SlopeRenderer {
         drawOrb(context)
         drawStrip(context, clouds, top: 0.0, height: 0.42, aspect: 3.2, parallax: 0.012, drift: 3,
                   opacity: PowderlineEngine.isNightMode ? 0.10 : 0.92)
-        drawStrip(context, peaks, top: 0.30, height: 0.27, aspect: 5.52, parallax: 0.03, shift: 0.62)
+        drawStrip(context, peaks, top: 0.30, height: 0.27, aspect: 5.52, parallax: 0.05, shift: 0.62)
         drawHaze(context, from: 0.32, to: 0.62, strength: 0.72)
-        drawStrip(context, peaks, top: 0.33, height: 0.38, aspect: 5.52, parallax: 0.07)
+        drawStrip(context, peaks, top: 0.33, height: 0.38, aspect: 5.52, parallax: 0.13)
         drawHaze(context, from: 0.50, to: 0.76, strength: 0.62)
         drawSnowfall(context, count: 26, radius: 1.1, speed: 26, drift: 0.25, opacity: 0.55)
         drawTreeLine(context)
@@ -134,14 +139,15 @@ struct SlopeRenderer {
         drawSlope(context)
         drawPineShadows(context)
         drawCourse(context)
+        drawWind(context)
         drawTrail(context)
         drawKickersAndRocks(context)
         drawPickups(context)
         drawScarf(context)
         drawRider(context)
         drawParticles(context)
-        drawSnowfall(context, count: 16, radius: 2.0, speed: 64, drift: 0.8, opacity: 0.7)
-        drawSnowfall(context, count: 7, radius: 3.6, speed: 120, drift: 1.5, opacity: 0.32)
+        drawSnowfall(context, count: 24, radius: 1.2, speed: 64, drift: 1.4, opacity: 0.55)
+        drawSnowfall(context, count: 8, radius: 1.9, speed: 120, drift: 3.4, opacity: 0.26)
     }
 
     // MARK: - Sky
@@ -270,7 +276,7 @@ struct SlopeRenderer {
     /// Small trees on a far shoulder, half sunk in haze.
     private func drawTreeLine(_ context: GraphicsContext) {
         let unit = h / 870.0
-        let offset = engine.riderX * 0.32 * unit
+        let offset = engine.riderX * 0.42 * unit
         func ridge(_ x: Double) -> Double {
             (0.69 + sin(x / unit * 0.006) * 0.022 + sin(x / unit * 0.013 + 2) * 0.012) * h
         }
@@ -377,6 +383,25 @@ struct SlopeRenderer {
         context.stroke(dashes, with: .color(palette.courseLine.opacity(0.75)), style: StrokeStyle(lineWidth: 4 * scale, lineCap: .round, lineJoin: .round))
     }
 
+    /// Loose snow blown along the surface; the streaks grow with speed.
+    private func drawWind(_ context: GraphicsContext) {
+        let gap = 74.0
+        let blown = engine.time * 90
+        let reach = 0.16 * engine.speed
+        var streaks = Path()
+        for i in Int(((worldX(-reach * scale) + blown) / gap).rounded(.down)) - 1...Int(((worldX(w) + blown) / gap).rounded(.up)) {
+            let start = (Double(i) + Mountain.hash(i + 7000)) * gap - blown
+            let depth = 8 + 190 * Mountain.hash(i + 7100)
+            let length = reach * (0.5 + 0.9 * Mountain.hash(i + 7200))
+            for k in 0...4 {
+                let x = start + length * Double(k) / 4
+                let p = point(x, Mountain.snow(x) + depth)
+                if k == 0 { streaks.move(to: p) } else { streaks.addLine(to: p) }
+            }
+        }
+        context.stroke(streaks, with: .color(palette.crest.opacity(0.42)), style: StrokeStyle(lineWidth: 1.7 * scale, lineCap: .round, lineJoin: .round))
+    }
+
     private func drawTrail(_ context: GraphicsContext) {
         let left = worldX(-10)
         var path = Path()
@@ -415,12 +440,14 @@ struct SlopeRenderer {
                 ramp.addLine(to: point(x, Mountain.snow(x) + 3))
             }
             ramp.closeSubpath()
+            // Shaded under the lip, then back to the slope's own color so the foot has no seam.
+            context.fill(ramp, with: .color(palette.snowTop))
             context.fill(
                 ramp,
                 with: .linearGradient(
-                    Gradient(colors: [palette.snowTop, palette.snowBottom]),
+                    Gradient(colors: [palette.shadow.opacity(0), palette.shadow.opacity(0.45), palette.shadow.opacity(0)]),
                     startPoint: point(lip, Mountain.height(lip)),
-                    endPoint: point(lip, Mountain.snow(lip) + 26)
+                    endPoint: point(lip, Mountain.snow(lip) + 3)
                 )
             )
             context.stroke(deck, with: .color(palette.courseLine), style: StrokeStyle(lineWidth: 4.2 * scale, lineCap: .round, lineJoin: .round))
@@ -563,12 +590,13 @@ struct SlopeRenderer {
         // Rotate around the hips in the air and around the board on snow.
         let pivot = engine.isAirborne ? -24.0 : 0.0
         rider.translateBy(x: 0, y: pivot)
-        rider.rotate(by: Angle(radians: engine.rotation))
+        // Tucking tips the rider into the slope, braking sits back on the tail.
+        rider.rotate(by: Angle(radians: engine.rotation + (engine.isAirborne ? 0 : engine.lean * 0.17)))
         if let spin = engine.spinProgress {
             let turn = cos(spin * 2 * .pi)
             rider.scaleBy(x: abs(turn) < 0.2 ? (turn < 0 ? -0.2 : 0.2) : turn, y: 1)
         }
-        let tucked = engine.isAirborne || engine.crouch > 0.7
+        let tucked = engine.isAirborne || engine.crouch > 0.7 || engine.lean > 0.5
         let width = 98.0
         let height = width * (tucked ? 424.0 : 462.0) / 640.0
         rider.draw(tucked ? flying : riding, in: CGRect(x: -width / 2, y: 2 - height - pivot, width: width, height: height))
@@ -577,8 +605,20 @@ struct SlopeRenderer {
     // MARK: - Snow
 
     private func drawParticles(_ context: GraphicsContext) {
+        for p in engine.particles where p.isPuff {
+            let t = max(0, min(1, p.life / p.maxLife))
+            let center = point(p.x, p.y)
+            let radius = p.radius * (2.1 - 1.3 * t) * scale
+            context.fill(
+                Path(ellipseIn: circle(center, radius)),
+                with: .radialGradient(
+                    Gradient(colors: [palette.crest.opacity(0.62 * t), palette.crest.opacity(0)]),
+                    center: center, startRadius: 0, endRadius: radius
+                )
+            )
+        }
         var buckets = [Path(), Path(), Path()]
-        for p in engine.particles {
+        for p in engine.particles where !p.isPuff {
             let t = max(0, min(1, p.life / p.maxLife))
             let bucket = min(2, Int(t * 3))
             buckets[bucket].addEllipse(in: circle(point(p.x, p.y), p.radius * (1.5 - 0.5 * t) * scale))
@@ -594,6 +634,9 @@ struct SlopeRenderer {
         let unit = h / 870.0
         let seed = Int(speed) * 31
         let spanX = w + 40, spanY = h + 40
+        // Each flake is drawn as the streak it leaves during one 1/40 s exposure.
+        let exposure = 1.0 / 40.0
+        let streakX = (engine.speed * drift + speed * 0.5) * exposure * unit
         var flakes = Path()
         for i in 0..<count {
             let rate = 0.7 + 0.6 * Mountain.hash(seed + i)
@@ -602,8 +645,12 @@ struct SlopeRenderer {
             let rawY = Mountain.hash(seed + i + 600) * spanY + engine.time * speed * rate * unit
             let x = rawX - (rawX / spanX).rounded(.down) * spanX - 20
             let y = rawY - (rawY / spanY).rounded(.down) * spanY - 20
-            flakes.addEllipse(in: circle(CGPoint(x: x, y: y), radius * rate * unit))
+            flakes.move(to: CGPoint(x: x, y: y))
+            flakes.addLine(to: CGPoint(x: x + streakX, y: y - speed * rate * exposure * unit))
         }
-        context.fill(flakes, with: .color(Color.white.opacity(opacity)))
+        context.stroke(
+            flakes, with: .color(Color.white.opacity(opacity)),
+            style: StrokeStyle(lineWidth: radius * 1.8 * unit, lineCap: .round)
+        )
     }
 }

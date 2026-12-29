@@ -12,6 +12,8 @@ public struct SnowParticle: Sendable {
     public var radius: Double
     public var life: Double
     public var maxLife: Double
+    /// Soft powder cloud that hangs in the air, instead of a falling clump.
+    public var isPuff = false
 }
 
 public struct Pickup: Sendable {
@@ -38,17 +40,17 @@ public struct TrickPopup: Sendable {
 /// The mountain: a pure function of world x (points, y down), so physics and renderer always agree.
 public enum Mountain {
     /// One feature group (kicker, coin arc, sometimes a rock) repeats every `segment` points.
-    public static let segment: Double = 1180
-    public static let kickerOffset: Double = 700
-    public static let kickerLength: Double = 130
-    public static let kickerHeight: Double = 42
-    public static let kickerDrop: Double = 26
-    public static let rockOffset: Double = 250
+    public static let segment: Double = 1950
+    public static let kickerOffset: Double = 1165
+    public static let kickerLength: Double = 210
+    public static let kickerHeight: Double = 60
+    public static let kickerDrop: Double = 36
+    public static let rockOffset: Double = 420
     /// The first rocks appear only after the player has had time to learn the controls.
     public static let firstRockSegment: Int = 4
 
     public static func snow(_ x: Double) -> Double {
-        x * 0.20 + sin(x * 0.0042) * 46.0 + sin(x * 0.0097 + 1.3) * 18.0
+        x * 0.28 + sin(x * 0.0026) * 66.0 + sin(x * 0.0059 + 1.3) * 22.0
     }
 
     public static func height(_ x: Double) -> Double {
@@ -83,15 +85,15 @@ public enum Mountain {
         let lipY = snow(lip) - kickerHeight
         var items: [Pickup] = []
         for i in 0..<4 {
-            let x = Double(index) * segment + 420 + Double(i) * 46
+            let x = Double(index) * segment + 690 + Double(i) * 76
             items.append(Pickup(id: index * 16 + i, x: x, y: snow(x) - 26, isStar: false))
         }
         for i in 0..<5 {
             let t = Double(i) / 4.0
             let arc = sin((0.18 + t * 0.64) * .pi)
-            items.append(Pickup(id: index * 16 + 4 + i, x: lip + 50 + t * 280, y: lipY + t * 44 - arc * 112, isStar: false))
+            items.append(Pickup(id: index * 16 + 4 + i, x: lip + 80 + t * 440, y: lipY + t * 100 - arc * 112, isStar: false))
         }
-        items.append(Pickup(id: index * 16 + 9, x: lip + 190, y: lipY - 172, isStar: true))
+        items.append(Pickup(id: index * 16 + 9, x: lip + 300, y: lipY - 150, isStar: true))
         return items
     }
 
@@ -107,7 +109,7 @@ public enum Mountain {
 public final class PowderlineEngine {
     // Tunable gameplay constants (targeted by Quick Mods & AI chat edits)
     public static let gravity: Double = 920.0
-    public static let baseSpeed: Double = 240.0
+    public static let baseSpeed: Double = 420.0
     public static let jumpVelocity: Double = -430.0
     public static let rampBoostVelocity: Double = -560.0
     public static let isNightMode: Bool = false
@@ -142,6 +144,10 @@ public final class PowderlineEngine {
     // Camera
     public private(set) var cameraY: Double = Mountain.height(0)
     public private(set) var zoom: Double = 1
+    /// Smoothed speed relative to cruising: above 0 the camera falls behind and opens up.
+    public private(set) var rush: Double = 0
+    /// Landing impact still ringing through the camera, 0...1.
+    public private(set) var jolt: Double = 0
 
     /// Steering dial, -1 (brake) ... 1 (tuck).
     public private(set) var lean: Double = 0
@@ -264,7 +270,7 @@ public final class PowderlineEngine {
         if !hasPlayed { autopilot() }
 
         let pitch = sin(Mountain.slopeAngle(riderX))
-        let cruise = Self.baseSpeed * (1.0 + (isAirborne ? 0.12 : pitch * 0.55)) * (1.0 + lean * 0.35) + min(90.0, riderX * 0.004)
+        let cruise = Self.baseSpeed * (1.0 + (isAirborne ? 0.12 : pitch * 0.55)) * (1.0 + lean * 0.45) + min(90.0, riderX * 0.004)
         speed += ((isTumbling ? cruise * 0.35 : cruise) - speed) * min(1, dt * 2.2)
 
         let previousX = riderX
@@ -287,14 +293,16 @@ public final class PowderlineEngine {
     private func autopilot() {
         let index = Mountain.segmentIndex(riderX)
         let toLip = Mountain.kickerLip(index) - riderX
-        if !isAirborne && toLip > 0 && toLip < 14 { jump() }
-        if !isAirborne, let rock = Mountain.rockX(index), rock > riderX, rock - riderX < 90 { jump() }
+        if !isAirborne && toLip > 0 && toLip < speed * 0.05 { jump() }
+        if !isAirborne, let rock = Mountain.rockX(index), rock > riderX, rock - riderX < speed * 0.36 { jump() }
         isPressed = isAirborne && pendingAutoFlip
         pressAge = isPressed ? 1 : 0
     }
 
     private var pendingAutoFlip: Bool {
-        Mountain.segmentIndex(riderX) % 2 == 0 && flips == 0 && altitude > 24 && rotation > -.pi * 1.7
+        // Only off a kicker: a hop over a rock is too short for a whole turn.
+        riderX > Mountain.kickerLip(Mountain.segmentIndex(riderX))
+            && Mountain.segmentIndex(riderX) % 2 == 0 && flips == 0 && altitude > 24 && rotation > -.pi * 1.7
     }
 
     private func ride(from previousX: Double, dt: Double) {
@@ -320,7 +328,8 @@ public final class PowderlineEngine {
         } else {
             rotation += (snowAngle - rotation) * min(1, dt * 14)
             crouch += (0.35 + 0.12 * sin(time * 2.1) - crouch) * min(1, dt * 7)
-            spray(count: 1, power: 0.35 + abs(sin(time * 1.7)) * 0.3)
+            // Carving either way throws more snow than running flat.
+            spray(count: 2, power: 0.45 + abs(sin(time * 1.7)) * 0.2 + abs(lean) * 0.45)
         }
     }
 
@@ -376,7 +385,8 @@ public final class PowderlineEngine {
             return
         }
         crouch = 1
-        spray(count: 14 + Int(impact * 20), power: 0.8 + impact * 0.9)
+        jolt = max(jolt, impact)
+        spray(count: 22 + Int(impact * 30), power: 0.8 + impact * 0.9)
         playSfx("land", volume: 0.5 + impact * 0.3, pitch: 1.0)
         if pendingPoints > 0 {
             if hasPlayed {
@@ -449,11 +459,13 @@ public final class PowderlineEngine {
     // MARK: - Camera, scarf, snow
 
     private func updateCamera(dt: Double) {
-        let ground = Mountain.snow(riderX + 40)
+        let ground = Mountain.snow(riderX + speed * 0.2)
         cameraY += (ground * 0.42 + riderY * 0.58 - cameraY) * min(1, dt * 7)
         let lift = min(1, altitude / 260)
         let target = 1.0 - 0.34 * lift * lift * (3 - 2 * lift)
-        zoom += (target - zoom) * min(1, dt * 3.2)
+        rush += (speed / Self.baseSpeed - 1 - rush) * min(1, dt * 4)
+        zoom += (target * (1 - 0.16 * max(0, min(1, rush))) - zoom) * min(1, dt * 3.2)
+        jolt *= exp(-dt * 7)
     }
 
     /// Where the scarf is tied, in world space, following the rider's rotation.
@@ -475,7 +487,7 @@ public final class PowderlineEngine {
             let flutter = sin(time * 15.0 - Double(i) * 0.95) * 900.0 * Double(i) / 10.0
             scarf[i].px = scarf[i].x
             scarf[i].py = scarf[i].y
-            scarf[i].x += vx - 260.0 * dt * dt
+            scarf[i].x += vx - 620.0 * dt * dt
             scarf[i].y += vy + (130.0 + flutter) * dt * dt
         }
         scarf[0] = ScarfNode(x: neck.x, y: neck.y, px: neck.x, py: neck.y)
@@ -502,15 +514,18 @@ public final class PowderlineEngine {
 
     private func spray(count: Int, power: Double) {
         for _ in 0..<count where particles.count < 170 {
-            let life = 0.35 + random() * 0.55 * power
+            let isPuff = random() > 0.55
+            let life = (isPuff ? 0.45 : 0.3) + random() * 0.45 * power
+            // Powder is thrown up off the tail and left behind, so it streams back as a plume.
             particles.append(SnowParticle(
-                x: riderX - 16 + random() * 14,
-                y: riderY - 1,
-                vx: speed * (0.15 + random() * 0.45),
-                vy: -(30 + random() * 190) * power,
-                radius: 1.0 + random() * 2.6 * min(1.4, 0.6 + power * 0.6),
+                x: riderX - 30 + random() * 16 - random() * 46 * max(0, power - 0.9),
+                y: riderY - (isPuff ? 5 : 1),
+                vx: speed * (0.25 + random() * 0.35 * (1 + power)),
+                vy: -(isPuff ? 30 + random() * 70 : 40 + random() * 170) * power,
+                radius: isPuff ? 9 + random() * 11 * min(1.6, 0.6 + power) : 0.9 + random() * 1.9,
                 life: life,
-                maxLife: life
+                maxLife: life,
+                isPuff: isPuff
             ))
         }
     }
@@ -519,12 +534,12 @@ public final class PowderlineEngine {
         for i in particles.indices {
             particles[i].x += particles[i].vx * dt
             particles[i].y += particles[i].vy * dt
-            particles[i].vx *= 1 - min(1, dt * 1.6)
-            particles[i].vy += 420 * dt
+            particles[i].vx *= 1 - min(1, dt * (particles[i].isPuff ? 4.5 : 1.6))
+            particles[i].vy += (particles[i].isPuff ? 90 : 420) * dt
             particles[i].life -= dt
         }
-        particles.removeAll { $0.life <= 0 || $0.y > Mountain.height($0.x) + 6 }
-        let horizon = riderX - 900
+        particles.removeAll { $0.life <= 0 || $0.y > Mountain.height($0.x) + ($0.isPuff ? 40 : 6) }
+        let horizon = riderX - 1100
         let currentRun = trail[trail.count - 1].start
         trail.removeAll { $0.end < horizon && $0.end < currentRun }
     }
