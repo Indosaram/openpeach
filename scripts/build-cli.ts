@@ -24,7 +24,7 @@ const cliBuild = await Bun.build({
   entrypoints: [cliEntry],
   target: 'bun',
   outdir: distDir,
-  minify: { whitespace: true, syntax: true },
+  minify: true,
   sourcemap: 'linked',
   external: ['canvaskit-wasm', 'react', 'react-reconciler'],
 });
@@ -66,6 +66,7 @@ for (const target of runtimeTargets) {
     format: 'iife',
     minify: true,
     define: {
+      'process.env.NODE_ENV': '"production"',
       'import.meta.url': '""',
       'import.meta.dir': '"."',
     },

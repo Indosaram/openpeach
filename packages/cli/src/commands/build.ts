@@ -844,6 +844,10 @@ export function createBrowserRuntimeSplitPlugin(
     setup(build) {
       build.onResolve({ filter: /^\.\/ffi(\.ts)?$/ }, () => ({ path: ffiShim }));
       build.onResolve({ filter: /^node:fs$/ }, () => ({ path: fsShim }));
+      build.onResolve({ filter: /^node:crypto$/ }, () => ({
+        path: 'node-crypto-stub',
+        namespace: 'browser-node-stub',
+      }));
       build.onResolve({ filter: /^node:module$/ }, () => ({
         path: 'node-module-stub',
         namespace: 'browser-node-stub',
@@ -857,6 +861,12 @@ export function createBrowserRuntimeSplitPlugin(
         namespace: 'browser-node-stub',
       }));
       build.onLoad({ filter: /.*/, namespace: 'browser-node-stub' }, (args) => {
+        if (args.path === 'node-crypto-stub') {
+          return {
+            contents: `const createHash = () => { throw new Error('node:crypto unavailable in browser'); }; export { createHash }; export default { createHash };`,
+            loader: 'js',
+          };
+        }
         if (args.path === 'node-module-stub') {
           return {
             contents: `export const createRequire = () => { throw new Error('createRequire unavailable in browser'); };`,
@@ -1084,6 +1094,7 @@ export async function loadOrBuildBrowserRuntimeBytes(
       format: 'iife',
       minify: true,
       define: {
+        'process.env.NODE_ENV': '"production"',
         'import.meta.url': '""',
         'import.meta.dir': '"."',
       },
