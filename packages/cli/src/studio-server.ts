@@ -2347,7 +2347,7 @@ export class StudioSession {
         next = next.replace(/(case\s+\.backflip\s*:\s*return\s+)\d+/gi, '$11000');
         next = next.replace(/(backflipPoints\s*(?::\s*\w+\s*)?=\s*)\d+/gi, '$11000');
         next = next.replace(/(backflip[^\n]*points\s*:\s*)\d+/gi, '$11000');
-        next = next.replace(/"BACKFLIP!"/g, '"SUPER BACKFLIP!"');
+        next = next.replace(/"BACKFLIP!?"/g, '"SUPER BACKFLIP!"');
         next = next.replace(/(case\s+\.backflip\s*:\s*return\s+)"[^"]*"/gi, '$1"SUPER BACKFLIP!"');
         if (next !== file.content) {
           edits.push({ path: file.path, content: next });

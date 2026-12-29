@@ -294,7 +294,7 @@ describe('StudioSession AI Chat-to-Code Engine', () => {
 
     const seenPrompts: string[] = [];
     let callIdx = 0;
-    const mockFetch: typeof fetch = (async (_url, init) => {
+    const mockFetch: typeof fetch = (async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       callIdx += 1;
       seenPrompts.push(String(init?.body ?? ''));
       if (callIdx === 1) {
@@ -672,10 +672,10 @@ describe('handleStudioApiRequest REST API integration', () => {
 
     const secretKey = 'AIzaSyTestSecretKey987654321';
     let callCount = 0;
-    let seenGeminiHeader: string | null = null;
+    let seenGeminiHeader = null as string | null;
     let seenGeminiUrl = '';
 
-    const mockFetch: typeof fetch = (async (input, init) => {
+    const mockFetch: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       callCount += 1;
       seenGeminiUrl = String(input);
       const headers = new Headers(init?.headers);
@@ -1134,7 +1134,7 @@ describe('Real-Time SSE Streaming & Preview Visual Self-Verification Bridge', ()
 
     const seenLlmBodies: string[] = [];
     let callIdx = 0;
-    const mockFetch: typeof fetch = (async (_url, init) => {
+    const mockFetch: typeof fetch = (async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       callIdx += 1;
       seenLlmBodies.push(String(init?.body ?? ''));
       if (callIdx === 1) {
@@ -1622,7 +1622,7 @@ describe('Multimodal Vision Self-Verification (OpenAI, Anthropic, Gemini)', () =
             });
           }
         },
-        fetchFn: (async (_url, init) => {
+        fetchFn: (async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
           callCount += 1;
           capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
           return callCount === 1 ? p.makeToolResp() : p.makeFinalResp();
@@ -1675,7 +1675,7 @@ describe('Multimodal Vision Self-Verification (OpenAI, Anthropic, Gemini)', () =
           });
         }
       },
-      fetchFn: (async (_url, init) => {
+      fetchFn: (async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         llmTurn += 1;
         seenRequests.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
         if (llmTurn === 1) {

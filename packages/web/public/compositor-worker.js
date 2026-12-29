@@ -581,6 +581,30 @@ function imageDataKey(data) {
   return n + ':' + (h1 >>> 0).toString(36) + ':' + (h2 >>> 0).toString(36);
 }
 
+// Images a canvas draws by id (`GraphicsContext.draw(Image)`), registered once by the page.
+const registeredImages = new Map();
+
+function deleteRegisteredSkImage(entry) {
+  if (entry && entry.skImage) entry.skImage.delete();
+}
+
+function getRegisteredSkImage(ck, imageId) {
+  const entry = registeredImages.get(imageId);
+  if (!entry) return null;
+  if (!entry.skImage && !entry.failed) {
+    const decoded = ck.MakeImageFromEncoded(entry.bytes);
+    if (decoded) {
+      // Sprites are usually drawn far below their pixel size; mipmaps keep them from shimmering.
+      entry.skImage = typeof decoded.makeCopyWithDefaultMipmaps === 'function' ? decoded.makeCopyWithDefaultMipmaps() : decoded;
+      if (entry.skImage !== decoded) decoded.delete();
+    } else {
+      entry.failed = true;
+      console.warn('[OpenPeach] image ' + imageId + ' could not be decoded');
+    }
+  }
+  return entry.skImage || null;
+}
+
 function estimateSkImageBytes(skImg, fallbackByteLen = 0) {
   try {
     const w = typeof skImg.width === 'function' ? skImg.width() : 0;
@@ -2439,16 +2463,17 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
       paint.setAlphaf(opOpacity);
       const skBlend = resolveWorkerBlendMode(ck, op.blendMode);
       if (skBlend != null) paint.setBlendMode(skBlend);
-      const imgEntry =
-        typeof imageCache !== 'undefined' && imageCache && op.imageId != null
-          ? imageCache.get(String(op.imageId))
-          : null;
+      const skImage = getRegisteredSkImage(ck, op.imageId);
       skCanvas.save();
       applyVectorTransformToCanvas(skCanvas, op.transform, { x, y, width: w, height: h });
-      if (imgEntry && imgEntry.skImage) {
-        const srcRect = ck.XYWHRect(0, 0, imgEntry.skImage.width(), imgEntry.skImage.height());
+      if (skImage) {
+        const srcRect = ck.XYWHRect(0, 0, skImage.width(), skImage.height());
         const dstRect = ck.XYWHRect(x, y, w, h);
-        skCanvas.drawImageRect(imgEntry.skImage, srcRect, dstRect, paint, false);
+        if (typeof skCanvas.drawImageRectOptions === 'function') {
+          skCanvas.drawImageRectOptions(skImage, srcRect, dstRect, ck.FilterMode.Linear, ck.MipmapMode.Linear, paint);
+        } else {
+          skCanvas.drawImageRect(skImage, srcRect, dstRect, paint, false);
+        }
       }
       skCanvas.restore();
     } finally {
@@ -3805,6 +3830,12 @@ self.onmessage = async (event) => {
       type: 'stats',
       stats: getSkiaLifecycleStats(),
     });
+    return;
+  }
+
+  if (msg.type === 'register_image') {
+    deleteRegisteredSkImage(registeredImages.get(msg.imageId));
+    registeredImages.set(msg.imageId, { bytes: msg.bytes, skImage: null, failed: false });
     return;
   }
 

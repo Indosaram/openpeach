@@ -143,6 +143,12 @@ public final class PowderlineEngine {
     public private(set) var cameraY: Double = Mountain.height(0)
     public private(set) var zoom: Double = 1
 
+    /// Steering dial, -1 (brake) ... 1 (tuck).
+    public private(set) var lean: Double = 0
+    public private(set) var isPaused = false
+
+    /// The FLIP button finishes the turn on its own: flips owed in this jump.
+    private var flipTarget = 0
     private var isPressed = false
     private var pressAge: Double = 0
     private var pressStartedInAir = false
@@ -173,18 +179,42 @@ public final class PowderlineEngine {
 
     // MARK: - One-touch input
 
+    /// Any control ends the self-playing preview.
+    private func beginPlaying() {
+        guard !hasPlayed else { return }
+        hasPlayed = true
+        isPressed = false
+        score = 0
+        coins = 0
+        combo = 1
+    }
+
     public func pressBegan() {
+        beginPlaying()
         guard !isPressed else { return }
         isPressed = true
         pressAge = 0
-        if !hasPlayed {
-            hasPlayed = true
-            score = 0
-            coins = 0
-            combo = 1
-        }
         pressStartedInAir = isAirborne
         if !isAirborne && !isTumbling { jump() }
+    }
+
+    public func flip() {
+        guard !isPaused, !isTumbling else { return }
+        beginPlaying()
+        if !isAirborne {
+            pressBegan()
+            pressEnded()
+        }
+        flipTarget = flips + 1
+    }
+
+    public func steer(_ value: Double) {
+        beginPlaying()
+        lean = max(-1, min(1, value))
+    }
+
+    public func togglePause() {
+        isPaused.toggle()
     }
 
     public func pressEnded() {
@@ -210,6 +240,7 @@ public final class PowderlineEngine {
         isAirborne = true
         angularVelocity = 0
         flips = 0
+        flipTarget = 0
         pendingPoints = 0
         spinProgress = nil
         spray(count: 12, power: 1.0)
@@ -226,13 +257,14 @@ public final class PowderlineEngine {
     }
 
     public func step(dt: Double) {
+        guard !isPaused else { return }
         time += dt
         if isPressed { pressAge += dt }
         invulnerable = max(0, invulnerable - dt)
         if !hasPlayed { autopilot() }
 
         let pitch = sin(Mountain.slopeAngle(riderX))
-        let cruise = Self.baseSpeed * (1.0 + (isAirborne ? 0.12 : pitch * 0.55)) + min(90.0, riderX * 0.004)
+        let cruise = Self.baseSpeed * (1.0 + (isAirborne ? 0.12 : pitch * 0.55)) * (1.0 + lean * 0.35) + min(90.0, riderX * 0.004)
         speed += ((isTumbling ? cruise * 0.35 : cruise) - speed) * min(1, dt * 2.2)
 
         let previousX = riderX
@@ -297,7 +329,7 @@ public final class PowderlineEngine {
         riderY += verticalVelocity * dt
 
         let turn = 2.0 * Double.pi
-        let isFlipping = isPressed && pressAge >= TrickConfig.holdDelay && spinProgress == nil
+        let isFlipping = (flips < flipTarget || (isPressed && pressAge >= TrickConfig.holdDelay)) && spinProgress == nil
         if isFlipping {
             angularVelocity += (-turn / TrickConfig.backflipDuration - angularVelocity) * min(1, dt * 14)
         } else {
@@ -426,8 +458,8 @@ public final class PowderlineEngine {
 
     /// Where the scarf is tied, in world space, following the rider's rotation.
     private var neckPosition: (x: Double, y: Double) {
-        let localX = 2.0 + crouch * 5.0
-        let localY = -39.0 + crouch * 12.0
+        let localX = 4.0
+        let localY = -50.0
         return (
             riderX + localX * cos(rotation) - localY * sin(rotation),
             riderY + localX * sin(rotation) + localY * cos(rotation)

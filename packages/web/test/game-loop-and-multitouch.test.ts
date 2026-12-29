@@ -124,7 +124,7 @@ function buildFrameworkTestWasmModule(): Uint8Array {
 
 describe('framework runtime 60fps needsFrame propagation', () => {
   test('maps OP_TICK.NEEDS_FRAME bit (1 or 3 -> true; 0 or 2 -> false) across all render methods', async () => {
-    let nextTickBits = OP_TICK.NEEDS_FRAME; // 1 on initial boot flush
+    let nextTickBits: number = OP_TICK.NEEDS_FRAME; // 1 on initial boot flush
     const rt = await createBrowserFrameworkRuntime({
       wasmBytes: buildFrameworkTestWasmModule(),
       appName: 'GameLoopTest',
@@ -169,7 +169,7 @@ describe('framework runtime 60fps needsFrame propagation', () => {
     expect(rt.insertText('a').needsFrame).toBe(true);
     expect(rt.deleteBackward().needsFrame).toBe(true);
     expect(rt.setDevice('iphone-17-pro').needsFrame).toBe(true);
-    expect(rt.setOrientation('landscape-right').needsFrame).toBe(true);
+    expect(rt.setOrientation('landscapeRight').needsFrame).toBe(true);
     expect(rt.setTheme({ colorScheme: 'dark' }).needsFrame).toBe(true);
 
     nextTickBits = 0;

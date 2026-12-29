@@ -5249,7 +5249,7 @@
 
     // Boots an OpenPeachSDK app (`openpeach run` or a static export) with the framework runtime:
     // binary commits in, touches out, host bridge calls logged to the Mock Control Panel.
-    function createSwiftUIAppRuntime({ wasmUrl, appName, previewId, files, cache }) {
+    function createSwiftUIAppRuntime({ wasmUrl, appName, previewId, files, cache, resolveImageInfo }) {
       const rtApi = window.OpenPeachBrowserRuntime;
       return rtApi.createBrowserFrameworkRuntime({
         wasmUrl,
@@ -5257,6 +5257,7 @@
         previewId,
         files,
         cache,
+        resolveImageInfo,
         hostImports: rtApi.createStaticSwiftWasmHostImports(previewId),
         device: activeDevice,
         colorScheme: activeTheme.colorScheme,
@@ -5264,8 +5265,34 @@
       });
     }
 
+    // Loads the project's asset-catalog images before boot, because `op_image_info` is synchronous.
+    // The worker gets each image once, by id; canvas draws then only carry that id.
+    async function loadProjectImages(names) {
+      const images = new Map();
+      await Promise.all(
+        names.map(async (name, index) => {
+          const resp = await fetch(`/assets/project/images/${encodeURIComponent(name)}`, { cache: 'no-cache' });
+          if (!resp.ok) throw new Error(`Image asset "${name}" failed to load (HTTP ${resp.status})`);
+          const blob = await resp.blob();
+          const imageBase64 = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(blob);
+          });
+          const probe = new Image();
+          probe.src = imageBase64;
+          await probe.decode();
+          const id = index + 1;
+          images.set(name, { id, width: probe.naturalWidth, height: probe.naturalHeight, scale: 1, imageBase64 });
+          if (worker) worker.postMessage({ type: 'register_image', imageId: id, bytes: new Uint8Array(await blob.arrayBuffer()) });
+        })
+      );
+      return images;
+    }
+
     // `openpeach run <swiftui-project>`: boot the project's own wasm and hand it the project's
-    // JSON resources, so `Bundle.main` lookups resolve.
+    // JSON resources and images, so `Bundle.main` and `Image(_:)` lookups resolve.
     async function bootSwiftUIProject(cfg, wasmUrl) {
       stopFrameworkFrameLoop();
       activePointers.clear();
@@ -5279,6 +5306,7 @@
             if (resp.ok) files[name] = await resp.text();
           })
         );
+        const images = await loadProjectImages(cfg.imageAssets || []);
         const rawWasmUrl = wasmUrl || cfg.wasmUrl;
         const rt = await createSwiftUIAppRuntime({
           wasmUrl: `${rawWasmUrl}${rawWasmUrl.includes('?') ? '&' : '?'}v=${Date.now()}`,
@@ -5286,6 +5314,7 @@
           previewId: appName,
           files,
           cache: null,
+          resolveImageInfo: (name) => images.get(name) ?? null,
         });
         browserRuntime = rt;
         browserRuntimeTarget = 'swiftui-project';

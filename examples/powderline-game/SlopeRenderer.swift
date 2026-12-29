@@ -4,25 +4,20 @@ import SwiftUI
 
 public struct ScenePalette: Sendable {
     let sky: [Gradient.Stop]
-    let orb: Color
     let glow: Color
     let haze: Color
-    /// Lit and shaded faces of the three mountain ranges, far to near.
-    let ranges: [(lit: Color, shade: Color)]
-    let forest: Color
-    let pine: Color
-    let pineSnow: Color
     let snowTop: Color
     let snowBottom: Color
     let snowShadow: Color
+    let shadow: Color
     let crest: Color
-    let rock: Color
-    let rider: Color
-    let riderRim: Color
+    let courseLine: Color
+    let banner: Color
     let scarf: Color
     let scarfShade: Color
-    let board: Color
     let coin: Color
+    /// Suffix of the pre-lit sprites in Assets.xcassets.
+    let light: String
 
     private static func rgb(_ hex: Int, _ opacity: Double = 1) -> Color {
         Color(
@@ -33,37 +28,27 @@ public struct ScenePalette: Sendable {
         )
     }
 
-    /// Alpine golden hour.
+    /// Alpine blue.
     static let day = ScenePalette(
         sky: [
-            Gradient.Stop(color: rgb(0x2F6DB5), location: 0.0),
-            Gradient.Stop(color: rgb(0x6FA9DC), location: 0.26),
-            Gradient.Stop(color: rgb(0xF4CFB0), location: 0.50),
-            Gradient.Stop(color: rgb(0xFFB887), location: 0.64),
-            Gradient.Stop(color: rgb(0xFFD9B8), location: 1.0),
+            Gradient.Stop(color: rgb(0x2F74C4), location: 0.0),
+            Gradient.Stop(color: rgb(0x5FA3E3), location: 0.30),
+            Gradient.Stop(color: rgb(0xB9DBF6), location: 0.56),
+            Gradient.Stop(color: rgb(0xDCEBF8), location: 1.0),
         ],
-        orb: rgb(0xFFF6DC),
-        glow: rgb(0xFFE3AE),
-        haze: rgb(0xFFCDA6),
-        ranges: [
-            (rgb(0xE9C3B4), rgb(0xB79DB4)),
-            (rgb(0xC99CA0), rgb(0x8F7FA3)),
-            (rgb(0x8F86AC), rgb(0x6A6C98)),
-        ],
-        forest: rgb(0x4D5C86),
-        pine: rgb(0x24405C),
-        pineSnow: rgb(0xF5E9E4),
-        snowTop: rgb(0xFFF7EE),
-        snowBottom: rgb(0x9DBCE4),
-        snowShadow: rgb(0x7FA3D6, 0.26),
+        glow: rgb(0xFFF3D2),
+        haze: rgb(0xB4D3EF),
+        snowTop: rgb(0xFBF8F6),
+        snowBottom: rgb(0xCBD7EA),
+        snowShadow: rgb(0x8FB0DC, 0.20),
+        shadow: rgb(0x4C78BC, 0.42),
         crest: rgb(0xFFFFFF),
-        rock: rgb(0x3E4560),
-        rider: rgb(0x1C2540),
-        riderRim: rgb(0xFFD3A4),
+        courseLine: rgb(0x2F6FDB),
+        banner: rgb(0x1D3FD0),
         scarf: rgb(0xE23B2E),
         scarfShade: rgb(0xA82222),
-        board: rgb(0xF07A3C),
-        coin: rgb(0xFFCF4A)
+        coin: rgb(0xFFD23F),
+        light: "day"
     )
 
     /// Aurora Night.
@@ -75,28 +60,19 @@ public struct ScenePalette: Sendable {
             Gradient.Stop(color: rgb(0x1C5870), location: 0.68),
             Gradient.Stop(color: rgb(0x16405A), location: 1.0),
         ],
-        orb: rgb(0xF2F7FF),
         glow: rgb(0xBFD9FF),
-        haze: rgb(0x1F5F78),
-        ranges: [
-            (rgb(0x2C5474), rgb(0x1B3A5A)),
-            (rgb(0x1F3F60), rgb(0x132B48)),
-            (rgb(0x152D4A), rgb(0x0D1E37)),
-        ],
-        forest: rgb(0x0B1B31),
-        pine: rgb(0x071426),
-        pineSnow: rgb(0x7FA6CC),
+        haze: rgb(0x1C5470),
         snowTop: rgb(0xB4D0EC),
-        snowBottom: rgb(0x1B3560),
-        snowShadow: rgb(0x0F2348, 0.34),
+        snowBottom: rgb(0x223F6E),
+        snowShadow: rgb(0x0F2348, 0.30),
+        shadow: rgb(0x071433, 0.55),
         crest: rgb(0xE6F6FF),
-        rock: rgb(0x0E1A30),
-        rider: rgb(0x060C1C),
-        riderRim: rgb(0x9FE8E0),
+        courseLine: rgb(0x46E0C0),
+        banner: rgb(0x22C7A4),
         scarf: rgb(0xFF5A4A),
         scarfShade: rgb(0xB92F35),
-        board: rgb(0xFFA05C),
-        coin: rgb(0xFFDB6B)
+        coin: rgb(0xFFDB6B),
+        light: "night"
     )
 }
 
@@ -107,6 +83,12 @@ struct SlopeRenderer {
 
     let engine: PowderlineEngine
     let size: CGSize
+    private let peaks = Image("peaks-" + palette.light)
+    private let clouds = Image("clouds")
+    private let pines = [Image("pine-a-" + palette.light), Image("pine-b-" + palette.light)]
+    private let boulder = Image("rock-" + palette.light)
+    private let riding = Image("rider-ride-" + palette.light)
+    private let flying = Image("rider-air-" + palette.light)
     private let w: Double
     private let h: Double
     private let scale: Double
@@ -140,16 +122,18 @@ struct SlopeRenderer {
             drawAurora(context)
         }
         drawOrb(context)
-        drawRange(context, index: 0, spacing: 250, peak: 0.30, base: 0.62, parallax: 0.03)
-        drawHaze(context, from: 0.40, to: 0.66, strength: 0.62)
-        drawRange(context, index: 1, spacing: 190, peak: 0.20, base: 0.66, parallax: 0.08)
-        drawHaze(context, from: 0.50, to: 0.72, strength: 0.55)
-        drawRange(context, index: 2, spacing: 150, peak: 0.12, base: 0.70, parallax: 0.17)
-        drawForest(context)
-        drawHaze(context, from: 0.58, to: 0.84, strength: 0.50)
+        drawStrip(context, clouds, top: 0.0, height: 0.42, aspect: 3.2, parallax: 0.012, drift: 3,
+                  opacity: PowderlineEngine.isNightMode ? 0.10 : 0.92)
+        drawStrip(context, peaks, top: 0.30, height: 0.27, aspect: 5.52, parallax: 0.03, shift: 0.62)
+        drawHaze(context, from: 0.32, to: 0.62, strength: 0.72)
+        drawStrip(context, peaks, top: 0.33, height: 0.38, aspect: 5.52, parallax: 0.07)
+        drawHaze(context, from: 0.50, to: 0.76, strength: 0.62)
         drawSnowfall(context, count: 26, radius: 1.1, speed: 26, drift: 0.25, opacity: 0.55)
+        drawTreeLine(context)
         drawPines(context)
         drawSlope(context)
+        drawPineShadows(context)
+        drawCourse(context)
         drawTrail(context)
         drawKickersAndRocks(context)
         drawPickups(context)
@@ -218,14 +202,14 @@ struct SlopeRenderer {
 
     private func drawOrb(_ context: GraphicsContext) {
         let night = PowderlineEngine.isNightMode
-        let center = CGPoint(x: w * 0.72, y: h * (night ? 0.17 : 0.36))
-        let reach = min(w, h) * (night ? 0.42 : 0.72)
+        let center = CGPoint(x: w * 0.72, y: h * (night ? 0.19 : 0.06))
+        let reach = min(w, h) * (night ? 0.42 : 0.9)
         context.fill(
             Path(ellipseIn: circle(center, reach)),
             with: .radialGradient(
                 Gradient(colors: [
-                    palette.glow.opacity(night ? 0.42 : 0.80),
-                    palette.glow.opacity(night ? 0.12 : 0.26),
+                    palette.glow.opacity(night ? 0.42 : 0.55),
+                    palette.glow.opacity(night ? 0.12 : 0.18),
                     palette.glow.opacity(0),
                 ]),
                 center: center,
@@ -233,64 +217,33 @@ struct SlopeRenderer {
                 endRadius: reach
             )
         )
-        let radius = min(w, h) * (night ? 0.058 : 0.075)
-        context.fill(Path(ellipseIn: circle(center, radius)), with: .color(palette.orb))
-        if night {
-            var craters = Path()
-            craters.addEllipse(in: circle(CGPoint(x: center.x - radius * 0.3, y: center.y - radius * 0.2), radius * 0.22))
-            craters.addEllipse(in: circle(CGPoint(x: center.x + radius * 0.32, y: center.y + radius * 0.3), radius * 0.16))
-            craters.addEllipse(in: circle(CGPoint(x: center.x + radius * 0.1, y: center.y - radius * 0.5), radius * 0.11))
-            context.fill(craters, with: .color(palette.glow.opacity(0.55)))
-        }
+        guard night else { return }
+        let radius = min(w, h) * 0.05
+        context.fill(Path(ellipseIn: circle(center, radius)), with: .color(palette.crest))
+        var craters = Path()
+        craters.addEllipse(in: circle(CGPoint(x: center.x - radius * 0.3, y: center.y - radius * 0.2), radius * 0.22))
+        craters.addEllipse(in: circle(CGPoint(x: center.x + radius * 0.32, y: center.y + radius * 0.3), radius * 0.16))
+        craters.addEllipse(in: circle(CGPoint(x: center.x + radius * 0.1, y: center.y - radius * 0.5), radius * 0.11))
+        context.fill(craters, with: .color(palette.glow.opacity(0.55)))
     }
 
     // MARK: - Mountains
 
-    private func drawRange(
-        _ context: GraphicsContext, index: Int, spacing: Double, peak: Double, base: Double, parallax: Double
+    /// Repeats a wide image across the screen; every other tile is mirrored so the seams meet.
+    private func drawStrip(
+        _ context: GraphicsContext, _ image: Image, top: Double, height: Double, aspect: Double,
+        parallax: Double, shift: Double = 0, drift: Double = 0, opacity: Double = 1
     ) {
         let unit = h / 870.0
-        let step = spacing * unit
-        let offset = engine.riderX * parallax * unit
-        let baseY = base * h
-        let colors = palette.ranges[index]
-        let first = Int((offset / step).rounded(.down)) - 1
-        let last = Int(((offset + w) / step).rounded(.up)) + 1
-        for i in first...last {
-            let seed = i * 7 + index * 1000
-            let height = peak * h * (0.55 + 0.45 * Mountain.hash(seed))
-            let x = (Double(i) + 0.35 * (Mountain.hash(seed + 1) - 0.5)) * step - offset
-            let half = step * (0.95 + 0.35 * Mountain.hash(seed + 2))
-            let top = baseY - height
-            let leftNotch = CGPoint(x: x - half * 0.42, y: top + height * (0.44 + 0.12 * Mountain.hash(seed + 3)))
-            let rightNotch = CGPoint(x: x + half * 0.38, y: top + height * (0.36 + 0.14 * Mountain.hash(seed + 4)))
-
-            var body = Path()
-            body.move(to: CGPoint(x: x - half, y: baseY))
-            body.addLine(to: leftNotch)
-            body.addLine(to: CGPoint(x: x - half * 0.30, y: top + height * 0.36))
-            body.addLine(to: CGPoint(x: x, y: top))
-            body.addLine(to: rightNotch)
-            body.addLine(to: CGPoint(x: x + half * 0.52, y: top + height * 0.46))
-            body.addLine(to: CGPoint(x: x + half, y: baseY))
-            body.closeSubpath()
-            // The light comes from the sun side (right), so the left faces fall into shade.
-            context.fill(body, with: .color(colors.lit))
-
-            var shade = Path()
-            shade.move(to: CGPoint(x: x, y: top))
-            shade.addLine(to: CGPoint(x: x + half * 0.08, y: top + height * 0.24))
-            shade.addLine(to: CGPoint(x: x - half * 0.06, y: top + height * 0.42))
-            shade.addLine(to: CGPoint(x: x + half * 0.14, y: top + height * 0.70))
-            shade.addLine(to: CGPoint(x: x + half * 0.02, y: baseY))
-            shade.addLine(to: CGPoint(x: x - half, y: baseY))
-            shade.addLine(to: leftNotch)
-            shade.addLine(to: CGPoint(x: x - half * 0.30, y: top + height * 0.36))
-            shade.closeSubpath()
-            context.fill(shade, with: .color(colors.shade))
+        let tile = height * h * aspect
+        let offset = (engine.riderX * parallax + engine.time * drift) * unit + shift * tile
+        for i in Int((offset / tile).rounded(.down))...Int(((offset + w) / tile).rounded(.down)) {
+            var layer = context
+            layer.opacity = opacity
+            layer.translateBy(x: (Double(i) + 0.5) * tile - offset, y: top * h)
+            if i % 2 != 0 { layer.scaleBy(x: -1, y: 1) }
+            layer.draw(image, in: CGRect(x: -tile / 2 - 0.5, y: 0, width: tile + 1, height: height * h))
         }
-        let floor = CGRect(x: 0, y: baseY - 0.5, width: w, height: h - baseY + 0.5)
-        context.fill(Path(floor), with: .color(colors.shade))
     }
 
     private func drawHaze(_ context: GraphicsContext, from: Double, to: Double, strength: Double) {
@@ -306,25 +259,20 @@ struct SlopeRenderer {
         )
     }
 
-    private func addPine(to path: inout Path, x: Double, y: Double, height: Double) {
-        let half = height * 0.24
-        let tiers: [(bottom: Double, top: Double, width: Double)] = [
-            (0.10, 0.52, 1.0), (0.34, 0.76, 0.76), (0.58, 1.0, 0.52),
-        ]
-        for tier in tiers {
-            path.move(to: CGPoint(x: x, y: y - height * tier.top))
-            path.addLine(to: CGPoint(x: x + half * tier.width, y: y - height * tier.bottom))
-            path.addLine(to: CGPoint(x: x - half * tier.width, y: y - height * tier.bottom))
-            path.closeSubpath()
-        }
-        path.addRect(CGRect(x: x - height * 0.025, y: y - height * 0.12, width: height * 0.05, height: height * 0.18))
+    private func drawPine(_ context: GraphicsContext, seed: Int, foot: CGPoint, height: Double) {
+        let width = height * 0.56
+        context.draw(
+            pines[seed & 1],
+            in: CGRect(x: Double(foot.x) - width / 2, y: Double(foot.y) - height, width: width, height: height)
+        )
     }
 
-    private func drawForest(_ context: GraphicsContext) {
+    /// Small trees on a far shoulder, half sunk in haze.
+    private func drawTreeLine(_ context: GraphicsContext) {
         let unit = h / 870.0
         let offset = engine.riderX * 0.32 * unit
         func ridge(_ x: Double) -> Double {
-            (0.70 + sin(x / unit * 0.006) * 0.022 + sin(x / unit * 0.013 + 2) * 0.012) * h
+            (0.69 + sin(x / unit * 0.006) * 0.022 + sin(x / unit * 0.013 + 2) * 0.012) * h
         }
         var hills = Path()
         hills.move(to: CGPoint(x: 0, y: h))
@@ -333,13 +281,14 @@ struct SlopeRenderer {
         }
         hills.addLine(to: CGPoint(x: w + 14, y: h))
         hills.closeSubpath()
-        let step = 17 * unit
+        context.fill(hills, with: .color(palette.snowBottom))
+        let step = 26 * unit
         for i in Int((offset / step).rounded(.down)) - 1...Int(((offset + w) / step).rounded(.up)) + 1 {
-            guard Mountain.hash(i + 5000) > 0.28 else { continue }
+            guard Mountain.hash(i + 5000) > 0.34 else { continue }
             let x = (Double(i) + Mountain.hash(i + 5100) * 0.6) * step
-            addPine(to: &hills, x: x - offset, y: ridge(x) + 4, height: (22 + 24 * Mountain.hash(i + 5200)) * unit)
+            drawPine(context, seed: i, foot: CGPoint(x: x - offset, y: ridge(x) + 4), height: (44 + 44 * Mountain.hash(i + 5200)) * unit)
         }
-        context.fill(hills, with: .color(palette.forest))
+        drawHaze(context, from: 0.52, to: 0.86, strength: 0.60)
     }
 
     // MARK: - Slope
@@ -352,27 +301,32 @@ struct SlopeRenderer {
     }
 
     private func drawPines(_ context: GraphicsContext) {
-        var pines = Path()
-        var caps = Path()
-        let step = 118.0
-        let first = Int((worldX(-60) / step).rounded(.down))
-        let last = Int((worldX(w + 60) / step).rounded(.up))
+        let step = 150.0
+        let first = Int((worldX(-120) / step).rounded(.down))
+        let last = Int((worldX(w + 120) / step).rounded(.up))
         for i in first...last {
             guard Mountain.hash(i + 9000) > 0.36 else { continue }
             let x = (Double(i) + Mountain.hash(i + 9100) * 0.7) * step
-            let height = (58 + 62 * Mountain.hash(i + 9200)) * scale
-            let foot = point(x, Mountain.snow(x) + 5)
-            let fx = Double(foot.x), fy = Double(foot.y)
-            addPine(to: &pines, x: fx, y: fy, height: height)
-            for (top, bottom, width) in [(0.52, 0.31, 0.12), (0.76, 0.56, 0.10), (1.0, 0.80, 0.11)] {
-                caps.move(to: CGPoint(x: fx, y: fy - height * top))
-                caps.addLine(to: CGPoint(x: fx + height * width, y: fy - height * bottom))
-                caps.addLine(to: CGPoint(x: fx + height * width * 0.25, y: fy - height * (bottom + 0.035)))
-                caps.closeSubpath()
-            }
+            let height = (130 + 130 * Mountain.hash(i + 9200)) * scale
+            drawPine(context, seed: i, foot: point(x, Mountain.snow(x) + 8), height: height)
         }
-        context.fill(pines, with: .color(palette.pine))
-        context.fill(caps, with: .color(palette.pineSnow.opacity(0.75)))
+    }
+
+    /// Long shadows the trees throw down the piste, away from the sun.
+    private func drawPineShadows(_ context: GraphicsContext) {
+        let step = 150.0
+        var shadows = Path()
+        for i in Int((worldX(-160) / step).rounded(.down))...Int((worldX(w + 160) / step).rounded(.up)) {
+            guard Mountain.hash(i + 9000) > 0.36 else { continue }
+            let x = (Double(i) + Mountain.hash(i + 9100) * 0.7) * step
+            let length = (130 + 130 * Mountain.hash(i + 9200)) * 0.62
+            func ground(_ dx: Double, _ depth: Double) -> CGPoint { point(x + dx, Mountain.snow(x + dx) + depth) }
+            shadows.move(to: ground(-6, 3))
+            shadows.addQuadCurve(to: ground(length * 1.15, length * 0.62), control: ground(length * 0.06, length * 0.44))
+            shadows.addQuadCurve(to: ground(8, 3), control: ground(length * 0.52, length * 0.08))
+            shadows.closeSubpath()
+        }
+        context.fill(shadows, with: .color(palette.shadow.opacity(0.30)))
     }
 
     private func drawSlope(_ context: GraphicsContext) {
@@ -406,6 +360,21 @@ struct SlopeRenderer {
         line.move(to: crest[0])
         for p in crest.dropFirst() { line.addLine(to: p) }
         context.stroke(line, with: .color(palette.crest), style: StrokeStyle(lineWidth: 2.6 * scale, lineJoin: .round))
+    }
+
+    /// Painted course markings, like a slopestyle run.
+    private func drawCourse(_ context: GraphicsContext) {
+        var dashes = Path()
+        let gap = 130.0
+        for i in Int((worldX(-60) / gap).rounded(.down))...Int((worldX(w + 60) / gap).rounded(.up)) {
+            let x = Double(i) * gap
+            dashes.move(to: point(x, Mountain.snow(x) + 58))
+            for k in 1...4 {
+                let dx = x + Double(k) * 13
+                dashes.addLine(to: point(dx, Mountain.snow(dx) + 58))
+            }
+        }
+        context.stroke(dashes, with: .color(palette.courseLine.opacity(0.75)), style: StrokeStyle(lineWidth: 4 * scale, lineCap: .round, lineJoin: .round))
     }
 
     private func drawTrail(_ context: GraphicsContext) {
@@ -454,41 +423,44 @@ struct SlopeRenderer {
                     endPoint: point(lip, Mountain.snow(lip) + 26)
                 )
             )
-            context.stroke(deck, with: .color(palette.crest), style: StrokeStyle(lineWidth: 3.4 * scale, lineCap: .round, lineJoin: .round))
+            context.stroke(deck, with: .color(palette.courseLine), style: StrokeStyle(lineWidth: 4.2 * scale, lineCap: .round, lineJoin: .round))
 
-            // A small pennant marks the lip from a distance.
+            // A feather banner marks the lip from a distance.
             let mast = point(lip - 6, Mountain.height(lip - 6))
-            let tip = CGPoint(x: mast.x, y: mast.y - 34 * scale)
+            func banner(_ dx: Double, _ dy: Double) -> CGPoint {
+                let sway = sin(engine.time * 5 + Double(index) + dy * 0.03) * 2.6 * (dx / 26)
+                return CGPoint(x: Double(mast.x) - (dx + sway) * scale, y: Double(mast.y) - dy * scale)
+            }
             var pole = Path()
             pole.move(to: mast)
-            pole.addLine(to: tip)
-            context.stroke(pole, with: .color(palette.rider), lineWidth: 1.8 * scale)
-            let wave = sin(engine.time * 9 + Double(index)) * 2.4 * scale
-            var flag = Path()
-            flag.move(to: tip)
-            flag.addLine(to: CGPoint(x: tip.x - 17 * scale, y: tip.y + 5 * scale + wave))
-            flag.addLine(to: CGPoint(x: tip.x, y: tip.y + 11 * scale))
-            flag.closeSubpath()
-            context.fill(flag, with: .color(palette.board))
+            pole.addLine(to: banner(0, 128))
+            context.stroke(pole, with: .color(Color(red: 0.08, green: 0.10, blue: 0.16)), lineWidth: 2.6 * scale)
+            var sleeve = Path()
+            sleeve.move(to: mast)
+            sleeve.addLine(to: banner(0, 16))
+            context.stroke(sleeve, with: .color(palette.coin), lineWidth: 4.4 * scale)
+            var cloth = Path()
+            cloth.move(to: banner(0, 128))
+            cloth.addQuadCurve(to: banner(28, 104), control: banner(24, 126))
+            cloth.addLine(to: banner(27, 44))
+            cloth.addQuadCurve(to: banner(0, 34), control: banner(18, 30))
+            cloth.closeSubpath()
+            context.fill(cloth, with: .color(palette.banner))
+            var mark = Path()
+            for left in [22.0, 13.0] {
+                mark.move(to: banner(left, 80))
+                mark.addLine(to: banner(left - 3, 92))
+                mark.addLine(to: banner(left - 9, 80))
+                mark.closeSubpath()
+            }
+            context.fill(mark, with: .color(Color.white.opacity(0.95)))
 
             if let rockX = Mountain.rockX(index) {
-                let base = Mountain.snow(rockX)
-                let tilt = tan(Mountain.slopeAngle(rockX))
-                func rock(_ dx: Double, _ dy: Double) -> CGPoint { point(rockX + dx, base + dx * tilt + dy) }
-                var stone = Path()
-                stone.move(to: rock(-25, 6))
-                for (dx, dy) in [(-19.0, -13.0), (-7.0, -25.0), (6.0, -21.0), (17.0, -12.0), (25.0, 6.0)] {
-                    stone.addLine(to: rock(dx, dy))
-                }
-                stone.closeSubpath()
-                context.fill(stone, with: .color(palette.rock))
-                var cap = Path()
-                cap.move(to: rock(-19, -13))
-                for (dx, dy) in [(-7.0, -26.0), (6.0, -22.0), (17.0, -12.0), (8.0, -14.0), (0.0, -17.0), (-9.0, -13.0)] {
-                    cap.addLine(to: rock(dx, dy))
-                }
-                cap.closeSubpath()
-                context.fill(cap, with: .color(palette.crest))
+                var stone = context
+                let base = point(rockX, Mountain.snow(rockX) + 8)
+                stone.translateBy(x: base.x, y: base.y)
+                stone.rotate(by: Angle(radians: Mountain.slopeAngle(rockX)))
+                stone.draw(boulder, in: CGRect(x: -34 * scale, y: -32 * scale, width: 68 * scale, height: 34 * scale))
             }
         }
     }
@@ -572,78 +544,34 @@ struct SlopeRenderer {
     }
 
     private func drawRider(_ context: GraphicsContext) {
-        var rider = context
         let foot = point(engine.riderX, engine.riderY)
+        // The shadow stays on the snow and spreads as the rider climbs.
+        let far = min(1, engine.altitude / 220)
+        let ground = point(engine.riderX + 10 + 40 * far, Mountain.height(engine.riderX + 10 + 40 * far) + 7)
+        var shade = context
+        shade.translateBy(x: ground.x, y: ground.y)
+        shade.rotate(by: Angle(radians: Mountain.slopeAngle(engine.riderX)))
+        let reach = (44 + 16 * far) * scale
+        shade.fill(
+            Path(ellipseIn: CGRect(x: -reach, y: -reach * 0.13, width: reach * 2, height: reach * 0.26)),
+            with: .color(palette.shadow.opacity(1 - 0.6 * far))
+        )
+
+        var rider = context
         rider.translateBy(x: foot.x, y: foot.y)
         rider.scaleBy(x: scale, y: scale)
+        // Rotate around the hips in the air and around the board on snow.
+        let pivot = engine.isAirborne ? -24.0 : 0.0
+        rider.translateBy(x: 0, y: pivot)
         rider.rotate(by: Angle(radians: engine.rotation))
         if let spin = engine.spinProgress {
             let turn = cos(spin * 2 * .pi)
             rider.scaleBy(x: abs(turn) < 0.2 ? (turn < 0 ? -0.2 : 0.2) : turn, y: 1)
         }
-
-        let c = engine.crouch
-        let hip = CGPoint(x: -4 - c * 4, y: -21 + c * 8)
-        let shoulder = CGPoint(x: 2 + c * 5, y: -37 + c * 12)
-        let head = CGPoint(x: shoulder.x + 3.5, y: shoulder.y - 9)
-        let sway = engine.isAirborne ? sin(engine.time * 7) * 2 : sin(engine.time * 2.1) * 1.5
-
-        var legs = Path()
-        legs.move(to: hip)
-        legs.addLine(to: CGPoint(x: -11, y: -11 + c * 2))
-        legs.addLine(to: CGPoint(x: -10, y: -4))
-        legs.move(to: hip)
-        legs.addLine(to: CGPoint(x: 9 + c * 2, y: -13 + c * 3))
-        legs.addLine(to: CGPoint(x: 10, y: -4))
-        var torso = Path()
-        torso.move(to: hip)
-        torso.addLine(to: shoulder)
-        var arms = Path()
-        arms.move(to: shoulder)
-        arms.addLine(to: CGPoint(x: shoulder.x + 9, y: shoulder.y + 7))
-        // Mid-flip the front hand grabs the board; otherwise both arms balance.
-        arms.addLine(to: c > 0.8 && engine.isAirborne
-            ? CGPoint(x: 13, y: -5)
-            : CGPoint(x: shoulder.x + 17, y: shoulder.y + 3 + sway))
-        arms.move(to: shoulder)
-        arms.addLine(to: CGPoint(x: shoulder.x - 9, y: shoulder.y + 5))
-        arms.addLine(to: CGPoint(x: shoulder.x - 18, y: shoulder.y - 1 - sway))
-        let skull = Path(ellipseIn: circle(head, 5.6))
-
-        func round(_ width: Double) -> StrokeStyle {
-            StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
-        }
-        // A thin rim of sky light separates the silhouette from the forest behind it.
-        let rim = GraphicsContext.Shading.color(palette.riderRim.opacity(0.8))
-        rider.stroke(legs, with: rim, style: round(7.6))
-        rider.stroke(torso, with: rim, style: round(12.6))
-        rider.stroke(arms, with: rim, style: round(5.8))
-        rider.stroke(skull, with: rim, style: round(1.8))
-
-        let ink = GraphicsContext.Shading.color(palette.rider)
-        rider.stroke(legs, with: ink, style: round(6))
-        rider.stroke(torso, with: ink, style: round(11))
-        rider.stroke(arms, with: ink, style: round(4.2))
-        rider.fill(skull, with: ink)
-
-        var beanie = Path()
-        beanie.move(to: CGPoint(x: head.x - 6, y: head.y - 0.5))
-        beanie.addQuadCurve(to: CGPoint(x: head.x + 6, y: head.y - 2), control: CGPoint(x: head.x - 1.5, y: head.y - 13))
-        beanie.closeSubpath()
-        beanie.addEllipse(in: circle(CGPoint(x: head.x - 1.5, y: head.y - 8), 2))
-        rider.fill(beanie, with: .color(palette.scarf))
-        var knot = Path()
-        knot.move(to: CGPoint(x: shoulder.x - 3, y: shoulder.y - 2.5))
-        knot.addLine(to: CGPoint(x: shoulder.x + 4.5, y: shoulder.y - 2))
-        rider.stroke(knot, with: .color(palette.scarf), style: round(4.6))
-
-        var board = Path()
-        board.move(to: CGPoint(x: -28, y: -6))
-        board.addQuadCurve(to: CGPoint(x: -18, y: -1), control: CGPoint(x: -24, y: -1))
-        board.addLine(to: CGPoint(x: 18, y: -1))
-        board.addQuadCurve(to: CGPoint(x: 28, y: -6), control: CGPoint(x: 24, y: -1))
-        rider.stroke(board, with: ink, style: round(5))
-        rider.stroke(board, with: .color(palette.board), style: round(3))
+        let tucked = engine.isAirborne || engine.crouch > 0.7
+        let width = 98.0
+        let height = width * (tucked ? 424.0 : 462.0) / 640.0
+        rider.draw(tucked ? flying : riding, in: CGRect(x: -width / 2, y: 2 - height - pivot, width: width, height: height))
     }
 
     // MARK: - Snow
