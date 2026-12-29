@@ -36,6 +36,8 @@ export interface TauriProjectAdapterOptions {
   debounceMs?: number;
   buildTimeoutMs?: number;
   readyTimeoutMs?: number;
+  invokeReadyTimeoutMs?: number;
+  cargoBin?: string;
   proxyPort?: number;
   devReadyTimeoutMs?: number;
   /**
@@ -99,6 +101,9 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
   private fallbackConfig: TauriConfig | null = null;
   private devSupervisor: TauriDevSupervisor | null = null;
   private rustProxy: TauriRustProxy | null = null;
+  private rustProxyReadyPromise: Promise<void> | null = null;
+  private resolveRustProxyReady: (() => void) | null = null;
+  private rustProxyUnavailableReason: string | null = null;
   private lastError: HmrErrorMessage | null = null;
   private proxyUrl: string | null = null;
   private proxyOrigin: string | null = null;
@@ -155,8 +160,33 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
     return this.rustProxy;
   }
 
+  getRustProxyUnavailableReason(): string | null {
+    return this.rustProxyUnavailableReason;
+  }
+
+  getStartupWarning(): string | null {
+    if (!this.rustProxyUnavailableReason) return null;
+    return `Tauri Rust backend sidecar unavailable: ${this.rustProxyUnavailableReason}`;
+  }
+
   getDevSupervisor(): TauriDevSupervisor | null {
     return this.devSupervisor;
+  }
+
+  private async waitForRustProxyReady(timeoutMs: number): Promise<'ready' | 'timeout'> {
+    const pending = this.rustProxyReadyPromise;
+    if (!pending) return 'ready';
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        pending.then(() => 'ready' as const),
+        new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async start(opts: LiveProjectAdapterStartOptions): Promise<void> {
@@ -169,6 +199,7 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
     this.activeDevice = opts.device;
     this.openpeachPort = opts.openpeachPort;
     this.lastError = null;
+    this.rustProxyUnavailableReason = null;
 
     const located = locateTauriProject(this.projectDir);
     if (located) {
@@ -227,6 +258,7 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
         debounceMs: this.options.debounceMs,
         buildTimeoutMs: this.options.buildTimeoutMs,
         readyTimeoutMs: this.options.readyTimeoutMs,
+        cargoBin: this.options.cargoBin,
         onEvent: (msg) => {
           if (msg.type === 'hmr_error') {
             this.lastError = msg;
@@ -237,6 +269,12 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
         },
       });
       this.rustProxy = proxy;
+      let resolveReady!: () => void;
+      const readyPromise = new Promise<void>((resolve) => {
+        resolveReady = resolve;
+      });
+      this.rustProxyReadyPromise = readyPromise;
+      this.resolveRustProxyReady = resolveReady;
       try {
         await proxy.start();
       } catch (err) {
@@ -248,13 +286,21 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
           await this.stop();
           throw err;
         }
+        const detail = err instanceof Error ? err.message : String(err);
+        const reason = detail.trim() || 'Rust sidecar build failed';
+        this.rustProxyUnavailableReason = reason;
         await proxy.stop().catch(() => {});
         this.rustProxy = null;
-        const detail = err instanceof Error ? err.message : String(err);
-        const firstLine = detail.split('\n')[0]?.slice(0, 220) || 'Rust sidecar build failed';
+        const firstLine = reason.split('\n')[0]?.slice(0, 220) || 'Rust sidecar build failed';
         console.warn(
           `[openpeach/tauri] Rust sidecar unavailable (${firstLine}); continuing in frontend-only preview mode.`
         );
+      } finally {
+        resolveReady();
+        if (this.rustProxyReadyPromise === readyPromise) {
+          this.rustProxyReadyPromise = null;
+          this.resolveRustProxyReady = null;
+        }
       }
       if (generation !== this.lifecycleGeneration) return;
     }
@@ -377,9 +423,29 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
       return jsonResponse({ ok: true, result: null }, 200, auth.corsHeaders);
     }
 
+    if (this.rustProxyReadyPromise) {
+      const waitTimeoutMs =
+        this.options.invokeReadyTimeoutMs ?? this.options.readyTimeoutMs ?? 15_000;
+      const readyState = await this.waitForRustProxyReady(waitTimeoutMs);
+      if (readyState === 'timeout') {
+        return jsonResponse(
+          {
+            ok: false,
+            phase: 'ipc',
+            error: `Tauri Rust backend sidecar is still starting (timed out after ${waitTimeoutMs}ms waiting for ready signal)`,
+          },
+          503,
+          auth.corsHeaders
+        );
+      }
+    }
+
     if (!this.rustProxy) {
+      const errorMsg = this.rustProxyUnavailableReason
+        ? `Tauri Rust backend sidecar is not running: ${this.rustProxyUnavailableReason}`
+        : 'Tauri Rust backend sidecar is not running';
       return jsonResponse(
-        { ok: false, phase: 'ipc', error: 'Tauri Rust backend sidecar is not running' },
+        { ok: false, phase: 'ipc', error: errorMsg },
         503,
         auth.corsHeaders
       );
@@ -553,12 +619,17 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
   private async teardown(): Promise<void> {
     const proxy = this.rustProxy;
     const supervisor = this.devSupervisor;
+    const resolveReady = this.resolveRustProxyReady;
     this.rustProxy = null;
+    this.rustProxyReadyPromise = null;
+    this.resolveRustProxyReady = null;
+    this.rustProxyUnavailableReason = null;
     this.devSupervisor = null;
     this.proxyUrl = null;
     this.proxyOrigin = null;
     this.proxyPort = null;
     this.started = false;
+    resolveReady?.();
 
     await Promise.allSettled([proxy?.stop(), supervisor?.stop()]);
     this.listeners.clear();

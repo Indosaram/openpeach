@@ -2346,6 +2346,10 @@ async function runServe(
         hmr: runContext.hmr,
         openpeachPort: server.port ?? port,
       });
+      const startupWarning = activeAdapter.getStartupWarning?.();
+      if (startupWarning) {
+        console.error(`[openpeach] Warning: ${startupWarning}`);
+      }
     } catch (err) {
       if (adapterUnsubscribe) {
         adapterUnsubscribe();
