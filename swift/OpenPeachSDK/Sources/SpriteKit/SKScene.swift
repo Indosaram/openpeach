@@ -141,12 +141,19 @@ open class SKScene: SKNode {
         let normX = (point.x - map.offsetX) / map.scaleX
         let normYFromTop = (point.y - map.offsetY) / map.scaleY
         let normYFromBottom = map.sceneHeight - normYFromTop
-        var sx = normX - anchorPoint.x * map.sceneWidth
-        var sy = normYFromBottom - anchorPoint.y * map.sceneHeight
         if let cam = camera {
-            sx = cam.position.x + sx * cam.xScale
-            sy = cam.position.y + sy * cam.yScale
+            let centeredX = normX - map.sceneWidth * 0.5
+            let centeredY = normYFromBottom - map.sceneHeight * 0.5
+            let scaledX = centeredX * cam.xScale
+            let scaledY = centeredY * cam.yScale
+            let cosR = CGFloat(cos(Double(cam.zRotation)))
+            let sinR = CGFloat(sin(Double(cam.zRotation)))
+            let rx = scaledX * cosR - scaledY * sinR
+            let ry = scaledX * sinR + scaledY * cosR
+            return CGPoint(x: cam.position.x + rx, y: cam.position.y + ry)
         }
+        let sx = normX - anchorPoint.x * map.sceneWidth
+        let sy = normYFromBottom - anchorPoint.y * map.sceneHeight
         return CGPoint(x: sx, y: sy)
     }
 
@@ -155,14 +162,23 @@ open class SKScene: SKNode {
     open func convertPoint(toView point: CGPoint) -> CGPoint {
         let viewSize = view?.bounds.size ?? size
         let map = computeViewportMapping(viewSize: viewSize)
-        var sx = point.x
-        var sy = point.y
+        let normX: CGFloat
+        let normYFromBottom: CGFloat
         if let cam = camera {
-            sx = cam.xScale != 0 ? (sx - cam.position.x) / cam.xScale : (sx - cam.position.x)
-            sy = cam.yScale != 0 ? (sy - cam.position.y) / cam.yScale : (sy - cam.position.y)
+            let dx = point.x - cam.position.x
+            let dy = point.y - cam.position.y
+            let cosR = CGFloat(cos(Double(-cam.zRotation)))
+            let sinR = CGFloat(sin(Double(-cam.zRotation)))
+            let rx = dx * cosR - dy * sinR
+            let ry = dx * sinR + dy * cosR
+            let vx = cam.xScale != 0 ? rx / cam.xScale : rx
+            let vy = cam.yScale != 0 ? ry / cam.yScale : ry
+            normX = vx + map.sceneWidth * 0.5
+            normYFromBottom = vy + map.sceneHeight * 0.5
+        } else {
+            normX = point.x + anchorPoint.x * map.sceneWidth
+            normYFromBottom = point.y + anchorPoint.y * map.sceneHeight
         }
-        let normX = sx + anchorPoint.x * map.sceneWidth
-        let normYFromBottom = sy + anchorPoint.y * map.sceneHeight
         let normYFromTop = map.sceneHeight - normYFromBottom
         return CGPoint(
             x: map.offsetX + normX * map.scaleX,

@@ -2947,17 +2947,25 @@
       .studio-seg-btn,
       .studio-icon-btn,
       .studio-quick-mod-chip,
-      .studio-chat-input,
       .studio-chat-send,
       .studio-btn-primary,
       .studio-btn-ghost,
-      .studio-code-select,
-      .studio-field input,
-      .studio-field select,
       .take-over-btn,
       .studio-take-over-pill button {
         min-height: 44px;
         font-size: 12px;
+      }
+      .studio-chat-input,
+      .studio-code-editor,
+      .studio-field input,
+      .studio-field select,
+      .studio-code-select {
+        min-height: 44px;
+        font-size: 16px;
+      }
+      .studio-take-over-pill button,
+      .studio-quick-mod-chip {
+        touch-action: manipulation;
       }
       .studio-icon-btn { min-width: 44px; }
 
@@ -5180,9 +5188,30 @@
       }
     }
 
+    function cancelAllActivePointers() {
+      frameworkPointerHandled = false;
+      if (activePointers.size === 0) return;
+      const entries = Array.from(activePointers.entries());
+      activePointers.clear();
+      const ts = performance.now() / 1000;
+      for (const [pointerId, pos] of entries) {
+        if (typeof canvas.releasePointerCapture === 'function') {
+          try { canvas.releasePointerCapture(pointerId); } catch {}
+        }
+        if (browserRuntime && typeof browserRuntime.pointerCancel === 'function') {
+          const res = browserRuntime.pointerCancel(pos.x, pos.y, pointerId, ts);
+          if (res) {
+            presentBrowserResult(res);
+            ensureFrameworkFrameLoop(res);
+          }
+        }
+      }
+    }
+
     canvas.addEventListener('pointerdown', (e) => {
       if (!browserRuntime) return;
       const bounds = canvas.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
 
@@ -5234,6 +5263,7 @@
       if (typeof browserRuntime.pointerMove === 'function') {
         if (!activePointers.has(e.pointerId)) return;
         const bounds = canvas.getBoundingClientRect();
+        if (bounds.width <= 0 || bounds.height <= 0) return;
         const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
         const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
         activePointers.set(e.pointerId, { x, y });
@@ -5247,6 +5277,7 @@
 
       if (!isPointerDragging) return;
       const bounds = canvas.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
       pointerMovedDist = Math.max(pointerMovedDist, Math.hypot(x - pointerDownX, y - pointerDownY));
@@ -5272,9 +5303,13 @@
         if (typeof canvas.releasePointerCapture === 'function') {
           try { canvas.releasePointerCapture(e.pointerId); } catch {}
         }
+        if (e.type === 'pointercancel') {
+          frameworkPointerHandled = false;
+        }
         const bounds = canvas.getBoundingClientRect();
-        const x = Number.isFinite(e.clientX) ? ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W : prev.x;
-        const y = Number.isFinite(e.clientY) ? ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H : prev.y;
+        const hasValidBounds = bounds.width > 0 && bounds.height > 0;
+        const x = hasValidBounds && Number.isFinite(e.clientX) ? ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W : prev.x;
+        const y = hasValidBounds && Number.isFinite(e.clientY) ? ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H : prev.y;
         const ts = (e.timeStamp ?? performance.now()) / 1000;
         const res =
           e.type === 'pointercancel' && typeof browserRuntime.pointerCancel === 'function'
@@ -5295,8 +5330,9 @@
 
       if (browserRuntime && typeof browserRuntime.handlePointerUp === 'function') {
         const bounds = canvas.getBoundingClientRect();
-        const x = e ? ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W : pointerDownX;
-        const y = e ? ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H : pointerDownY;
+        const hasValidBounds = bounds.width > 0 && bounds.height > 0;
+        const x = e && hasValidBounds ? ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W : pointerDownX;
+        const y = e && hasValidBounds ? ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H : pointerDownY;
         const res =
           e && e.type === 'pointercancel' && typeof browserRuntime.handlePointerCancel === 'function'
             ? browserRuntime.handlePointerCancel(eventTime)
@@ -5314,6 +5350,15 @@
     };
     canvas.addEventListener('pointerup', finishPointerDrag);
     canvas.addEventListener('pointercancel', finishPointerDrag);
+    canvas.addEventListener('lostpointercapture', (e) => {
+      if (activePointers.has(e.pointerId)) {
+        cancelAllActivePointers();
+      }
+    });
+    window.addEventListener('blur', cancelAllActivePointers);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) cancelAllActivePointers();
+    });
 
     // Forward hardware keyboard events to framework runtimes (games / shortcuts) when not typing in an editable control.
     const GAME_PREVENT_DEFAULT_CODES = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
@@ -5369,6 +5414,7 @@
         return;
       }
       const bounds = canvas.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
       if (browserRuntime) {
@@ -5418,6 +5464,7 @@
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
       const bounds = canvas.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
       if (browserRuntime && typeof browserRuntime.scrollBy === 'function') {
@@ -6295,6 +6342,9 @@
               previewBtn.setAttribute('aria-expanded', 'false');
             }
           }
+        },
+        onTakeOverChange: () => {
+          cancelAllActivePointers();
         },
         onResetApp: () => {
           const resetBtn = document.getElementById('btn-reset');

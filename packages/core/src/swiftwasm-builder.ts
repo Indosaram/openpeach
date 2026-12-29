@@ -257,7 +257,7 @@ export const OPTIONAL_APPLE_FRAMEWORK_TARGETS: readonly AppleFrameworkTargetSpec
   { name: 'Network', dependencies: ['OpenPeachFoundation'] },
   { name: 'WebKit', dependencies: ['UIKit'] },
   { name: 'UserNotifications', dependencies: [] },
-  { name: 'SpriteKit', dependencies: ['OpenPeachFoundation', 'UIKit', 'SwiftUI'] },
+  { name: 'SpriteKit', dependencies: ['OpenPeachFoundation', 'CoreGraphics', 'QuartzCore', 'UIKit', 'SwiftUI', 'OpenPeachCommit'] },
 ];
 
 export interface SwiftCompilerDiagnostic {

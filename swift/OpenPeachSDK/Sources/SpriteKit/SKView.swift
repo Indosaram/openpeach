@@ -251,6 +251,7 @@ open class SKView: UIView {
 
         let camScaleX = scene.camera?.xScale ?? 1
         let camScaleY = scene.camera?.yScale ?? 1
+        let camRotation = scene.camera?.zRotation ?? 0
         let effSceneScaleX = mapping.scaleX / (camScaleX != 0 ? camScaleX : 1)
         let effSceneScaleY = mapping.scaleY / (camScaleY != 0 ? camScaleY : 1)
 
@@ -262,7 +263,7 @@ open class SKView: UIView {
                 for: item.node,
                 id: id,
                 viewPosition: viewPos,
-                worldRotation: item.worldRotation,
+                worldRotation: item.worldRotation - camRotation,
                 scaleX: item.worldScaleX * effSceneScaleX,
                 scaleY: item.worldScaleY * effSceneScaleY,
                 alpha: item.worldAlpha,

@@ -1431,6 +1431,8 @@ async function runServe(
   let swiftWatcher: fs.FSWatcher | null = null;
   let swiftDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let swiftReloadVersion = 0;
+  let studioMutationActive = false;
+  let studioMutationDepth = 0;
 
   function refreshSwiftAssetMaps(scan: ScannedSwiftUIProject, build: SwiftWasmBuildResult) {
     activeSwiftWasmPath = build.wasmPath;
@@ -1637,41 +1639,62 @@ async function runServe(
       }
 
       if (studioSession && pathname.startsWith('/api/studio/')) {
-        const studioResp = await handleStudioApiRequest(req, pathname, studioSession, {
-          lanUrl: buildLanUrl(srv.port ?? port, bindHost),
-          appName:
-            runContext?.kind === 'swiftui'
-              ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
-              : runContext?.kind === 'rn'
-                ? runContext.rnProject.name
-                : isLiveAdapterRunContext(runContext)
-                  ? runContext.appName
-                  : path.basename(studioSession.projectDir),
-          device: activeDevice.id,
-          rebuild:
-            runContext?.kind === 'swiftui'
-              ? async () => {
-                  const rebuilt = await buildSwiftWasmProjectAsync(runContext.projectDir, {
-                    workspaceRoot: REPO_ROOT,
-                    embeddedMode: runContext.embeddedMode,
-                  });
-                  refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
-                }
-              : undefined,
-          onReloadBroadcast: (changedFile) => {
-            swiftReloadVersion += 1;
-            srv.publish(
-              SCENE_TOPIC,
-              JSON.stringify({
-                type: 'swiftwasm_reload',
-                version: swiftReloadVersion,
-                wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
-                changedFile,
-              })
-            );
-          },
-        });
-        if (studioResp) return studioResp;
+        const isMutatingStudioReq =
+          req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+        if (isMutatingStudioReq) {
+          studioMutationDepth += 1;
+          studioMutationActive = true;
+          if (swiftDebounceTimer) {
+            clearTimeout(swiftDebounceTimer);
+            swiftDebounceTimer = null;
+          }
+        }
+        try {
+          const studioResp = await handleStudioApiRequest(req, pathname, studioSession, {
+            lanUrl: buildLanUrl(srv.port ?? port, bindHost),
+            appName:
+              runContext?.kind === 'swiftui'
+                ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
+                : runContext?.kind === 'rn'
+                  ? runContext.rnProject.name
+                  : isLiveAdapterRunContext(runContext)
+                    ? runContext.appName
+                    : path.basename(studioSession.projectDir),
+            device: activeDevice.id,
+            rebuild:
+              runContext?.kind === 'swiftui'
+                ? async () => {
+                    const rebuilt = await buildSwiftWasmProjectAsync(runContext.projectDir, {
+                      workspaceRoot: REPO_ROOT,
+                      embeddedMode: runContext.embeddedMode,
+                    });
+                    refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
+                  }
+                : undefined,
+            onReloadBroadcast: (changedFile) => {
+              swiftReloadVersion += 1;
+              srv.publish(
+                SCENE_TOPIC,
+                JSON.stringify({
+                  type: 'swiftwasm_reload',
+                  version: swiftReloadVersion,
+                  wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
+                  changedFile,
+                })
+              );
+            },
+          });
+          if (studioResp) return studioResp;
+        } finally {
+          if (isMutatingStudioReq) {
+            if (swiftDebounceTimer) {
+              clearTimeout(swiftDebounceTimer);
+              swiftDebounceTimer = null;
+            }
+            studioMutationDepth = Math.max(0, studioMutationDepth - 1);
+            studioMutationActive = studioMutationDepth > 0;
+          }
+        }
       }
 
       if (pathname === '/api/run-config' && req.method === 'GET') {
@@ -2582,6 +2605,7 @@ async function runServe(
     });
     const ignoredSwiftSegments = new Set(['.git', '.build', '.swiftpm', 'DerivedData', 'build']);
     swiftWatcher = fs.watch(runContext.projectDir, { recursive: true }, (_evt, rawFilename) => {
+      if (studioMutationActive) return;
       if (!rawFilename) return;
       const rel = String(rawFilename).split(path.sep).join('/');
       const segments = rel.split('/');
@@ -2590,6 +2614,7 @@ async function runServe(
       if (swiftDebounceTimer) clearTimeout(swiftDebounceTimer);
       swiftDebounceTimer = setTimeout(() => {
         swiftDebounceTimer = null;
+        if (studioMutationActive) return;
         void swiftRebuilds.request(rel);
       }, 250);
     });

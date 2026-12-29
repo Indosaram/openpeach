@@ -518,11 +518,14 @@ describe('mountIosStudioPanel DOM & Take Over interactions', () => {
     doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
     expect(doc.body.classList.contains('take-over-mode')).toBe(false);
 
-    // Re-enter and exit via Edit in Chat pill button
+    // Re-enter and exit via Edit in Chat pill button (opens drawer on chat tab)
+    mounted.controller.setOpen(false);
     takeOverBtn.click();
     expect(doc.body.classList.contains('take-over-mode')).toBe(true);
     exitTakeOverBtn.click();
     expect(doc.body.classList.contains('take-over-mode')).toBe(false);
+    expect(mounted.controller.getState().open).toBe(true);
+    expect(mounted.controller.getState().activeTab).toBe('chat');
 
     // Switch tabs: Code & Games
     const codeTab = doc.getElementById('studio-tab-code')!;

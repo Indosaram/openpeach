@@ -526,4 +526,203 @@ describe('handleStudioApiRequest REST API integration', () => {
     );
     expect(nonStudio).toBeNull();
   });
+
+  test('blocks writes to Package.swift, Package.resolved, non-swift/json files, and case-insensitive .GIT / hidden dirs', async () => {
+    const projectDir = makeTempProject({
+      'ContentView.swift': 'import SwiftUI\n',
+    });
+    const session = new StudioSession(projectDir);
+
+    expect(() => session.writeFile('Package.swift', '// rce')).toThrow(StudioPathError);
+    expect(() => session.writeFile('package.swift', '// rce')).toThrow(StudioPathError);
+    expect(() => session.writeFile('Package.resolved', '{}')).toThrow(StudioPathError);
+    expect(() => session.writeFile('run.sh', '#!/bin/sh\n')).toThrow(StudioPathError);
+    expect(() => session.writeFile('.GIT/config.json', '{}')).toThrow(StudioPathError);
+    expect(() => session.writeFile('.Git/hooks/post.swift', '// bad')).toThrow(StudioPathError);
+    expect(() => session.writeFile('.env.json', '{}')).toThrow(StudioPathError);
+    expect(() => session.writeFile('DerivedData/gen.swift', '// bad')).toThrow(StudioPathError);
+    expect(() => session.writeFile('.omo/state.json', '{}')).toThrow(StudioPathError);
+
+    // Dangling directory symlink is rejected
+    const danglingDirLink = path.join(projectDir, 'dangling_dir');
+    fs.symlinkSync('/nonexistent-openpeach-outside-dir', danglingDirLink);
+    expect(() => session.writeFile('dangling_dir/New.swift', 'let a = 1')).toThrow(StudioPathError);
+
+    // Symlink cycle in listFiles does not stack-overflow
+    fs.symlinkSync('.', path.join(projectDir, 'loop'));
+    expect(session.listFiles()).toEqual(['ContentView.swift']);
+
+    // Writing over a directory throws 400 StudioPathError instead of EISDIR
+    fs.mkdirSync(path.join(projectDir, 'Sub.swift'));
+    expect(() => session.writeFile('Sub.swift', 'let x = 1')).toThrow(StudioPathError);
+
+    // REST API returns 403 for Package.swift and cross-site mutations
+    const pkgPut = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/file', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: 'Package.swift', content: '// rce' }),
+      }),
+      '/api/studio/file',
+      session
+    );
+    expect(pkgPut!.status).toBe(403);
+
+    const crossSitePut = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/file', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Sec-Fetch-Site': 'cross-site',
+        },
+        body: JSON.stringify({ path: 'ContentView.swift', content: 'import SwiftUI\n' }),
+      }),
+      '/api/studio/file',
+      session
+    );
+    expect(crossSitePut!.status).toBe(403);
+
+    const badOriginPut = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/file', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Host: 'localhost:4173',
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ path: 'ContentView.swift', content: 'import SwiftUI\n' }),
+      }),
+      '/api/studio/file',
+      session
+    );
+    expect(badOriginPut!.status).toBe(403);
+
+    // Oversized payload returns 413
+    const hugeRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/quick-mod', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modId: 'x'.repeat(20_000) }),
+      }),
+      '/api/studio/quick-mod',
+      session
+    );
+    expect(hugeRes!.status).toBe(413);
+  });
+
+  test('returns 409 Conflict when a concurrent Studio mutation is already in progress', async () => {
+    const projectDir = makeTempProject({
+      'ContentView.swift': 'let x = 1\n',
+    });
+    const session = new StudioSession(projectDir);
+
+    let releaseRebuild!: () => void;
+    const rebuildStarted = new Promise<void>((resolve) => {
+      releaseRebuild = resolve;
+    });
+    let resolveGate!: () => void;
+    const rebuildGate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+
+    const firstPromise = handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/file', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: 'ContentView.swift', content: 'let x = 2\n' }),
+      }),
+      '/api/studio/file',
+      session,
+      {
+        rebuild: async () => {
+          releaseRebuild();
+          await rebuildGate;
+        },
+      }
+    );
+
+    await rebuildStarted;
+
+    const secondRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/quick-mod', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modId: 'aurora-night' }),
+      }),
+      '/api/studio/quick-mod',
+      session
+    );
+    expect(secondRes!.status).toBe(409);
+
+    resolveGate();
+    const firstRes = await firstPromise;
+    expect(firstRes!.status).toBe(200);
+    expect(session.isMutating).toBe(false);
+  });
+
+  test('rolls back disk edits when LLM provider throws mid-repair and redacts API key', async () => {
+    const projectDir = makeTempProject({
+      'Tricks.swift': 'let backflipPoints: Int = 500\n',
+    });
+    const session = new StudioSession(projectDir);
+
+    const secretKey = 'AIzaSyTestSecretKey987654321';
+    let callCount = 0;
+    let seenGeminiHeader: string | null = null;
+    let seenGeminiUrl = '';
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      callCount += 1;
+      seenGeminiUrl = String(input);
+      const headers = new Headers(init?.headers);
+      seenGeminiHeader = headers.get('x-goog-api-key');
+      if (callCount === 1) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        reply: 'Broken edit',
+                        edits: [{ path: 'Tricks.swift', content: 'let backflipPoints: Int = "broken"\n' }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      // Mid-repair provider error echoing the secret key
+      return new Response(`Upstream error for key=${secretKey} and raw ${secretKey}`, { status: 502 });
+    }) as unknown as typeof fetch;
+
+    let thrownMessage = '';
+    try {
+      await session.chat({
+        message: 'Change backflip points',
+        providerConfig: { provider: 'gemini', apiKey: secretKey },
+        fetchFn: mockFetch,
+        maxRepairAttempts: 2,
+        rebuild: async () => {
+          throw new Error('Tricks.swift:1: error: cannot convert String to Int');
+        },
+      });
+    } catch (err) {
+      thrownMessage = err instanceof Error ? err.message : String(err);
+    }
+
+    expect(callCount).toBe(2);
+    expect(seenGeminiUrl).not.toContain(secretKey);
+    expect(seenGeminiHeader).toBe(secretKey);
+    expect(thrownMessage).toContain('Gemini API error (502)');
+    expect(thrownMessage).not.toContain(secretKey);
+    // Original file must be rolled back on disk and undo stack untouched
+    expect(session.readFile('Tricks.swift')).toBe('let backflipPoints: Int = 500\n');
+    expect(session.canUndo).toBe(false);
+  });
 });

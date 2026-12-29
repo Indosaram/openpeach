@@ -651,6 +651,25 @@ const IGNORED_SEGMENTS = new Set([
   '.omo',
 ]);
 
+const BLOCKED_SEGMENTS_LOWER = new Set([
+  '.git',
+  '.build',
+  '.swiftpm',
+  'deriveddata',
+  'node_modules',
+  '.omo',
+]);
+
+const DENIED_WRITE_BASENAMES_LOWER = new Set([
+  'package.swift',
+  'package.resolved',
+]);
+
+const MAX_FILE_PUT_BYTES = 1024 * 1024; // 1 MB
+const MAX_CHAT_POST_BYTES = 256 * 1024; // 256 KB
+const MAX_SMALL_POST_BYTES = 16 * 1024; // 16 KB
+const MAX_HISTORY_CONTENT_CHARS = 16 * 1024;
+
 // ---------------------------------------------------------------------------
 // Snapshot & Undo Types
 // ---------------------------------------------------------------------------
@@ -809,7 +828,11 @@ function parseLlmJsonResponse(rawText: string): ParsedLlmResponse {
       const start = s.indexOf('{');
       const end = s.lastIndexOf('}');
       if (start !== -1 && end > start) {
-        return JSON.parse(s.slice(start, end + 1));
+        try {
+          return JSON.parse(s.slice(start, end + 1));
+        } catch {
+          return null;
+        }
       }
       return null;
     }
@@ -841,12 +864,54 @@ function parseLlmJsonResponse(rawText: string): ParsedLlmResponse {
   return { reply, edits };
 }
 
+function redactSecret(text: string, secret?: string): string {
+  let out = text.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+  if (secret && secret.length > 0) {
+    out = out.split(secret).join('[REDACTED]');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) {
+      out = out.split(encoded).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+function validateLlmBaseUrl(rawUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new StudioPathError('Invalid LLM baseUrl', 400);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new StudioPathError(`Unsupported LLM baseUrl protocol: ${parsed.protocol}`, 400);
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    hostname === '169.254.169.254' ||
+    hostname.startsWith('169.254.') ||
+    hostname === 'metadata.google.internal'
+  ) {
+    throw new StudioPathError('Blocked LLM baseUrl host', 400);
+  }
+  const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+  if (parsed.protocol !== 'https:' && !isLoopback) {
+    throw new StudioPathError('LLM baseUrl must use https: (http: is only permitted for localhost/127.0.0.1)', 400);
+  }
+}
+
 async function callLlmProvider(
   resolved: ResolvedLlmProvider,
   systemPrompt: string,
   messages: StudioChatMessage[],
   fetchFn: typeof fetch
 ): Promise<string> {
+  validateLlmBaseUrl(resolved.baseUrl);
+  const timeoutSignal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(60_000)
+      : undefined;
+
   if (resolved.provider === 'openai') {
     const url = `${resolved.baseUrl}/chat/completions`;
     const res = await fetchFn(url, {
@@ -863,10 +928,11 @@ async function callLlmProvider(
           ...messages.map((m) => ({ role: m.role, content: m.content })),
         ],
       }),
+      ...(timeoutSignal ? { signal: timeoutSignal } : {}),
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
-      throw new Error(`OpenAI API error (${res.status}): ${body.slice(0, 300)}`);
+      throw new Error(redactSecret(`OpenAI API error (${res.status}): ${body.slice(0, 300)}`, resolved.apiKey));
     }
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -889,10 +955,11 @@ async function callLlmProvider(
         system: systemPrompt,
         messages: messages.map((m) => ({ role: m.role, content: m.content })),
       }),
+      ...(timeoutSignal ? { signal: timeoutSignal } : {}),
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
-      throw new Error(`Anthropic API error (${res.status}): ${body.slice(0, 300)}`);
+      throw new Error(redactSecret(`Anthropic API error (${res.status}): ${body.slice(0, 300)}`, resolved.apiKey));
     }
     const data = (await res.json()) as {
       content?: Array<{ type?: string; text?: string }>;
@@ -901,11 +968,14 @@ async function callLlmProvider(
     return textBlock?.text ?? '';
   }
 
-  // Google Gemini generateContent
-  const url = `${resolved.baseUrl}/v1beta/models/${encodeURIComponent(resolved.model)}:generateContent?key=${encodeURIComponent(resolved.apiKey)}`;
+  // Google Gemini generateContent (API key sent via x-goog-api-key header, never URL query param)
+  const url = `${resolved.baseUrl}/v1beta/models/${encodeURIComponent(resolved.model)}:generateContent`;
   const res = await fetchFn(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': resolved.apiKey,
+    },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents: messages.map((m) => ({
@@ -914,10 +984,11 @@ async function callLlmProvider(
       })),
       generationConfig: { responseMimeType: 'application/json' },
     }),
+    ...(timeoutSignal ? { signal: timeoutSignal } : {}),
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(`Gemini API error (${res.status}): ${body.slice(0, 300)}`);
+    throw new Error(redactSecret(`Gemini API error (${res.status}): ${body.slice(0, 300)}`, resolved.apiKey));
   }
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
@@ -952,6 +1023,7 @@ export class StudioSession {
   private readonly canonicalRoot: string;
   private readonly undoStack: UndoSnapshot[] = [];
   private readonly maxUndoDepth = 50;
+  private _isMutating = false;
 
   constructor(projectDir: string) {
     this.projectDir = path.resolve(projectDir);
@@ -969,14 +1041,30 @@ export class StudioSession {
     return this.undoStack.length;
   }
 
+  get isMutating(): boolean {
+    return this._isMutating;
+  }
+
+  acquireMutationLock(): boolean {
+    if (this._isMutating) return false;
+    this._isMutating = true;
+    return true;
+  }
+
+  releaseMutationLock(): void {
+    this._isMutating = false;
+  }
+
   /**
    * Strict path confinement: resolves relative path inside `canonicalRoot`,
-   * rejecting `..`, absolute paths, null bytes, ignored internal dirs (`.git`),
-   * and symlinks (including dangling or ancestor symlinks) that escape `projectDir`.
+   * rejecting `..`, absolute paths, null bytes, case-insensitive blocked dirs
+   * (`.git`, `.omo`, `.build`, `.swiftpm`, `DerivedData`, `node_modules`),
+   * hidden dotfiles/dirs, write extension/manifest restrictions, and symlinks
+   * (including dangling or ancestor symlinks) that escape `projectDir`.
    */
   resolveConfinedPath(
     rawRelPath: string,
-    options: { mustExist?: boolean } = {}
+    options: { mustExist?: boolean; forWrite?: boolean } = {}
   ): { absPath: string; relPath: string } {
     if (typeof rawRelPath !== 'string' || rawRelPath.trim().length === 0) {
       throw new StudioPathError('File path must be a non-empty relative path', 400);
@@ -1002,14 +1090,33 @@ export class StudioSession {
       if (seg === '..') {
         throw new StudioPathError(`Path traversal is not allowed: ${rawRelPath}`, 403);
       }
-      if (seg === '.git') {
-        throw new StudioPathError(`Access to .git is not allowed: ${rawRelPath}`, 403);
+    }
+
+    const cleanSegments = rawSegments.filter((s) => s !== '.');
+    if (cleanSegments.length === 0) {
+      throw new StudioPathError('File path cannot be root directory', 400);
+    }
+
+    for (const seg of cleanSegments) {
+      const lower = seg.toLowerCase();
+      if (BLOCKED_SEGMENTS_LOWER.has(lower)) {
+        throw new StudioPathError(`Access to ${seg} is not allowed: ${rawRelPath}`, 403);
+      }
+      if (seg.startsWith('.')) {
+        throw new StudioPathError(`Access to hidden path is not allowed: ${rawRelPath}`, 403);
       }
     }
 
-    const cleanRel = rawSegments.filter((s) => s !== '.').join('/');
-    if (!cleanRel) {
-      throw new StudioPathError('File path cannot be root directory', 400);
+    const cleanRel = cleanSegments.join('/');
+
+    if (options.forWrite) {
+      const baseLower = path.basename(cleanRel).toLowerCase();
+      if (DENIED_WRITE_BASENAMES_LOWER.has(baseLower)) {
+        throw new StudioPathError(`Writing to ${path.basename(cleanRel)} is not allowed`, 403);
+      }
+      if (!/\.(swift|json)$/i.test(baseLower)) {
+        throw new StudioPathError(`Only .swift and .json files may be written: ${cleanRel}`, 403);
+      }
     }
 
     const resolved = path.resolve(this.canonicalRoot, cleanRel);
@@ -1021,46 +1128,47 @@ export class StudioSession {
       throw new StudioPathError(`Path escapes project directory: ${rawRelPath}`, 403);
     }
 
-    // Check symlink confinement on target (if it exists or is a dangling symlink) AND ancestors.
-    let targetLstat: fs.Stats | null = null;
-    try {
-      targetLstat = fs.lstatSync(resolved);
-    } catch {
-      targetLstat = null;
-    }
+    // Walk downward component-by-component from canonicalRoot using fs.lstatSync
+    // so dangling symlinks or escaping intermediate symlinks are caught and rejected.
+    let current = this.canonicalRoot;
+    let missingEncountered = false;
+    for (let i = 0; i < cleanSegments.length; i++) {
+      const seg = cleanSegments[i]!;
+      const nextPath = path.join(current, seg);
+      let st: fs.Stats | null = null;
+      try {
+        st = fs.lstatSync(nextPath);
+      } catch {
+        st = null;
+      }
 
-    if (targetLstat) {
-      if (targetLstat.isSymbolicLink()) {
+      if (!st) {
+        missingEncountered = true;
+        break;
+      }
+
+      if (st.isSymbolicLink()) {
         let realTarget: string;
         try {
-          realTarget = fs.realpathSync(resolved);
+          realTarget = fs.realpathSync(nextPath);
         } catch {
           throw new StudioPathError(`Symlink target cannot be resolved inside project: ${rawRelPath}`, 403);
         }
         if (realTarget === this.canonicalRoot || !realTarget.startsWith(rootPrefix)) {
           throw new StudioPathError(`Symlink escapes project directory: ${rawRelPath}`, 403);
         }
+        current = realTarget;
       } else {
-        const realTarget = fs.realpathSync(resolved);
+        const realTarget = fs.realpathSync(nextPath);
         if (realTarget === this.canonicalRoot || !realTarget.startsWith(rootPrefix)) {
           throw new StudioPathError(`Resolved path escapes project directory: ${rawRelPath}`, 403);
         }
+        current = nextPath;
       }
-    } else {
-      if (options.mustExist) {
-        throw new StudioPathError(`File not found: ${cleanRel}`, 404);
-      }
-      // Walk up to the nearest existing ancestor and ensure its realpath stays within canonicalRoot.
-      let ancestor = path.dirname(resolved);
-      while (ancestor && !fs.existsSync(ancestor)) {
-        const parent = path.dirname(ancestor);
-        if (parent === ancestor) break;
-        ancestor = parent;
-      }
-      const realAncestor = fs.realpathSync(ancestor);
-      if (realAncestor !== this.canonicalRoot && !realAncestor.startsWith(rootPrefix)) {
-        throw new StudioPathError(`Parent directory escapes project directory: ${rawRelPath}`, 403);
-      }
+    }
+
+    if (missingEncountered && options.mustExist) {
+      throw new StudioPathError(`File not found: ${cleanRel}`, 404);
     }
 
     return { absPath: resolved, relPath: cleanRel };
@@ -1069,10 +1177,11 @@ export class StudioSession {
   /**
    * Lists relative `.swift` and `.json` file paths in `projectDir`,
    * skipping `.git`, `.build`, `.swiftpm`, `DerivedData`, `node_modules`, `.omo`,
-   * and any symlinks escaping `projectDir`.
+   * hidden dotfiles/dirs, and any symlinks escaping `projectDir` or forming cycles.
    */
   listFiles(): string[] {
     const results: string[] = [];
+    const visitedDirs = new Set<string>([this.canonicalRoot]);
     const rootPrefix = this.canonicalRoot.endsWith(path.sep)
       ? this.canonicalRoot
       : `${this.canonicalRoot}${path.sep}`;
@@ -1085,7 +1194,10 @@ export class StudioSession {
         return;
       }
       for (const entry of entries) {
-        if (IGNORED_SEGMENTS.has(entry.name)) continue;
+        const lower = entry.name.toLowerCase();
+        if (IGNORED_SEGMENTS.has(entry.name) || BLOCKED_SEGMENTS_LOWER.has(lower) || entry.name.startsWith('.')) {
+          continue;
+        }
         const fullPath = path.join(dir, entry.name);
         const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
 
@@ -1101,6 +1213,8 @@ export class StudioSession {
 
         const stat = fs.statSync(realPath);
         if (stat.isDirectory()) {
+          if (visitedDirs.has(realPath)) continue;
+          visitedDirs.add(realPath);
           walk(fullPath, relPath);
         } else if (stat.isFile() && /\.(swift|json)$/i.test(entry.name)) {
           results.push(relPath);
@@ -1126,8 +1240,14 @@ export class StudioSession {
     content: string,
     options: { recordUndo?: boolean; label?: string } = {}
   ): { path: string; bytes: number } {
-    const { absPath, relPath: cleanRel } = this.resolveConfinedPath(relPath, { mustExist: false });
+    const { absPath, relPath: cleanRel } = this.resolveConfinedPath(relPath, { mustExist: false, forWrite: true });
     const existed = fs.existsSync(absPath);
+    if (existed) {
+      const stat = fs.statSync(absPath);
+      if (!stat.isFile()) {
+        throw new StudioPathError(`Path is not a regular file: ${cleanRel}`, 400);
+      }
+    }
     const previousContent = existed ? fs.readFileSync(absPath, 'utf8') : null;
 
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
@@ -1144,7 +1264,7 @@ export class StudioSession {
     return { path: cleanRel, bytes: Buffer.byteLength(content, 'utf8') };
   }
 
-  private pushSnapshot(snapshot: UndoSnapshot): void {
+  pushSnapshot(snapshot: UndoSnapshot): void {
     this.undoStack.push(snapshot);
     if (this.undoStack.length > this.maxUndoDepth) {
       this.undoStack.shift();
@@ -1161,17 +1281,23 @@ export class StudioSession {
     options: { deletePaths?: string[]; recordUndo?: boolean } = {}
   ): { editedPaths: string[]; snapshot: UndoSnapshot } {
     const resolvedEdits = edits.map((e) => ({
-      ...this.resolveConfinedPath(e.path, { mustExist: false }),
+      ...this.resolveConfinedPath(e.path, { mustExist: false, forWrite: true }),
       content: e.content,
     }));
     const resolvedDeletes = (options.deletePaths ?? []).map((p) =>
-      this.resolveConfinedPath(p, { mustExist: false })
+      this.resolveConfinedPath(p, { mustExist: false, forWrite: true })
     );
 
     const snapshotMap = new Map<string, FileSnapshotEntry>();
     const capture = (absPath: string, relPath: string) => {
       if (snapshotMap.has(relPath)) return;
       const existed = fs.existsSync(absPath);
+      if (existed) {
+        const stat = fs.statSync(absPath);
+        if (!stat.isFile()) {
+          throw new StudioPathError(`Path is not a regular file: ${relPath}`, 400);
+        }
+      }
       snapshotMap.set(relPath, {
         relPath,
         existed,
@@ -1182,25 +1308,34 @@ export class StudioSession {
     for (const del of resolvedDeletes) capture(del.absPath, del.relPath);
     for (const ed of resolvedEdits) capture(ed.absPath, ed.relPath);
 
-    const editSet = new Set(resolvedEdits.map((e) => e.relPath));
-    for (const del of resolvedDeletes) {
-      if (!editSet.has(del.relPath) && fs.existsSync(del.absPath)) {
-        fs.rmSync(del.absPath, { force: true });
-      }
-    }
-
-    const editedPaths: string[] = [];
-    for (const ed of resolvedEdits) {
-      fs.mkdirSync(path.dirname(ed.absPath), { recursive: true });
-      fs.writeFileSync(ed.absPath, ed.content, 'utf8');
-      if (!editedPaths.includes(ed.relPath)) editedPaths.push(ed.relPath);
-    }
-
     const snapshot: UndoSnapshot = {
       label,
       timestampMs: Date.now(),
       files: Array.from(snapshotMap.values()),
     };
+
+    const editedPaths: string[] = [];
+    const editSet = new Set(resolvedEdits.map((e) => e.relPath));
+    try {
+      for (const del of resolvedDeletes) {
+        if (!editSet.has(del.relPath) && fs.existsSync(del.absPath)) {
+          fs.rmSync(del.absPath, { force: true });
+        }
+      }
+
+      for (const ed of resolvedEdits) {
+        fs.mkdirSync(path.dirname(ed.absPath), { recursive: true });
+        fs.writeFileSync(ed.absPath, ed.content, 'utf8');
+        if (!editedPaths.includes(ed.relPath)) editedPaths.push(ed.relPath);
+      }
+    } catch (err) {
+      try {
+        this.rollbackSnapshot(snapshot);
+      } catch {
+        // Best-effort rollback on partial write/delete failure
+      }
+      throw err;
+    }
 
     if (options.recordUndo !== false) {
       this.pushSnapshot(snapshot);
@@ -1212,7 +1347,7 @@ export class StudioSession {
   rollbackSnapshot(snapshot: UndoSnapshot): string[] {
     const restoredPaths: string[] = [];
     for (const entry of snapshot.files) {
-      const { absPath, relPath } = this.resolveConfinedPath(entry.relPath, { mustExist: false });
+      const { absPath, relPath } = this.resolveConfinedPath(entry.relPath, { mustExist: false, forWrite: true });
       if (entry.existed && entry.previousContent !== null) {
         fs.mkdirSync(path.dirname(absPath), { recursive: true });
         fs.writeFileSync(absPath, entry.previousContent, 'utf8');
@@ -1241,7 +1376,10 @@ export class StudioSession {
   /**
    * Applies a built-in zero-API-key Quick-Mod recipe deterministically.
    */
-  applyQuickMod(modId: string): {
+  applyQuickMod(
+    modId: string,
+    options: { recordUndo?: boolean } = {}
+  ): {
     modId: string;
     label: string;
     editedPaths: string[];
@@ -1383,7 +1521,9 @@ export class StudioSession {
       }
     }
 
-    const { editedPaths, snapshot } = this.applyAtomicEdits(edits, `quick-mod:${modId}`);
+    const { editedPaths, snapshot } = this.applyAtomicEdits(edits, `quick-mod:${modId}`, {
+      recordUndo: options.recordUndo,
+    });
     return { modId, label: mod.label, editedPaths, snapshot };
   }
 
@@ -1391,7 +1531,10 @@ export class StudioSession {
    * Scaffolds a new playable SwiftUI/OpenPeachSDK game template into `projectDir`,
    * snapshotting all previous Swift files so 1-tap Undo restores the prior project.
    */
-  scaffoldGameTemplate(templateId: string): {
+  scaffoldGameTemplate(
+    templateId: string,
+    options: { recordUndo?: boolean } = {}
+  ): {
     templateId: string;
     name: string;
     files: string[];
@@ -1413,6 +1556,7 @@ export class StudioSession {
 
     const { editedPaths, snapshot } = this.applyAtomicEdits(edits, `template:${templateId}`, {
       deletePaths: existingSwiftFiles,
+      recordUndo: options.recordUndo,
     });
 
     return {
@@ -1465,8 +1609,25 @@ export class StudioSession {
       return out;
     };
 
+    const sanitizedHistory: StudioChatMessage[] = [];
+    if (Array.isArray(options.history)) {
+      for (const item of options.history) {
+        if (
+          item &&
+          typeof item === 'object' &&
+          (item.role === 'user' || item.role === 'assistant') &&
+          typeof item.content === 'string'
+        ) {
+          sanitizedHistory.push({
+            role: item.role,
+            content: item.content.slice(0, MAX_HISTORY_CONTENT_CHARS),
+          });
+        }
+      }
+    }
+
     const conversation: StudioChatMessage[] = [
-      ...(options.history ?? []).slice(-10),
+      ...sanitizedHistory.slice(-10),
       { role: 'user', content: message },
     ];
 
@@ -1527,55 +1688,60 @@ export class StudioSession {
     let lastError = '';
     let lastRaw = initialRaw;
 
-    while (true) {
-      try {
-        await options.rebuild();
-        this.pushSnapshot(makeTurnSnapshot());
-        return {
-          ok: true,
-          mode: 'chat',
-          provider: resolved.provider,
-          reply: parsed.reply,
-          edits: Array.from(allEditedPaths),
-          repaired: attempt > 0,
-          repairAttempts: attempt,
-        };
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-        if (attempt >= maxRepairAttempts) {
-          this.rollbackSnapshot(makeTurnSnapshot());
+    try {
+      while (true) {
+        try {
+          await options.rebuild();
+          this.pushSnapshot(makeTurnSnapshot());
           return {
-            ok: false,
-            mode: 'compile-error',
+            ok: true,
+            mode: 'chat',
             provider: resolved.provider,
-            reply: `Compile failed after ${attempt} auto-repair ${attempt === 1 ? 'attempt' : 'attempts'}. Rolled back to your last working version.`,
-            edits: [],
-            repaired: false,
+            reply: parsed.reply,
+            edits: Array.from(allEditedPaths),
+            repaired: attempt > 0,
             repairAttempts: attempt,
-            rolledBack: true,
-            error: lastError,
           };
-        }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
+          if (attempt >= maxRepairAttempts) {
+            this.rollbackSnapshot(makeTurnSnapshot());
+            return {
+              ok: false,
+              mode: 'compile-error',
+              provider: resolved.provider,
+              reply: `Compile failed after ${attempt} auto-repair ${attempt === 1 ? 'attempt' : 'attempts'}. Rolled back to your last working version.`,
+              edits: [],
+              repaired: false,
+              repairAttempts: attempt,
+              rolledBack: true,
+              error: lastError,
+            };
+          }
 
-        attempt += 1;
-        conversation.push({ role: 'assistant', content: lastRaw });
-        conversation.push({
-          role: 'user',
-          content: [
-            `The SwiftWasm compiler reported an error after your edit (repair attempt ${attempt}/${maxRepairAttempts}):`,
-            lastError,
-            '',
-            'Please fix the Swift compile error and return the corrected JSON { "reply": "...", "edits": [...] }.',
-          ].join('\n'),
-        });
+          attempt += 1;
+          conversation.push({ role: 'assistant', content: lastRaw });
+          conversation.push({
+            role: 'user',
+            content: [
+              `The SwiftWasm compiler reported an error after your edit (repair attempt ${attempt}/${maxRepairAttempts}):`,
+              lastError,
+              '',
+              'Please fix the Swift compile error and return the corrected JSON { "reply": "...", "edits": [...] }.',
+            ].join('\n'),
+          });
 
-        const repairSystemPrompt = buildStudioSystemPrompt(readProjectContext());
-        lastRaw = await callLlmProvider(resolved, repairSystemPrompt, conversation, fetchFn);
-        parsed = parseLlmJsonResponse(lastRaw);
-        if (parsed.edits.length > 0) {
-          applyBatchIntoTurn(parsed.edits);
+          const repairSystemPrompt = buildStudioSystemPrompt(readProjectContext());
+          lastRaw = await callLlmProvider(resolved, repairSystemPrompt, conversation, fetchFn);
+          parsed = parseLlmJsonResponse(lastRaw);
+          if (parsed.edits.length > 0) {
+            applyBatchIntoTurn(parsed.edits);
+          }
         }
       }
+    } catch (err) {
+      this.rollbackSnapshot(makeTurnSnapshot());
+      throw err;
     }
   }
 }
@@ -1604,6 +1770,89 @@ function errorResponse(err: unknown, fallbackStatus = 500): Response {
   );
 }
 
+async function readBoundedJson<T>(req: Request, maxBytes: number): Promise<T> {
+  const contentLengthHeader = req.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declaredLen = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      throw new StudioPathError(`Payload too large (limit ${maxBytes} bytes)`, 413);
+    }
+  }
+
+  let rawText: string;
+  if (req.body && typeof req.body.getReader === 'function') {
+    const reader = req.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore cancel errors
+            }
+            throw new StudioPathError(`Payload too large (limit ${maxBytes} bytes)`, 413);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    rawText = new TextDecoder().decode(merged);
+  } else {
+    const buf = new Uint8Array(await req.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new StudioPathError(`Payload too large (limit ${maxBytes} bytes)`, 413);
+    }
+    rawText = new TextDecoder().decode(buf);
+  }
+
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new StudioPathError('Invalid JSON body', 400);
+  }
+}
+
+function checkSameOriginForMutation(req: Request, url: URL): Response | null {
+  const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return Response.json(
+      { ok: false, error: 'Cross-site mutating requests are not allowed' },
+      { status: 403 }
+    );
+  }
+  const origin = req.headers.get('origin')?.trim();
+  if (origin) {
+    let originHost: string;
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      return Response.json({ ok: false, error: 'Invalid Origin header' }, { status: 403 });
+    }
+    const expectedHost = (req.headers.get('host')?.trim() || url.host).toLowerCase();
+    if (originHost !== expectedHost) {
+      return Response.json(
+        { ok: false, error: 'Origin mismatch: cross-origin mutating requests are not allowed' },
+        { status: 403 }
+      );
+    }
+  }
+  return null;
+}
+
 export async function handleStudioApiRequest(
   req: Request,
   pathname: string,
@@ -1615,6 +1864,11 @@ export async function handleStudioApiRequest(
   }
 
   const url = new URL(req.url, 'http://localhost');
+
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    const csrfError = checkSameOriginForMutation(req, url);
+    if (csrfError) return csrfError;
+  }
 
   if (pathname === '/api/studio/status' && req.method === 'GET') {
     return Response.json({
@@ -1668,12 +1922,15 @@ export async function handleStudioApiRequest(
   if (pathname === '/api/studio/file' && req.method === 'PUT') {
     let body: { path?: string; content?: string };
     try {
-      body = (await req.json()) as { path?: string; content?: string };
-    } catch {
-      return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+      body = await readBoundedJson<{ path?: string; content?: string }>(req, MAX_FILE_PUT_BYTES);
+    } catch (err) {
+      return errorResponse(err, 400);
     }
     if (typeof body.path !== 'string' || typeof body.content !== 'string') {
       return Response.json({ ok: false, error: 'Missing required "path" and "content" strings' }, { status: 400 });
+    }
+    if (!session.acquireMutationLock()) {
+      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
     }
     try {
       const written = session.writeFile(body.path, body.content);
@@ -1703,6 +1960,8 @@ export async function handleStudioApiRequest(
       });
     } catch (err) {
       return errorResponse(err);
+    } finally {
+      session.releaseMutationLock();
     }
   }
 
@@ -1713,13 +1972,16 @@ export async function handleStudioApiRequest(
       providerConfig?: StudioChatProviderConfig;
     };
     try {
-      body = (await req.json()) as {
+      body = await readBoundedJson<{
         message?: string;
         history?: StudioChatMessage[];
         providerConfig?: StudioChatProviderConfig;
-      };
-    } catch {
-      return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+      }>(req, MAX_CHAT_POST_BYTES);
+    } catch (err) {
+      return errorResponse(err, 400);
+    }
+    if (!session.acquireMutationLock()) {
+      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
     }
     try {
       const result = await session.chat({
@@ -1743,23 +2005,28 @@ export async function handleStudioApiRequest(
       );
     } catch (err) {
       return errorResponse(err);
+    } finally {
+      session.releaseMutationLock();
     }
   }
 
   if (pathname === '/api/studio/quick-mod' && req.method === 'POST') {
     let body: { modId?: string };
     try {
-      body = (await req.json()) as { modId?: string };
-    } catch {
-      return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+      body = await readBoundedJson<{ modId?: string }>(req, MAX_SMALL_POST_BYTES);
+    } catch (err) {
+      return errorResponse(err, 400);
+    }
+    if (!session.acquireMutationLock()) {
+      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
     }
     try {
-      const applied = session.applyQuickMod(body.modId ?? '');
+      const applied = session.applyQuickMod(body.modId ?? '', { recordUndo: false });
       if (hooks.rebuild) {
         try {
           await hooks.rebuild(applied.editedPaths[0]);
         } catch (buildErr) {
-          session.undo();
+          session.rollbackSnapshot(applied.snapshot);
           return Response.json(
             {
               ok: false,
@@ -1773,6 +2040,7 @@ export async function handleStudioApiRequest(
           );
         }
       }
+      session.pushSnapshot(applied.snapshot);
       hooks.onReloadBroadcast?.(applied.editedPaths[0]);
       return Response.json({
         ok: true,
@@ -1784,10 +2052,15 @@ export async function handleStudioApiRequest(
       });
     } catch (err) {
       return errorResponse(err);
+    } finally {
+      session.releaseMutationLock();
     }
   }
 
   if (pathname === '/api/studio/undo' && req.method === 'POST') {
+    if (!session.acquireMutationLock()) {
+      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
+    }
     try {
       const undone = session.undo();
       if (!undone.ok) {
@@ -1819,23 +2092,28 @@ export async function handleStudioApiRequest(
       });
     } catch (err) {
       return errorResponse(err);
+    } finally {
+      session.releaseMutationLock();
     }
   }
 
   if (pathname === '/api/studio/new-game' && req.method === 'POST') {
     let body: { templateId?: string };
     try {
-      body = (await req.json()) as { templateId?: string };
-    } catch {
-      return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+      body = await readBoundedJson<{ templateId?: string }>(req, MAX_SMALL_POST_BYTES);
+    } catch (err) {
+      return errorResponse(err, 400);
+    }
+    if (!session.acquireMutationLock()) {
+      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
     }
     try {
-      const scaffolded = session.scaffoldGameTemplate(body.templateId ?? '');
+      const scaffolded = session.scaffoldGameTemplate(body.templateId ?? '', { recordUndo: false });
       if (hooks.rebuild) {
         try {
           await hooks.rebuild(scaffolded.files[0]);
         } catch (buildErr) {
-          session.undo();
+          session.rollbackSnapshot(scaffolded.snapshot);
           return Response.json(
             {
               ok: false,
@@ -1849,6 +2127,7 @@ export async function handleStudioApiRequest(
           );
         }
       }
+      session.pushSnapshot(scaffolded.snapshot);
       hooks.onReloadBroadcast?.(scaffolded.files[0]);
       return Response.json({
         ok: true,
@@ -1860,6 +2139,8 @@ export async function handleStudioApiRequest(
       });
     } catch (err) {
       return errorResponse(err);
+    } finally {
+      session.releaseMutationLock();
     }
   }
 

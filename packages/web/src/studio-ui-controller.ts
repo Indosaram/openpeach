@@ -594,7 +594,7 @@ export class StudioUiController {
 
   async saveCurrentFile(): Promise<boolean> {
     const filePath = this.state.selectedFile;
-    if (!filePath || this.state.savingFile) return false;
+    if (!filePath || this.state.savingFile || this.state.busy) return false;
     const startedAt = this.now();
     this.setState({
       savingFile: true,
@@ -1530,7 +1530,11 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   addListener(toggleBtnEl, 'click', () => controller.toggleOpen());
   addListener(takeOverBtnEl, 'click', () => controller.toggleTakeOverMode());
   addListener(mobileTakeOverBtnEl, 'click', () => controller.setTakeOverMode(true));
-  addListener(exitTakeOverBtnEl, 'click', () => controller.setTakeOverMode(false));
+  addListener(exitTakeOverBtnEl, 'click', () => {
+    controller.setTakeOverMode(false);
+    controller.setOpen(true);
+    controller.setActiveTab('chat');
+  });
   addListener(takeOverUndoBtnEl, 'click', () => {
     void controller.undo();
   });

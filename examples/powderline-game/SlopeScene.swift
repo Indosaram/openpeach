@@ -43,17 +43,18 @@ public final class PowderlineEngine {
     public private(set) var frameCount: Int = 0
 
     public private(set) var sprayParticles: [SnowParticle] = []
+    public private(set) var viewportHeight: Double = 620.0
     private var lastTickTime: Double? = nil
 
     public init() {
-        riderY = terrainHeight(at: 0)
+        riderY = terrainHeight(at: 0) * viewportHeight
     }
 
     public func reset() {
         if score > bestScore { bestScore = score }
         distance = 0
         speed = Self.baseSpeed
-        riderY = terrainHeight(at: 0)
+        riderY = terrainHeight(at: 0) * viewportHeight
         riderVy = 0
         isAirborne = false
         airTime = 0
@@ -68,6 +69,8 @@ public final class PowderlineEngine {
         calloutText = "FRESH POWDER — GO!"
         calloutTimer = 1.8
         flashTimer = 0
+        frameCount = 0
+        lastTickTime = nil
     }
 
     /// Procedural mountain terrain with smooth rolling hills and launch kickers.
@@ -122,8 +125,8 @@ public final class PowderlineEngine {
 
     public func triggerTrick(_ kind: TrickKind) {
         if !isAirborne {
-            // Auto-hop if tapped on ground so the player feels instant responsiveness!
-            riderVy = Self.jumpVelocity * 1.08
+            // Auto-hop if tapped on ground (modest hop so JUMP stays the highest launch)
+            riderVy = Self.jumpVelocity * 0.85
             isAirborne = true
             airTime = 0
             pendingAirPoints = 0
@@ -137,10 +140,11 @@ public final class PowderlineEngine {
         calloutTimer = 1.4
     }
 
-    public func step(at date: Date, canvasHeight: Double = 620.0) {
+    public func step(at date: Date, canvasHeight: Double? = nil) {
         let now = date.timeIntervalSince1970
         let rawDt: Double
         if let last = lastTickTime {
+            if abs(now - last) < 1e-6 { return }
             rawDt = now - last
         } else {
             rawDt = 1.0 / 60.0
@@ -150,14 +154,15 @@ public final class PowderlineEngine {
         step(dt: dt, canvasHeight: canvasHeight)
     }
 
-    public func step(dt: Double, canvasHeight: Double = 620.0) {
+    public func step(dt: Double, canvasHeight: Double? = nil) {
         frameCount += 1
-        let h = max(240.0, canvasHeight)
+        let h = max(240.0, canvasHeight ?? viewportHeight)
 
         // Gradually accelerate as score increases
         let targetSpeed = Self.baseSpeed + min(140.0, Double(score) * 0.018)
         speed += (targetSpeed - speed) * min(1.0, dt * 2.5)
-        distance += speed * dt
+        let dx = speed * dt
+        distance += dx
 
         // Distance points
         if frameCount % 6 == 0 {
@@ -169,10 +174,11 @@ public final class PowderlineEngine {
         let riderXNorm: Double = 0.27
 
         if !isAirborne {
-            let prevGroundY = terrainHeight(at: distance - speed * dt) * h
+            let prevGroundY = terrainHeight(at: distance - dx) * h
             let slopeDrop = groundY - prevGroundY
-            // Launch naturally off kicker lip!
-            if slopeDrop > 14.0 && isOnKicker(at: distance - 18.0) {
+            let dropRate = slopeDrop / max(1e-4, dx)
+            // Launch naturally off kicker lip using frame-rate-independent slope derivative
+            if dropRate > 1.2 && isOnKicker(at: distance - 18.0) {
                 isAirborne = true
                 riderVy = Self.rampBoostVelocity * 0.85
                 airTime = 0
@@ -204,8 +210,6 @@ public final class PowderlineEngine {
                     tricksInAir += 1
                     let earned = trick.points * combo
                     pendingAirPoints += earned
-                    score += earned
-                    if score > bestScore { bestScore = score }
                     calloutText = "\(trick.label) +\(earned)"
                     calloutTimer = 1.6
                     flashTimer = 0.25
@@ -221,22 +225,29 @@ public final class PowderlineEngine {
                 riderScaleX = 1.0
             }
 
-            // Landing check
+            // Landing check: evaluate unfinished activeTrick FIRST so landing mid-trick
+            // never permanently locks trick buttons or banks unlanded points.
             if riderY >= groundY {
                 riderY = groundY
                 riderVy = 0
                 isAirborne = false
-                if tricksInAir > 0 {
-                    combo = min(8, combo + 1)
-                    calloutText = "CLEAN LANDING! \(combo)x COMBO"
-                    calloutTimer = 1.5
-                    flashTimer = 0.2
-                } else if activeTrick != nil {
-                    // Landed mid-trick — partial save, reset combo
+                if activeTrick != nil {
                     activeTrick = nil
+                    pendingAirPoints = 0
+                    tricksInAir = 0
                     combo = 1
                     calloutText = "SKETCHY LANDING"
                     calloutTimer = 1.1
+                } else if tricksInAir > 0 {
+                    let banked = pendingAirPoints
+                    score += banked
+                    if score > bestScore { bestScore = score }
+                    pendingAirPoints = 0
+                    tricksInAir = 0
+                    combo = min(8, combo + 1)
+                    calloutText = "CLEAN LANDING! +\(banked) (\(combo)x)"
+                    calloutTimer = 1.5
+                    flashTimer = 0.2
                 }
                 riderRotation = terrainSlopeAngle(at: distance, canvasHeight: h)
                 riderScaleX = 1.0
@@ -287,6 +298,17 @@ public final class PowderlineEngine {
         let w = Double(size.width)
         let h = Double(size.height)
         guard w > 10, h > 10 else { return }
+
+        // Keep physics viewport height synchronized with actual Canvas size so rider rides ON the snow
+        if abs(h - viewportHeight) > 0.5 {
+            let oldH = max(240.0, viewportHeight)
+            viewportHeight = h
+            if isAirborne {
+                riderY = riderY * (h / oldH)
+            } else {
+                riderY = terrainHeight(at: distance) * h
+            }
+        }
 
         // 1. Sky backdrop
         let skyRect = CGRect(x: 0, y: 0, width: w, height: h)

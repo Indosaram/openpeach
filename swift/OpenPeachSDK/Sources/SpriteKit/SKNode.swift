@@ -286,22 +286,99 @@ open class SKNode {
         CGRect(origin: position, size: .zero)
     }
 
+    /// The node's untransformed local bounding box in its own local coordinate space
+    /// (before `xScale`, `yScale`, `zRotation`, and `position`).
+    internal func untransformedLocalContentRect() -> CGRect {
+        if let sprite = self as? SKSpriteNode {
+            return CGRect(
+                x: -sprite.size.width * sprite.anchorPoint.x,
+                y: -sprite.size.height * sprite.anchorPoint.y,
+                width: sprite.size.width,
+                height: sprite.size.height
+            )
+        }
+        if let label = self as? SKLabelNode {
+            let raw = label.estimatedTextSize()
+            let anchorX: CGFloat
+            switch label.horizontalAlignmentMode {
+            case .left: anchorX = 0.0
+            case .center: anchorX = 0.5
+            case .right: anchorX = 1.0
+            }
+            let anchorY: CGFloat
+            switch label.verticalAlignmentMode {
+            case .bottom, .baseline: anchorY = 0.0
+            case .center: anchorY = 0.5
+            case .top: anchorY = 1.0
+            }
+            return CGRect(
+                x: -raw.width * anchorX,
+                y: -raw.height * anchorY,
+                width: raw.width,
+                height: raw.height
+            )
+        }
+        if let shape = self as? SKShapeNode {
+            guard let path = shape.path, !path.isEmpty else { return .zero }
+            return path.boundingBoxOfPath
+        }
+        if let scene = self as? SKScene {
+            return CGRect(
+                x: -scene.size.width * scene.anchorPoint.x,
+                y: -scene.size.height * scene.anchorPoint.y,
+                width: scene.size.width,
+                height: scene.size.height
+            )
+        }
+        return .zero
+    }
+
+    internal func transformedRectInParentSpace(_ localRect: CGRect) -> CGRect {
+        let cosR = CGFloat(cos(Double(zRotation)))
+        let sinR = CGFloat(sin(Double(zRotation)))
+        let corners = [
+            CGPoint(x: localRect.minX, y: localRect.minY),
+            CGPoint(x: localRect.maxX, y: localRect.minY),
+            CGPoint(x: localRect.minX, y: localRect.maxY),
+            CGPoint(x: localRect.maxX, y: localRect.maxY),
+        ]
+        var minX = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+        for c in corners {
+            let sx = c.x * xScale
+            let sy = c.y * yScale
+            let px = position.x + sx * cosR - sy * sinR
+            let py = position.y + sx * sinR + sy * cosR
+            if px < minX { minX = px }
+            if px > maxX { maxX = px }
+            if py < minY { minY = py }
+            if py > maxY { maxY = py }
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
     open var frame: CGRect {
-        localContentFrameInParentSpace()
+        if self is SKScene {
+            return localContentFrameInParentSpace()
+        }
+        let local = untransformedLocalContentRect()
+        if local.size == .zero && local.origin == .zero {
+            return CGRect(origin: position, size: .zero)
+        }
+        return transformedRectInParentSpace(local)
     }
 
     open func calculateAccumulatedFrame() -> CGRect {
         var result = frame
+        var hasContent = result.size != .zero
         for child in children where !child.isHidden {
             let childFrame = child.calculateAccumulatedFrame()
-            let transformed = CGRect(
-                x: position.x + childFrame.origin.x * xScale,
-                y: position.y + childFrame.origin.y * yScale,
-                width: childFrame.size.width * abs(xScale),
-                height: childFrame.size.height * abs(yScale)
-            )
-            if result.size == .zero && result.origin == position {
+            let transformed = transformedRectInParentSpace(childFrame)
+            if !hasContent {
                 result = transformed
+                hasContent = true
             } else {
                 result = result.union(transformed)
             }
@@ -342,15 +419,7 @@ open class SKNode {
         for child in children where !child.isHidden {
             order += 1
             let childZ = parentWorldZ + child.zPosition
-            let f = child.frame
-            if f.width > 0 || f.height > 0 {
-                if pointInSelf.x >= f.minX && pointInSelf.x <= f.maxX
-                    && pointInSelf.y >= f.minY && pointInSelf.y <= f.maxY
-                {
-                    hits.append((child, childZ, order))
-                }
-            }
-            // Convert point into child's local space to test grandchildren.
+            // Convert point into child's local space first for accurate rotated/flipped hit-testing.
             let dx = pointInSelf.x - child.position.x
             let dy = pointInSelf.y - child.position.y
             let cosR = CGFloat(cos(Double(-child.zRotation)))
@@ -359,7 +428,19 @@ open class SKNode {
             let ry = dx * sinR + dy * cosR
             let localX = child.xScale != 0 ? rx / child.xScale : rx
             let localY = child.yScale != 0 ? ry / child.yScale : ry
-            child.collectNodes(at: CGPoint(x: localX, y: localY), parentWorldZ: childZ, order: &order, into: &hits)
+            let localPt = CGPoint(x: localX, y: localY)
+
+            if child.xScale != 0 && child.yScale != 0 {
+                let localRect = child.untransformedLocalContentRect()
+                if localRect.width > 0 || localRect.height > 0 {
+                    if localPt.x >= localRect.minX && localPt.x <= localRect.maxX
+                        && localPt.y >= localRect.minY && localPt.y <= localRect.maxY
+                    {
+                        hits.append((child, childZ, order))
+                    }
+                }
+            }
+            child.collectNodes(at: localPt, parentWorldZ: childZ, order: &order, into: &hits)
         }
     }
 
