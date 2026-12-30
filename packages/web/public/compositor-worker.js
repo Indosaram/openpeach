@@ -1009,7 +1009,7 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
 
   function forget(rec) {
     if (rec.allClippedOut) return;
-    previous.set(rec.key, rec);
+    if (rec.worldBounds !== null) previous.set(rec.key, rec);
     for (let i = 0; i < rec.kids.length; i++) forget(rec.kids[i]);
   }
 
@@ -1018,30 +1018,118 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
     const r = node.presentationRect || node.modelRect;
     if (!r) return;
 
+    const samePrevMeta =
+      Boolean(
+        prev &&
+          prev.isRoot === isRoot &&
+          prev.parentKey === parentKey &&
+          prev.path === path &&
+          prev.hitboxes === showHitboxes
+      );
+
     if (
-      prev &&
+      samePrevMeta &&
       prev.node === node &&
       prev.steady &&
-      prev.isRoot === isRoot &&
-      prev.parentKey === parentKey &&
-      prev.path === path &&
-      prev.hitboxes === showHitboxes &&
       sameMatrix(prev.ancestorMatrix, ancestorMatrix) &&
       sameRect(prev.ancestorClip, ancestorClip)
     ) {
       return prev;
     }
 
+    // Fast subtree cull for unchanged steady subtrees under an ancestor transform animation (e.g., sheet slide,
+    // swipe-back, drawer, scale): project prev.reach through the ancestor matrix delta; if the conservative
+    // subtree bounds miss ancestorClip, skip walking all descendants (forgetting any previously visible ones).
+    if (samePrevMeta && prev.node === node && prev.steady && prev.reach && ancestorClip) {
+      const pm = prev.ancestorMatrix;
+      let newReach = null;
+      let newWorldMatrix = null;
+      if (
+        pm[0] === ancestorMatrix[0] &&
+        pm[1] === ancestorMatrix[1] &&
+        pm[3] === ancestorMatrix[3] &&
+        pm[4] === ancestorMatrix[4]
+      ) {
+        const dx = ancestorMatrix[2] - pm[2];
+        const dy = ancestorMatrix[5] - pm[5];
+        newReach = {
+          x: prev.reach.x + dx,
+          y: prev.reach.y + dy,
+          width: prev.reach.width,
+          height: prev.reach.height,
+        };
+        newWorldMatrix = [
+          prev.worldMatrix[0],
+          prev.worldMatrix[1],
+          prev.worldMatrix[2] + dx,
+          prev.worldMatrix[3],
+          prev.worldMatrix[4],
+          prev.worldMatrix[5] + dy,
+        ];
+      } else {
+        const det = pm[0] * pm[4] - pm[1] * pm[3];
+        if (Math.abs(det) > 1e-9) {
+          const invDet = 1 / det;
+          const invPm = [
+            pm[4] * invDet,
+            -pm[1] * invDet,
+            (pm[1] * pm[5] - pm[4] * pm[2]) * invDet,
+            -pm[3] * invDet,
+            pm[0] * invDet,
+            (pm[3] * pm[2] - pm[0] * pm[5]) * invDet,
+          ];
+          const deltaM = mulMatrix2D(ancestorMatrix, invPm);
+          newReach = transformRect2D(deltaM, prev.reach);
+          newWorldMatrix = mulMatrix2D(deltaM, prev.worldMatrix);
+        }
+      }
+      if (newReach) {
+        const clippedOutNow =
+          newReach.x >= ancestorClip.x + ancestorClip.width + SKIP_MARGIN ||
+          newReach.y >= ancestorClip.y + ancestorClip.height + SKIP_MARGIN ||
+          newReach.x + newReach.width <= ancestorClip.x - SKIP_MARGIN ||
+          newReach.y + newReach.height <= ancestorClip.y - SKIP_MARGIN;
+        if (clippedOutNow) {
+          if (!prev.allClippedOut && !prevWasClippedOut) {
+            forget(prev);
+          }
+          frameContentKeys.set(node, { key: prev.localContentHash, changing: false, reach: newReach });
+          return {
+            key: prev.key,
+            parentKey: prev.parentKey,
+            isRoot: prev.isRoot,
+            node,
+            path: prev.path,
+            width: prev.width,
+            height: prev.height,
+            hitboxes: prev.hitboxes,
+            ancestorMatrix,
+            ancestorClip,
+            localVisual: prev.localVisual,
+            worldBounds: null,
+            localContentHash: prev.localContentHash,
+            vec: prev.vec,
+            vecKey: prev.vecKey,
+            changing: false,
+            worldMatrix: newWorldMatrix,
+            opacity: prev.opacity,
+            glassSigma: prev.glassSigma,
+            reach: newReach,
+            hasClip: prev.hasClip,
+            allClippedOut: true,
+            steady: true,
+            kids: prev.allClippedOut ? prev.kids : [],
+          };
+        }
+      }
+    }
+
     const mv = movedSceneOrigins.get(node);
     const isMovedFromPrev =
       Boolean(
         mv &&
-          prev &&
+          samePrevMeta &&
           mv.from === prev.node &&
-          prev.isRoot === isRoot &&
-          prev.parentKey === parentKey &&
-          prev.path === path &&
-          prev.hitboxes === showHitboxes &&
           sameMatrix(prev.ancestorMatrix, ancestorMatrix)
       );
 
@@ -1060,7 +1148,10 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
         newReach.y >= ancestorClip.y + ancestorClip.height + SKIP_MARGIN ||
         newReach.x + newReach.width <= ancestorClip.x - SKIP_MARGIN ||
         newReach.y + newReach.height <= ancestorClip.y - SKIP_MARGIN;
-      if (prev.allClippedOut && clippedOutNow) {
+      if (clippedOutNow) {
+        if (!prev.allClippedOut && !prevWasClippedOut) {
+          forget(prev);
+        }
         frameContentKeys.set(node, { key: prev.localContentHash, changing: false, reach: newReach });
         const rec = {
           key: prev.key,
@@ -1093,7 +1184,7 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
           hasClip: false,
           allClippedOut: true,
           steady: true,
-          kids: prev.kids,
+          kids: prev.allClippedOut ? prev.kids : [],
         };
         return rec;
       }
@@ -1133,18 +1224,34 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
     const localVisual = sameContent ? prev.localVisual : computeLocalVisualBounds(node, r);
     const rawWorldBounds = transformRect2D(worldMatrix, localVisual);
     const clippedWorldBounds = ancestorClip ? intersectRects(rawWorldBounds, ancestorClip) : rawWorldBounds;
-    const glassSigma = sameContent ? prev.glassSigma : getGlassBlurSigma(node);
-    const vec = sameContent ? prev.vec : vectorOf(node);
-    const vecPrev = prev || (vec && prevRoot ? findPrevRecordByKey(prevRoot, nodeKey) : null);
-    const { vecKey, changing } = sameContent ? prev : vectorContentKey(vec, vecPrev);
-    const mask = node.style && node.style.mask;
-    const localContentHash = sameContent
-      ? prev.localContentHash
-      : computeLocalContentKey(node, r, isRoot, vecKey) + (mask ? JSON.stringify(mask) : '');
-    const textChanging =
-      !sameContent &&
-      !changing &&
-      Boolean(prev && prev.node !== node && prev.node.type === 'Text' && node.type === 'Text' && prev.node.text !== node.text);
+    let glassSigma = 0;
+    let vec;
+    let vecKey = '';
+    let changing = false;
+    let localContentHash = null;
+    let textChanging = false;
+    if (clippedWorldBounds !== null) {
+      const canReuseHash = Boolean(sameContent && prev.localContentHash !== null);
+      glassSigma = canReuseHash ? prev.glassSigma : getGlassBlurSigma(node);
+      vec = canReuseHash ? prev.vec : vectorOf(node);
+      const vecPrev = prev || (vec && prevRoot ? findPrevRecordByKey(prevRoot, nodeKey) : null);
+      const vecRes = canReuseHash ? prev : vectorContentKey(vec, vecPrev);
+      vecKey = vecRes.vecKey;
+      changing = vecRes.changing;
+      const mask = node.style && node.style.mask;
+      localContentHash = canReuseHash
+        ? prev.localContentHash
+        : computeLocalContentKey(node, r, isRoot, vecKey) + (mask ? JSON.stringify(mask) : '');
+      textChanging =
+        !canReuseHash &&
+        !changing &&
+        Boolean(prev && prev.node !== node && prev.node.type === 'Text' && node.type === 'Text' && prev.node.text !== node.text);
+    } else if (sameContent && prev.localContentHash !== null) {
+      glassSigma = prev.glassSigma;
+      vec = prev.vec;
+      vecKey = prev.vecKey;
+      localContentHash = prev.localContentHash;
+    }
     const frameKey = { key: localContentHash, changing, skipPicture: textChanging, reach: null };
     frameContentKeys.set(node, frameKey);
 
@@ -1177,9 +1284,11 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
       steady: sameContent ? prev.steady : !changing && !node.spring && !getGlassConfig(node),
       kids: [],
     };
-    current.set(nodeKey, rec);
-    if (glassSigma > 0 && clippedWorldBounds) {
-      glassLayers.push(rec);
+    if (clippedWorldBounds !== null) {
+      current.set(nodeKey, rec);
+      if (glassSigma > 0) {
+        glassLayers.push(rec);
+      }
     }
 
     const childAncestorMatrix = mulMatrix2D(worldMatrix, [1, 0, -r.x, 0, 1, -r.y]);
@@ -1189,9 +1298,24 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
       childClip = childClip ? intersectRects(childClip, ownClipWorld) : ownClipWorld;
     }
 
-    const children = paintedChildren(node, ensureMovedChildren(node));
     const prevKids = prev ? prev.kids : [];
     const kidsWereClippedOut = prevWasClippedOut || Boolean(prev && prev.allClippedOut);
+    // Where the subtree can paint; null when some of it is not a recorded picture, or steps a spring as it paints.
+    let reach =
+      isRoot || changing || node.spring || (sameContent ? !prev.steady : Boolean(getGlassConfig(node))) || hasPerspective ? null : rawWorldBounds;
+
+    // Prune child recursion when this clipping container's clip region is completely outside ancestorClip.
+    // Invariant 4: forget any previously-visible descendants so computeDirtyUnionForFrame still dirties their old bounds.
+    if (ownClips && childClip === null) {
+      if (!kidsWereClippedOut) {
+        for (let i = 0; i < prevKids.length; i++) forget(prevKids[i]);
+      }
+      frameKey.reach = reach;
+      rec.reach = reach;
+      return rec;
+    }
+
+    const children = paintedChildren(node, ensureMovedChildren(node));
     let prevByKey = null;
     let matched = null;
     let orderMayDiffer = !kidsWereClippedOut && prevKids.length !== children.length;
@@ -1218,9 +1342,6 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
       }
       return kid;
     };
-    // Where the subtree can paint; null when some of it is not a recorded picture, or steps a spring as it paints.
-    let reach =
-      isRoot || changing || node.spring || (sameContent ? !prev.steady : Boolean(getGlassConfig(node))) || hasPerspective ? null : rawWorldBounds;
     for (let i = 0; i < children.length; i++) {
       const childPath = `${path}.${i}`;
       const prevKid = prevKids.length > 0 ? prevKidOf(children[i], childPath, i) : undefined;
@@ -1262,18 +1383,24 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
       if (orderMayDiffer) {
         for (let i = 0; i < prevKids.length; i++) {
           const pk = prevKids[i];
-          previous.delete(pk.key);
-          previous.set(pk.key, pk);
+          if (pk.worldBounds !== null) {
+            previous.delete(pk.key);
+            previous.set(pk.key, pk);
+          }
         }
         for (let i = 0; i < rec.kids.length; i++) {
           const ckRec = rec.kids[i];
-          current.delete(ckRec.key);
-          current.set(ckRec.key, ckRec);
+          if (ckRec.worldBounds !== null) {
+            current.delete(ckRec.key);
+            current.set(ckRec.key, ckRec);
+          }
         }
       } else {
         for (let i = 0; i < changedInPlace.length; i++) {
           const pk = changedInPlace[i];
-          previous.set(pk.key, pk);
+          if (pk.worldBounds !== null) {
+            previous.set(pk.key, pk);
+          }
         }
       }
       if (matched) {
@@ -1291,8 +1418,8 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
 
   const root = walk(rootNode, true, null, '0', IDENTITY_MATRIX_2D, viewportRect, prevRoot, false);
   if (root && root !== prevRoot) {
-    if (prevRoot) previous.set(prevRoot.key, prevRoot);
-    current.set(root.key, root);
+    if (prevRoot && prevRoot.worldBounds !== null) previous.set(prevRoot.key, prevRoot);
+    if (root.worldBounds !== null) current.set(root.key, root);
   }
   return { root: root || null, previous: prevRoot ? previous : null, current, glassLayers };
 }
@@ -1496,8 +1623,11 @@ function getOrRecordLocalSkPicture(ck, node, r, isRoot) {
 
   const frameKey = frameContentKeys.get(node);
   if (frameKey && (frameKey.changing || frameKey.skipPicture)) return null;
-  // A node painted on its own, outside a frame, has no collected key.
-  const key = frameKey ? frameKey.key : computeLocalContentKey(node, r, isRoot, vectorContentKey(vectorOf(node), null).vecKey);
+  // A node painted on its own, outside a frame, or whose hash was deferred off-screen has no collected key.
+  const key =
+    frameKey && frameKey.key !== null
+      ? frameKey.key
+      : computeLocalContentKey(node, r, isRoot, vectorContentKey(vectorOf(node), null).vecKey);
   const cached = skiaPictureCache.get(key);
   if (cached) {
     cached.lastUsedSeq = ++cacheTouchSeq;
