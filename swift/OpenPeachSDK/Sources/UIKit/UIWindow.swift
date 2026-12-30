@@ -47,9 +47,24 @@ open class UIWindow: UIView {
         screen.safeAreaInsets
     }
 
+    internal override func _computeSafeAreaInsets(parentSafe: UIEdgeInsets, parentBounds: CGRect) -> UIEdgeInsets {
+        _ = parentSafe
+        _ = parentBounds
+        return screen.safeAreaInsets
+    }
+
     open override var traitCollection: UITraitCollection {
         let base = screen.traitCollection
-        if overrideUserInterfaceStyle != .unspecified {
+        if overrideUserInterfaceStyle != .unspecified && base.userInterfaceStyle != overrideUserInterfaceStyle {
+            return UITraitCollection(traitsFrom: [base, UITraitCollection(userInterfaceStyle: overrideUserInterfaceStyle)])
+        }
+        return base
+    }
+
+    open override func _openPeachResolveTraitCollection(from parentTraits: UITraitCollection) -> UITraitCollection {
+        _ = parentTraits
+        let base = screen.traitCollection
+        if overrideUserInterfaceStyle != .unspecified && base.userInterfaceStyle != overrideUserInterfaceStyle {
             return UITraitCollection(traitsFrom: [base, UITraitCollection(userInterfaceStyle: overrideUserInterfaceStyle)])
         }
         return base
@@ -76,6 +91,7 @@ open class UIWindow: UIView {
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
+        _lastSafeAreaInsets = safeAreaInsets
         isHidden = true
         UIApplication.shared._registerWindow(self)
         windowScene = UIApplication.shared._mainScene
