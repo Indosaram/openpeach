@@ -1092,6 +1092,9 @@ function parseRustFileCommandsAndHandlers(
   handlers: TauriHandlerRegistration[];
 } {
   const original = fs.readFileSync(filePath, 'utf8');
+  if (!original.includes('command') && !original.includes('generate_handler')) {
+    return { commands: [], handlers: [] };
+  }
   const sanitized = sanitizeRustSource(original);
   const allowBareCommand = hasImportedTauriCommandAttr(sanitized);
   const allowBareGenerateHandler = hasImportedGenerateHandler(sanitized);
@@ -1366,6 +1369,49 @@ function normalizeHandlerPath(rawPath: string): string {
   return rawPath.replace(/^(?:crate|self|super)::/, '');
 }
 
+interface RustFileScanCacheEntry {
+  mtimeNs: bigint;
+  size: bigint;
+  commands: readonly TauriRustCommand[];
+  handlers: readonly TauriHandlerRegistration[];
+}
+
+const MAX_RUST_FILE_SCAN_CACHE_ENTRIES = 20_000;
+const rustFileScanCache = new Map<string, RustFileScanCacheEntry>();
+
+function getCachedOrParseRustFile(
+  resolvedSrcDir: string,
+  rustFile: string
+): {
+  commands: readonly TauriRustCommand[];
+  handlers: readonly TauriHandlerRegistration[];
+} {
+  let stat: fs.BigIntStats | null = null;
+  try {
+    stat = fs.statSync(rustFile, { bigint: true });
+  } catch {
+    return parseRustFileCommandsAndHandlers(resolvedSrcDir, rustFile);
+  }
+
+  const cacheKey = `${resolvedSrcDir}\0${rustFile}`;
+  const cached = rustFileScanCache.get(cacheKey);
+  if (cached && cached.mtimeNs === stat.mtimeNs && cached.size === stat.size) {
+    return cached;
+  }
+
+  const parsed = parseRustFileCommandsAndHandlers(resolvedSrcDir, rustFile);
+  if (rustFileScanCache.size >= MAX_RUST_FILE_SCAN_CACHE_ENTRIES) {
+    rustFileScanCache.clear();
+  }
+  rustFileScanCache.set(cacheKey, {
+    mtimeNs: stat.mtimeNs,
+    size: stat.size,
+    commands: parsed.commands,
+    handlers: parsed.handlers,
+  });
+  return parsed;
+}
+
 /**
  * Recursively scans `src-tauri/src/**\/*.rs` for `#[tauri::command]` functions and
  * `tauri::generate_handler![...]` registrations.
@@ -1381,9 +1427,13 @@ export function scanRustCommands(srcDir: string): {
   const registeredHandlers: TauriHandlerRegistration[] = [];
 
   for (const rustFile of rustFiles) {
-    const parsed = parseRustFileCommandsAndHandlers(resolvedSrcDir, rustFile);
-    commands.push(...parsed.commands);
-    registeredHandlers.push(...parsed.handlers);
+    const parsed = getCachedOrParseRustFile(resolvedSrcDir, rustFile);
+    for (const cmd of parsed.commands) {
+      commands.push({ ...cmd });
+    }
+    if (parsed.handlers.length > 0) {
+      registeredHandlers.push(...parsed.handlers);
+    }
   }
 
   // Reconcile registeredInHandler flags across all scanned files
