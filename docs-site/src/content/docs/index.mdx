@@ -1,0 +1,68 @@
+---
+title: OpenPeach Documentation
+description: MIT-licensed, Bun-powered zero-VM mobile UI runtime for React Native/Expo, SwiftUI, Capacitor, and Flutter.
+---
+
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+OpenPeach runs unmodified **React Native / Expo**, **SwiftUI**, **Capacitor**, and **Flutter** applications in the browser without booting a mobile OS virtual machine.
+
+Instead of emulating an entire operating system and streaming compressed video frames, OpenPeach intercepts the stack at the **framework and compositor boundary**. React Native/Expo and SwiftUI lower views into a unified deterministic `SceneTree` IR rendered by a Native Skia C++20 compositor (`bun:ffi`) and a browser CanvasKit/Skia WebGL worker.
+
+:::note[Clean-Room Boundary]
+OpenPeach is an independent MIT-licensed clean-room implementation inspired by the public architectural concepts in the Peach white paper (`peachsim.com/why`). It contains no proprietary code, private frameworks, or binary assets from Apple, Google, or Peach.
+:::
+
+## Start Here
+
+<CardGrid>
+  <LinkCard
+    title="Installation"
+    description="Run directly with bunx @openpeach/cli or install the standalone binary on macOS and Linux."
+    href="/openpeach/docs/getting-started/installation/"
+  />
+  <LinkCard
+    title="Quick Start"
+    description="Launch an unmodified mobile project with live HMR, export a static preview, or start Studio."
+    href="/openpeach/docs/getting-started/quick-start/"
+  />
+  <LinkCard
+    title="Supported Frameworks"
+    description="How OpenPeach runs React Native/Expo, SwiftUI/SwiftWasm, Capacitor, Flutter, and Kotlin/Compose."
+    href="/openpeach/docs/guides/frameworks/"
+  />
+  <LinkCard
+    title="Studio (iOS in iOS & WSL2)"
+    description="Live SwiftUI preview with Undo, QR/PWA mobile access, Windows WSL2, and Docker workflows."
+    href="/openpeach/docs/guides/studio/"
+  />
+</CardGrid>
+
+## Guides & Reference
+
+<CardGrid>
+  <LinkCard
+    title="Static Previews & CI"
+    description="Export self-contained HTML/Wasm bundles, publish to S3/R2, and scaffold 2-tier GitHub Actions PR previews."
+    href="/openpeach/docs/guides/static-previews-ci/"
+  />
+  <LinkCard
+    title="Hosting & Self-Hosted Workers"
+    description="Configure immutable shared-asset caching, warm SwiftWasm caches, and run your own real-iPhone worker."
+    href="/openpeach/docs/guides/hosting-and-workers/"
+  />
+  <LinkCard
+    title="CLI Command Reference"
+    description="Complete flag reference for run, studio, build, share, test, verify, worker, and inspection commands."
+    href="/openpeach/docs/reference/cli/"
+  />
+  <LinkCard
+    title="Architecture & Benchmarks"
+    description="System layers, 14/14 SwiftUI-14 (<0.5%) and 8/8 UIKit-8 (<1.0%) conformance metrics, and formal checks."
+    href="/openpeach/docs/reference/architecture/"
+  />
+</CardGrid>
+
+## Live Zero-VM Playground
+
+Try real static previews compiled by OpenPeach directly in your browser on the [OpenPeach Live Playground](/openpeach/#playground) (`React Native`, `Core / Liquid Glass`, and `Capacitor` bundles sharing one immutable runtime).

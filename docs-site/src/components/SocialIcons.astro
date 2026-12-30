@@ -1,0 +1,36 @@
+---
+import DefaultSocialIcons from '@astrojs/starlight/components/SocialIcons.astro';
+---
+
+<nav class="op-header-links" aria-label="OpenPeach site links">
+  <a class="op-header-link" href="/openpeach/">Home</a>
+  <a class="op-header-link" href="/openpeach/#playground">Playground</a>
+</nav>
+<DefaultSocialIcons />
+
+<style>
+  .op-header-links {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .op-header-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2rem;
+    padding: 0 0.625rem;
+    border-radius: 6px;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    text-decoration: none;
+    transition: color 140ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      background-color 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .op-header-link:hover {
+    color: var(--ink-primary);
+    background-color: var(--wash-hover);
+  }
+</style>
