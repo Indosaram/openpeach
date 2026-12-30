@@ -1,4 +1,4 @@
-import Accelerate
+@testable import Accelerate
 import CoreML
 import CoreVideo
 import Foundation
@@ -98,6 +98,234 @@ import Testing
         }
         // IEEE 754: 65520 is the first value that rounds to infinity; ties go to the even fraction.
         #expect(bits == [0x3C00, 0x2E66, 0x7BFF, 0x7C00, 0x0002, 0xC29A, 0x6800, 0x6802])
+    }
+
+    private func directDFTBin(_ input: [(Double, Double)], k: Int, sign: Double) -> (Double, Double) {
+        let n = input.count
+        var sumRe = 0.0
+        var sumIm = 0.0
+        let base = sign * 2.0 * Double.pi * Double(k) / Double(n)
+        for i in 0..<n {
+            let angle = base * Double(i)
+            let c = cos(angle)
+            let s = sin(angle)
+            let (xRe, xIm) = input[i]
+            sumRe += xRe * c - xIm * s
+            sumIm += xRe * s + xIm * c
+        }
+        return (sumRe, sumIm)
+    }
+
+    @Test func iterativeRadix2DoublePrecisionParity() {
+        let sizes = [1, 2, 4, 8, 256, 1024, 4096, 16384]
+        for n in sizes {
+            let scale = 1.0 / Double(n)
+            let input: [(Double, Double)] = (0..<n).map { i in
+                let re = sin(Double(i) * 0.37 + 0.1) * scale
+                let im = cos(Double(i) * 0.73 - 0.2) * scale
+                return (re, im)
+            }
+
+            let forward = Transform(count: n, isForward: true)
+            let inverse = Transform(count: n, isForward: false)
+            let fwdOut = forward(input)
+            let invOut = inverse(input)
+
+            // Verify selected bins (all bins for small N, 8 representative bins for large N) against direct DFT.
+            let sampleBins: [Int] = n <= 64
+                ? Array(0..<n)
+                : [0, 1, 2, 7, n / 4, n / 2, (3 * n) / 4, n - 1]
+            var maxFwdErr = 0.0
+            var maxInvErr = 0.0
+            for k in sampleBins {
+                let refFwd = directDFTBin(input, k: k, sign: -1.0)
+                maxFwdErr = max(maxFwdErr, abs(fwdOut[k].0 - refFwd.0), abs(fwdOut[k].1 - refFwd.1))
+                let refInv = directDFTBin(input, k: k, sign: 1.0)
+                maxInvErr = max(maxInvErr, abs(invOut[k].0 - refInv.0), abs(invOut[k].1 - refInv.1))
+            }
+            #expect(maxFwdErr < 1e-10, "Forward Double error too high for N=\(n): \(maxFwdErr)")
+            #expect(maxInvErr < 1e-10, "Inverse Double error too high for N=\(n): \(maxInvErr)")
+
+            // Verify full round-trip: inverse(forward(x)) == N * x.
+            let roundTrip = inverse(fwdOut)
+            var maxRtErr = 0.0
+            for i in 0..<n {
+                maxRtErr = max(
+                    maxRtErr,
+                    abs(roundTrip[i].0 / Double(n) - input[i].0),
+                    abs(roundTrip[i].1 / Double(n) - input[i].1)
+                )
+            }
+            #expect(maxRtErr < 1e-10, "Round-trip Double error too high for N=\(n): \(maxRtErr)")
+        }
+    }
+
+    @Test func dftPowerOfTwoAndAliasing() throws {
+        let sizes = [8, 256, 1024, 4096, 16384]
+        for n in sizes {
+            let scale = 1.0 / Float(n)
+            let inRe = (0..<n).map { Float(sin(Double($0) * 0.29 + 0.3)) * scale }
+            let inIm = (0..<n).map { Float(cos(Double($0) * 0.53 - 0.1)) * scale }
+            let inputDouble = (0..<n).map { (Double(inRe[$0]), Double(inIm[$0])) }
+
+            let fwdSetup = try #require(vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(n), .FORWARD))
+            let invSetup = try #require(vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(n), .INVERSE))
+            defer {
+                vDSP_DFT_DestroySetup(fwdSetup)
+                vDSP_DFT_DestroySetup(invSetup)
+            }
+
+            var outRe = [Float](repeating: 0, count: n)
+            var outIm = [Float](repeating: 0, count: n)
+            vDSP_DFT_Execute(fwdSetup, inRe, inIm, &outRe, &outIm)
+
+            let sampleBins = n <= 64 ? Array(0..<n) : [0, 1, 3, n / 4, n / 2, n - 1]
+            for k in sampleBins {
+                let ref = directDFTBin(inputDouble, k: k, sign: -1.0)
+                #expect(abs(Double(outRe[k]) - ref.0) < 1e-4)
+                #expect(abs(Double(outIm[k]) - ref.1) < 1e-4)
+            }
+
+            // In-place aliased input == output must match out-of-place bit-for-bit.
+            var aliasRe = inRe
+            var aliasIm = inIm
+            aliasRe.withUnsafeMutableBufferPointer { reBuf in
+                aliasIm.withUnsafeMutableBufferPointer { imBuf in
+                    vDSP_DFT_Execute(fwdSetup, reBuf.baseAddress!, imBuf.baseAddress!, reBuf.baseAddress!, imBuf.baseAddress!)
+                }
+            }
+            #expect(aliasRe == outRe && aliasIm == outIm)
+
+            // Round-trip: inverse(forward(x)) == N * x.
+            var rtRe = [Float](repeating: 0, count: n)
+            var rtIm = [Float](repeating: 0, count: n)
+            vDSP_DFT_Execute(invSetup, outRe, outIm, &rtRe, &rtIm)
+            var maxRtErr: Float = 0
+            for i in 0..<n {
+                maxRtErr = max(maxRtErr, abs(rtRe[i] / Float(n) - inRe[i]), abs(rtIm[i] / Float(n) - inIm[i]))
+            }
+            #expect(maxRtErr < 1e-4, "vDSP_DFT round-trip error too high for N=\(n): \(maxRtErr)")
+        }
+    }
+
+    @Test func vDSPFFTRoundTripAndAliasing() throws {
+        let log2Sizes: [vDSP_Length] = [1, 2, 3, 8, 10, 12, 14]
+        for log2n in log2Sizes {
+            let n = 1 << Int(log2n)
+            let half = n / 2
+            let scale = 1.0 / Float(n)
+            let fft = try #require(vDSP.FFT(log2n: log2n, radix: .radix2, ofType: DSPSplitComplex.self))
+
+            let srcRe = (0..<half).map { Float(sin(Double($0) * 0.41 + 0.2)) * scale }
+            let srcIm = (0..<half).map { Float(cos(Double($0) * 0.67 - 0.5)) * scale }
+            let realSignal = (0..<n).map { i -> (Double, Double) in
+                (Double(i % 2 == 0 ? srcRe[i / 2] : srcIm[i / 2]), 0.0)
+            }
+
+            // Out-of-place forward.
+            var inRe = srcRe
+            var inIm = srcIm
+            var outRe = [Float](repeating: 0, count: half)
+            var outIm = [Float](repeating: 0, count: half)
+            inRe.withUnsafeMutableBufferPointer { ir in
+                inIm.withUnsafeMutableBufferPointer { ii in
+                    outRe.withUnsafeMutableBufferPointer { orp in
+                        outIm.withUnsafeMutableBufferPointer { oip in
+                            let inp = DSPSplitComplex(realp: ir.baseAddress!, imagp: ii.baseAddress!)
+                            var out = DSPSplitComplex(realp: orp.baseAddress!, imagp: oip.baseAddress!)
+                            fft.forward(input: inp, output: &out)
+                        }
+                    }
+                }
+            }
+
+            // Check DC, Nyquist (packed in outIm[0]), and sample bins against direct real DFT (2x scale).
+            let dcRef = directDFTBin(realSignal, k: 0, sign: -1.0)
+            let nyqRef = directDFTBin(realSignal, k: half, sign: -1.0)
+            #expect(abs(Double(outRe[0]) - 2.0 * dcRef.0) < 1e-4)
+            #expect(abs(Double(outIm[0]) - 2.0 * nyqRef.0) < 1e-4)
+            let sampleBins = half <= 16 ? Array(1..<half) : [1, 2, half / 4, half / 2, half - 1]
+            for k in sampleBins {
+                let ref = directDFTBin(realSignal, k: k, sign: -1.0)
+                #expect(abs(Double(outRe[k]) - 2.0 * ref.0) < 1e-4)
+                #expect(abs(Double(outIm[k]) - 2.0 * ref.1) < 1e-4)
+            }
+
+            // In-place aliased forward & inverse must match out-of-place and round-trip to 2*N*x.
+            var aliasRe = srcRe
+            var aliasIm = srcIm
+            aliasRe.withUnsafeMutableBufferPointer { ar in
+                aliasIm.withUnsafeMutableBufferPointer { ai in
+                    var split = DSPSplitComplex(realp: ar.baseAddress!, imagp: ai.baseAddress!)
+                    fft.forward(input: split, output: &split)
+                }
+            }
+            #expect(aliasRe == outRe && aliasIm == outIm)
+
+            aliasRe.withUnsafeMutableBufferPointer { ar in
+                aliasIm.withUnsafeMutableBufferPointer { ai in
+                    var split = DSPSplitComplex(realp: ar.baseAddress!, imagp: ai.baseAddress!)
+                    fft.inverse(input: split, output: &split)
+                }
+            }
+            let rtScale = Float(2 * n)
+            var maxRtErr: Float = 0
+            for i in 0..<half {
+                maxRtErr = max(maxRtErr, abs(aliasRe[i] / rtScale - srcRe[i]), abs(aliasIm[i] / rtScale - srcIm[i]))
+            }
+            #expect(maxRtErr < 1e-4, "vDSP.FFT round-trip error too high for N=\(n): \(maxRtErr)")
+        }
+    }
+
+    @Test func mixedRadixPreservation() throws {
+        // Internal Transform mixed-radix fallback for N = 12, 20, 30.
+        for n in [12, 20, 30] {
+            let input: [(Double, Double)] = (0..<n).map { i in
+                (sin(Double(i) * 0.5 + 0.1), cos(Double(i) * 0.3 - 0.2))
+            }
+            let fwd = Transform(count: n, isForward: true)
+            let inv = Transform(count: n, isForward: false)
+            #expect(!fwd.isPowerOfTwo)
+            let fwdOut = fwd(input)
+            let invOut = inv(input)
+            for k in 0..<n {
+                let refFwd = directDFTBin(input, k: k, sign: -1.0)
+                let refInv = directDFTBin(input, k: k, sign: 1.0)
+                #expect(abs(fwdOut[k].0 - refFwd.0) < 1e-10 && abs(fwdOut[k].1 - refFwd.1) < 1e-10)
+                #expect(abs(invOut[k].0 - refInv.0) < 1e-10 && abs(invOut[k].1 - refInv.1) < 1e-10)
+            }
+            let rt = inv(fwdOut)
+            for i in 0..<n {
+                #expect(abs(rt[i].0 / Double(n) - input[i].0) < 1e-10)
+                #expect(abs(rt[i].1 / Double(n) - input[i].1) < 1e-10)
+            }
+        }
+
+        // Public vDSP_DFT_Execute mixed-radix lengths (3*8=24, 5*8=40, 15*8=120).
+        for n in [24, 40, 120] {
+            let inRe = (0..<n).map { Float(sin(Double($0) * 0.31)) / Float(n) }
+            let inIm = (0..<n).map { Float(cos(Double($0) * 0.47)) / Float(n) }
+            let inputDouble = (0..<n).map { (Double(inRe[$0]), Double(inIm[$0])) }
+            let fwdSetup = try #require(vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(n), .FORWARD))
+            let invSetup = try #require(vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(n), .INVERSE))
+            defer {
+                vDSP_DFT_DestroySetup(fwdSetup)
+                vDSP_DFT_DestroySetup(invSetup)
+            }
+            var outRe = [Float](repeating: 0, count: n)
+            var outIm = [Float](repeating: 0, count: n)
+            vDSP_DFT_Execute(fwdSetup, inRe, inIm, &outRe, &outIm)
+            for k in 0..<n {
+                let ref = directDFTBin(inputDouble, k: k, sign: -1.0)
+                #expect(abs(Double(outRe[k]) - ref.0) < 1e-4 && abs(Double(outIm[k]) - ref.1) < 1e-4)
+            }
+            var rtRe = [Float](repeating: 0, count: n)
+            var rtIm = [Float](repeating: 0, count: n)
+            vDSP_DFT_Execute(invSetup, outRe, outIm, &rtRe, &rtIm)
+            for i in 0..<n {
+                #expect(abs(rtRe[i] / Float(n) - inRe[i]) < 1e-4 && abs(rtIm[i] / Float(n) - inIm[i]) < 1e-4)
+            }
+        }
     }
 }
 
