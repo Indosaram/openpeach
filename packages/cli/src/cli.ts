@@ -10,7 +10,9 @@
  *   openpeach inspect [--target demo|rn|swift|kotlin]               Print accessibility tree JSON
  */
 
+import { spawnSync as cpSpawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { ServerWebSocket } from 'bun';
 import {
@@ -120,7 +122,78 @@ const SCENE_BINARY_TOPIC = 'scene-binary';
 /** Everything about the project itself; only sockets with full Studio access are subscribed. */
 const STUDIO_TOPIC = 'studio';
 const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
-const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
+const KOTLIN_LIVE_JAR = path.join(os.tmpdir(), 'openpeach-compose-live.jar');
+
+function quoteWinCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) {
+    throw new Error(`Invalid control character in command argument`);
+  }
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+function runCrossPlatformSpawnSync(
+  cmd: string[],
+  cwd: string
+): { exitCode: number; stdout: string; stderr: string } {
+  if (process.platform === 'win32' && cmd.length > 0) {
+    const bin = cmd[0]!;
+    const resolved =
+      Bun.which(bin) ??
+      (/\.(?:exe|bat|cmd)$/i.test(bin) ? null : Bun.which(`${bin}.bat`) ?? Bun.which(`${bin}.cmd`));
+    const target = resolved ?? bin;
+    if (/\.(?:bat|cmd)$/i.test(target)) {
+      const cmdLine = `"${[quoteWinCmdArg(target), ...cmd.slice(1).map(quoteWinCmdArg)].join(' ')}"`;
+      const res = cpSpawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+        cwd,
+        encoding: 'utf8',
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+      });
+      return {
+        exitCode: res.status ?? 1,
+        stdout: res.stdout ?? '',
+        stderr: res.stderr ?? (res.error ? res.error.message : ''),
+      };
+    }
+    const proc = Bun.spawnSync([target, ...cmd.slice(1)], { cwd, stdout: 'pipe', stderr: 'pipe' });
+    return {
+      exitCode: proc.exitCode ?? 1,
+      stdout: proc.stdout ? Buffer.from(proc.stdout).toString('utf8') : '',
+      stderr: proc.stderr ? Buffer.from(proc.stderr).toString('utf8') : '',
+    };
+  }
+  const proc = Bun.spawnSync(cmd, { cwd, stdout: 'pipe', stderr: 'pipe' });
+  return {
+    exitCode: proc.exitCode ?? 1,
+    stdout: proc.stdout ? Buffer.from(proc.stdout).toString('utf8') : '',
+    stderr: proc.stderr ? Buffer.from(proc.stderr).toString('utf8') : '',
+  };
+}
+
+function resolveConfinedStaticFile(baseDir: string, rawSubpath: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawSubpath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0') || decoded.includes('\\')) {
+    return null;
+  }
+  const rel = decoded.replace(/^\/+/, '');
+  if (!rel || /^[A-Za-z]:/.test(rel)) {
+    return null;
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const candidate = path.resolve(resolvedBase, rel);
+  const relCheck = path.relative(resolvedBase, candidate);
+  if (relCheck === '..' || relCheck.startsWith('..' + path.sep) || path.isAbsolute(relCheck)) {
+    return null;
+  }
+  return candidate;
+}
 
 export interface RuntimeEngineInfo {
   mode: 'native-dylib' | 'wasm-fallback' | 'pure-ts';
@@ -411,29 +484,24 @@ function extractSceneJson(rawStdout: string, label: string): any {
 }
 
 function loadSwiftSceneIR(devicePreset: DevicePreset): any {
+  const swiftBin = process.env.OPENPEACH_SWIFT_BIN?.trim() || 'swift';
   const attempts: Array<{ label: string; cmd: string[] }> = [
     {
       label: 'OpenPeachSDK',
-      cmd: ['swift', 'run', '--package-path', path.join(REPO_ROOT, 'swift/OpenPeachSDK'), 'OpenPeachSDKDemo'],
+      cmd: [swiftBin, 'run', '--package-path', path.join(REPO_ROOT, 'swift/OpenPeachSDK'), 'OpenPeachSDKDemo'],
     },
   ];
 
   const errors: string[] = [];
   for (const attempt of attempts) {
-    const proc = Bun.spawnSync(attempt.cmd, {
-      cwd: REPO_ROOT,
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const stdout = proc.stdout ? Buffer.from(proc.stdout).toString('utf8') : '';
-    const stderr = proc.stderr ? Buffer.from(proc.stderr).toString('utf8') : '';
+    const { exitCode, stdout, stderr } = runCrossPlatformSpawnSync(attempt.cmd, REPO_ROOT);
 
-    if (proc.exitCode === 0 && stdout.trim().length > 0) {
+    if (exitCode === 0 && stdout.trim().length > 0) {
       const parsed = extractSceneJson(stdout, `Swift (${attempt.label})`);
       return normalizeBridgeRootScene(parsed, '#E9EEF8', devicePreset);
     }
     errors.push(
-      `${attempt.label} (exit ${proc.exitCode}): ${(stderr || stdout || 'no output').trim().slice(0, 300)}`
+      `${attempt.label} (exit ${exitCode}): ${(stderr || stdout || 'no output').trim().slice(0, 300)}`
     );
   }
 
@@ -455,27 +523,17 @@ function loadKotlinSceneIR(devicePreset: DevicePreset): any {
   }
 
   if (needsCompile) {
-    const compileProc = Bun.spawnSync(
+    const compileProc = runCrossPlatformSpawnSync(
       ['kotlinc', KOTLIN_SOURCE_PATH, '-include-runtime', '-d', KOTLIN_LIVE_JAR],
-      {
-        cwd: REPO_ROOT,
-        stdout: 'pipe',
-        stderr: 'pipe',
-      }
+      REPO_ROOT
     );
     if (compileProc.exitCode !== 0) {
-      const stderr = compileProc.stderr ? Buffer.from(compileProc.stderr).toString('utf8') : '';
-      throw new Error(`kotlinc failed (exit ${compileProc.exitCode}): ${stderr.trim().slice(0, 400)}`);
+      throw new Error(`kotlinc failed (exit ${compileProc.exitCode}): ${compileProc.stderr.trim().slice(0, 400)}`);
     }
   }
 
-  const runProc = Bun.spawnSync(['java', '-jar', KOTLIN_LIVE_JAR], {
-    cwd: REPO_ROOT,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  const stdout = runProc.stdout ? Buffer.from(runProc.stdout).toString('utf8') : '';
-  const stderr = runProc.stderr ? Buffer.from(runProc.stderr).toString('utf8') : '';
+  const runProc = runCrossPlatformSpawnSync(['java', '-jar', KOTLIN_LIVE_JAR], REPO_ROOT);
+  const { stdout, stderr } = runProc;
 
   if (runProc.exitCode !== 0) {
     throw new Error(`Kotlin runtime failed (exit ${runProc.exitCode}): ${stderr.trim().slice(0, 400)}`);
@@ -961,7 +1019,7 @@ if (cmd === '--version' || cmd === '-v') {
     const { runMediaRecordCommand } = await import('./commands/test-runner.ts');
     process.exit(await runMediaRecordCommand(args, devicePreset));
   }
-  const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
+  const outPath = parseFlagValue(args, '--out') ?? path.join(os.tmpdir(), 'session.oprec');
   await installSkiaTextMeasurer();
   runRecord(outPath, devicePreset);
 } else if (cmd === 'replay') {
@@ -1844,7 +1902,7 @@ async function runServe(
   const swiftImageMap = new Map<string, string>();
   const swiftJsonMap = new Map<string, string>();
   let activeSwiftWasmPath: string | null = null;
-  let swiftWatcher: fs.FSWatcher | null = null;
+  let swiftWatcher: { close(): void } | null = null;
   let swiftDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let swiftReloadVersion = 0;
 
@@ -2477,12 +2535,18 @@ async function runServe(
       if (pathname === '/canvaskit/canvaskit.js') {
         const { jsPath: ckJsPath } = resolveCanvasKitPaths();
         if (fs.existsSync(ckJsPath)) {
-          return new Response(Bun.file(ckJsPath), {
-            headers: {
-              'Content-Type': 'application/javascript; charset=utf-8',
-              'Cache-Control': 'public, max-age=3600',
-            },
-          });
+          const asset = getCachedWasmAsset(ckJsPath);
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600',
+            Vary: 'Accept-Encoding',
+            ETag: asset.etag,
+          };
+          if ((req.headers.get('accept-encoding') ?? '').includes('gzip')) {
+            if (!asset.gzipBytes) asset.gzipBytes = Bun.gzipSync(asset.rawBytes);
+            return new Response(asset.gzipBytes, { headers: { ...headers, 'Content-Encoding': 'gzip' } });
+          }
+          return new Response(asset.rawBytes, { headers });
         }
         return new Response('CanvasKit JS not found', { status: 404 });
       }
@@ -2490,12 +2554,18 @@ async function runServe(
       if (pathname === '/canvaskit/canvaskit.wasm') {
         const { wasmPath: ckWasmPath } = resolveCanvasKitPaths();
         if (fs.existsSync(ckWasmPath)) {
-          return new Response(Bun.file(ckWasmPath), {
-            headers: {
-              'Content-Type': 'application/wasm',
-              'Cache-Control': 'public, max-age=3600',
-            },
-          });
+          const asset = getCachedWasmAsset(ckWasmPath);
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/wasm',
+            'Cache-Control': 'public, max-age=3600',
+            Vary: 'Accept-Encoding',
+            ETag: asset.etag,
+          };
+          if ((req.headers.get('accept-encoding') ?? '').includes('gzip')) {
+            if (!asset.gzipBytes) asset.gzipBytes = Bun.gzipSync(asset.rawBytes);
+            return new Response(asset.gzipBytes, { headers: { ...headers, 'Content-Encoding': 'gzip' } });
+          }
+          return new Response(asset.rawBytes, { headers });
         }
         return new Response('CanvasKit WASM not found', { status: 404 });
       }
@@ -2667,8 +2737,8 @@ async function runServe(
           fontPath = resolveDefaultFontPath('rounded');
         } else if (requestedFile.endsWith('.ttf') || requestedFile.endsWith('.otf')) {
           const bundledFontsDir = resolveBundledFontsDir();
-          const candidate = path.join(bundledFontsDir, requestedFile);
-          if (candidate.startsWith(bundledFontsDir) && fs.existsSync(candidate)) {
+          const candidate = resolveConfinedStaticFile(bundledFontsDir, requestedFile);
+          if (candidate && fs.existsSync(candidate)) {
             fontPath = candidate;
           }
         }
@@ -2715,8 +2785,8 @@ async function runServe(
       }
 
       const targetFile = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-      const absPath = path.join(WEB_PUBLIC_DIR, targetFile);
-      if (absPath.startsWith(WEB_PUBLIC_DIR) && fs.existsSync(absPath)) {
+      const absPath = resolveConfinedStaticFile(WEB_PUBLIC_DIR, targetFile);
+      if (absPath && fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
         const ext = path.extname(absPath);
         const mime =
           ext === '.html'
@@ -2775,9 +2845,27 @@ async function runServe(
           );
           // The first paint is already the studio, not the developer dashboard it replaces.
           if (studioMode) html = html.replace('<body>', '<body class="studio-mode-active studio-mode-open">');
+          if ((req.headers.get('accept-encoding') ?? '').includes('gzip')) {
+            return new Response(Bun.gzipSync(new TextEncoder().encode(html)), {
+              headers: { 'Content-Type': mime, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' },
+            });
+          }
           return new Response(html, {
-            headers: { 'Content-Type': mime },
+            headers: { 'Content-Type': mime, Vary: 'Accept-Encoding' },
           });
+        }
+        if (ext === '.js') {
+          const asset = getCachedWasmAsset(absPath);
+          const headers: Record<string, string> = {
+            'Content-Type': mime,
+            Vary: 'Accept-Encoding',
+            ETag: asset.etag,
+          };
+          if ((req.headers.get('accept-encoding') ?? '').includes('gzip')) {
+            if (!asset.gzipBytes) asset.gzipBytes = Bun.gzipSync(asset.rawBytes);
+            return new Response(asset.gzipBytes, { headers: { ...headers, 'Content-Encoding': 'gzip' } });
+          }
+          return new Response(asset.rawBytes, { headers });
         }
         return new Response(Bun.file(absPath), {
           headers: { 'Content-Type': mime },
@@ -3116,9 +3204,7 @@ async function runServe(
     });
     const ignoredSwiftSegments = new Set(['.git', '.build', '.swiftpm', 'DerivedData', 'build']);
     const savedFiles = new Set<string>();
-    swiftWatcher = fs.watch(runContext.projectDir, { recursive: true }, (_evt, rawFilename) => {
-      if (!rawFilename) return;
-      const rel = String(rawFilename).split(path.sep).join('/');
+    const handleSwiftChange = (rel: string) => {
       const segments = rel.split('/');
       if (segments.some((s) => ignoredSwiftSegments.has(s))) return;
       const isAsset = segments.some((s) => s.endsWith('.xcassets'));
@@ -3135,7 +3221,122 @@ async function runServe(
           void swiftRebuilds.request(rel);
         }
       }, 250);
-    });
+    };
+    const handleSwiftWatchError = (err: unknown) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      const hint =
+        process.platform === 'linux' && detail.includes('ENOSPC')
+          ? ' (increase fs.inotify.max_user_watches)'
+          : '';
+      console.warn(`[openpeach] SwiftUI file watcher error: ${detail}${hint}`);
+    };
+    if (process.platform === 'linux') {
+      const dirWatchers = new Map<string, { watcher: fs.FSWatcher; ino: number }>();
+      let closed = false;
+      const isIgnoredDir = (dirAbs: string): boolean => {
+        const relDir = path.relative(runContext.projectDir, dirAbs).split(path.sep).join('/');
+        return Boolean(relDir && relDir.split('/').some((s) => ignoredSwiftSegments.has(s)));
+      };
+      const evictDirAndDescendants = (dirAbs: string): void => {
+        const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
+        for (const [k, entry] of Array.from(dirWatchers.entries())) {
+          if (k === dirAbs || k.startsWith(prefix)) {
+            try {
+              entry.watcher.close();
+            } catch {
+              // ignore
+            }
+            dirWatchers.delete(k);
+          }
+        }
+      };
+      const attachDir = (dirAbs: string): boolean => {
+        if (closed || isIgnoredDir(dirAbs)) return false;
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(dirAbs);
+        } catch {
+          return false;
+        }
+        if (!st.isDirectory() || st.isSymbolicLink()) return false;
+        const existing = dirWatchers.get(dirAbs);
+        if (existing) {
+          if (existing.ino === st.ino) return false;
+          evictDirAndDescendants(dirAbs);
+        }
+        try {
+          const w = fs.watch(dirAbs, { recursive: false }, (_evt, rawFilename) => {
+            if (closed || !rawFilename) return;
+            const full = path.join(dirAbs, String(rawFilename));
+            const rel = path.relative(runContext.projectDir, full).split(path.sep).join('/');
+            if (rel && rel.split('/').some((s) => ignoredSwiftSegments.has(s))) return;
+            try {
+              const childStat = fs.lstatSync(full);
+              if (childStat.isDirectory() && !childStat.isSymbolicLink()) {
+                attachTree(full, true);
+                return;
+              }
+            } catch {
+              evictDirAndDescendants(full);
+            }
+            handleSwiftChange(rel);
+          });
+          w.on('error', (err) => {
+            dirWatchers.delete(dirAbs);
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') return;
+            handleSwiftWatchError(err);
+          });
+          dirWatchers.set(dirAbs, { watcher: w, ino: st.ino });
+          return true;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+            handleSwiftWatchError(err);
+          }
+          return false;
+        }
+      };
+      const attachTree = (rootDir: string, emitExistingFiles: boolean): void => {
+        if (!attachDir(rootDir)) return;
+        try {
+          for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+            if (ignoredSwiftSegments.has(entry.name)) continue;
+            const child = path.join(rootDir, entry.name);
+            if (entry.isDirectory() && !entry.isSymbolicLink()) {
+              attachTree(child, emitExistingFiles);
+            } else if (emitExistingFiles && entry.isFile()) {
+              const rel = path.relative(runContext.projectDir, child).split(path.sep).join('/');
+              handleSwiftChange(rel);
+            }
+          }
+        } catch {
+          // ignore unreadable dir
+        }
+      };
+      attachTree(runContext.projectDir, false);
+      swiftWatcher = {
+        close() {
+          closed = true;
+          for (const { watcher } of dirWatchers.values()) {
+            try {
+              watcher.close();
+            } catch {
+              // ignore
+            }
+          }
+          dirWatchers.clear();
+        },
+      };
+    } else {
+      const w = fs.watch(runContext.projectDir, { recursive: true }, (_evt, rawFilename) => {
+        if (!rawFilename) return;
+        const rel = String(rawFilename).split(path.sep).join('/');
+        handleSwiftChange(rel);
+      });
+      w.on('error', handleSwiftWatchError);
+      swiftWatcher = w;
+    }
   }
 
   const activePort = server.port ?? port;

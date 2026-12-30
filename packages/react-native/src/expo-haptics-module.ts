@@ -6,7 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { dlopen, FFIType, CString, type Pointer } from 'bun:ffi';
+import { dlopen, FFIType, CString, suffix, type Pointer } from 'bun:ffi';
 import { registerNativeModule } from './index.ts';
 
 export interface RecordedHapticEvent {
@@ -38,7 +38,8 @@ export interface CompiledExpoHapticsResult {
 }
 
 function runSwiftc(args: string[], cwd: string): void {
-  const proc = Bun.spawnSync(['swiftc', ...args], {
+  const swiftc = process.env.OPENPEACH_SWIFTC_BIN?.trim() || (process.platform === 'win32' ? 'swiftc.exe' : 'swiftc');
+  const proc = Bun.spawnSync([swiftc, ...args], {
     cwd,
     stdout: 'pipe',
     stderr: 'pipe',
@@ -105,12 +106,26 @@ export function compileAndLoadExpoHapticsModule(options: {
   const expoCoreSrc = path.join(root, 'swift/OpenPeachExpoModulesCore/ExpoModulesCore.swift');
   const bridgeSrc = path.join(root, 'swift/OpenPeachExpoModulesCore/HapticsBridge.swift');
 
-  const macroBin = path.join(outDir, 'OpenPeachPreviewMacros');
-  const uiKitDylib = path.join(outDir, 'libUIKit.dylib');
+  const isDarwin = process.platform === 'darwin';
+  const isWin = process.platform === 'win32';
+  const libName = (stem: string) => (isWin ? `${stem}.${suffix}` : `lib${stem}.${suffix}`);
+  const macroBin = path.join(outDir, isWin ? 'OpenPeachPreviewMacros.exe' : 'OpenPeachPreviewMacros');
+  const uiKitDylib = path.join(outDir, libName('UIKit'));
   const uiKitMod = path.join(outDir, 'UIKit.swiftmodule');
-  const expoCoreDylib = path.join(outDir, 'libExpoModulesCore.dylib');
+  const expoCoreDylib = path.join(outDir, libName('ExpoModulesCore'));
   const expoCoreMod = path.join(outDir, 'ExpoModulesCore.swiftmodule');
-  const hapticsDylib = path.join(outDir, 'libExpoHaptics.dylib');
+  const hapticsDylib = path.join(outDir, libName('ExpoHaptics'));
+  const linkIdFlags = (fileName: string): string[] =>
+    isDarwin
+      ? ['-Xlinker', '-install_name', '-Xlinker', `@rpath/${fileName}`]
+      : isWin
+        ? []
+        : ['-Xlinker', `-soname=${fileName}`];
+  const rpathFlags: string[] = isDarwin
+    ? ['-Xlinker', '-rpath', '-Xlinker', outDir]
+    : isWin
+      ? []
+      : ['-Xlinker', `-rpath=${outDir}`];
 
   const compileCommands: string[] = [];
   const start = performance.now();
@@ -132,10 +147,7 @@ export function compileAndLoadExpoHapticsModule(options: {
       uiKitDylib,
       '-emit-module-path',
       uiKitMod,
-      '-Xlinker',
-      '-install_name',
-      '-Xlinker',
-      '@rpath/libUIKit.dylib',
+      ...linkIdFlags(libName('UIKit')),
     ];
     compileCommands.push(`swiftc ${args.join(' ')}`);
     runSwiftc(args, root);
@@ -162,14 +174,8 @@ export function compileAndLoadExpoHapticsModule(options: {
       expoCoreDylib,
       '-emit-module-path',
       expoCoreMod,
-      '-Xlinker',
-      '-install_name',
-      '-Xlinker',
-      '@rpath/libExpoModulesCore.dylib',
-      '-Xlinker',
-      '-rpath',
-      '-Xlinker',
-      outDir,
+      ...linkIdFlags(libName('ExpoModulesCore')),
+      ...rpathFlags,
     ];
     compileCommands.push(`swiftc ${args.join(' ')}`);
     runSwiftc(args, root);
@@ -195,10 +201,7 @@ export function compileAndLoadExpoHapticsModule(options: {
       bridgeSrc,
       '-o',
       hapticsDylib,
-      '-Xlinker',
-      '-rpath',
-      '-Xlinker',
-      outDir,
+      ...rpathFlags,
     ];
     compileCommands.push(`swiftc ${args.join(' ')}`);
     runSwiftc(args, root);
@@ -206,6 +209,17 @@ export function compileAndLoadExpoHapticsModule(options: {
 
   const durationMs = Math.round((performance.now() - start) * 100) / 100;
   const dylibBytes = fs.statSync(hapticsDylib).size;
+
+  // Windows PE binaries lack RPATH; pre-loading sibling DLLs allows LoadLibraryW to resolve
+  // ExpoHaptics.dll's imports against already-loaded modules by basename.
+  if (isWin) {
+    try {
+      dlopen(uiKitDylib, {});
+      dlopen(expoCoreDylib, {});
+    } catch {
+      // Best-effort pre-load; dlopen(hapticsDylib) below reports any real load error.
+    }
+  }
 
   const lib = dlopen(hapticsDylib, {
     openpeach_expo_haptics_module_name: { args: [], returns: FFIType.ptr },

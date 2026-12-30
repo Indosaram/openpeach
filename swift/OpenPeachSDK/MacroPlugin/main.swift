@@ -1,4 +1,7 @@
 import Foundation
+#if os(Windows)
+import CRT
+#endif
 
 /// Clean-room Swift compiler macro plugin executable for OpenPeach.
 /// Implements Swift's length-prefixed JSON macro plugin protocol (protocolVersion 1) for:
@@ -8,6 +11,15 @@ import Foundation
 ///   - `OpenPeachSwiftDataMacros.RelationshipMacro` (`@Relationship` attached peer macro)
 ///   - `OpenPeachSwiftDataMacros.TransientMacro` (`@Transient` attached peer macro)
 ///   - `OpenPeachSwiftDataMacros.PredicateMacro` (`#Predicate` freestanding expression macro)
+
+#if os(Windows)
+private func configureBinaryStdio() {
+    _ = _setmode(_fileno(stdin), _O_BINARY)
+    _ = _setmode(_fileno(stdout), _O_BINARY)
+}
+#else
+private func configureBinaryStdio() {}
+#endif
 
 private func readExact(_ count: Int) -> Data? {
     var buffer = Data()
@@ -366,9 +378,11 @@ private func expandPredicateMacro(_ rawSource: String) -> String {
     return "SwiftData.Predicate\(genericClause)(evaluate: \(closureBody), sourceExpression: \"\(escapedExpr)\")"
 }
 
+configureBinaryStdio()
+
 while let header = readExact(8) {
     let length = header.withUnsafeBytes { ptr -> UInt64 in
-        UInt64(littleEndian: ptr.load(as: UInt64.self))
+        UInt64(littleEndian: ptr.loadUnaligned(as: UInt64.self))
     }
     guard let payload = readExact(Int(length)) else {
         break

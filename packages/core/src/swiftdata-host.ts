@@ -324,7 +324,7 @@ export class SwiftDataHostStore {
       } else if (options.sqlitePath) {
         this.sqlitePath = options.sqlitePath;
       } else if (options.storageDir) {
-        this.sqlitePath = `${options.storageDir.replace(/\/+$/, '')}/${this.dbName}.sqlite`;
+        this.sqlitePath = `${options.storageDir.replace(/[\\/]+$/, '')}/${this.dbName}.sqlite`;
       } else {
         this.sqlitePath = null;
       }

@@ -794,6 +794,7 @@ export interface DaemonServerHandle {
   statePath: string;
   projectsPath: string;
   remoteWorkersPath: string;
+  stopped: Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -838,8 +839,10 @@ function defaultDetectCapabilities(
 ): DaemonCapabilities {
   const which = (bin: string): boolean => {
     if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
-      if (typeof env.PATH === 'string') {
-        return Bun.which(bin, { PATH: env.PATH }) !== null;
+      const envPathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path');
+      const envPath = envPathKey ? env[envPathKey] : undefined;
+      if (typeof envPath === 'string') {
+        return Bun.which(bin, { PATH: envPath }) !== null;
       }
       return Bun.which(bin) !== null;
     }
@@ -1215,6 +1218,18 @@ export async function startDaemonServer(
             capabilities,
           };
           return jsonResponse(health, 200, originEval.headers);
+        }
+
+        // 3e-0. POST /api/daemon/shutdown (graceful shutdown — especially needed on Windows where SIGTERM hard-kills)
+        if (method === 'POST' && pathname === '/api/daemon/shutdown') {
+          // Run job cancellation, WS close, and state-file cleanup immediately, then stop HTTP
+          // listener after a short 25ms flush window so the 200 response completes cleanly.
+          beginGracefulCleanup();
+          const timer = setTimeout(() => {
+            void stop();
+          }, 25);
+          timer.unref?.();
+          return jsonResponse({ ok: true, stopping: true }, 200, originEval.headers);
         }
 
         // 3e-1. GET /api/daemon/remote/profiles
@@ -1937,12 +1952,12 @@ export async function startDaemonServer(
   };
   atomicWriteJson(statePath, updatedState, 0o600);
 
-  let stopped = false;
-  const stop = async (): Promise<void> => {
-    if (stopped) {
+  let cleanedUp = false;
+  const beginGracefulCleanup = (): void => {
+    if (cleanedUp) {
       return;
     }
-    stopped = true;
+    cleanedUp = true;
 
     for (const job of jobs.values()) {
       if (job.status === 'running') {
@@ -1960,12 +1975,6 @@ export async function startDaemonServer(
       }
     }
     wsClients.clear();
-
-    try {
-      server.stop(true);
-    } catch {
-      // Ignore already-stopped errors.
-    }
 
     // Clear active PID in state file while preserving pairing token.
     try {
@@ -1985,6 +1994,28 @@ export async function startDaemonServer(
     }
   };
 
+  let resolveStopped: (() => void) | null = null;
+  const stoppedPromise = new Promise<void>((resolve) => {
+    resolveStopped = resolve;
+  });
+
+  let stopped = false;
+  const stop = async (): Promise<void> => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    beginGracefulCleanup();
+
+    try {
+      server.stop(true);
+    } catch {
+      // Ignore already-stopped errors.
+    }
+
+    resolveStopped?.();
+  };
+
   return {
     server,
     host: bindHost,
@@ -1995,6 +2026,7 @@ export async function startDaemonServer(
     statePath,
     projectsPath,
     remoteWorkersPath,
+    stopped: stoppedPromise,
     stop,
   };
 }
@@ -2013,15 +2045,52 @@ export interface RunDaemonCommandDeps {
 }
 
 function defaultOpenBrowser(url: string): void {
-  const cmd =
-    process.platform === 'darwin'
-      ? 'open'
-      : process.platform === 'win32'
-        ? 'cmd'
-        : 'xdg-open';
-  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
+  if (process.platform === 'win32') {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return;
+    }
+    if (/["\r\n\0]/.test(parsed.href)) {
+      return;
+    }
+    try {
+      const child = spawn(
+        process.env.ComSpec || 'cmd.exe',
+        ['/d', '/c', 'start', '""', `"${parsed.href}"`],
+        {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        },
+      );
+      child.on('error', () => {
+        // Ignore asynchronous launch failures.
+      });
+      child.unref();
+    } catch {
+      // Best-effort browser launch.
+    }
+    return;
+  }
+
+  const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  if (process.platform === 'linux' && typeof Bun !== 'undefined' && Bun.which(cmd) === null) {
+    return;
+  }
   try {
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    const child = spawn(cmd, [url], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.on('error', () => {
+      // Ignore asynchronous ENOENT/launch failures (e.g. headless Linux without xdg-open).
+    });
     child.unref();
   } catch {
     // Best-effort browser launch.
@@ -2035,8 +2104,9 @@ function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
   }
 }
 
@@ -2178,22 +2248,46 @@ export async function runDaemonCommand(
       stdout('OpenPeach daemon is not running.');
       return 0;
     }
-    try {
-      process.kill(state.pid, 'SIGTERM');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      stderr(`Failed to stop daemon pid ${state.pid}: ${redactDaemonSecrets(msg)}`);
-      return 1;
+    // On Windows, `process.kill(pid, 'SIGTERM')` hard-kills via TerminateProcess, skipping
+    // graceful cleanup. Request graceful HTTP shutdown first when loopback state is available.
+    let gracefulRequested = false;
+    if (process.platform === 'win32' && state.host && state.port && state.token) {
+      try {
+        const res = await fetch(`http://${state.host}:${state.port}/api/daemon/shutdown`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${state.token}` },
+          signal: AbortSignal.timeout(1500),
+        });
+        gracefulRequested = res.ok;
+      } catch {
+        gracefulRequested = false;
+      }
     }
-    const nextState: DaemonStateFile = {
-      version: DAEMON_PROTOCOL_VERSION,
-      token: state.token,
-      port: state.port,
-      host: state.host,
-      createdAt: state.createdAt,
-      updatedAt: new Date().toISOString(),
-    };
-    atomicWriteJson(statePath, nextState, 0o600);
+    if (!gracefulRequested && isPidAlive(state.pid)) {
+      try {
+        process.kill(state.pid, 'SIGTERM');
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ESRCH') {
+          const msg = err instanceof Error ? err.message : String(err);
+          stderr(`Failed to stop daemon pid ${state.pid}: ${redactDaemonSecrets(msg)}`);
+          return 1;
+        }
+      }
+    }
+    // When graceful HTTP shutdown succeeded, the daemon has already atomically cleared its PID
+    // in daemon.json before replying 200; skip duplicate concurrent writes on Windows.
+    if (!gracefulRequested) {
+      const nextState: DaemonStateFile = {
+        version: DAEMON_PROTOCOL_VERSION,
+        token: state.token,
+        port: state.port,
+        host: state.host,
+        createdAt: state.createdAt,
+        updatedAt: new Date().toISOString(),
+      };
+      atomicWriteJson(statePath, nextState, 0o600);
+    }
     stdout(`Stopped OpenPeach daemon (pid ${state.pid}).`);
     return 0;
   }
@@ -2224,7 +2318,11 @@ export async function runDaemonCommand(
     const child = spawn(process.execPath, childArgs, {
       detached: true,
       stdio: 'ignore',
+      windowsHide: true,
       env,
+    });
+    child.on('error', () => {
+      // Prevent unhandled ChildProcess error event on spawn failure.
     });
     child.unref();
     const url = `http://${DEFAULT_DAEMON_HOST}:${parsed.port}`;
@@ -2262,13 +2360,22 @@ export async function runDaemonCommand(
     return 0;
   }
 
-  // Keep foreground process alive until SIGINT / SIGTERM.
+  // Keep foreground process alive until SIGINT / SIGTERM or HTTP `/api/daemon/shutdown`.
   await new Promise<void>((resolve) => {
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      process.off('SIGINT', shutdown);
+      process.off('SIGTERM', shutdown);
+      resolve();
+    };
     const shutdown = () => {
-      void handle.stop().finally(() => resolve());
+      void handle.stop().finally(done);
     };
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
+    void handle.stopped.then(done);
   });
 
   return 0;

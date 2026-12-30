@@ -523,8 +523,13 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
       // `createProjectResolverPlugin` virtual shims like `@expo/vector-icons` and
       // `react-native-safe-area-context`) so they bind to the browser host runtime
       // instead of pulling `bun:ffi` / host-only modules into the browser bundle.
-      build.onResolve({ filter: /packages\/react-native\/src\/index\.ts$/ }, (args) => {
-        if (path.resolve(args.path) === normalizedRnRuntimePath) {
+      const isSameResolvedPath = (a: string, b: string): boolean => {
+        const ra = path.resolve(a);
+        const rb = path.resolve(b);
+        return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+      };
+      build.onResolve({ filter: /packages[\\/]react-native[\\/]src[\\/]index\.ts$/ }, (args) => {
+        if (isSameResolvedPath(args.path, normalizedRnRuntimePath)) {
           return { path: 'react-native', namespace: 'openpeach-browser-host-rn' };
         }
         return undefined;
@@ -931,15 +936,15 @@ export function createBrowserRuntimeSplitPlugin(
         // SwiftUI static exports exclude React, react-reconciler, RN runtime, Reanimated, GestureHandler, SVG, and Expo Router bridges.
         // `mock-bus.ts` stays real: it has no imports, and the Mock Control Panel and SwiftWasm host imports read its full state.
         const stubUnlessMockBus = (args: { path: string }) =>
-          /\/mock-bus(\.ts)?$/.test(args.path)
+          /[\\/]mock-bus(\.ts)?$/.test(args.path)
             ? undefined
             : { path: args.path, namespace: 'openpeach-swiftui-only-stub' };
         build.onResolve({ filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-reconciler)$/ }, (args) => ({
           path: args.path,
           namespace: 'openpeach-swiftui-only-stub',
         }));
-        build.onResolve({ filter: /packages\/react-native\/src\// }, stubUnlessMockBus);
-        build.onResolve({ filter: /\.\.\/\.\.\/react-native\/src\// }, stubUnlessMockBus);
+        build.onResolve({ filter: /packages[\\/]react-native[\\/]src[\\/]/ }, stubUnlessMockBus);
+        build.onResolve({ filter: /\.\.[\\/]\.\.[\\/]react-native[\\/]src[\\/]/ }, stubUnlessMockBus);
 
         build.onLoad({ filter: /.*/, namespace: 'openpeach-swiftui-only-stub' }, (args) => {
           if (args.path.includes('expo-core')) {
@@ -1012,13 +1017,18 @@ export function createBrowserRuntimeSplitPlugin(
         });
       }
 
+      const isSameImporterPath = (importer: string, target: string): boolean => {
+        const a = path.resolve(importer);
+        const b = path.resolve(target);
+        return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+      };
       build.onResolve(
         {
           filter:
             /^\.\/(rn-runner|bundler|native-module-compiler|project-resolver|turbomodule-resolver)\.ts$/,
         },
         (args) => {
-          if (args.importer === rnIndexPath) {
+          if (args.importer && isSameImporterPath(args.importer, rnIndexPath)) {
             return { path: args.path, namespace: 'browser-host-only-stub' };
           }
           return undefined;
@@ -1137,6 +1147,49 @@ function buildStaticIndexHtml(
     `  <script src="${scriptSrc}"></script>`,
   ].join('\n');
 
+  const resolvePreloadHref = (relPath: string): string => {
+    const raw =
+      relPath.startsWith('/') || /^https?:\/\//i.test(relPath)
+        ? relPath
+        : `${safeBaseUrl}${relPath.replace(/^\/+/, '')}`;
+    return escapeHtmlAttribute(raw);
+  };
+  const preloadTags: string[] = [
+    `  <link rel="preload" href="${scriptSrc}" as="script" />`,
+  ];
+  const staticAssets =
+    staticConfig.assets && typeof staticConfig.assets === 'object'
+      ? (staticConfig.assets as {
+          canvaskitJsUrl?: unknown;
+          canvaskitWasmUrl?: unknown;
+          fonts?: unknown;
+        })
+      : null;
+  if (staticConfig.renderMode !== 'webview' && staticAssets) {
+    if (typeof staticAssets.canvaskitJsUrl === 'string' && staticAssets.canvaskitJsUrl) {
+      preloadTags.push(
+        `  <link rel="preload" href="${resolvePreloadHref(staticAssets.canvaskitJsUrl)}" as="script" />`
+      );
+    }
+    if (typeof staticAssets.canvaskitWasmUrl === 'string' && staticAssets.canvaskitWasmUrl) {
+      preloadTags.push(
+        `  <link rel="preload" href="${resolvePreloadHref(staticAssets.canvaskitWasmUrl)}" as="fetch" crossorigin="anonymous" />`
+      );
+    }
+    if (Array.isArray(staticAssets.fonts)) {
+      for (const fontPath of staticAssets.fonts) {
+        if (
+          typeof fontPath === 'string' &&
+          (fontPath.includes('Inter-Variable') || fontPath.includes('JetBrainsMono-Variable'))
+        ) {
+          preloadTags.push(
+            `  <link rel="preload" href="${resolvePreloadHref(fontPath)}" as="fetch" crossorigin="anonymous" />`
+          );
+        }
+      }
+    }
+  }
+
   const runtimeTag = '<script src="/openpeach-browser-runtime.js"></script>';
   if (!templateHtml.includes(runtimeTag)) {
     throw new StaticBuildError(
@@ -1144,7 +1197,8 @@ function buildStaticIndexHtml(
     );
   }
 
-  let html = templateHtml.replace(runtimeTag, injection);
+  let html = templateHtml.replace('</head>', `${preloadTags.join('\n')}\n</head>`);
+  html = html.replace(runtimeTag, injection);
 
   // Ensure zero root-absolute worker fallback literal remains in static HTML
   html = html.replace(
@@ -1628,6 +1682,7 @@ export async function buildStaticPreview(
     let appName: string;
     let appBundleRelPath: string | undefined;
     let wasmRelPath: string | undefined;
+    let wasmSha256: string | undefined;
     let swiftResourceRelPaths: Record<string, string> | undefined;
     let primaryAppBytesLen = 0;
 
@@ -1661,6 +1716,7 @@ export async function buildStaticPreview(
       const wasmBytes = new Uint8Array(fs.readFileSync(swiftBuild.wasmPath));
       primaryAppBytesLen = wasmBytes.byteLength;
       wasmRelPath = writeHashedFile(stageDir, 'assets', 'app', '.wasm', wasmBytes, files);
+      wasmSha256 = files[files.length - 1]?.sha256;
 
       // Emit Bundle.main resources (JSON, plist, text, binary) so WASI preopened FS resolves them in browser
       const resMap: Record<string, string> = {};
@@ -1822,6 +1878,7 @@ export async function buildStaticPreview(
       manifestUrl: 'manifest.json',
       ...(appBundleRelPath ? { appBundle: appBundleRelPath } : {}),
       ...(wasmRelPath ? { wasmUrl: wasmRelPath } : {}),
+      ...(wasmSha256 ? { wasmSha256 } : {}),
       ...(swiftResourceRelPaths ? { resourceFiles: swiftResourceRelPaths } : {}),
       compositorWorkerUrl: compositorWorkerRelPath,
       browserRuntimeUrl: browserRuntimeRelPath,

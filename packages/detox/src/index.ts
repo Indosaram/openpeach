@@ -1067,7 +1067,7 @@ export function createDetoxDriver(
     const height = Math.round(extra.rect?.height ?? vp?.height ?? 0);
     const safeName = name.replace(/[^a-zA-Z0-9._-]+/g, '_');
     const dir = options.screenshotsDir ?? '.';
-    const defaultPath = `${dir.replace(/\/+$/, '')}/${safeName.endsWith('.png') ? safeName : `${safeName}.png`}`;
+    const defaultPath = `${dir.replace(/[\\/]+$/, '')}/${safeName.endsWith('.png') ? safeName : `${safeName}.png`}`;
 
     if (options.onScreenshot) {
       const res = await options.onScreenshot({

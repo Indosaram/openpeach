@@ -297,6 +297,7 @@ export class AndroidHmrWatcher {
   private readonly listeners = new Set<(msg: ServerStreamMessage) => void>();
 
   private watcher: fs.FSWatcher | null = null;
+  private dirWatchers = new Map<string, { watcher: fs.FSWatcher; ino: number }>();
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingChangedFile: string | null = null;
   private batchFirstDetectedAt: number | null = null;
@@ -651,6 +652,14 @@ export class AndroidHmrWatcher {
       }
       this.watcher = null;
     }
+    for (const { watcher } of this.dirWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore watcher close errors
+      }
+    }
+    this.dirWatchers.clear();
 
     await this.worker.stop();
     this.listeners.clear();
@@ -667,31 +676,9 @@ export class AndroidHmrWatcher {
   }
 
   private startFileWatcher(): void {
-    if (this.watcher) return;
-    try {
-      this.watcher = fs.watch(this.projectDir, { recursive: true }, (_eventType, rawFilename) => {
-        if (!this.running || !rawFilename) return;
-        const relPosix = toPosixRelative(this.projectDir, String(rawFilename));
-        if (!shouldWatchAndroidPath(relPosix)) return;
-        this.scheduleDebouncedRebuild(relPosix);
-      });
-
-      this.watcher.on('error', (err) => {
-        if (!this.running) return;
-        const errMsg: HmrErrorMessage = {
-          type: 'hmr_error',
-          version: ++this.version,
-          changedFile: '',
-          phase: 'resolve',
-          error: err instanceof Error ? err.message : String(err),
-          rebuildMs: 0,
-          timestampMs: Date.now(),
-        };
-        this.errorCount += 1;
-        this.lastError = errMsg;
-        this.emit(errMsg);
-      });
-    } catch (err) {
+    if (this.watcher || this.dirWatchers.size > 0) return;
+    const emitWatchError = (err: unknown) => {
+      if (!this.running) return;
       const errMsg: HmrErrorMessage = {
         type: 'hmr_error',
         version: ++this.version,
@@ -704,6 +691,106 @@ export class AndroidHmrWatcher {
       this.errorCount += 1;
       this.lastError = errMsg;
       this.emit(errMsg);
+    };
+    try {
+      if (process.platform === 'linux') {
+        const isIgnoredDir = (dirAbs: string): boolean => {
+          const relDir = toPosixRelative(this.projectDir, dirAbs);
+          return Boolean(relDir && relDir.split('/').some((seg) => IGNORED_WATCH_DIRS.has(seg)));
+        };
+        const evictDirAndDescendants = (dirAbs: string): void => {
+          const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
+          for (const [k, entry] of Array.from(this.dirWatchers.entries())) {
+            if (k === dirAbs || k.startsWith(prefix)) {
+              try {
+                entry.watcher.close();
+              } catch {
+                // ignore
+              }
+              this.dirWatchers.delete(k);
+            }
+          }
+        };
+        const attachDir = (dirAbs: string): boolean => {
+          if (!this.running || isIgnoredDir(dirAbs)) return false;
+          let st: fs.Stats;
+          try {
+            st = fs.lstatSync(dirAbs);
+          } catch {
+            return false;
+          }
+          if (!st.isDirectory() || st.isSymbolicLink()) return false;
+          const existing = this.dirWatchers.get(dirAbs);
+          if (existing) {
+            if (existing.ino === st.ino) return false;
+            evictDirAndDescendants(dirAbs);
+          }
+          try {
+            const w = fs.watch(dirAbs, { recursive: false }, (_eventType, rawFilename) => {
+              if (!this.running || !rawFilename) return;
+              const full = path.join(dirAbs, String(rawFilename));
+              const relPosix = toPosixRelative(this.projectDir, full);
+              if (relPosix && relPosix.split('/').some((seg) => IGNORED_WATCH_DIRS.has(seg))) return;
+              try {
+                const childStat = fs.lstatSync(full);
+                if (childStat.isDirectory() && !childStat.isSymbolicLink()) {
+                  attachTree(full, true);
+                  return;
+                }
+              } catch {
+                evictDirAndDescendants(full);
+              }
+              if (!shouldWatchAndroidPath(relPosix)) return;
+              this.scheduleDebouncedRebuild(relPosix);
+            });
+            w.on('error', (err) => {
+              this.dirWatchers.delete(dirAbs);
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code === 'ENOENT' || code === 'ENOTDIR') return;
+              emitWatchError(err);
+            });
+            this.dirWatchers.set(dirAbs, { watcher: w, ino: st.ino });
+            return true;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+              emitWatchError(err);
+            }
+            return false;
+          }
+        };
+        const attachTree = (rootDir: string, emitExistingFiles: boolean): void => {
+          if (!attachDir(rootDir)) return;
+          try {
+            for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+              if (IGNORED_WATCH_DIRS.has(entry.name)) continue;
+              const child = path.join(rootDir, entry.name);
+              if (entry.isDirectory() && !entry.isSymbolicLink()) {
+                attachTree(child, emitExistingFiles);
+              } else if (emitExistingFiles && entry.isFile()) {
+                const relPosix = toPosixRelative(this.projectDir, child);
+                if (shouldWatchAndroidPath(relPosix)) {
+                  this.scheduleDebouncedRebuild(relPosix);
+                }
+              }
+            }
+          } catch {
+            // ignore unreadable subdir
+          }
+        };
+        attachTree(this.projectDir, false);
+      } else {
+        this.watcher = fs.watch(this.projectDir, { recursive: true }, (_eventType, rawFilename) => {
+          if (!this.running || !rawFilename) return;
+          const relPosix = toPosixRelative(this.projectDir, String(rawFilename));
+          if (!shouldWatchAndroidPath(relPosix)) return;
+          this.scheduleDebouncedRebuild(relPosix);
+        });
+
+        this.watcher.on('error', emitWatchError);
+      }
+    } catch (err) {
+      emitWatchError(err);
     }
   }
 

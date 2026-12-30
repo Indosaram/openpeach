@@ -353,6 +353,13 @@ export function installSkills(options: InstallSkillsOptions = {}): SkillInstallR
   const installed: SkillInstallResult['installed'] = [];
   const skipped: SkillInstallResult['skipped'] = [];
 
+  const isInside = (child: string, parent: string): boolean => {
+    const c = process.platform === 'win32' ? child.toLowerCase() : child;
+    const p = process.platform === 'win32' ? parent.toLowerCase() : parent;
+    const prefix = p.endsWith(path.sep) ? p : p + path.sep;
+    return c !== p && c.startsWith(prefix);
+  };
+
   for (const root of targetRoots) {
     const resolvedRoot = path.resolve(root);
     assertNotSymlink(resolvedRoot);
@@ -363,7 +370,7 @@ export function installSkills(options: InstallSkillsOptions = {}): SkillInstallR
       const def = BUNDLED_SKILLS[skillName];
       const skillDir = path.resolve(resolvedRoot, skillName);
       // Guard against any path escape outside targetRoot
-      if (!skillDir.startsWith(resolvedRoot + path.sep)) {
+      if (!isInside(skillDir, resolvedRoot)) {
         throw new Error(`Unsafe skill installation path: ${skillDir}`);
       }
       assertNotSymlink(skillDir);
@@ -376,7 +383,7 @@ export function installSkills(options: InstallSkillsOptions = {}): SkillInstallR
       }
       fs.mkdirSync(skillDir, { recursive: true });
       const realSkillDir = fs.realpathSync(skillDir);
-      if (!realSkillDir.startsWith(realRoot + path.sep)) {
+      if (!isInside(realSkillDir, realRoot)) {
         throw new Error(`Unsafe skill installation path escaping root: ${skillDir}`);
       }
       assertNotSymlink(filePath);

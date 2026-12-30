@@ -110,7 +110,10 @@ void NativeModuleRegistry::registerCoreModules() {
   auto sourceCode = std::make_shared<LoggedModuleHostObject>(state_, "SourceCode");
   sourceCode->addMethod("getConstants", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     jsi::Object c(rt);
-    c.setProperty(rt, "scriptURL", jsi::String::createFromUtf8(rt, "file://" + state_.config.bundlePath));
+    std::string bp = state_.config.bundlePath;
+    std::replace(bp.begin(), bp.end(), '\\', '/');
+    std::string scriptUrl = (!bp.empty() && bp[0] != '/') ? ("file:///" + bp) : ("file://" + bp);
+    c.setProperty(rt, "scriptURL", jsi::String::createFromUtf8(rt, scriptUrl));
     return jsi::Value(rt, c);
   });
   registerModule("SourceCode", sourceCode);

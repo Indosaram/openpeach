@@ -12,6 +12,7 @@
  *   - Redacts credentials in any discovered URLs
  */
 
+import { spawnSync as cpSpawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { redactString } from '../sim-bridge.ts';
@@ -303,22 +304,48 @@ function extractRepositoryUrl(pkg: Record<string, unknown>): string | undefined 
   return undefined;
 }
 
+function quoteWinCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) return '""';
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
 function probeToolchain(name: string, binary: string, args: string[]): HostToolchainInfo {
-  const binPath = Bun.which(binary);
+  const binPath =
+    Bun.which(binary) ??
+    (process.platform === 'win32'
+      ? Bun.which(`${binary}.bat`) ?? Bun.which(`${binary}.cmd`)
+      : null);
   if (!binPath) {
     return { name, available: false, path: null, version: null };
   }
   try {
-    const res = Bun.spawnSync([binPath, ...args], {
-      stdout: 'pipe',
-      stderr: 'pipe',
-      timeout: 2500,
-    });
-    const combined = `${res.stdout.toString('utf8')}\n${res.stderr.toString('utf8')}`.trim();
+    let combined: string;
+    let exitCode = 1;
+    if (process.platform === 'win32' && /\.(?:bat|cmd)$/i.test(binPath)) {
+      const cmdLine = `"${[quoteWinCmdArg(binPath), ...args.map(quoteWinCmdArg)].join(' ')}"`;
+      const res = cpSpawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+        encoding: 'utf8',
+        timeout: 2500,
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+      });
+      exitCode = res.status ?? 1;
+      combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
+    } else {
+      const res = Bun.spawnSync([binPath, ...args], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 2500,
+      });
+      exitCode = res.exitCode ?? 1;
+      combined = `${res.stdout.toString('utf8')}\n${res.stderr.toString('utf8')}`.trim();
+    }
     const firstLine = combined.split('\n')[0]?.trim() || null;
     return {
       name,
-      available: res.exitCode === 0,
+      available: exitCode === 0,
       path: binPath,
       version: firstLine,
     };

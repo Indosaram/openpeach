@@ -38,15 +38,18 @@ const DEFAULT_MANIFEST = join(REPO_ROOT, 'native', 'compositor', 'skia-deps.json
 const DEFAULT_CACHE_ROOT = join(REPO_ROOT, '.cache', 'skia');
 const STAMP_FILE = '.skia-verified.json';
 
-export function detectHostTriple(): string {
-  const plat = process.platform;
-  const arch = process.arch;
+export function detectHostTriple(
+  plat: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
   if (plat === 'darwin' && arch === 'arm64') return 'darwin-arm64';
   if (plat === 'linux' && arch === 'x64') return 'linux-x64';
   if (plat === 'linux' && arch === 'arm64') return 'linux-arm64';
+  if (plat === 'win32' && arch === 'x64') return 'win32-x64';
+  if (plat === 'win32' && arch === 'arm64') return 'win32-arm64';
   throw new Error(
     `Unsupported host platform/arch for prebuilt Skia: ${plat}-${arch}. ` +
-      `Supported triples: darwin-arm64, linux-x64, linux-arm64.`,
+      `Supported triples: darwin-arm64, linux-x64, linux-arm64, win32-x64, win32-arm64.`,
   );
 }
 
@@ -148,15 +151,71 @@ async function downloadFile(url: string, destPath: string): Promise<void> {
 
 async function extractZip(zipPath: string, outDir: string): Promise<void> {
   mkdirSync(outDir, { recursive: true });
-  const proc = Bun.spawn(['unzip', '-q', '-o', zipPath, '-d', outDir], {
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  const exitCode = await proc.exited;
-  if (exitCode !== 0) {
-    const stderr = await new Response(proc.stderr).text();
-    throw new Error(`unzip failed (exit ${exitCode}) for ${zipPath}: ${stderr.trim()}`);
+  const runExtract = async (cmd: string[]): Promise<{ exitCode: number; stderr: string }> => {
+    const proc = Bun.spawn(cmd, { stdout: 'pipe', stderr: 'pipe' });
+    const [stderr, exitCode] = await Promise.all([
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { exitCode, stderr: stderr.trim() };
+  };
+
+  if (process.platform === 'win32') {
+    const sysTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    const tarBin = existsSync(sysTar) ? sysTar : Bun.which('tar');
+    if (tarBin) {
+      const res = await runExtract([tarBin, '-xf', zipPath, '-C', outDir]);
+      if (res.exitCode === 0) return;
+    }
+    const pwsh = Bun.which('pwsh') ?? Bun.which('powershell');
+    if (pwsh) {
+      const esc = (p: string) => p.replace(/'/g, "''");
+      const res = await runExtract([
+        pwsh,
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Expand-Archive -LiteralPath '${esc(zipPath)}' -DestinationPath '${esc(outDir)}' -Force`,
+      ]);
+      if (res.exitCode === 0) return;
+      throw new Error(`Expand-Archive failed (exit ${res.exitCode}) for ${zipPath}: ${res.stderr}`);
+    }
+    throw new Error(`No ZIP extractor (tar or powershell) found on Windows to extract ${zipPath}`);
   }
+
+  const unzipBin = Bun.which('unzip');
+  if (unzipBin) {
+    const res = await runExtract([unzipBin, '-q', '-o', zipPath, '-d', outDir]);
+    if (res.exitCode !== 0) {
+      throw new Error(`unzip failed (exit ${res.exitCode}) for ${zipPath}: ${res.stderr}`);
+    }
+    return;
+  }
+
+  const pythonBin = Bun.which('python3') ?? Bun.which('python');
+  if (pythonBin) {
+    const res = await runExtract([
+      pythonBin,
+      '-c',
+      'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])',
+      zipPath,
+      outDir,
+    ]);
+    if (res.exitCode !== 0) {
+      throw new Error(`python zipfile failed (exit ${res.exitCode}) for ${zipPath}: ${res.stderr}`);
+    }
+    return;
+  }
+
+  const bsdtarBin = Bun.which('bsdtar') ?? Bun.which('tar');
+  if (bsdtarBin) {
+    const res = await runExtract([bsdtarBin, '-xf', zipPath, '-C', outDir]);
+    if (res.exitCode === 0) return;
+    throw new Error(`tar failed (exit ${res.exitCode}) for ${zipPath}: ${res.stderr}`);
+  }
+
+  throw new Error(`No ZIP extractor (unzip, python3, or bsdtar) found to extract ${zipPath}`);
 }
 
 export interface FetchSkiaOptions {

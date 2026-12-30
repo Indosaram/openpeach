@@ -1,16 +1,24 @@
 #include "native_module_registry.h"
 
-#include <arpa/inet.h>
 #include <curl/curl.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -25,7 +33,6 @@
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
-#include <stdlib.h>
 #endif
 
 namespace openpeach {
@@ -109,14 +116,35 @@ std::string extractOriginKey(const std::string& url) {
   return url.substr(0, slash);
 }
 
+std::string stripFileUriLocalPath(const std::string& uri) {
+  if (uri.rfind("file://", 0) != 0) return uri;
+  std::string p = uri.substr(7);
+  if (p.size() >= 3 && p[0] == '/' && std::isalpha(static_cast<unsigned char>(p[1])) && p[2] == ':') {
+    return p.substr(1);
+  }
+  return p;
+}
+
+bool isLocalFilePathUri(const std::string& uri) {
+  if (uri.rfind("file://", 0) == 0) return true;
+  if (!uri.empty() && uri[0] == '/') return true;
+  if (uri.size() >= 3 && std::isalpha(static_cast<unsigned char>(uri[0])) && uri[1] == ':' &&
+      (uri[2] == '\\' || uri[2] == '/')) {
+    return true;
+  }
+  return false;
+}
+
 std::string cacheFileForUrl(const std::string& storageDir, const std::string& url) {
-  std::string base = storageDir.empty() ? "/tmp/openpeach-image-cache" : (storageDir + "/image_cache");
   std::error_code ec;
+  std::filesystem::path base = storageDir.empty()
+      ? (std::filesystem::temp_directory_path(ec) / "openpeach-image-cache")
+      : (std::filesystem::path(storageDir) / "image_cache");
   std::filesystem::create_directories(base, ec);
   std::hash<std::string> h;
   std::ostringstream oss;
-  oss << base << "/" << std::hex << h(url) << ".img";
-  return oss.str();
+  oss << std::hex << h(url) << ".img";
+  return (base / oss.str()).string();
 }
 
 // Parse real PNG, JPEG, GIF, or WebP dimensions from raw image bytes.
@@ -238,8 +266,8 @@ bool fetchBytesSync(const std::string& uri,
                     const std::vector<std::pair<std::string, std::string>>& headers,
                     std::vector<uint8_t>& outBytes,
                     std::string& outError) {
-  if (uri.rfind("file://", 0) == 0) {
-    std::string p = uri.substr(7);
+  if (isLocalFilePathUri(uri)) {
+    std::string p = stripFileUriLocalPath(uri);
     std::ifstream ifs(p, std::ios::binary | std::ios::ate);
     if (!ifs) {
       outError = "File not found: " + p;
@@ -1138,6 +1166,35 @@ void NativeModuleRegistry::registerNetworkModules() {
     std::string ifaceType = "none";
     std::string ipAddr;
     std::string subnet;
+#ifdef _WIN32
+    ULONG bufLen = 15000;
+    std::vector<uint8_t> buf(bufLen);
+    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                             nullptr, adapters, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+      buf.resize(bufLen);
+      adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    }
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                             nullptr, adapters, &bufLen) == NO_ERROR) {
+      for (auto* aa = adapters; aa != nullptr && !connected; aa = aa->Next) {
+        if (aa->OperStatus != IfOperStatusUp || aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+          if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+          char ipBuf[INET_ADDRSTRLEN] = {};
+          auto* sin = reinterpret_cast<struct sockaddr_in*>(ua->Address.lpSockaddr);
+          if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
+            std::string ip(ipBuf);
+            if (ip.rfind("169.254.", 0) == 0) continue;
+            connected = true;
+            ipAddr = ip;
+            ifaceType = (aa->IfType == IF_TYPE_IEEE80211) ? "wifi" : "ethernet";
+            break;
+          }
+        }
+      }
+    }
+#else
     struct ifaddrs* ifaddr = nullptr;
     if (getifaddrs(&ifaddr) == 0 && ifaddr) {
       for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
@@ -1153,7 +1210,7 @@ void NativeModuleRegistry::registerNetworkModules() {
             connected = true;
             ipAddr = ip;
             std::string ifName = ifa->ifa_name ? ifa->ifa_name : "";
-            ifaceType = (ifName == "en0") ? "wifi" : "ethernet";
+            ifaceType = (ifName == "en0" || ifName.rfind("wl", 0) == 0) ? "wifi" : "ethernet";
             if (ifa->ifa_netmask) {
               char nmBuf[INET_ADDRSTRLEN] = {};
               auto* nm = reinterpret_cast<struct sockaddr_in*>(ifa->ifa_netmask);
@@ -1165,6 +1222,7 @@ void NativeModuleRegistry::registerNetworkModules() {
       }
       freeifaddrs(ifaddr);
     }
+#endif
     jsi::Object st(rt);
     st.setProperty(rt, "type", jsi::String::createFromUtf8(rt, ifaceType));
     st.setProperty(rt, "isConnected", connected);
@@ -1336,10 +1394,9 @@ void NativeModuleRegistry::registerNetworkModules() {
           rt, promise, jsi::String::createFromUtf8(rt, "SSLPinning.setCertificate requires alias and path"));
     }
     std::string alias = args[0].asString(rt).utf8(rt);
-    std::string certPath = args[1].asString(rt).utf8(rt);
-    if (certPath.rfind("file://", 0) == 0) certPath = certPath.substr(7);
-    struct stat st{};
-    if (stat(certPath.c_str(), &st) != 0) {
+    std::string certPath = stripFileUriLocalPath(args[1].asString(rt).utf8(rt));
+    std::error_code ec;
+    if (!std::filesystem::exists(certPath, ec)) {
       return promise.getPropertyAsFunction(rt, "reject").callWithThis(
           rt, promise, jsi::String::createFromUtf8(rt, "SSLPinning: certificate file not found: " + certPath));
     }
@@ -1501,8 +1558,8 @@ void NativeModuleRegistry::registerNetworkModules() {
       std::string errMsg;
       bool ok = false;
 
-      if (uri.rfind("file://", 0) == 0 || (!uri.empty() && uri[0] == '/')) {
-        std::string p = (uri.rfind("file://", 0) == 0) ? uri.substr(7) : uri;
+      if (isLocalFilePathUri(uri)) {
+        std::string p = stripFileUriLocalPath(uri);
         std::ifstream ifs(p, std::ios::binary);
         if (!ifs) {
           errMsg = "File not found: " + p;
@@ -1676,8 +1733,10 @@ void NativeModuleRegistry::registerNetworkModules() {
     return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value(true));
   });
   expoImage->addMethod("clearDiskCache", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    std::string base = state_.config.storageDir.empty() ? "/tmp/openpeach-image-cache" : (state_.config.storageDir + "/image_cache");
     std::error_code ec;
+    std::filesystem::path base = state_.config.storageDir.empty()
+        ? (std::filesystem::temp_directory_path(ec) / "openpeach-image-cache")
+        : (std::filesystem::path(state_.config.storageDir) / "image_cache");
     std::filesystem::remove_all(base, ec);
     auto promise = rt.global().getPropertyAsObject(rt, "Promise");
     return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value(true));

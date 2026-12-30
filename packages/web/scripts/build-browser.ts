@@ -59,10 +59,15 @@ const result = await Bun.build({
             loader: 'js',
           };
         });
+        const isSamePath = (a: string, b: string): boolean => {
+          const ra = path.resolve(a);
+          const rb = path.resolve(b);
+          return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+        };
         build.onResolve(
           { filter: /^\.\/(rn-runner|bundler|native-module-compiler|project-resolver|turbomodule-resolver)\.ts$/ },
           (args) => {
-            if (args.importer === rnIndexPath) {
+            if (args.importer && isSamePath(args.importer, rnIndexPath)) {
               return { path: args.path, namespace: 'browser-host-only-stub' };
             }
             return undefined;

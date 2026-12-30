@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   FocusManager,
@@ -427,8 +428,8 @@ describe('Todo 3: Keyboard Input, Focus Tree, Caret/Selection & TextInput Bridge
       }
       expect(diffPixels).toBeGreaterThan(500);
 
-      // Write artifact to /tmp/openpeach-t3-textinput.png for visual inspection
-      const outPath = '/tmp/openpeach-t3-textinput.png';
+      // Write artifact to OS temp dir for visual inspection
+      const outPath = path.join(os.tmpdir(), 'openpeach-t3-textinput.png');
       fs.writeFileSync(outPath, focusedPng.png);
       expect(fs.existsSync(outPath)).toBe(true);
       expect(fs.statSync(outPath).size).toBe(focusedPng.png.byteLength);

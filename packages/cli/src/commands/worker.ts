@@ -1681,7 +1681,17 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
             if (fs.existsSync(targetWorkspaceDir)) {
               fs.rmSync(targetWorkspaceDir, { recursive: true, force: true });
             }
-            fs.renameSync(stageDir, targetWorkspaceDir);
+            try {
+              fs.renameSync(stageDir, targetWorkspaceDir);
+            } catch (renameErr) {
+              const code = (renameErr as NodeJS.ErrnoException)?.code;
+              if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EXDEV')) {
+                fs.cpSync(stageDir, targetWorkspaceDir, { recursive: true, force: true });
+                fs.rmSync(stageDir, { recursive: true, force: true });
+              } else {
+                throw renameErr;
+              }
+            }
             cacheManager.markWorkspaceReady(contentHash);
             cacheHit = false;
           }

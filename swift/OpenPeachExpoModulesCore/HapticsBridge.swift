@@ -1,5 +1,19 @@
 import Foundation
+#if canImport(Dispatch)
+import Dispatch
+#endif
 import ExpoModulesCore
+
+private func duplicateCString(_ string: String) -> UnsafeMutablePointer<CChar> {
+  let utf8 = Array(string.utf8CString)
+  let ptr = UnsafeMutablePointer<CChar>.allocate(capacity: utf8.count)
+  utf8.withUnsafeBufferPointer { buf in
+    if let base = buf.baseAddress {
+      ptr.initialize(from: base, count: utf8.count)
+    }
+  }
+  return ptr
+}
 
 /// Singleton bridge wrapping the real compiled upstream `HapticsModule`
 /// from `external-apps/expo-upstream/packages/expo-haptics/ios/HapticsModule.swift`.
@@ -18,22 +32,22 @@ private final class HapticsBridgeState: @unchecked Sendable {
       return UnsafePointer(existing)
     }
     let name = module.definition().name
-    let duplicated = strdup(name)
+    let duplicated = duplicateCString(name)
     cachedNamePtr = duplicated
-    return duplicated.map { UnsafePointer($0) }
+    return UnsafePointer(duplicated)
   }
 
   func eventsJSONCString() -> UnsafePointer<CChar>? {
     lock.lock()
     defer { lock.unlock() }
     if let previous = cachedEventsPtr {
-      free(previous)
+      previous.deallocate()
       cachedEventsPtr = nil
     }
     let json = OpenPeachHapticsRecorder.shared.eventsJSON()
-    let duplicated = strdup(json)
+    let duplicated = duplicateCString(json)
     cachedEventsPtr = duplicated
-    return duplicated.map { UnsafePointer($0) }
+    return UnsafePointer(duplicated)
   }
 }
 
@@ -64,7 +78,7 @@ private func runMainActorSync(_ operation: @escaping @MainActor @Sendable () asy
       box.markFinished()
     }
     while !box.isFinished {
-      CFRunLoopRunInMode(.defaultMode, 0.001, true)
+      RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.001))
     }
   } else {
     let semaphore = DispatchSemaphore(value: 0)

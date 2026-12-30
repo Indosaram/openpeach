@@ -4,7 +4,11 @@
 #include <cstdint>
 
 #if defined(_WIN32)
-  #define OPENPEACH_API __declspec(dllexport)
+  #if defined(OPENPEACH_ENGINE_EXPORTS)
+    #define OPENPEACH_API __declspec(dllexport)
+  #else
+    #define OPENPEACH_API __declspec(dllimport)
+  #endif
 #else
   #define OPENPEACH_API __attribute__((visibility("default")))
 #endif

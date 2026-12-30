@@ -227,14 +227,7 @@ function stripSwiftCommentsAndStrings(source: string): string {
 const SWIFT_IMPORT_RE =
   /(?:^|[;\n])[ \t]*(?:@(?:_exported|preconcurrency|testable|implementationOnly|retroactive)[ \t]+)*(?:(?:public|internal|package|fileprivate|private)[ \t]+)?import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)/g;
 
-/**
- * Extracts all top-level Swift module names imported by `source`.
- * Handles submodule imports (`import os.log` -> `os`), access modifiers,
- * attributes (`@_exported`, `@preconcurrency`, `@testable`), and symbol-kind
- * imports (`import struct SwiftUI.Text` -> `SwiftUI`).
- */
-export function extractSwiftImports(source: string): string[] {
-  const cleaned = stripSwiftCommentsAndStrings(source);
+function extractSwiftImportsFromCleaned(cleaned: string): string[] {
   const modules = new Set<string>();
   SWIFT_IMPORT_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -243,6 +236,16 @@ export function extractSwiftImports(source: string): string[] {
     if (mod) modules.add(mod);
   }
   return Array.from(modules).sort();
+}
+
+/**
+ * Extracts all top-level Swift module names imported by `source`.
+ * Handles submodule imports (`import os.log` -> `os`), access modifiers,
+ * attributes (`@_exported`, `@preconcurrency`, `@testable`), and symbol-kind
+ * imports (`import struct SwiftUI.Text` -> `SwiftUI`).
+ */
+export function extractSwiftImports(source: string): string[] {
+  return extractSwiftImportsFromCleaned(stripSwiftCommentsAndStrings(source));
 }
 
 /**
@@ -325,7 +328,7 @@ export function detectMacroPluginUsage(swiftSourceFiles: readonly string[]): boo
     try {
       const cleaned = stripSwiftCommentsAndStrings(fs.readFileSync(filePath, 'utf8'));
       if (MACRO_USAGE_RE.test(cleaned)) return true;
-      const imports = extractSwiftImports(cleaned);
+      const imports = extractSwiftImportsFromCleaned(cleaned);
       if (imports.includes('SwiftData')) return true;
     } catch {
       // Ignore unreadable files
@@ -334,9 +337,107 @@ export function detectMacroPluginUsage(swiftSourceFiles: readonly string[]): boo
   return false;
 }
 
-function isExecutableFile(filePath: string): boolean {
-  if (!filePath) return false;
+let cachedSwiftlyToolchainBinDir: string | null | undefined = undefined;
+
+/**
+ * Resolves the active Swiftly toolchain's `usr/bin` directory directly so callers
+ * avoid ~20 ms per invocation of `swiftly` shim startup overhead.
+ */
+export function resolveSwiftlyToolchainBinDir(): string | null {
+  if (cachedSwiftlyToolchainBinDir !== undefined) return cachedSwiftlyToolchainBinDir;
+  const swiftlyExe = process.platform === 'win32' ? 'swiftly.exe' : 'swiftly';
+  const candidates = [
+    path.join(os.homedir(), '.swiftly', 'bin', swiftlyExe),
+    path.join(os.homedir(), '.local', 'share', 'swiftly', 'bin', swiftlyExe),
+    Bun.which('swiftly') ?? '',
+  ];
+  const swiftlyBin = candidates.find((c) => c && isExecutableFile(c));
+  if (!swiftlyBin) {
+    cachedSwiftlyToolchainBinDir = null;
+    return null;
+  }
   try {
+    const res = Bun.spawnSync([swiftlyBin, 'use', '--print-location'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    if (res.exitCode === 0) {
+      const loc = new TextDecoder().decode(res.stdout).trim();
+      if (loc) {
+        const usrBin = path.join(loc, 'usr', 'bin');
+        if (fs.existsSync(usrBin)) {
+          cachedSwiftlyToolchainBinDir = usrBin;
+          return usrBin;
+        }
+      }
+    }
+  } catch {
+    // Fall back to shim paths cleanly
+  }
+  cachedSwiftlyToolchainBinDir = null;
+  return null;
+}
+
+function resolveLlvmArBinary(): string | null {
+  const exeName = process.platform === 'win32' ? 'llvm-ar.exe' : 'llvm-ar';
+  const directBinDir = resolveSwiftlyToolchainBinDir();
+  if (directBinDir) {
+    const directAr = path.join(directBinDir, exeName);
+    if (isExecutableFile(directAr)) return directAr;
+  }
+  const whichPath = Bun.which('llvm-ar');
+  if (whichPath && isExecutableFile(whichPath)) return whichPath;
+  for (const candidate of ['/opt/homebrew/opt/llvm/bin/llvm-ar', '/usr/local/opt/llvm/bin/llvm-ar']) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+function resolveDeduplicatedSdkArchive(
+  mod: SdkLinkManifestModule,
+  releaseDir: string,
+): string {
+  if (!mod.objectFiles || mod.objectFiles.length === 0) {
+    return mod.archivePath;
+  }
+  const llvmAr = resolveLlvmArBinary();
+  if (!llvmAr) return mod.archivePath;
+
+  const thinDir = path.join(releaseDir, '.thin-archives');
+  const thinPath = path.join(thinDir, `lib${mod.name}.thin.a`);
+  try {
+    const fatMtime = fs.existsSync(mod.archivePath) ? fs.statSync(mod.archivePath).mtimeMs : 0;
+    if (fs.existsSync(thinPath)) {
+      const thinStat = fs.statSync(thinPath);
+      if (thinStat.size > 8 && thinStat.mtimeMs >= fatMtime) {
+        return thinPath;
+      }
+    }
+    for (const obj of mod.objectFiles) {
+      if (!fs.existsSync(obj)) return mod.archivePath;
+    }
+    fs.mkdirSync(thinDir, { recursive: true });
+    const tmpThin = `${thinPath}.tmp.${process.pid}.${Date.now()}`;
+    const res = Bun.spawnSync([llvmAr, 'rcs', '--thin', tmpThin, ...mod.objectFiles], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    if (res.exitCode === 0 && fs.existsSync(tmpThin) && fs.statSync(tmpThin).size > 8) {
+      fs.renameSync(tmpThin, thinPath);
+      return thinPath;
+    }
+    fs.rmSync(tmpThin, { force: true });
+  } catch {
+    // Fall back cleanly to original fat archive
+  }
+  return mod.archivePath;
+}
+
+function isExecutableFile(filePath: string): boolean {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    if (process.platform === 'win32') return true;
     fs.accessSync(filePath, fs.constants.X_OK);
     return true;
   } catch {
@@ -355,12 +456,13 @@ export function resolveWasmOptBinary(workspaceRoot: string): string | null {
     if (isExecutableFile(candidate)) return candidate;
   }
 
+  const exeName = process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt';
   const cacheRoot =
     process.env.OPENPEACH_BINARYEN_CACHE_DIR ?? path.join(workspaceRoot, '.cache', 'binaryen');
   if (fs.existsSync(cacheRoot)) {
     try {
       for (const entry of fs.readdirSync(cacheRoot).sort().reverse()) {
-        const candidate = path.join(cacheRoot, entry, 'bin', 'wasm-opt');
+        const candidate = path.join(cacheRoot, entry, 'bin', exeName);
         if (isExecutableFile(candidate)) return candidate;
       }
     } catch {
@@ -375,8 +477,18 @@ export function resolveWasmLdBinary(): string | null {
   const envPath = process.env.OPENPEACH_WASM_LD?.trim();
   if (envPath && isExecutableFile(envPath)) return envPath;
 
-  const swiftlyWasmLd = path.join(os.homedir(), '.swiftly', 'bin', 'wasm-ld');
-  if (isExecutableFile(swiftlyWasmLd)) return swiftlyWasmLd;
+  const exeName = process.platform === 'win32' ? 'wasm-ld.exe' : 'wasm-ld';
+  const directBinDir = resolveSwiftlyToolchainBinDir();
+  if (directBinDir) {
+    const directWasmLd = path.join(directBinDir, exeName);
+    if (isExecutableFile(directWasmLd)) return directWasmLd;
+  }
+  for (const swiftlyWasmLd of [
+    path.join(os.homedir(), '.swiftly', 'bin', exeName),
+    path.join(os.homedir(), '.local', 'share', 'swiftly', 'bin', exeName),
+  ]) {
+    if (isExecutableFile(swiftlyWasmLd)) return swiftlyWasmLd;
+  }
 
   const whichPath = Bun.which('wasm-ld');
   if (whichPath && isExecutableFile(whichPath)) return whichPath;
@@ -712,7 +824,9 @@ export function buildSdkLinkManifest(params: {
   const sdkPaths = resolveSwiftWasmSdkPaths(params.swiftSdk);
   if (!sdkPaths) return null;
 
-  const releaseLink = path.join(params.scratchPath, 'release');
+  const releaseLink = fs.existsSync(path.join(params.scratchPath, 'release'))
+    ? path.join(params.scratchPath, 'release')
+    : path.join(params.scratchPath, sdkPaths.targetTriple || 'wasm32-unknown-wasip1', 'release');
   if (!fs.existsSync(releaseLink)) return null;
   let releaseDir: string;
   try {
@@ -968,6 +1082,8 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
 
   const hasMainSwift = input.stagedSwiftFiles.some((f) => path.basename(f) === 'main.swift');
   const swiftVersion = input.appLanguageMode === 'v6' ? '6' : '5';
+  const moduleCacheDir = path.join(input.manifest.releaseDir, '.swift-module-cache');
+  fs.mkdirSync(moduleCacheDir, { recursive: true });
 
   const baseSwiftcFlags = [
     '-target',
@@ -976,6 +1092,8 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
     input.manifest.sdkRootPath,
     '-resource-dir',
     input.manifest.swiftResourcesPath,
+    '-module-cache-path',
+    moduleCacheDir,
     '-Osize',
     '-swift-version',
     swiftVersion,
@@ -994,7 +1112,7 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
 
   // Build compile command(s):
   // - Single-file app: `swiftc -c <singleFile> -o <obj>`
-  // - Multi-file app: `swiftc -incremental -c -output-file-map <map.json> <all files...>`
+  // - Multi-file app: `swiftc -incremental -enable-batch-mode -j <N> -c -output-file-map <map.json> <all files...>`
   //   Removing stale `.o` files for SHA-256-changed inputs guarantees `swift-driver`
   //   recompiles every modified file even across sub-second edits while skipping
   //   unchanged files whose `.o` and `.swiftdeps` remain fresh.
@@ -1032,11 +1150,30 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
       };
     }
     const mapPath = path.join(directDir, 'output-file-map.json');
-    fs.writeFileSync(mapPath, JSON.stringify(outputFileMap, null, 2));
+    const mapJson = JSON.stringify(outputFileMap, null, 2);
+    let existingMap: string | null = null;
+    try {
+      existingMap = fs.readFileSync(mapPath, 'utf8');
+    } catch {
+      existingMap = null;
+    }
+    if (existingMap !== mapJson) {
+      fs.writeFileSync(mapPath, mapJson);
+    }
+    const jobs = Math.max(
+      2,
+      Math.min(
+        typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length,
+        fileEntries.length,
+      ),
+    );
     compileCommands.push([
       input.swiftcExec,
       ...baseSwiftcFlags,
       '-incremental',
+      '-enable-batch-mode',
+      '-j',
+      String(jobs),
       '-c',
       '-output-file-map',
       mapPath,
@@ -1044,11 +1181,11 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
     ]);
   }
 
-  // Link archives in reverse canonical order (high-level modules before low-level leaves).
-  // wasm-ld rescans archives automatically without needing --start-group/--end-group.
+  // Link deduplicated thin archives in reverse canonical order (high-level modules before low-level leaves).
+  // Thin archives contain only each module's unique .objlib/*.o instead of SwiftPM's fat transitive lib*.a.
   const sdkArchives = [...input.requiredSdkProducts]
     .reverse()
-    .map((prod) => input.manifest.modules[prod]!.archivePath);
+    .map((prod) => resolveDeduplicatedSdkArchive(input.manifest.modules[prod]!, input.manifest.releaseDir));
 
   // Also ensure OpenPeachCommit's icu_stubdata.o is linked explicitly before -l_FoundationICU
   // so wasm-ld always picks the 32-byte stub over the 34 MB icu_packaged_data.cpp.obj.
@@ -1057,7 +1194,14 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
     path.basename(o).toLowerCase().includes('icu_stubdata'),
   );
 
-  const wasmLdExec = input.manifest.wasmLdPath ?? resolveWasmLdBinary()!;
+  // Prefer direct toolchain wasm-ld over a cached `.swiftly/bin/wasm-ld` shim when available.
+  const resolvedWasmLd = resolveWasmLdBinary();
+  const manifestWasmLd = input.manifest.wasmLdPath;
+  const wasmLdExec =
+    !manifestWasmLd ||
+    (manifestWasmLd.includes(`${path.sep}.swiftly${path.sep}`) && resolvedWasmLd)
+      ? (resolvedWasmLd ?? manifestWasmLd)!
+      : manifestWasmLd;
   const exportArgs = Object.keys(OP_WASM_EXPORTS).map((sym) => `--export-if-defined=${sym}`);
 
   const linkCommand = [
@@ -1074,7 +1218,6 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
     ...input.manifest.stdlibLinkFlags,
     input.manifest.builtinsLibPath,
     '--error-limit=20',
-    '--threads=1',
     '--global-base=4096',
     '--table-base=4096',
     '-z',

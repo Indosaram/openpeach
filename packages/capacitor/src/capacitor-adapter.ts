@@ -58,6 +58,9 @@ export class CapacitorProjectAdapter implements LiveProjectAdapter {
   private detection: CapacitorProjectDetection | null = null;
   private activeDevice: DevicePreset | null = null;
   private watcher: fs.FSWatcher | null = null;
+  private dirWatchers = new Map<string, { watcher: fs.FSWatcher; ino: number }>();
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopped = false;
   private lastError: HmrErrorMessage | null = null;
   private reloadSeq = 0;
 
@@ -89,23 +92,84 @@ export class CapacitorProjectAdapter implements LiveProjectAdapter {
     }
     this.detection = detected;
 
+    this.stopped = false;
     if (opts.hmr) {
-      try {
-        let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-        this.watcher = fs.watch(detected.webDirAbs, { recursive: true }, () => {
-          if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(() => {
-            this.reloadSeq += 1;
-            this.broadcast({
-              type: 'tauri_ipc_event',
-              event: 'openpeach:webview_reload',
-              payload: { seq: this.reloadSeq, framework: 'capacitor' },
-              timestampMs: Date.now(),
-            });
-          }, 120);
-        });
-      } catch {
-        // fs.watch recursive optional
+      const ignored = new Set(['.git', 'node_modules']);
+      const triggerReload = () => {
+        if (this.stopped) return;
+        if (this.debounceTimer) clearTimeout(this.debounceTimer);
+        this.debounceTimer = setTimeout(() => {
+          this.debounceTimer = null;
+          if (this.stopped) return;
+          this.reloadSeq += 1;
+          this.broadcast({
+            type: 'tauri_ipc_event',
+            event: 'openpeach:webview_reload',
+            payload: { seq: this.reloadSeq, framework: 'capacitor' },
+            timestampMs: Date.now(),
+          });
+        }, 120);
+      };
+      const evictTree = (dirAbs: string) => {
+        const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
+        for (const [k, entry] of Array.from(this.dirWatchers.entries())) {
+          if (k === dirAbs || k.startsWith(prefix)) {
+            try { entry.watcher.close(); } catch {}
+            this.dirWatchers.delete(k);
+          }
+        }
+      };
+      const watchTree = (dirAbs: string) => {
+        if (this.stopped) return;
+        let st: fs.Stats;
+        try { st = fs.lstatSync(dirAbs); } catch { return; }
+        if (!st.isDirectory() || st.isSymbolicLink()) return;
+        const existing = this.dirWatchers.get(dirAbs);
+        if (existing) {
+          if (existing.ino === st.ino) return;
+          evictTree(dirAbs);
+        }
+        try {
+          const w = fs.watch(dirAbs, { recursive: false }, (_ev, rawFilename) => {
+            if (this.stopped) return;
+            if (rawFilename) {
+              const name = String(rawFilename);
+              if (!ignored.has(name)) {
+                const full = path.join(dirAbs, name);
+                try {
+                  const cst = fs.lstatSync(full);
+                  if (cst.isDirectory() && !cst.isSymbolicLink()) watchTree(full);
+                } catch {
+                  evictTree(full);
+                }
+              }
+            }
+            triggerReload();
+          });
+          w.on('error', () => { this.dirWatchers.delete(dirAbs); });
+          this.dirWatchers.set(dirAbs, { watcher: w, ino: st.ino });
+        } catch {
+          return;
+        }
+        try {
+          for (const entry of fs.readdirSync(dirAbs, { withFileTypes: true })) {
+            if (entry.isDirectory() && !entry.isSymbolicLink() && !ignored.has(entry.name)) {
+              watchTree(path.join(dirAbs, entry.name));
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+      if (process.platform === 'linux') {
+        watchTree(detected.webDirAbs);
+      } else {
+        try {
+          this.watcher = fs.watch(detected.webDirAbs, { recursive: true }, triggerReload);
+          this.watcher.on('error', () => {});
+        } catch {
+          watchTree(detected.webDirAbs);
+        }
       }
     }
   }
@@ -205,6 +269,11 @@ export class CapacitorProjectAdapter implements LiveProjectAdapter {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     if (this.watcher) {
       try {
         this.watcher.close();
@@ -213,6 +282,14 @@ export class CapacitorProjectAdapter implements LiveProjectAdapter {
       }
       this.watcher = null;
     }
+    for (const { watcher } of this.dirWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.dirWatchers.clear();
   }
 }
 

@@ -467,10 +467,22 @@ export async function runIpaLiveServer(
       }
       if (isWebView && session.webBundleDir && url.pathname.startsWith('/__ipa_webview__')) {
         const sub = url.pathname.slice('/__ipa_webview__'.length) || '/index.html';
-        const rel = sub === '/' ? 'index.html' : decodeURIComponent(sub).replace(/^\/+/, '');
+        let decodedSub: string;
+        try {
+          decodedSub = decodeURIComponent(sub);
+        } catch {
+          return new Response('Bad Request', { status: 400 });
+        }
+        if (decodedSub.includes('\0') || decodedSub.includes('\\')) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        const rel = decodedSub === '/' ? 'index.html' : decodedSub.replace(/^\/+/, '');
+        if (/^[A-Za-z]:/.test(rel)) {
+          return new Response('Forbidden', { status: 403 });
+        }
         const resolved = path.resolve(session.webBundleDir, rel);
         const relCheck = path.relative(session.webBundleDir, resolved);
-        if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+        if (relCheck === '..' || relCheck.startsWith('..' + path.sep) || path.isAbsolute(relCheck)) {
           return new Response('Forbidden', { status: 403 });
         }
         let targetFile = resolved;
@@ -502,10 +514,25 @@ export async function runIpaLiveServer(
       }
 
       // Serve OpenPeach Browser Studio shell from packages/web/public
-      const rel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(url.pathname);
+      } catch {
+        return new Response('Bad Request', { status: 400 });
+      }
+      if (decodedPath.includes('\0') || decodedPath.includes('\\')) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+      if (/^[A-Za-z]:/.test(rel)) {
+        return new Response('Forbidden', { status: 403 });
+      }
       const filePath = path.resolve(webPublicDir, rel);
+      const webRelCheck = path.relative(webPublicDir, filePath);
       if (
-        !path.relative(webPublicDir, filePath).startsWith('..') &&
+        webRelCheck !== '..' &&
+        !webRelCheck.startsWith('..' + path.sep) &&
+        !path.isAbsolute(webRelCheck) &&
         fs.existsSync(filePath) &&
         fs.statSync(filePath).isFile()
       ) {

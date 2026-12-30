@@ -13,10 +13,10 @@
 #include <curl/curl.h>
 #include <sqlite3.h>
 #include <stdlib.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -312,12 +312,24 @@ class SqliteKvStore {
 };
 
 std::string stripFileScheme(const std::string& uri) {
-  if (uri.rfind("file://", 0) == 0) return uri.substr(7);
-  return uri;
+  if (uri.rfind("file://", 0) != 0) return uri;
+  std::string p = uri.substr(7);
+  if (p.size() >= 3 && p[0] == '/' && std::isalpha(static_cast<unsigned char>(p[1])) && p[2] == ':') {
+    return p.substr(1);
+  }
+  return p;
+}
+
+std::string toFileUri(std::string p) {
+  std::replace(p.begin(), p.end(), '\\', '/');
+  if (!p.empty() && p[0] != '/') {
+    return "file:///" + p;
+  }
+  return "file://" + p;
 }
 
 std::string ensureTrailingSlash(std::string s) {
-  if (!s.empty() && s.back() != '/') s.push_back('/');
+  if (!s.empty() && s.back() != '/' && s.back() != '\\') s.push_back('/');
   return s;
 }
 
@@ -581,8 +593,10 @@ void NativeModuleRegistry::registerStorageCryptoModules() {
   // 3. NitroModules (react-native-nitro-modules@0.37.1 + MMKV with disk persistence, trim, checkContentChanged)
   auto nitro = std::make_shared<LoggedModuleHostObject>(state_, "NitroModules", ModuleStatus::Implemented);
   nitro->addMethod("install", [this, storageBase](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    std::string baseDir = storageBase.empty() ? "/tmp/openpeach-mmkv" : (storageBase + "/mmkv");
     std::error_code ec;
+    std::string baseDir = storageBase.empty()
+        ? (std::filesystem::temp_directory_path(ec) / "openpeach-mmkv").string()
+        : (std::filesystem::path(storageBase) / "mmkv").string();
     std::filesystem::create_directories(baseDir, ec);
 
     // Expose disk persistence helpers directly into the bootstrap IIFE (not on globalThis)
@@ -917,8 +931,11 @@ void NativeModuleRegistry::registerStorageCryptoModules() {
   });
   registerModule("PlatformLocalStorage", localStorage);
 
-  // 7. ExponentFileSystem (expo-file-system@57 — real POSIX ops scoped to storageDir + libcurl downloadAsync)
-  std::string fsRoot = storageBase.empty() ? "/tmp/openpeach-fs" : storageBase;
+  // 7. ExponentFileSystem (expo-file-system@57 — real FS ops scoped to storageDir + libcurl downloadAsync)
+  std::error_code fsInitEc;
+  std::string fsRoot = storageBase.empty()
+      ? (std::filesystem::temp_directory_path(fsInitEc) / "openpeach-fs").string()
+      : storageBase;
   std::string docDir = ensureTrailingSlash((std::filesystem::path(fsRoot) / "documents").string());
   std::string cacheDir = ensureTrailingSlash((std::filesystem::path(fsRoot) / "cache").string());
   {
@@ -931,20 +948,20 @@ void NativeModuleRegistry::registerStorageCryptoModules() {
     return jsi::Value(rt, jsi::String::createFromUtf8(rt, "ExponentFileSystem"));
   });
   expFs->addConstant("documentDirectory", [docDir](jsi::Runtime& rt) {
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, "file://" + docDir));
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, toFileUri(docDir)));
   });
   expFs->addConstant("cacheDirectory", [cacheDir](jsi::Runtime& rt) {
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, "file://" + cacheDir));
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, toFileUri(cacheDir)));
   });
   expFs->addConstant("bundleDirectory", [this](jsi::Runtime& rt) {
     std::filesystem::path bp(state_.config.bundlePath);
     std::string dir = bp.has_parent_path() ? ensureTrailingSlash(bp.parent_path().string()) : "/";
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, "file://" + dir));
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, toFileUri(dir)));
   });
   expFs->addMethod("getConstants", [docDir, cacheDir](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     jsi::Object c(rt);
-    c.setProperty(rt, "documentDirectory", jsi::String::createFromUtf8(rt, "file://" + docDir));
-    c.setProperty(rt, "cacheDirectory", jsi::String::createFromUtf8(rt, "file://" + cacheDir));
+    c.setProperty(rt, "documentDirectory", jsi::String::createFromUtf8(rt, toFileUri(docDir)));
+    c.setProperty(rt, "cacheDirectory", jsi::String::createFromUtf8(rt, toFileUri(cacheDir)));
     return jsi::Value(rt, c);
   });
   expFs->addMethod("getInfoAsync", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
@@ -952,16 +969,31 @@ void NativeModuleRegistry::registerStorageCryptoModules() {
     std::string path = stripFileScheme(uri);
     jsi::Object info(rt);
     info.setProperty(rt, "uri", jsi::String::createFromUtf8(rt, uri));
-    struct stat st {};
-    if (stat(path.c_str(), &st) != 0) {
+    std::error_code ec;
+    auto st = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
       info.setProperty(rt, "exists", false);
       info.setProperty(rt, "isDirectory", false);
       return resolvePromise(rt, std::move(info));
     }
+    bool isDir = std::filesystem::is_directory(st);
     info.setProperty(rt, "exists", true);
-    info.setProperty(rt, "isDirectory", S_ISDIR(st.st_mode));
-    info.setProperty(rt, "size", static_cast<double>(st.st_size));
-    info.setProperty(rt, "modificationTime", static_cast<double>(st.st_mtime));
+    info.setProperty(rt, "isDirectory", isDir);
+    double sz = 0.0;
+    if (!isDir) {
+      auto fsz = std::filesystem::file_size(path, ec);
+      if (!ec) sz = static_cast<double>(fsz);
+    }
+    info.setProperty(rt, "size", sz);
+    double modSec = 0.0;
+    auto ftime = std::filesystem::last_write_time(path, ec);
+    if (!ec) {
+      auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+          ftime - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+      modSec = static_cast<double>(
+          std::chrono::duration_cast<std::chrono::seconds>(sctp.time_since_epoch()).count());
+    }
+    info.setProperty(rt, "modificationTime", modSec);
     return resolvePromise(rt, std::move(info));
   });
   expFs->addMethod("readAsStringAsync", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
@@ -1113,17 +1145,15 @@ void NativeModuleRegistry::registerStorageCryptoModules() {
     return resolvePromise(rt, std::move(res));
   });
   expFs->addMethod("getFreeDiskStorageAsync", [fsRoot](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    struct statvfs st {};
-    double bytes = (statvfs(fsRoot.c_str(), &st) == 0)
-        ? static_cast<double>(st.f_bavail) * static_cast<double>(st.f_frsize)
-        : 0.0;
+    std::error_code ec;
+    auto sp = std::filesystem::space(fsRoot, ec);
+    double bytes = !ec ? static_cast<double>(sp.available) : 0.0;
     return resolvePromise(rt, jsi::Value(bytes));
   });
   expFs->addMethod("getTotalDiskCapacityAsync", [fsRoot](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    struct statvfs st {};
-    double bytes = (statvfs(fsRoot.c_str(), &st) == 0)
-        ? static_cast<double>(st.f_blocks) * static_cast<double>(st.f_frsize)
-        : 0.0;
+    std::error_code ec;
+    auto sp = std::filesystem::space(fsRoot, ec);
+    double bytes = !ec ? static_cast<double>(sp.capacity) : 0.0;
     return resolvePromise(rt, jsi::Value(bytes));
   });
   expFs->addEventEmitterMethods();

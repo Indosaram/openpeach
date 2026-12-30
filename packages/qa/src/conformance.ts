@@ -821,11 +821,16 @@ export type RunUIKitConformanceSuiteOptions = Omit<RunConformanceSuiteOptions, '
 export type RunSwiftUIConformanceSuiteOptions = Omit<RunConformanceSuiteOptions, 'framework'>;
 
 function resolveSwiftExecutablePath(): string {
-  const envSwift = process.env.OPENPEACH_SWIFT_BIN;
+  const envSwift = process.env.OPENPEACH_SWIFT_BIN?.trim();
   if (envSwift && existsSync(envSwift)) return envSwift;
-  const swiftly = join(homedir(), '.swiftly/bin/swift');
-  if (existsSync(swiftly)) return swiftly;
-  return 'swift';
+  const exe = process.platform === 'win32' ? 'swift.exe' : 'swift';
+  for (const cand of [
+    join(homedir(), '.swiftly', 'bin', exe),
+    join(homedir(), '.local', 'share', 'swiftly', 'bin', exe),
+  ]) {
+    if (existsSync(cand)) return cand;
+  }
+  return exe;
 }
 
 function collectFilesSorted(dir: string, exts: readonly string[]): string[] {

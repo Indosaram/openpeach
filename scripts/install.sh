@@ -66,9 +66,22 @@ if [ "$OS" = "unknown" ] || [ "$ARCH" = "unknown" ]; then
   printf 'Warning: unrecognized platform (%s/%s); proceeding anyway.\n' "$OS" "$ARCH" >&2
 fi
 
+to_posix_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -u "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
 BUN_BIN=""
 if command -v bun >/dev/null 2>&1; then
   BUN_BIN="$(command -v bun)"
+elif [ "$OS" = "windows" ]; then
+  WIN_HOME="$(to_posix_path "${USERPROFILE:-${HOME:-}}")"
+  if [ -n "$WIN_HOME" ] && [ -x "$WIN_HOME/.bun/bin/bun.exe" ]; then
+    BUN_BIN="$WIN_HOME/.bun/bin/bun.exe"
+  fi
 elif [ -x "${HOME:-}/.bun/bin/bun" ]; then
   BUN_BIN="${HOME}/.bun/bin/bun"
 fi
@@ -83,6 +96,9 @@ fi
 if [ "$MODE" = "check" ]; then
   if [ -n "$BUN_BIN" ]; then
     printf 'Ready to run: bun add -g %s\n' "$PACKAGE_NAME"
+  elif [ "$OS" = "windows" ]; then
+    printf 'Would install Bun via: powershell -NoProfile -ExecutionPolicy Bypass -Command "irm bun.sh/install.ps1 | iex"\n'
+    printf 'Then run: bun add -g %s\n' "$PACKAGE_NAME"
   else
     printf 'Would install Bun via: curl -fsSL https://bun.sh/install | bash\n'
     printf 'Then run: bun add -g %s\n' "$PACKAGE_NAME"
@@ -92,26 +108,49 @@ fi
 
 if [ "$MODE" = "dry-run" ]; then
   if [ -z "$BUN_BIN" ]; then
-    printf '[dry-run] curl -fsSL https://bun.sh/install | bash\n'
-    printf '[dry-run] export BUN_INSTALL="$HOME/.bun"\n'
-    printf '[dry-run] export PATH="$BUN_INSTALL/bin:$PATH"\n'
+    if [ "$OS" = "windows" ]; then
+      printf '[dry-run] powershell -NoProfile -ExecutionPolicy Bypass -Command "irm bun.sh/install.ps1 | iex"\n'
+    else
+      printf '[dry-run] curl -fsSL https://bun.sh/install | bash\n'
+      printf '[dry-run] export BUN_INSTALL="$HOME/.bun"\n'
+      printf '[dry-run] export PATH="$BUN_INSTALL/bin:$PATH"\n'
+    fi
   fi
   printf '[dry-run] bun add -g %s\n' "$PACKAGE_NAME"
   exit 0
 fi
 
 if [ -z "$BUN_BIN" ]; then
-  if ! command -v curl >/dev/null 2>&1; then
-    printf 'Error: curl is required to install Bun. Install Bun manually from https://bun.sh and re-run.\n' >&2
-    exit 1
+  if [ "$OS" = "windows" ]; then
+    if command -v powershell.exe >/dev/null 2>&1; then
+      printf 'Installing Bun for Windows via PowerShell...\n'
+      powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm bun.sh/install.ps1 | iex"
+    elif command -v powershell >/dev/null 2>&1; then
+      printf 'Installing Bun for Windows via PowerShell...\n'
+      powershell -NoProfile -ExecutionPolicy Bypass -Command "irm bun.sh/install.ps1 | iex"
+    else
+      printf 'Error: PowerShell is required to install Bun on Windows. Run `irm bun.sh/install.ps1 | iex` manually.\n' >&2
+      exit 1
+    fi
+    BUN_INSTALL_POSIX="$(to_posix_path "${BUN_INSTALL:-${USERPROFILE:-$HOME}/.bun}")"
+    BUN_INSTALL="$BUN_INSTALL_POSIX"
+    export BUN_INSTALL
+    PATH="$BUN_INSTALL/bin:$PATH"
+    export PATH
+    BUN_BIN="$BUN_INSTALL/bin/bun.exe"
+  else
+    if ! command -v curl >/dev/null 2>&1; then
+      printf 'Error: curl is required to install Bun. Install Bun manually from https://bun.sh and re-run.\n' >&2
+      exit 1
+    fi
+    printf 'Installing Bun...\n'
+    curl -fsSL https://bun.sh/install | bash
+    BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
+    export BUN_INSTALL
+    PATH="$BUN_INSTALL/bin:$PATH"
+    export PATH
+    BUN_BIN="$BUN_INSTALL/bin/bun"
   fi
-  printf 'Installing Bun...\n'
-  curl -fsSL https://bun.sh/install | bash
-  BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
-  export BUN_INSTALL
-  PATH="$BUN_INSTALL/bin:$PATH"
-  export PATH
-  BUN_BIN="$BUN_INSTALL/bin/bun"
 fi
 
 if [ ! -x "$BUN_BIN" ] && ! command -v bun >/dev/null 2>&1; then

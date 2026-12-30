@@ -162,13 +162,23 @@ function resolveNativeLibraryPath(): string | null {
     return nodePathModule.resolve(proc.env.OPENPEACH_NATIVE_LIB);
   }
   const suffix = bunFfiModule.suffix;
-  const libFile =
-    proc?.platform === 'win32'
-      ? `openpeach_engine.${suffix}`
-      : `libopenpeach_engine.${suffix}`;
+  const isWin = proc?.platform === 'win32';
+  const libFiles = isWin
+    ? [`openpeach_engine.${suffix}`, `libopenpeach_engine.${suffix}`]
+    : [`libopenpeach_engine.${suffix}`];
   const metaDir = (import.meta as { dir?: string }).dir;
   if (!metaDir) return null;
-  return nodePathModule.resolve(metaDir, '../../../native/engine/build', libFile);
+  const buildDir = nodePathModule.resolve(metaDir, '../../../native/engine/build');
+  const subdirs = isWin ? ['', 'Release', 'Debug'] : [''];
+  for (const sub of subdirs) {
+    for (const libFile of libFiles) {
+      const cand = sub ? nodePathModule.join(buildDir, sub, libFile) : nodePathModule.join(buildDir, libFile);
+      if (nodeFsModule && nodeFsModule.existsSync(cand)) {
+        return cand;
+      }
+    }
+  }
+  return nodePathModule.join(buildDir, libFiles[0]!);
 }
 
 function loadNativeEngine(): void {
@@ -1955,7 +1965,8 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
           'clang',
           '-shared',
           '-fobjc-arc',
-          '-O2',
+          '-O3',
+          '-DNDEBUG',
           '-framework',
           'CoreText',
           '-framework',

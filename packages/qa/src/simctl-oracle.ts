@@ -9,6 +9,7 @@
  */
 
 import { mkdirSync } from 'node:fs';
+import path from 'node:path';
 import CanvasKitInit, { type CanvasKit } from 'canvaskit-wasm';
 import { compareRgbaBuffers } from './pixel-diff';
 
@@ -108,18 +109,9 @@ async function getCanvasKit(): Promise<CanvasKit> {
   return canvasKitPromise;
 }
 
-function getParentDir(filePath: string): string | null {
-  const normalized = filePath.replace(/\/+$/, '');
-  const idx = normalized.lastIndexOf('/');
-  if (idx <= 0) {
-    return null;
-  }
-  return normalized.slice(0, idx);
-}
-
 function ensureParentDir(filePath: string): void {
-  const dir = getParentDir(filePath);
-  if (!dir) return;
+  const dir = path.dirname(filePath);
+  if (!dir || dir === '.' || dir === filePath) return;
   mkdirSync(dir, { recursive: true });
 }
 
@@ -127,6 +119,11 @@ function runSimctlSync(
   args: string[],
   env?: Record<string, string>
 ): { exitCode: number; stdout: string; stderr: string } {
+  if (process.platform !== 'darwin') {
+    throw new Error(
+      `xcrun simctl requires macOS with Xcode installed (current host: ${process.platform}/${process.arch}).`,
+    );
+  }
   const proc = Bun.spawnSync(['xcrun', 'simctl', ...args], {
     stdout: 'pipe',
     stderr: 'pipe',
@@ -143,6 +140,11 @@ async function runSimctlAsync(
   args: string[],
   env?: Record<string, string>
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  if (process.platform !== 'darwin') {
+    throw new Error(
+      `xcrun simctl requires macOS with Xcode installed (current host: ${process.platform}/${process.arch}).`,
+    );
+  }
   const proc = Bun.spawn(['xcrun', 'simctl', ...args], {
     stdout: 'pipe',
     stderr: 'pipe',

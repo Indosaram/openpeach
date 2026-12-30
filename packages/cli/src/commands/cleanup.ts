@@ -124,14 +124,16 @@ function canonicalizePath(p: string): string {
 }
 
 function isProtectedPath(candidate: string, protectedRoots: string[]): boolean {
-  const resolved = path.resolve(candidate);
-  const canonical = canonicalizePath(candidate);
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const withSep = (p: string) => (p.endsWith(path.sep) ? p : p + path.sep);
+  const resolved = norm(path.resolve(candidate));
+  const canonical = norm(canonicalizePath(candidate));
   for (const root of protectedRoots) {
-    const resolvedRoot = path.resolve(root);
-    const canonicalRoot = canonicalizePath(root);
+    const resolvedRoot = norm(path.resolve(root));
+    const canonicalRoot = norm(canonicalizePath(root));
     for (const c of [resolved, canonical]) {
       for (const r of [resolvedRoot, canonicalRoot]) {
-        if (c === r || c.startsWith(r + path.sep) || r.startsWith(c + path.sep)) {
+        if (c === r || c.startsWith(withSep(r)) || r.startsWith(withSep(c))) {
           return true;
         }
       }

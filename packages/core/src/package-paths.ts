@@ -20,11 +20,30 @@ function safeFileURLToPath(urlOrPath: string): string {
   if (!urlOrPath.startsWith('file://')) {
     return urlOrPath;
   }
-  const decoded = decodeURIComponent(urlOrPath.slice('file://'.length));
-  if (/^\/[A-Za-z]:\//.test(decoded)) {
-    return decoded.slice(1);
+  try {
+    const parsed = new URL(urlOrPath);
+    const decodedPath = decodeURIComponent(parsed.pathname);
+    if (parsed.hostname && parsed.hostname !== 'localhost') {
+      // Windows UNC file://server/share/path -> \\server\share\path
+      return `\\\\${parsed.hostname}${decodedPath.replace(/\//g, '\\')}`;
+    }
+    if (/^\/[A-Za-z]:\//.test(decodedPath)) {
+      return decodedPath.slice(1).replace(/\//g, path.sep);
+    }
+    return decodedPath;
+  } catch {
+    const raw = urlOrPath.slice('file://'.length);
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      // Keep raw string when percent-encoding is malformed
+    }
+    if (/^\/[A-Za-z]:\//.test(decoded)) {
+      return decoded.slice(1).replace(/\//g, path.sep);
+    }
+    return decoded;
   }
-  return decoded;
 }
 
 const MODULE_DIR =

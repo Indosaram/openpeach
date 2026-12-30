@@ -438,7 +438,7 @@ export function generateWindowsTaskXml(config: AutostartRenderConfig): string {
     : '';
 
   return (
-    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<?xml version="1.0" encoding="UTF-16"?>\n` +
     `<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n` +
     `  <RegistrationInfo>\n` +
     `    <Description>OpenPeach Local Bridge Daemon</Description>\n` +
@@ -486,6 +486,29 @@ export function generateWindowsTaskXml(config: AutostartRenderConfig): string {
 // ---------------------------------------------------------------------------
 // Definition Builder & Command Sequences
 // ---------------------------------------------------------------------------
+
+function resolveWindowsUserId(
+  options: AutostartOptions,
+  env: Record<string, string | undefined>,
+): string | undefined {
+  if (options.windowsUserId !== undefined) {
+    return options.windowsUserId.trim() || undefined;
+  }
+  const username = env.USERNAME?.trim();
+  const domain = env.USERDOMAIN?.trim();
+  if (username) {
+    return domain ? `${domain}\\${username}` : username;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const info = os.userInfo();
+      if (info.username) return info.username;
+    } catch {
+      // Ignore userInfo failure
+    }
+  }
+  return undefined;
+}
 
 function resolveUid(options: AutostartOptions): number {
   if (typeof options.uid === 'number') {
@@ -568,7 +591,10 @@ export function generateAutostartDefinition(options: AutostartOptions = {}): Aut
     logPath,
     workingDirectory: options.workingDirectory,
     extraArgs: options.extraArgs,
-    userId: options.windowsUserId,
+    userId:
+      platform === 'win32'
+        ? resolveWindowsUserId(options, options.env ?? process.env)
+        : options.windowsUserId,
   };
 
   let content: string;
@@ -666,7 +692,15 @@ export async function installDaemonAutostart(
   if (definition.logPath) {
     fs.mkdirSync(path.dirname(definition.logPath), { recursive: true });
   }
-  fs.writeFileSync(definition.targetPath, definition.content, 'utf8');
+  if (definition.platform === 'win32') {
+    // Windows Task Scheduler (`schtasks /Create /XML`) expects UTF-16LE with BOM
+    // matching `<?xml version="1.0" encoding="UTF-16"?>` (handles non-ASCII usernames).
+    const bom = Buffer.from([0xff, 0xfe]);
+    const body = Buffer.from(definition.content, 'utf16le');
+    fs.writeFileSync(definition.targetPath, Buffer.concat([bom, body]));
+  } else {
+    fs.writeFileSync(definition.targetPath, definition.content, 'utf8');
+  }
 
   const runner = options.commandRunner ?? defaultAutostartCommandRunner;
   const commandsExecuted: AutostartCommandSpec[] = [];

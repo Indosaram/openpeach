@@ -12,6 +12,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  listZipEntries,
+  readZipEntryDataFromFile,
+  type ZipEntryMeta,
+} from './ipa-loader.ts';
 import {
   computeLayout,
   installSkiaTextMeasurer,
@@ -332,6 +338,7 @@ function probeJsiHostBinary(binPath: string): HermesJsiHostInfo | null {
  * Discovers all built native OpenPeach Hermes JSI host binaries (`openpeach-hermes-jsi-host`).
  */
 export function findAllHermesJsiHosts(customJsiHostBin?: string): HermesJsiHostInfo[] {
+  const jsiHostExe = process.platform === 'win32' ? 'openpeach-hermes-jsi-host.exe' : 'openpeach-hermes-jsi-host';
   const candidates: string[] = [];
   if (customJsiHostBin) candidates.push(customJsiHostBin);
   if (process.env.OPENPEACH_HERMES_JSI_HOST_BIN) {
@@ -339,20 +346,21 @@ export function findAllHermesJsiHosts(customJsiHostBin?: string): HermesJsiHostI
   }
   const localBuild = path.resolve(
     import.meta.dir,
-    '../../../.omo/work/jsi-host-build-local/openpeach-hermes-jsi-host',
+    '../../../.omo/work/jsi-host-build-local',
+    jsiHostExe,
   );
   if (fs.existsSync(localBuild)) {
     candidates.push(localBuild);
   }
 
   const toolsRoot = path.join(os.homedir(), '.openpeach', 'tools', 'hermes');
-  candidates.push(path.join(toolsRoot, 'bin', 'openpeach-hermes-jsi-host'));
-  candidates.push(path.join(toolsRoot, 'openpeach-hermes-jsi-host'));
+  candidates.push(path.join(toolsRoot, 'bin', jsiHostExe));
+  candidates.push(path.join(toolsRoot, jsiHostExe));
   if (fs.existsSync(toolsRoot)) {
     for (const entry of fs.readdirSync(toolsRoot)) {
-      const sub = path.join(toolsRoot, entry, 'openpeach-hermes-jsi-host');
+      const sub = path.join(toolsRoot, entry, jsiHostExe);
       if (fs.existsSync(sub)) candidates.push(sub);
-      const subBin = path.join(toolsRoot, entry, 'bin', 'openpeach-hermes-jsi-host');
+      const subBin = path.join(toolsRoot, entry, 'bin', jsiHostExe);
       if (fs.existsSync(subBin)) candidates.push(subBin);
     }
   }
@@ -400,9 +408,15 @@ function probeHermesBinary(
   const hbcMatch = combined.match(/HBC bytecode version:\s*(\d+)/);
   const hbcVersion = hbcMatch ? Number(hbcMatch[1]) : null;
   const dir = path.dirname(binPath);
+  const exeExt = process.platform === 'win32' ? '.exe' : '';
   const sibling = (name: string): string | null => {
-    const p = path.join(dir, name);
-    return fs.existsSync(p) ? p : null;
+    const withExt = path.join(dir, `${name}${exeExt}`);
+    if (fs.existsSync(withExt)) return withExt;
+    if (exeExt) {
+      const bare = path.join(dir, name);
+      if (fs.existsSync(bare)) return bare;
+    }
+    return null;
   };
 
   const siblingHost = sibling('openpeach-hermes-jsi-host');
@@ -433,23 +447,28 @@ export function findAllHermesToolchains(customHermesBin?: string): HermesToolcha
   if (customHermesBin) candidates.push(customHermesBin);
   if (process.env.OPENPEACH_HERMES_BIN) candidates.push(process.env.OPENPEACH_HERMES_BIN);
 
+  const hermesExe = process.platform === 'win32' ? 'hermes.exe' : 'hermes';
   const toolsRoot = path.join(os.homedir(), '.openpeach', 'tools', 'hermes');
-  candidates.push(path.join(toolsRoot, 'bin', 'hermes'));
-  candidates.push(path.join(toolsRoot, 'hermes'));
+  candidates.push(path.join(toolsRoot, 'bin', hermesExe));
+  candidates.push(path.join(toolsRoot, hermesExe));
   if (fs.existsSync(toolsRoot)) {
     for (const entry of fs.readdirSync(toolsRoot)) {
-      const sub = path.join(toolsRoot, entry, 'hermes');
+      const sub = path.join(toolsRoot, entry, hermesExe);
       if (fs.existsSync(sub)) candidates.push(sub);
-      const subBin = path.join(toolsRoot, entry, 'bin', 'hermes');
+      const subBin = path.join(toolsRoot, entry, 'bin', hermesExe);
       if (fs.existsSync(subBin)) candidates.push(subBin);
     }
   }
 
-  const which = spawnSyncText(['/usr/bin/which', '-a', 'hermes'], 3000);
-  if (which.exitCode === 0) {
-    for (const line of which.stdout.split('\n')) {
-      const trimmed = line.trim();
-      if (trimmed) candidates.push(trimmed);
+  const whichHermes = typeof Bun !== 'undefined' ? Bun.which('hermes') : null;
+  if (whichHermes) candidates.push(whichHermes);
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path');
+  const rawPath = pathKey ? process.env[pathKey] : undefined;
+  if (rawPath) {
+    for (const dir of rawPath.split(path.delimiter)) {
+      if (!dir) continue;
+      const cand = path.join(dir, hermesExe);
+      if (fs.existsSync(cand)) candidates.push(cand);
     }
   }
 
@@ -1220,51 +1239,82 @@ function collectFabricTextRuns(
   }
 }
 
-const apkEntryListCache = new Map<string, string[]>();
+interface CachedApkZipIndex {
+  absApk: string;
+  entries: ZipEntryMeta[];
+  byName: Map<string, ZipEntryMeta>;
+}
 
-function listApkEntries(apkPath: string): string[] {
+const MAX_CACHED_APK_INDICES = 8;
+const apkZipCache = new Map<string, CachedApkZipIndex>();
+
+function getCachedApkZip(apkPath: string): CachedApkZipIndex | null {
   const absApk = path.resolve(apkPath);
-  if (!fs.existsSync(absApk)) return [];
+  if (!fs.existsSync(absApk)) return null;
   const stat = fs.statSync(absApk);
   const key = `${absApk}:${stat.size}:${stat.mtimeMs}`;
-  const cached = apkEntryListCache.get(key);
-  if (cached) return cached;
-  const res = spawnSyncText(['unzip', '-Z1', absApk], 15000);
-  if (res.exitCode !== 0) return [];
-  const entries = res.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  apkEntryListCache.set(key, entries);
-  return entries;
+  const cached = apkZipCache.get(key);
+  if (cached) {
+    apkZipCache.delete(key);
+    apkZipCache.set(key, cached);
+    return cached;
+  }
+  try {
+    const buf = fs.readFileSync(absApk);
+    const entries = listZipEntries(buf, 200_000);
+    const byName = new Map<string, ZipEntryMeta>();
+    for (const entry of entries) {
+      byName.set(entry.name, entry);
+    }
+    const record: CachedApkZipIndex = { absApk, entries, byName };
+    if (apkZipCache.size >= MAX_CACHED_APK_INDICES) {
+      const oldestKey = apkZipCache.keys().next().value;
+      if (oldestKey !== undefined) apkZipCache.delete(oldestKey);
+    }
+    apkZipCache.set(key, record);
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+function listApkEntries(apkPath: string): string[] {
+  const zip = getCachedApkZip(apkPath);
+  if (!zip) return [];
+  return zip.entries.map((e) => e.name);
 }
 
 function readApkEntryBytes(apkPath: string, entryPath: string): Uint8Array | null {
+  const zip = getCachedApkZip(apkPath);
+  if (!zip) return null;
+  const entry = zip.byName.get(entryPath);
+  if (!entry) return null;
   try {
-    const proc = Bun.spawnSync(['unzip', '-p', path.resolve(apkPath), entryPath], {
-      stdout: 'pipe',
-      stderr: 'pipe',
-      timeout: 15000,
-    });
-    if ((proc.exitCode ?? -1) !== 0 || !proc.stdout || proc.stdout.byteLength === 0) {
-      return null;
-    }
-    return new Uint8Array(proc.stdout);
+    const data = readZipEntryDataFromFile(
+      zip.absApk,
+      entry,
+      Math.max(entry.uncompressedSize + 1024, 64 * 1024 * 1024),
+    );
+    if (data.byteLength === 0) return null;
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   } catch {
     return null;
   }
 }
 
 function findAapt2Binary(): string | null {
-  const whichRes = spawnSyncText(['which', 'aapt2'], 3000);
-  if (whichRes.exitCode === 0 && whichRes.stdout.trim()) {
-    return whichRes.stdout.trim();
+  const fromPath = typeof Bun !== 'undefined' ? Bun.which('aapt2') : null;
+  if (fromPath) {
+    return fromPath;
   }
+  const aapt2Exe = process.platform === 'win32' ? 'aapt2.exe' : 'aapt2';
+  const localAppData = process.env.LOCALAPPDATA?.trim();
   const sdkRoots = [
     process.env.ANDROID_HOME,
     process.env.ANDROID_SDK_ROOT,
     path.join(os.homedir(), 'Library', 'Android', 'sdk'),
     path.join(os.homedir(), 'Android', 'Sdk'),
+    ...(localAppData ? [path.join(localAppData, 'Android', 'Sdk')] : []),
   ].filter((p): p is string => Boolean(p && fs.existsSync(p)));
 
   for (const sdkRoot of sdkRoots) {
@@ -1272,7 +1322,7 @@ function findAapt2Binary(): string | null {
     if (!fs.existsSync(btDir)) continue;
     const versions = fs.readdirSync(btDir).sort().reverse();
     for (const ver of versions) {
-      const candidate = path.join(btDir, ver, 'aapt2');
+      const candidate = path.join(btDir, ver, aapt2Exe);
       if (fs.existsSync(candidate)) return candidate;
     }
   }
@@ -1606,7 +1656,14 @@ function extractFabricImagePath(
   if (uri.startsWith('http://') || uri.startsWith('https://')) {
     return remoteImages?.get(uri);
   }
-  const stripped = uri.startsWith('file://') ? uri.slice('file://'.length) : uri;
+  let stripped = uri;
+  if (uri.startsWith('file://')) {
+    try {
+      stripped = fileURLToPath(uri);
+    } catch {
+      stripped = uri.slice('file://'.length);
+    }
+  }
   if (fs.existsSync(stripped)) return stripped;
   if (baseDir) {
     const resolved = path.resolve(baseDir, stripped);
@@ -1615,7 +1672,8 @@ function extractFabricImagePath(
   // General Android drawable lookup (handles RN AssetSourceResolver `drawable-<density>/<name>.<ext>`
   // against APK `res/drawable-<density>-v4/<name>.<ext>` or bare drawable resource names).
   if (apkPath) {
-    const drawableMatch = stripped.match(/(?:^|\/)drawable(?:-([a-z0-9-]+))?\/([^/]+)$/i);
+    const normalizedDrawable = stripped.replace(/\\/g, '/');
+    const drawableMatch = normalizedDrawable.match(/(?:^|\/)drawable(?:-([a-z0-9-]+))?\/([^/]+)$/i);
     if (drawableMatch?.[2]) {
       const preferredDensity = drawableMatch[1]?.split('-').find((p) => p in DENSITY_RANK);
       const fromApk = resolveAndroidDrawableFromApk(
@@ -1625,10 +1683,10 @@ function extractFabricImagePath(
         resourceExtractDir,
       );
       if (fromApk) return fromApk;
-    } else if (!stripped.includes('/') && !stripped.includes(':')) {
+    } else if (!normalizedDrawable.includes('/') && !normalizedDrawable.includes(':')) {
       const fromApk = resolveAndroidDrawableFromApk(
         apkPath,
-        stripped,
+        normalizedDrawable,
         undefined,
         resourceExtractDir,
       );

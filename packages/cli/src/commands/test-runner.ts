@@ -295,7 +295,7 @@ export async function runExtendedTestCommand(
     Boolean(getFlag(args, '--config')) ||
     Boolean(
       targetPath &&
-        /(?:^|\/)(?:e2e|detox)(?:\/|$)|\.test\.[jt]sx?$|\.spec\.[jt]sx?$/i.test(targetPath)
+        /(?:^|[\\/])(?:e2e|detox)(?:[\\/]|$)|\.test\.[jt]sx?$|\.spec\.[jt]sx?$/i.test(targetPath)
     );
 
   if (isDetoxRequested) {

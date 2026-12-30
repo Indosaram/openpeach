@@ -17,6 +17,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -74,16 +75,23 @@ export function detectBinaryenTriple(
   if (platform === 'darwin' && arch === 'x64') return 'x86_64-macos';
   if (platform === 'linux' && arch === 'x64') return 'x86_64-linux';
   if (platform === 'linux' && arch === 'arm64') return 'aarch64-linux';
+  if (platform === 'win32' && arch === 'x64') return 'x86_64-windows';
   throw new Error(
     `Unsupported host platform/arch for Binaryen release: ${platform}-${arch}. ` +
-      `Supported: darwin-arm64, darwin-x64, linux-x64, linux-arm64.`,
+      `Supported: darwin-arm64, darwin-x64, linux-x64, linux-arm64, win32-x64.`,
   );
 }
 
 export function buildDefaultBinaryenArtifacts(
   version: string = DEFAULT_BINARYEN_VERSION,
 ): Record<string, BinaryenReleaseArtifact> {
-  const triples = ['arm64-macos', 'x86_64-macos', 'x86_64-linux', 'aarch64-linux'] as const;
+  const triples = [
+    'arm64-macos',
+    'x86_64-macos',
+    'x86_64-linux',
+    'aarch64-linux',
+    'x86_64-windows',
+  ] as const;
   const out: Record<string, BinaryenReleaseArtifact> = {};
   for (const triple of triples) {
     const filename = `binaryen-${version}-${triple}.tar.gz`;
@@ -110,9 +118,15 @@ export async function sha256File(filePath: string): Promise<string> {
   });
 }
 
+function hostExeName(name: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? `${name}.exe` : name;
+}
+
 function isExecutableFile(filePath: string): boolean {
   if (!filePath || !existsSync(filePath)) return false;
   try {
+    if (!statSync(filePath).isFile()) return false;
+    if (process.platform === 'win32') return true;
     accessSync(filePath, fsConstants.X_OK);
     return true;
   } catch {
@@ -145,9 +159,15 @@ export function resolveWasmLdPath(): {
     return { path: envPath, source: 'env' };
   }
 
-  const swiftlyWasmLd = join(os.homedir(), '.swiftly', 'bin', 'wasm-ld');
-  if (isExecutableFile(swiftlyWasmLd)) {
-    return { path: swiftlyWasmLd, source: 'swiftly' };
+  const wasmLdExe = hostExeName('wasm-ld');
+  const swiftlyCandidates = [
+    join(os.homedir(), '.swiftly', 'bin', wasmLdExe),
+    join(os.homedir(), '.local', 'share', 'swiftly', 'bin', wasmLdExe),
+  ];
+  for (const swiftlyWasmLd of swiftlyCandidates) {
+    if (isExecutableFile(swiftlyWasmLd)) {
+      return { path: swiftlyWasmLd, source: 'swiftly' };
+    }
   }
 
   const whichPath = Bun.which('wasm-ld');
@@ -189,7 +209,7 @@ export function resolveWasmLdFromSwiftSdks(options?: SwiftPmSdksDirsOptions): st
           'swift.xctoolchain',
           'usr',
           'bin',
-          'wasm-ld',
+          hostExeName('wasm-ld', options?.platform),
         );
         if (isExecutableFile(candidate)) {
           return candidate;
@@ -225,9 +245,11 @@ export function resolveWasmOptPath(
     }
   }
 
+  const wasmOptExe = hostExeName('wasm-opt');
+
   try {
     const triple = detectBinaryenTriple();
-    const cachedBin = join(resolve(cacheRoot), `${binaryenVersion}-${triple}`, 'bin', 'wasm-opt');
+    const cachedBin = join(resolve(cacheRoot), `${binaryenVersion}-${triple}`, 'bin', wasmOptExe);
     if (isExecutableFile(cachedBin)) {
       return { path: cachedBin, source: 'cache' };
     }
@@ -240,7 +262,7 @@ export function resolveWasmOptPath(
   if (existsSync(resolvedCache)) {
     try {
       for (const entry of readdirSync(resolvedCache).sort().reverse()) {
-        const candidate = join(resolvedCache, entry, 'bin', 'wasm-opt');
+        const candidate = join(resolvedCache, entry, 'bin', wasmOptExe);
         if (isExecutableFile(candidate)) {
           return { path: candidate, source: 'cache' };
         }
@@ -349,7 +371,7 @@ async function provisionBinaryenViaDownload(
 
   const installDir = join(resolve(cacheRoot), `${artifact.version}-${triple}`);
   const stampPath = join(installDir, STAMP_FILE);
-  const wasmOptBin = join(installDir, 'bin', 'wasm-opt');
+  const wasmOptBin = join(installDir, 'bin', hostExeName('wasm-opt'));
 
   if (existsSync(stampPath) && isExecutableFile(wasmOptBin)) {
     try {
@@ -385,7 +407,13 @@ async function provisionBinaryenViaDownload(
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
 
-  const tarProc = Bun.spawn(['tar', '-xzf', archivePath, '-C', stageDir, '--strip-components=1'], {
+  const tarBin =
+    process.platform === 'win32'
+      ? existsSync(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'))
+        ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+        : 'tar'
+      : 'tar';
+  const tarProc = Bun.spawn([tarBin, '-xzf', archivePath, '-C', stageDir, '--strip-components=1'], {
     stdout: 'pipe',
     stderr: 'pipe',
   });

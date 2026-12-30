@@ -38,6 +38,7 @@ import {
   OPENPEACH_SDK_DEPENDENCY_GRAPH,
   readSdkLinkManifest,
   resolveRequiredOpenPeachSdkProducts,
+  resolveSwiftlyToolchainBinDir,
   resolveWasmLdBinary,
   resolveWasmOptBinary,
   runWasmOptAsync,
@@ -735,7 +736,10 @@ function createBuildLockHandle(
   const ownIno = fs.statSync(lockPath).ino;
   const ownsLockFile = (): boolean => {
     try {
-      return fs.statSync(lockPath).ino === ownIno;
+      if (ownIno !== 0) {
+        return fs.statSync(lockPath).ino === ownIno;
+      }
+      return fs.readFileSync(lockPath, 'utf8').includes(token);
     } catch {
       return false;
     }
@@ -871,7 +875,24 @@ function attemptBuildLock(ctx: LockAttemptContext): LockAttempt {
       fs.linkSync(tmpPath, ctx.lockPath);
       return createBuildLockHandle(ctx, false);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV') {
+        // Filesystems without hard-link support (e.g., FAT32/exFAT/SMB/some Windows mounts):
+        // fall back to exclusive file creation (`O_CREAT | O_EXCL`).
+        try {
+          const fd = fs.openSync(ctx.lockPath, 'wx');
+          try {
+            fs.writeSync(fd, `${payload}\n`);
+          } finally {
+            fs.closeSync(fd);
+          }
+          return createBuildLockHandle(ctx, false);
+        } catch (wxErr) {
+          if ((wxErr as NodeJS.ErrnoException)?.code !== 'EEXIST') throw wxErr;
+        }
+      } else if (code !== 'EEXIST') {
+        throw err;
+      }
     }
     const observed = observeLockFile(ctx.lockPath);
     if (!observed) return 'retry';
@@ -998,9 +1019,18 @@ function resolveSwiftExecutable(): string {
   const override = process.env.OPENPEACH_SWIFT_BIN?.trim();
   if (override && fs.existsSync(override)) return override;
   const exe = process.platform === 'win32' ? 'swift.exe' : 'swift';
+  const directBinDir = resolveSwiftlyToolchainBinDir();
+  if (directBinDir) {
+    const directSwift = path.join(directBinDir, exe);
+    if (fs.existsSync(directSwift)) return directSwift;
+  }
   const home = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
-  const swiftlySwift = path.join(home, '.swiftly', 'bin', exe);
-  if (fs.existsSync(swiftlySwift)) return swiftlySwift;
+  for (const cand of [
+    path.join(home, '.swiftly', 'bin', exe),
+    path.join(home, '.local', 'share', 'swiftly', 'bin', exe),
+  ]) {
+    if (fs.existsSync(cand)) return cand;
+  }
   return exe;
 }
 
@@ -1008,9 +1038,18 @@ function resolveSwiftcExecutable(): string {
   const override = process.env.OPENPEACH_SWIFTC_BIN?.trim();
   if (override && fs.existsSync(override)) return override;
   const exe = process.platform === 'win32' ? 'swiftc.exe' : 'swiftc';
+  const directBinDir = resolveSwiftlyToolchainBinDir();
+  if (directBinDir) {
+    const directSwiftc = path.join(directBinDir, exe);
+    if (fs.existsSync(directSwiftc)) return directSwiftc;
+  }
   const home = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
-  const swiftlySwiftc = path.join(home, '.swiftly', 'bin', exe);
-  if (fs.existsSync(swiftlySwiftc)) return swiftlySwiftc;
+  for (const cand of [
+    path.join(home, '.swiftly', 'bin', exe),
+    path.join(home, '.local', 'share', 'swiftly', 'bin', exe),
+  ]) {
+    if (fs.existsSync(cand)) return cand;
+  }
   return exe;
 }
 
@@ -1036,7 +1075,10 @@ function ensureMacroPluginBinary(workspaceRoot: string): string | null {
 
   if (needsBuild) {
     fs.mkdirSync(sdkDir, { recursive: true });
-    const tmpBin = `${macroBin}.tmp.${process.pid}`;
+    const tmpBin = path.join(
+      sdkDir,
+      `OpenPeachPreviewMacros.tmp.${process.pid}${process.platform === 'win32' ? '.exe' : ''}`,
+    );
     const swiftcExec = resolveSwiftcExecutable();
     const proc = Bun.spawnSync([swiftcExec, '-O', macroSrc, '-o', tmpBin], {
       cwd: workspaceRoot,
@@ -1044,7 +1086,12 @@ function ensureMacroPluginBinary(workspaceRoot: string): string | null {
       stderr: 'pipe',
     });
     if (proc.exitCode === 0 && fs.existsSync(tmpBin)) {
-      fs.renameSync(tmpBin, macroBin);
+      try {
+        fs.renameSync(tmpBin, macroBin);
+      } catch {
+        fs.rmSync(tmpBin, { force: true });
+        return fs.existsSync(macroBin) ? macroBin : null;
+      }
     } else {
       fs.rmSync(tmpBin, { force: true });
       return fs.existsSync(macroBin) ? macroBin : null;
@@ -2434,6 +2481,23 @@ function copyFileFastSync(src: string, dst: string): void {
 }
 
 /**
+ * Copies `srcPath` to `dstPath` via copy-on-write clone and appends the ~25-byte
+ * `openpeach.entry` custom section without reading/copying the entire multi-MB `.wasm` in RAM.
+ */
+function copyWasmWithAppEntrySectionSync(
+  srcPath: string,
+  dstPath: string,
+  appEntryName: string | null
+): void {
+  if (!appEntryName) {
+    copyFileFastSync(srcPath, dstPath);
+    return;
+  }
+  const rawWasm = new Uint8Array(fs.readFileSync(srcPath));
+  fs.writeFileSync(dstPath, appendWasmAppEntrySection(rawWasm, appEntryName));
+}
+
+/**
  * Computes a deterministic SHA-256 content hash across `swift/OpenPeachSDK/Package.swift`,
  * all source/header files under `swift/OpenPeachSDK/Sources/`, the SwiftWasm SDK id, and
  * compiler flags. Used to key the prebuilt SDK cache under `.openpeach-cache/swiftwasm`.
@@ -3162,16 +3226,56 @@ function writeFileIfChanged(filePath: string, content: string | Buffer): void {
 
 function ensureSymlink(linkPath: string, targetPath: string): void {
   fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+  const resolvedTarget = path.resolve(targetPath);
+  const targetExists = fs.existsSync(resolvedTarget);
+  const targetStat = targetExists ? fs.statSync(resolvedTarget) : null;
+  const targetIsDir = Boolean(targetStat?.isDirectory());
   try {
     const stat = fs.lstatSync(linkPath);
-    if (stat.isSymbolicLink() && fs.readlinkSync(linkPath) === targetPath) {
-      return;
+    if (stat.isSymbolicLink()) {
+      const existingTarget = fs
+        .readlinkSync(linkPath)
+        .replace(/^\\\\\?\\UNC\\/, '\\\\')
+        .replace(/^\\\\\?\\/, '');
+      if (path.resolve(path.dirname(linkPath), existingTarget) === resolvedTarget) {
+        return;
+      }
+    } else if (!targetIsDir && stat.isFile() && targetStat) {
+      if (stat.ino !== 0 && stat.ino === targetStat.ino && stat.dev === targetStat.dev) {
+        return;
+      }
+      if (
+        stat.size === targetStat.size &&
+        fs.readFileSync(linkPath).equals(fs.readFileSync(resolvedTarget))
+      ) {
+        return;
+      }
     }
     fs.rmSync(linkPath, { recursive: true, force: true });
   } catch {
     // linkPath does not exist yet
   }
-  fs.symlinkSync(targetPath, linkPath);
+  try {
+    if (process.platform === 'win32' && targetIsDir) {
+      fs.symlinkSync(resolvedTarget, linkPath, 'junction');
+    } else {
+      fs.symlinkSync(resolvedTarget, linkPath);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'EPERM' && code !== 'EACCES' && code !== 'ENOTSUP') {
+      throw err;
+    }
+    if (targetIsDir) {
+      fs.cpSync(resolvedTarget, linkPath, { recursive: true, force: true });
+    } else {
+      try {
+        fs.linkSync(resolvedTarget, linkPath);
+      } catch {
+        fs.copyFileSync(resolvedTarget, linkPath);
+      }
+    }
+  }
 }
 
 function collectFilesRecursive(dir: string, out: string[] = []): string[] {
@@ -4062,7 +4166,7 @@ function planSwiftWasmBuild(
     if (options.outWasmPath) {
       const resolvedOut = path.resolve(options.outWasmPath);
       fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-      fs.copyFileSync(wasmSourcePath, resolvedOut);
+      copyFileFastSync(wasmSourcePath, resolvedOut);
       finalWasmPath = resolvedOut;
     }
     const wasmBytesSize = fs.statSync(wasmSourcePath).size;
@@ -4243,13 +4347,29 @@ function planSwiftWasmBuild(
   };
 
   const locateBuiltWasm = (): string | null => {
-    const releaseDir = path.join(cacheDir, '.build/release');
-    const wasmFileName = fs.existsSync(releaseDir)
-      ? fs
-          .readdirSync(releaseDir)
-          .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')))
-      : undefined;
-    return wasmFileName ? path.join(releaseDir, wasmFileName) : null;
+    let newestPath: string | null = null;
+    let newestMtime = -1;
+    for (const releaseDir of [
+      path.join(cacheDir, '.build', 'release'),
+      path.join(cacheDir, '.build', 'wasm32-unknown-wasip1', 'release'),
+    ]) {
+      if (!fs.existsSync(releaseDir)) continue;
+      const wasmFileName = fs
+        .readdirSync(releaseDir)
+        .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')));
+      if (!wasmFileName) continue;
+      const fullPath = path.join(releaseDir, wasmFileName);
+      try {
+        const mtime = fs.statSync(fullPath).mtimeMs;
+        if (mtime > newestMtime) {
+          newestMtime = mtime;
+          newestPath = fullPath;
+        }
+      } catch {
+        if (!newestPath) newestPath = fullPath;
+      }
+    }
+    return newestPath;
   };
 
   const complete = (
@@ -4320,12 +4440,7 @@ function planSwiftWasmBuild(
     const uniqueSuffix = `${process.pid}.${Date.now()}`;
     const tmpShared = `${sharedCachePath}.tmp.${uniqueSuffix}`;
     const appEntryName = scan.appStructName ?? scan.appDelegateName ?? null;
-    if (appEntryName) {
-      const rawWasm = new Uint8Array(fs.readFileSync(builtWasmPath));
-      fs.writeFileSync(tmpShared, appendWasmAppEntrySection(rawWasm, appEntryName));
-    } else {
-      copyFileFastSync(builtWasmPath, tmpShared);
-    }
+    copyWasmWithAppEntrySectionSync(builtWasmPath, tmpShared, appEntryName);
     fs.renameSync(tmpShared, sharedCachePath);
 
     const tmpWasm = `${cachedWasmPath}.tmp.${uniqueSuffix}`;
@@ -4352,7 +4467,7 @@ function planSwiftWasmBuild(
     if (options.outWasmPath) {
       const resolvedOut = path.resolve(options.outWasmPath);
       fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-      fs.copyFileSync(sharedCachePath, resolvedOut);
+      copyFileFastSync(sharedCachePath, resolvedOut);
       finalWasmPath = resolvedOut;
     }
 
@@ -4760,7 +4875,7 @@ function finalizeEmbeddedBuildResult(
   if (plan.outWasmPath) {
     const resolvedOut = path.resolve(plan.outWasmPath);
     fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-    fs.copyFileSync(wasmPath, resolvedOut);
+    copyFileFastSync(wasmPath, resolvedOut);
     finalWasmPath = resolvedOut;
   }
   const wasmBytesSize = fs.statSync(finalWasmPath).size;
@@ -4801,12 +4916,29 @@ function finalizeEmbeddedBuildResult(
 }
 
 function locateEmbeddedBuiltWasm(embeddedCacheDir: string): string | null {
-  const releaseDir = path.join(embeddedCacheDir, '.build/release');
-  if (!fs.existsSync(releaseDir)) return null;
-  const wasmFile = fs
-    .readdirSync(releaseDir)
-    .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')));
-  return wasmFile ? path.join(releaseDir, wasmFile) : null;
+  let newestPath: string | null = null;
+  let newestMtime = -1;
+  for (const releaseDir of [
+    path.join(embeddedCacheDir, '.build', 'release'),
+    path.join(embeddedCacheDir, '.build', 'wasm32-unknown-wasip1', 'release'),
+  ]) {
+    if (!fs.existsSync(releaseDir)) continue;
+    const wasmFile = fs
+      .readdirSync(releaseDir)
+      .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')));
+    if (!wasmFile) continue;
+    const fullPath = path.join(releaseDir, wasmFile);
+    try {
+      const mtime = fs.statSync(fullPath).mtimeMs;
+      if (mtime > newestMtime) {
+        newestMtime = mtime;
+        newestPath = fullPath;
+      }
+    } catch {
+      if (!newestPath) newestPath = fullPath;
+    }
+  }
+  return newestPath;
 }
 
 function buildEmbeddedSwiftWasmSync(
@@ -4907,12 +5039,7 @@ function buildEmbeddedSwiftWasmSync(
       const uniqueSuffix = `${process.pid}.${Date.now()}`;
       const tmpShared = `${plan.sharedCachePath}.tmp.${uniqueSuffix}`;
       const appEntryName = plan.scan.appStructName ?? plan.scan.appDelegateName ?? null;
-      if (appEntryName) {
-        const rawWasm = new Uint8Array(fs.readFileSync(builtWasm));
-        fs.writeFileSync(tmpShared, appendWasmAppEntrySection(rawWasm, appEntryName));
-      } else {
-        copyFileFastSync(builtWasm, tmpShared);
-      }
+      copyWasmWithAppEntrySectionSync(builtWasm, tmpShared, appEntryName);
       fs.renameSync(tmpShared, plan.sharedCachePath);
       const tmpWasm = `${plan.cachedWasmPath}.tmp.${uniqueSuffix}`;
       copyFileFastSync(plan.sharedCachePath, tmpWasm);
@@ -5032,12 +5159,7 @@ async function buildEmbeddedSwiftWasmAsync(
       const uniqueSuffix = `${process.pid}.${Date.now()}`;
       const tmpShared = `${plan.sharedCachePath}.tmp.${uniqueSuffix}`;
       const appEntryName = plan.scan.appStructName ?? plan.scan.appDelegateName ?? null;
-      if (appEntryName) {
-        const rawWasm = new Uint8Array(fs.readFileSync(builtWasm));
-        fs.writeFileSync(tmpShared, appendWasmAppEntrySection(rawWasm, appEntryName));
-      } else {
-        copyFileFastSync(builtWasm, tmpShared);
-      }
+      copyWasmWithAppEntrySectionSync(builtWasm, tmpShared, appEntryName);
       fs.renameSync(tmpShared, plan.sharedCachePath);
       const tmpWasm = `${plan.cachedWasmPath}.tmp.${uniqueSuffix}`;
       copyFileFastSync(plan.sharedCachePath, tmpWasm);
@@ -5233,6 +5355,7 @@ export function buildSwiftWasmProject(
         }
       }
 
+      const isWarmSwiftPmEdit = plan.locateBuiltWasm() !== null;
       const swiftPmInvocation = prepared.getSwiftPmInvocation();
       const proc = Bun.spawnSync(swiftPmInvocation.args, {
         cwd: plan.workspaceRoot,
@@ -5242,7 +5365,9 @@ export function buildSwiftWasmProject(
       lock.refresh();
 
       let wasmOptApplied = false;
-      if (proc.exitCode === 0 && plan.pipeline === 'framework' && plan.wasmOptMode !== 'off') {
+      const shouldOptSwiftPm =
+        plan.wasmOptMode === 'oz' || (plan.wasmOptMode === 'auto' && !isWarmSwiftPmEdit);
+      if (proc.exitCode === 0 && plan.pipeline === 'framework' && shouldOptSwiftPm) {
         const builtWasm = plan.locateBuiltWasm();
         if (builtWasm) {
           const optRes = runWasmOptSync(builtWasm, builtWasm, plan.workspaceRoot);
@@ -5389,6 +5514,7 @@ export async function buildSwiftWasmProjectAsync(
         }
       }
 
+      const isWarmSwiftPmEdit = plan.locateBuiltWasm() !== null;
       const swiftPmInvocation = prepared.getSwiftPmInvocation();
       const proc = Bun.spawn(swiftPmInvocation.args, {
         cwd: plan.workspaceRoot,
@@ -5402,7 +5528,9 @@ export async function buildSwiftWasmProjectAsync(
       ]);
 
       let wasmOptApplied = false;
-      if (exitCode === 0 && plan.pipeline === 'framework' && plan.wasmOptMode !== 'off') {
+      const shouldOptSwiftPm =
+        plan.wasmOptMode === 'oz' || (plan.wasmOptMode === 'auto' && !isWarmSwiftPmEdit);
+      if (exitCode === 0 && plan.pipeline === 'framework' && shouldOptSwiftPm) {
         const builtWasm = plan.locateBuiltWasm();
         if (builtWasm) {
           const optRes = await runWasmOptAsync(builtWasm, builtWasm, plan.workspaceRoot);

@@ -5,7 +5,9 @@
  * and enforces OpenPeach 1.0 Ecosystem CI guardrails:
  *   - Bun-only execution (`oven-sh/setup-bun@v2`, zero `node`/`npm`/`npx` CLI commands)
  *   - Tier 1 (`ubuntu-latest`): never invokes `simctl` or `xcodebuild`, never requires
- *     paid Cloudflare secrets, runs unit/integration + pack + static export + `pr-comment.ts`
+ *     paid Cloudflare secrets, runs native build + unit/integration + pack + static export + `pr-comment.ts`
+ *   - Tier 1 Windows (`windows-latest`): never invokes `simctl` or `xcodebuild`, never requires
+ *     paid Cloudflare secrets, runs native build + cross-platform tests + CLI static export smoke
  *   - Tier 2 Swift (`macos-15`): gated on `schedule`, `workflow_dispatch`, or `run-macos-parity`
  *     PR label; runs `bun run test:swift` (no parity suites on macos-15)
  *   - Tier 2 Parity (`xcode-27`, macOS 27): gated on `schedule`, `workflow_dispatch`, or
@@ -18,6 +20,7 @@ export interface CiWorkflowValidationResult {
   valid: boolean;
   errors: string[];
   ubuntuJobs: string[];
+  windowsJobs: string[];
   macosJobs: string[];
   macosParityJobs: string[];
   parsed: Record<string, unknown> | null;
@@ -101,6 +104,7 @@ function collectJobStrings(job: WorkflowJob): string[] {
 export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationResult {
   const errors: string[] = [];
   const ubuntuJobs: string[] = [];
+  const windowsJobs: string[] = [];
   const macosJobs: string[] = [];
   const macosParityJobs: string[] = [];
 
@@ -114,6 +118,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
         `YAML syntax error: ${err instanceof Error ? err.message : String(err)}`,
       ],
       ubuntuJobs,
+      windowsJobs,
       macosJobs,
       macosParityJobs,
       parsed: null,
@@ -125,6 +130,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
       valid: false,
       errors: ['Workflow root must be a YAML mapping object.'],
       ubuntuJobs,
+      windowsJobs,
       macosJobs,
       macosParityJobs,
       parsed: null,
@@ -150,6 +156,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
       valid: false,
       errors,
       ubuntuJobs,
+      windowsJobs,
       macosJobs,
       macosParityJobs,
       parsed: workflow,
@@ -166,9 +173,11 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
     const steps = Array.isArray(job.steps) ? job.steps : [];
 
     const isUbuntu = runsOnList.some((r) => r.includes('ubuntu-latest'));
+    const isWindows = runsOnList.some((r) => r.includes('windows-latest'));
     const isMacos15 = runsOnList.some((r) => r.includes('macos-15'));
     const isXcode27 = runsOnList.some((r) => r.includes('xcode-27'));
     if (isUbuntu) ubuntuJobs.push(jobId);
+    if (isWindows) windowsJobs.push(jobId);
     if (isMacos15) macosJobs.push(jobId);
     if (isXcode27) macosParityJobs.push(jobId);
 
@@ -258,6 +267,51 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
       ) {
         errors.push(
           `Tier 1 ubuntu-latest job \`${jobId}\` must run CLI bundle/pack smoke checks.`
+        );
+      }
+    }
+
+    // Tier 1 Windows (windows-latest) specific guardrails
+    if (isWindows) {
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i]!;
+        const runText = typeof step.run === 'string' ? step.run : '';
+        if (runText && MACOS_ONLY_TOOL_RE.test(runText)) {
+          const toolMatch = runText.match(MACOS_ONLY_TOOL_RE);
+          errors.push(
+            `Tier 1 windows-latest job \`${jobId}\` step "${step.name ?? `#${i + 1}`}" must NEVER invoke macOS-only tool \`${toolMatch?.[1]}\`.`
+          );
+        }
+      }
+
+      const combinedJobText = collectJobStrings(job).join('\n');
+      if (PAID_CLOUDFLARE_SECRET_RE.test(combinedJobText)) {
+        errors.push(
+          `Tier 1 windows-latest job \`${jobId}\` must NOT require paid Cloudflare/R2 secrets.`
+        );
+      }
+
+      const allRunText = steps
+        .map((s) => (typeof s.run === 'string' ? s.run : ''))
+        .join('\n');
+      if (!allRunText.includes('bun install')) {
+        errors.push(
+          `Tier 1 windows-latest job \`${jobId}\` must install dependencies via \`bun install\`.`
+        );
+      }
+      if (!allRunText.includes('bun test')) {
+        errors.push(
+          `Tier 1 windows-latest job \`${jobId}\` must execute tests via \`bun test\`.`
+        );
+      }
+      if (!allRunText.includes('build:native')) {
+        errors.push(
+          `Tier 1 windows-latest job \`${jobId}\` must verify native builds via \`bun run build:native\`.`
+        );
+      }
+      if (!allRunText.includes('build:cli')) {
+        errors.push(
+          `Tier 1 windows-latest job \`${jobId}\` must run CLI bundle smoke checks (\`build:cli\`).`
         );
       }
     }
@@ -354,6 +408,9 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
   if (ubuntuJobs.length === 0) {
     errors.push('Workflow must define a Tier 1 job running on `ubuntu-latest`.');
   }
+  if (windowsJobs.length === 0) {
+    errors.push('Workflow must define a Tier 1 job running on `windows-latest`.');
+  }
   if (macosJobs.length === 0) {
     errors.push('Workflow must define a Tier 2 Swift test job running on `macos-15`.');
   }
@@ -365,6 +422,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
     valid: errors.length === 0,
     errors,
     ubuntuJobs,
+    windowsJobs,
     macosJobs,
     macosParityJobs,
     parsed: workflow,

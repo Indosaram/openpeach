@@ -5,6 +5,10 @@ if(APPLE)
   enable_language(OBJCXX)
 endif()
 
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -38,19 +42,21 @@ set(_SKIA_LIB_CANDIDATES
   "${SKIA_DIR}/out/Release-macos-arm64"
   "${SKIA_DIR}/out/Release-linux-x64"
   "${SKIA_DIR}/out/Release-linux-arm64"
+  "${SKIA_DIR}/out/Release-windows-x64"
+  "${SKIA_DIR}/out/Release-windows-arm64"
   "${SKIA_DIR}/out/Release"
   "${SKIA_DIR}/lib"
 )
 set(SKIA_LIB_DIR "")
 foreach(_cand IN LISTS _SKIA_LIB_CANDIDATES)
-  if(EXISTS "${_cand}/libskia.a")
+  if(EXISTS "${_cand}/libskia.a" OR EXISTS "${_cand}/skia.lib")
     set(SKIA_LIB_DIR "${_cand}")
     break()
   endif()
 endforeach()
 
 if(NOT SKIA_LIB_DIR)
-  file(GLOB _skia_glob "${SKIA_DIR}/out/*/libskia.a")
+  file(GLOB _skia_glob "${SKIA_DIR}/out/*/libskia.a" "${SKIA_DIR}/out/*/skia.lib")
   if(_skia_glob)
     list(GET _skia_glob 0 _first_libskia)
     get_filename_component(SKIA_LIB_DIR "${_first_libskia}" DIRECTORY)
@@ -58,14 +64,14 @@ if(NOT SKIA_LIB_DIR)
 endif()
 
 if(NOT SKIA_LIB_DIR)
-  message(FATAL_ERROR "Could not locate libskia.a under SKIA_DIR=${SKIA_DIR}")
+  message(FATAL_ERROR "Could not locate libskia.a or skia.lib under SKIA_DIR=${SKIA_DIR}")
 endif()
 message(STATUS "Using Skia headers: ${SKIA_DIR}")
 message(STATUS "Using Skia libraries: ${SKIA_LIB_DIR}")
 
 function(op_find_skia_lib out_var lib_name required)
   find_library(${out_var}
-    NAMES "${lib_name}" "lib${lib_name}.a"
+    NAMES "${lib_name}" "lib${lib_name}.a" "${lib_name}.lib" "lib${lib_name}.lib"
     PATHS "${SKIA_LIB_DIR}"
     NO_DEFAULT_PATH
   )
@@ -128,8 +134,9 @@ add_library(openpeach_compositor SHARED ${OP_COMPOSITOR_SOURCES})
 set_target_properties(openpeach_compositor PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
-  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>"
+  RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>"
+  ARCHIVE_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>"
 )
 
 target_include_directories(openpeach_compositor
@@ -142,9 +149,12 @@ target_include_directories(openpeach_compositor
 )
 
 target_compile_definitions(openpeach_compositor PRIVATE
+  OPENPEACH_COMPOSITOR_EXPORTS
   SK_GANESH
   SK_SHAPER_HARFBUZZ_AVAILABLE
   SK_UNICODE_ICU_IMPLEMENTATION
+  $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
+  $<$<NOT:$<CONFIG:Debug>>:SK_RELEASE>
 )
 
 if(APPLE)
@@ -154,6 +164,12 @@ if(APPLE)
   )
   set_source_files_properties(op_backend_metal.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
+  )
+elseif(WIN32)
+  target_compile_definitions(openpeach_compositor PRIVATE
+    SK_BUILD_FOR_WIN
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
   )
 elseif(UNIX)
   target_compile_definitions(openpeach_compositor PRIVATE
@@ -186,28 +202,50 @@ if(APPLE)
     "-framework CoreFoundation"
     "-framework ApplicationServices"
   )
+elseif(WIN32)
+  target_link_libraries(openpeach_compositor PRIVATE
+    ${SKIA_CORE_LINK_LIBS}
+    gdi32
+    user32
+    usp10
+    ole32
+    dwrite
+    fontsub
+    opengl32
+  )
 elseif(UNIX)
+  find_package(PkgConfig QUIET)
   find_library(VULKAN_LIB NAMES vulkan)
+  find_path(VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h)
   find_library(EGL_LIB NAMES EGL)
-  find_library(FREETYPE_LIB NAMES freetype)
-  find_library(FONTCONFIG_LIB NAMES fontconfig)
+  find_path(EGL_INCLUDE_DIR NAMES EGL/egl.h)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(FREETYPE REQUIRED freetype2)
+    pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
+  else()
+    find_library(FREETYPE_LIBRARIES NAMES freetype REQUIRED)
+    find_path(FREETYPE_INCLUDE_DIRS NAMES ft2build.h PATH_SUFFIXES freetype2 REQUIRED)
+    find_library(FONTCONFIG_LIBRARIES NAMES fontconfig REQUIRED)
+    find_path(FONTCONFIG_INCLUDE_DIRS NAMES fontconfig/fontconfig.h REQUIRED)
+  endif()
   find_package(Threads REQUIRED)
 
   set(LINUX_SYS_LIBS "")
-  if(VULKAN_LIB)
+  if(VULKAN_LIB AND VULKAN_INCLUDE_DIR)
+    target_include_directories(openpeach_compositor PRIVATE "${VULKAN_INCLUDE_DIR}")
     target_compile_definitions(openpeach_compositor PRIVATE SK_VULKAN OP_COMP_HAS_VULKAN)
     list(APPEND LINUX_SYS_LIBS "${VULKAN_LIB}")
   endif()
-  if(EGL_LIB)
+  if(EGL_LIB AND EGL_INCLUDE_DIR)
+    target_include_directories(openpeach_compositor PRIVATE "${EGL_INCLUDE_DIR}")
     target_compile_definitions(openpeach_compositor PRIVATE SK_GL OP_COMP_HAS_EGL)
     list(APPEND LINUX_SYS_LIBS "${EGL_LIB}")
   endif()
-  if(FREETYPE_LIB)
-    list(APPEND LINUX_SYS_LIBS "${FREETYPE_LIB}")
-  endif()
-  if(FONTCONFIG_LIB)
-    list(APPEND LINUX_SYS_LIBS "${FONTCONFIG_LIB}")
-  endif()
+  target_include_directories(openpeach_compositor PRIVATE
+    ${FREETYPE_INCLUDE_DIRS}
+    ${FONTCONFIG_INCLUDE_DIRS}
+  )
+  list(APPEND LINUX_SYS_LIBS ${FREETYPE_LIBRARIES} ${FONTCONFIG_LIBRARIES})
 
   target_link_libraries(openpeach_compositor PRIVATE
     "-Wl,--start-group"
@@ -220,7 +258,13 @@ elseif(UNIX)
   )
 endif()
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+if(MSVC)
+  target_compile_options(openpeach_compositor PRIVATE
+    $<$<NOT:$<CONFIG:Debug>>:/O2>
+    /utf-8
+    /bigobj
+  )
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(openpeach_compositor PRIVATE
     -O3
     -Wall
@@ -243,6 +287,7 @@ target_include_directories(op_compositor_tests PRIVATE
 target_link_libraries(op_compositor_tests PRIVATE openpeach_compositor)
 set_target_properties(op_compositor_tests PROPERTIES
   BUILD_RPATH "${CMAKE_BINARY_DIR}"
+  RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>"
 )
 
 add_test(NAME compositor_happy_path COMMAND op_compositor_tests)

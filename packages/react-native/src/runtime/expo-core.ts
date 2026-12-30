@@ -394,6 +394,7 @@ function resolveExpoImageSource(
         placeholder.startsWith('https://') ||
         placeholder.startsWith('file://') ||
         placeholder.startsWith('/') ||
+        /^[A-Za-z]:[\\/]/.test(placeholder) ||
         placeholder.startsWith('data:'))
     ) {
       imagePath = placeholder;
@@ -489,7 +490,23 @@ async function resolveFontBytes(source: FontSource): Promise<Uint8Array | null> 
       for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
       return out;
     }
-    const localPath = source.startsWith('file://') ? source.slice('file://'.length) : source;
+    let localPath = source;
+    if (source.startsWith('file://')) {
+      try {
+        const parsed = new URL(source);
+        const decoded = decodeURIComponent(parsed.pathname);
+        if (parsed.hostname && parsed.hostname !== 'localhost') {
+          localPath = `\\\\${parsed.hostname}${decoded.replace(/\//g, '\\')}`;
+        } else if (/^\/[A-Za-z]:\//.test(decoded)) {
+          localPath = decoded.slice(1);
+        } else {
+          localPath = decoded;
+        }
+      } catch {
+        const stripped = source.slice('file://'.length);
+        localPath = /^\/[A-Za-z]:\//.test(stripped) ? stripped.slice(1) : stripped;
+      }
+    }
     if (typeof fs?.existsSync === 'function' && fs.existsSync(localPath)) {
       const buf = fs.readFileSync(localPath);
       return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);

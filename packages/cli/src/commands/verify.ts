@@ -776,8 +776,11 @@ export async function runVerifyCommand(
     }
 
     const hostPlatform = deps.platform ?? process.platform;
+    const hasPathKey =
+      deps.env !== undefined &&
+      Object.keys(deps.env).some((k) => k.toLowerCase() === 'path');
     const xenociEnv: Record<string, string | undefined> =
-      deps.env !== undefined && !('PATH' in deps.env)
+      deps.env !== undefined && !hasPathKey
         ? { ...deps.env, PATH: '' }
         : env;
     const xenociOptions: XenoCiBackendOptions = {

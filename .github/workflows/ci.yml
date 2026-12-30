@@ -39,10 +39,28 @@ jobs:
       - name: Install dependencies (Bun only)
         run: bun install --frozen-lockfile
 
-      - name: Build native C++20 engine (libopenpeach_engine.so)
+      - name: Typecheck workspace (tsc --noEmit)
+        run: bun x tsc --noEmit
+
+      - name: Install Linux Skia compositor system dependencies
         run: |
-          cmake -S native/engine -B native/engine/build
-          cmake --build native/engine/build --parallel
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            pkg-config unzip libfreetype6-dev libfontconfig1-dev \
+            libegl1-mesa-dev libvulkan-dev fonts-dejavu-core
+
+      - name: Cache prebuilt Skia archive
+        uses: actions/cache@v4
+        with:
+          path: .cache/skia
+          key: ${{ runner.os }}-skia-${{ hashFiles('native/compositor/skia-deps.json') }}
+
+      - name: Build native C++20 engine & Linux Skia compositor (libopenpeach_engine.so, libopenpeach_compositor.so)
+        run: |
+          bun run build:native
+          test -f native/engine/build/libopenpeach_engine.so
+          test -f native/compositor/build/libopenpeach_compositor.so
+          ctest --test-dir native/compositor/build --output-on-failure
 
       - name: Run Tier 1 cross-platform unit & integration tests
         run: |
@@ -76,6 +94,9 @@ jobs:
             packages/react-native/test/reconciler.test.ts \
             packages/react-native/test/rn-reconciler-migration.test.ts \
             packages/react-native/test/storage-bridges.test.ts \
+            packages/cli/test/cross-platform-portability.test.ts \
+            packages/cli/test/daemon-autostart.test.ts \
+            packages/cli/test/daemon.test.ts \
             packages/cli/test/hmr-watcher.test.ts \
             packages/cli/test/openpeach-share.test.ts \
             packages/cli/test/static-bundle-split.test.ts \
@@ -124,12 +145,20 @@ jobs:
             packages/tauri/test/tauri-supervisor-stop-race.test.ts \
             packages/android/test/adapter-restart-stop-race.test.ts \
             packages/android/test/android-hmr-lifecycle.test.ts \
-            packages/android/test/jvm-worker-stop-race.test.ts
+            packages/android/test/jvm-worker-stop-race.test.ts \
+            packages/android/test/manifest-gradle-lifecycle.test.ts \
+            packages/capacitor/test/capacitor-adapter.test.ts \
+            packages/qa/src/__tests__/ipa-loader.test.ts
 
       - name: Build CLI bundle & verify bun pm pack / bunx openpeach smoke test
         run: |
           bun run build:cli
           bun test packages/cli/test/packaging-bunx-smoke.test.ts
+
+      - name: Verify Linux installer script (--check & --dry-run)
+        run: |
+          sh scripts/install.sh --check
+          sh scripts/install.sh --dry-run
 
       - name: Smoke check openpeach build static export
         run: |
@@ -197,6 +226,177 @@ jobs:
           bun run packages/qa/src/pr-comment.ts \
             --report /tmp/openpeach-tier1-report.json \
             --threshold 1.0
+
+  tier1-windows:
+    name: Tier 1 — Windows Native Build, Unit/Integration & Static Export
+    runs-on: windows-latest
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      OPENPEACH_DISABLE_SYSTEM_FONTS: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (Bun only)
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck workspace (tsc --noEmit)
+        run: bun x tsc --noEmit
+
+      - name: Cache prebuilt Skia archive
+        uses: actions/cache@v4
+        with:
+          path: .cache/skia
+          key: ${{ runner.os }}-skia-${{ hashFiles('native/compositor/skia-deps.json') }}
+
+      - name: Build native C++20 engine & Windows Skia DirectWrite compositor (openpeach_engine.dll, openpeach_compositor.dll)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          bun run build:native
+          if (-not (Test-Path native/engine/build/openpeach_engine.dll)) {
+            throw 'Missing native/engine/build/openpeach_engine.dll'
+          }
+          if (-not (Test-Path native/compositor/build/openpeach_compositor.dll)) {
+            throw 'Missing native/compositor/build/openpeach_compositor.dll'
+          }
+          ctest --test-dir native/compositor/build -C Release --output-on-failure
+
+      - name: Run Tier 1 Windows cross-platform unit & integration tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tests = @(
+            'packages/core/test/core.test.ts'
+            'packages/core/test/device-presets.test.ts'
+            'packages/core/test/font-and-package-paths.test.ts'
+            'packages/core/test/input-focus.test.ts'
+            'packages/core/test/layout-incremental-cache.test.ts'
+            'packages/core/test/navigation-overlays.test.ts'
+            'packages/core/test/scene-vector-transform-grid.test.ts'
+            'packages/core/test/scroll-virtualization.test.ts'
+            'packages/core/test/skia-renderer.test.ts'
+            'packages/core/test/swiftdata-macro-runtime.test.ts'
+            'packages/core/test/swiftpm-external-resolver.test.ts'
+            'packages/core/test/swiftui-project-scanner.test.ts'
+            'packages/core/test/swiftwasm-cache.test.ts'
+            'packages/core/test/swiftwasm-cache-lock.test.ts'
+            'packages/core/test/theme-dynamic-type.test.ts'
+            'packages/core/test/wasm.test.ts'
+            'packages/core/test/state-machines.prop.test.ts'
+            'packages/core/test/deferred-sdk-cycle-race.test.ts'
+            'packages/core/test/map-tile-cache-race.test.ts'
+            'packages/core/test/swiftdata-host-close-during-init.test.ts'
+            'packages/core/test/swiftdata-host-flush.test.ts'
+            'packages/streaming/test/streaming.test.ts'
+            'packages/streaming/test/playout-idle-seq-order.test.ts'
+            'packages/react-native/test/bridge-registry-precedence.test.ts'
+            'packages/react-native/test/expo-bridges.test.ts'
+            'packages/react-native/test/expo-extended-bridges.test.ts'
+            'packages/react-native/test/expo-router.test.ts'
+            'packages/react-native/test/mock-bus-storage-isolation.test.ts'
+            'packages/react-native/test/project-resolver.test.ts'
+            'packages/react-native/test/react-native-svg.test.ts'
+            'packages/react-native/test/react-native.test.ts'
+            'packages/react-native/test/reanimated-gesture-handler.test.ts'
+            'packages/react-native/test/reconciler.test.ts'
+            'packages/react-native/test/rn-reconciler-migration.test.ts'
+            'packages/react-native/test/storage-bridges.test.ts'
+            'packages/react-native/test/animated-sequence-restart.test.ts'
+            'packages/react-native/test/asyncstorage-serial-queue.test.ts'
+            'packages/react-native/test/reanimated-worklet-lifecycle.test.ts'
+            'packages/react-native/test/storage-hydration-race.test.ts'
+            'packages/cli/test/cross-platform-portability.test.ts'
+            'packages/cli/test/daemon-autostart.test.ts'
+            'packages/cli/test/daemon-autostart-reinstall.test.ts'
+            'packages/cli/test/daemon.test.ts'
+            'packages/cli/test/daemon-cancel-stream-race.test.ts'
+            'packages/cli/test/daemon-remote-job-contract.test.ts'
+            'packages/cli/test/hmr-watcher.test.ts'
+            'packages/cli/test/hmr-watcher-stop-race.test.ts'
+            'packages/cli/test/static-bundle-split.test.ts'
+            'packages/cli/test/worker-xenoci-backend.test.ts'
+            'packages/cli/test/rebuild-scheduler.prop.test.ts'
+            'packages/cli/test/rebuild-scheduler-wedge.test.ts'
+            'packages/cli/test/share-manifest-conflict-retry.test.ts'
+            'packages/cli/test/worker-cancel-lifecycle.test.ts'
+            'packages/qa/test/ci-workflow.test.ts'
+            'packages/qa/test/manifest-v2-network-replay.test.ts'
+            'packages/qa/test/pr-comment.test.ts'
+            'packages/qa/test/qa.test.ts'
+            'packages/qa/test/archive-pack-stale-size.test.ts'
+            'packages/qa/test/network-replay-global-fetch.test.ts'
+            'packages/qa/test/xenoci-backend.test.ts'
+            'packages/qa/test/xenoci-timeout-budget.test.ts'
+            'packages/qa/src/__tests__/ipa-loader.test.ts'
+            'packages/web/test/mock-panel.test.ts'
+            'packages/web/test/c3-location-permission-race.test.ts'
+            'packages/web/test/compositor-init-dispose-race.test.ts'
+            'packages/web/test/daemon-client-build-race.test.ts'
+            'packages/web/test/dashboard-ws-stale-socket.test.ts'
+            'packages/web/test/direct-worker-redaction-race.test.ts'
+            'packages/web/test/github-dispatch-panel-race.test.ts'
+            'packages/web/test/photo-pick-stale-raster.test.ts'
+            'packages/web/test/poll-run-abort-artifacts.test.ts'
+            'packages/web/test/preview-hub-load-race.test.ts'
+            'packages/web/test/studio-runs-stale-render.test.ts'
+            'packages/tauri/test/rust-proxy-stop-race.test.ts'
+            'packages/tauri/test/tauri-adapter-stop-race.test.ts'
+            'packages/tauri/test/tauri-supervisor-stop-race.test.ts'
+            'packages/android/test/adapter-restart-stop-race.test.ts'
+            'packages/android/test/android-hmr-lifecycle.test.ts'
+            'packages/android/test/manifest-gradle-lifecycle.test.ts'
+            'packages/capacitor/test/capacitor-adapter.test.ts'
+          )
+          bun test --timeout 30000 @tests
+
+      - name: Build CLI bundle & smoke check Windows static export
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          bun run build:cli
+          bun dist/cli.js --version
+          bun dist/cli.js --help
+          bun dist/cli.js test
+          $smokeApp = Join-Path $env:TEMP 'openpeach-ci-static-app'
+          $smokeOut = Join-Path $env:TEMP 'openpeach-ci-static-out'
+          $smokeSharedOut = Join-Path $env:TEMP 'openpeach-ci-static-shared-out'
+          $smokeSharedAssets = Join-Path $env:TEMP 'openpeach-ci-shared-assets'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeApp, $smokeOut, $smokeSharedOut, $smokeSharedAssets
+          New-Item -ItemType Directory -Force -Path $smokeApp | Out-Null
+          Set-Content -Path (Join-Path $smokeApp 'package.json') -Encoding utf8NoBOM -Value '{"name":"ci-static-smoke","version":"1.0.0","main":"App.tsx","dependencies":{"react":"^19.0.0","react-native":"^0.79.0"}}'
+          Set-Content -Path (Join-Path $smokeApp 'App.tsx') -Encoding utf8NoBOM -Value "import React from 'react';`nimport { View, Text } from 'react-native';`nexport default function App() { return (<View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}><Text>OpenPeach CI Static Smoke</Text></View>); }"
+          bun dist/cli.js build $smokeApp --out $smokeOut --base-url /previews/ci-smoke/
+          if (-not (Test-Path (Join-Path $smokeOut 'index.html'))) { throw 'Missing index.html' }
+          if (-not (Test-Path (Join-Path $smokeOut 'manifest.json'))) { throw 'Missing manifest.json' }
+          bun dist/cli.js build $smokeApp --out $smokeSharedOut --base-url /previews/ci-smoke-shared/ --shared-assets-dir $smokeSharedAssets --shared-assets-url /_openpeach_shared/
+          if (-not (Test-Path (Join-Path $smokeSharedOut 'index.html'))) { throw 'Missing shared index.html' }
+          if (-not (Test-Path (Join-Path $smokeSharedOut 'manifest.json'))) { throw 'Missing shared manifest.json' }
+          if (-not (Select-String -Quiet -SimpleMatch '/_openpeach_shared/assets/browser-runtime' (Join-Path $smokeSharedOut 'index.html'))) {
+            throw 'Missing shared browser-runtime reference in index.html'
+          }
+          $sharedBundles = @(Get-ChildItem -Path (Join-Path $smokeSharedAssets 'assets') -Filter 'browser-runtime.*.js' -File)
+          if ($sharedBundles.Count -lt 1) { throw 'Expected shared browser-runtime bundle' }
+          $localAssetsDir = Join-Path $smokeSharedOut 'assets'
+          $localBundles = if (Test-Path $localAssetsDir) { @(Get-ChildItem -Path $localAssetsDir -Filter 'browser-runtime.*.js' -File) } else { @() }
+          if ($localBundles.Count -ne 0) { throw 'Expected zero local browser-runtime bundles when --shared-assets-dir is set' }
+
+      - name: Verify Windows PowerShell installer script (-Check & -DryRun)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Check
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -DryRun
 
   tier2-macos-swift:
     name: Tier 2 — macOS 15 Swift 6 Framework Tests

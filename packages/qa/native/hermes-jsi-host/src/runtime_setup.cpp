@@ -3,6 +3,7 @@
 #include "fabric_ui_manager.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -210,14 +211,24 @@ void installReactNativeGlobals(jsi::Runtime& rt, HostState& state, NativeModuleR
     ver.setProperty(rt, "patch", 18);
     expoObj.setProperty(rt, "expoModulesCoreVersion", std::move(ver));
   }
+  std::error_code tmpEc;
+  auto defaultTmp = std::filesystem::temp_directory_path(tmpEc);
   expoObj.setProperty(
       rt,
       "cacheDir",
-      jsi::String::createFromUtf8(rt, state.config.storageDir.empty() ? "/tmp/openpeach-cache" : (state.config.storageDir + "/cache")));
+      jsi::String::createFromUtf8(
+          rt,
+          state.config.storageDir.empty()
+              ? (defaultTmp / "openpeach-cache").string()
+              : (std::filesystem::path(state.config.storageDir) / "cache").string()));
   expoObj.setProperty(
       rt,
       "documentsDir",
-      jsi::String::createFromUtf8(rt, state.config.storageDir.empty() ? "/tmp/openpeach-docs" : (state.config.storageDir + "/docs")));
+      jsi::String::createFromUtf8(
+          rt,
+          state.config.storageDir.empty()
+              ? (defaultTmp / "openpeach-docs").string()
+              : (std::filesystem::path(state.config.storageDir) / "docs").string()));
   expoObj.setProperty(
       rt,
       "getViewConfig",

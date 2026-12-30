@@ -124,8 +124,12 @@ function resolveLocationPath(
       return path.resolve(workspaceDir, relPath);
     case 'group':
       return path.resolve(currentGroupDir, relPath);
-    case 'developer':
-      return path.resolve(process.env.DEVELOPER_DIR || '/Applications/Xcode.app/Contents/Developer', relPath);
+    case 'developer': {
+      const devDir =
+        process.env.DEVELOPER_DIR ||
+        (process.platform === 'darwin' ? '/Applications/Xcode.app/Contents/Developer' : workspaceDir);
+      return path.resolve(devDir, relPath);
+    }
     default:
       return path.resolve(currentGroupDir, relPath);
   }

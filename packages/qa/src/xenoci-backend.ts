@@ -141,10 +141,54 @@ export interface CommandRunner {
   run(cmd: string, args: string[], opts?: CommandRunOptions): Promise<CommandRunResult>;
 }
 
+function quoteWinCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) {
+    throw new Error('Invalid control character in command argument');
+  }
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+function mergeEnvCrossPlatform(
+  base: NodeJS.ProcessEnv,
+  overrides: Record<string, string | undefined>,
+): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...base };
+  if (process.platform === 'win32') {
+    for (const [k, v] of Object.entries(overrides)) {
+      const lower = k.toLowerCase();
+      for (const existingKey of Object.keys(merged)) {
+        if (existingKey.toLowerCase() === lower && existingKey !== k) {
+          delete merged[existingKey];
+        }
+      }
+      if (v === undefined) {
+        delete merged[k];
+      } else {
+        merged[k] = v;
+      }
+    }
+    return merged;
+  }
+  return { ...base, ...overrides };
+}
+
 function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
   if (!pid || pid <= 0) return;
   try {
     if (process.platform === 'win32') {
+      // On Windows, `process.kill(pid, 'SIGTERM')` immediately terminates only `cmd.exe`,
+      // orphaning child processes before SIGKILL is reached. Always kill the full tree via taskkill.
+      try {
+        const res = Bun.spawnSync(['taskkill', '/pid', String(pid), '/t', '/f'], {
+          stdout: 'ignore',
+          stderr: 'ignore',
+        });
+        if (res.exitCode === 0) return;
+      } catch {
+        // Fall through to process.kill
+      }
       process.kill(pid, signal);
     } else {
       // Negative PID signals the entire POSIX process group created by detached: true.
@@ -191,14 +235,39 @@ export class DefaultCommandRunner implements CommandRunner {
         : XENOCI_MAX_OUTPUT_BYTES;
 
     const mergedEnv: NodeJS.ProcessEnv | undefined = opts.env
-      ? { ...process.env, ...opts.env }
+      ? mergeEnvCrossPlatform(process.env, opts.env)
       : undefined;
 
     return new Promise<CommandRunResult>((resolve) => {
-      const child = spawn(cmd, args, {
+      let spawnCmd = cmd;
+      let spawnArgs = args;
+      let windowsVerbatimArguments = false;
+      if (process.platform === 'win32') {
+        const lookupEnv = mergedEnv ?? process.env;
+        const pathKey = Object.keys(lookupEnv).find((k) => k.toLowerCase() === 'path');
+        const customPath = pathKey ? lookupEnv[pathKey] : undefined;
+        const whichOpts = typeof customPath === 'string' ? { PATH: customPath } : undefined;
+        const resolved =
+          (typeof Bun !== 'undefined' ? Bun.which(cmd, whichOpts) : null) ??
+          (typeof Bun !== 'undefined' && !/\.(?:exe|bat|cmd)$/i.test(cmd)
+            ? Bun.which(`${cmd}.cmd`, whichOpts) ?? Bun.which(`${cmd}.bat`, whichOpts)
+            : null);
+        const target = resolved ?? cmd;
+        if (/\.(?:cmd|bat)$/i.test(target)) {
+          spawnCmd = process.env.ComSpec || 'cmd.exe';
+          const cmdLine = `"${[quoteWinCmdArg(target), ...args.map(quoteWinCmdArg)].join(' ')}"`;
+          spawnArgs = ['/d', '/s', '/c', cmdLine];
+          windowsVerbatimArguments = true;
+        } else {
+          spawnCmd = target;
+        }
+      }
+      const child = spawn(spawnCmd, spawnArgs, {
         cwd: opts.cwd,
         env: mergedEnv,
         detached: process.platform !== 'win32',
+        windowsHide: true,
+        ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
@@ -218,6 +287,9 @@ export class DefaultCommandRunner implements CommandRunner {
         if (terminating || settled) return;
         terminating = true;
         killProcessGroup(child.pid, 'SIGTERM');
+        // On Windows, `taskkill /t /f` already forcefully killed the tree; skip delayed killTimer
+        // to avoid signaling a recycled PID 5 seconds later.
+        if (process.platform === 'win32') return;
         // Never cleared on close: group members that ignore SIGTERM can outlive the
         // leader, so the SIGKILL fallback must still reach the group.
         const killTimer = setTimeout(() => {

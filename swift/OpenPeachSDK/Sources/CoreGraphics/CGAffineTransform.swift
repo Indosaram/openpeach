@@ -6,7 +6,7 @@
 
 import Foundation
 
-#if os(WASI)
+#if !canImport(Darwin)
 public struct CGVector: Equatable, Hashable, Sendable {
     public var dx: CGFloat
     public var dy: CGFloat

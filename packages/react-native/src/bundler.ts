@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { BunPlugin, PluginBuilder } from 'bun';
 import { resolvePackageRoot } from '../../core/src/package-paths.ts';
 import {
@@ -219,6 +220,13 @@ export function createMetroCompatPlugin(
     REAL_REACT_JSX_DEV_RUNTIME_PATH,
   ]);
 
+  const normFsPath = (p: string): string => {
+    const r = path.resolve(p);
+    return process.platform === 'win32' ? r.toLowerCase() : r;
+  };
+  const normalizedRealReactPaths = new Set(Array.from(realReactPaths, normFsPath));
+  const normalizedRnRuntimePath = normFsPath(OPENPEACH_RN_RUNTIME_PATH);
+
   return {
     name: 'openpeach-metro-compat',
     setup(build) {
@@ -226,9 +234,15 @@ export function createMetroCompatPlugin(
       // Exclude `#`-prefixed package.json subpath imports (e.g. `#platform`): in Bun's bundler,
       // any `onResolve` filter matching a `#`-subpath import that returns `undefined` drops the
       // package.json `imports` lookup instead of falling through.
+      const hostEntrypoints = getTurboExpoHostEntrypoints();
+      const normalizedHostEntrypoints = new Set(Array.from(hostEntrypoints, normFsPath));
+
       build.onResolve({ filter: /^[^./#]/ }, (args) => {
         if (args.path in extraAliases) {
           return { path: path.resolve(extraAliases[args.path]!) };
+        }
+        if (path.isAbsolute(args.path) || /^[A-Za-z]:[\\/]/.test(args.path)) {
+          return undefined;
         }
         if (realReactMap.has(args.path)) {
           return { path: args.path, namespace: 'openpeach-real-react' };
@@ -303,12 +317,17 @@ export default fallback;
       // external so bundled ESM files share the exact same singleton instances as the host.
       // Exclude `#`-prefixed package.json subpath imports so Bun resolves them natively.
       build.onResolve({ filter: /^[^#]/ }, (args) => {
-        const hostEntrypoints = getTurboExpoHostEntrypoints();
-        if (
+        const isAbsCandidate = path.isAbsolute(args.path) || /^[A-Za-z]:[\\/]/.test(args.path);
+        const normPath = isAbsCandidate ? normFsPath(args.path) : null;
+        const matchesHost =
           realReactPaths.has(args.path) ||
           args.path === OPENPEACH_RN_RUNTIME_PATH ||
-          hostEntrypoints.has(args.path)
-        ) {
+          hostEntrypoints.has(args.path) ||
+          (normPath !== null &&
+            (normalizedRealReactPaths.has(normPath) ||
+              normPath === normalizedRnRuntimePath ||
+              normalizedHostEntrypoints.has(normPath)));
+        if (matchesHost) {
           return { path: args.path, external: true };
         }
         return undefined;
@@ -346,7 +365,7 @@ export default fallback;
       build.onResolve(
         { filter: /^\.\/(rn-runner|bundler|native-module-compiler|reconciler|project-resolver)\.ts$/ },
         (args) => {
-          if (args.importer === OPENPEACH_RN_RUNTIME_PATH) {
+          if (args.importer && normFsPath(args.importer) === normalizedRnRuntimePath) {
             return { path: args.path, namespace: 'openpeach-host-only' };
           }
           return undefined;
@@ -480,8 +499,9 @@ export async function bundleReactNativeApp(
     diagnostics,
     loadModule: async <T extends Record<string, unknown> = Record<string, unknown>>() => {
       // Append cache-busting query so repeated bundle executions always evaluate fresh code.
-      const url = `file://${bundlePath}?t=${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      return (await import(url)) as T;
+      const url = pathToFileURL(bundlePath);
+      url.searchParams.set('t', `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+      return (await import(url.href)) as T;
     },
   };
 }

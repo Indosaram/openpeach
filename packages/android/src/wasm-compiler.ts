@@ -233,19 +233,58 @@ function locateCompiledWasmOutput(
  * Probes local Kotlin/Wasm compiler capability (`kotlinc` version, Gradle wrapper,
  * and Kotlin/Wasm klib/target libraries) and selects `'kotlin-wasm'` vs `'jvm-worker'`.
  */
+function quoteWinCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) {
+    throw new Error('Invalid control character in command argument');
+  }
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+function resolveSpawnSyncTarget(
+  bin: string,
+  args: string[],
+  customRunner: boolean,
+): { bin: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  if (process.platform !== 'win32' || customRunner) {
+    return { bin, args };
+  }
+  const resolved =
+    (typeof Bun !== 'undefined' ? Bun.which(bin) : null) ??
+    (typeof Bun !== 'undefined' && !/\.(?:exe|bat|cmd)$/i.test(bin)
+      ? Bun.which(`${bin}.bat`) ?? Bun.which(`${bin}.cmd`)
+      : null);
+  const target = resolved ?? bin;
+  if (/\.(?:bat|cmd)$/i.test(target)) {
+    const cmdLine = `"${[quoteWinCmdArg(target), ...args.map(quoteWinCmdArg)].join(' ')}"`;
+    return {
+      bin: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', cmdLine],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { bin: target, args };
+}
+
 export function probeKotlinWasmCapability(
   options: ProbeKotlinWasmOptions = {},
 ): KotlinWasmCapability {
   const kotlincBin = options.kotlincBin ?? 'kotlinc';
   const runner = options.spawnSyncFn ?? spawnSync;
+  const customRunner = options.spawnSyncFn !== undefined;
 
   let kotlincAvailable = false;
   let kotlincVersion: string | null = null;
   let kotlincPath: string | null = null;
 
-  const verProc: SpawnSyncReturns<string> = runner(kotlincBin, ['-version'], {
+  const verTarget = resolveSpawnSyncTarget(kotlincBin, ['-version'], customRunner);
+  const verProc: SpawnSyncReturns<string> = runner(verTarget.bin, verTarget.args, {
     encoding: 'utf8',
     timeout: 10_000,
+    ...(verTarget.windowsVerbatimArguments
+      ? { windowsVerbatimArguments: true, windowsHide: true }
+      : {}),
   });
   const combinedVer = `${verProc.stdout ?? ''}\n${verProc.stderr ?? ''}`;
   const verMatch = /kotlinc(?:-[a-z]+)?\s+(\d+\.\d+\.\d+)/i.exec(combinedVer);
@@ -257,8 +296,15 @@ export function probeKotlinWasmCapability(
   if (kotlincAvailable) {
     if (path.isAbsolute(kotlincBin) && isExistingFile(kotlincBin)) {
       kotlincPath = kotlincBin;
+    } else if (!customRunner && typeof Bun !== 'undefined') {
+      kotlincPath =
+        Bun.which(kotlincBin) ??
+        (process.platform === 'win32'
+          ? Bun.which(`${kotlincBin}.bat`) ?? Bun.which(`${kotlincBin}.cmd`)
+          : null);
     } else {
-      const whichProc = runner('which', [kotlincBin], { encoding: 'utf8', timeout: 3_000 });
+      const whichBin = process.platform === 'win32' ? 'where' : 'which';
+      const whichProc = runner(whichBin, [kotlincBin], { encoding: 'utf8', timeout: 3_000 });
       if (!whichProc.error && whichProc.status === 0) {
         const resolved = (whichProc.stdout ?? '').trim().split(/\r?\n/)[0]?.trim();
         if (resolved) kotlincPath = resolved;
@@ -268,9 +314,14 @@ export function probeKotlinWasmCapability(
 
   let gradleWrapperPath: string | null = null;
   if (options.projectDir) {
-    const gradlew = path.join(path.resolve(options.projectDir), 'gradlew');
-    if (isExistingFile(gradlew)) {
-      gradleWrapperPath = gradlew;
+    const resolvedProj = path.resolve(options.projectDir);
+    const wrapperNames = process.platform === 'win32' ? ['gradlew.bat', 'gradlew'] : ['gradlew'];
+    for (const wrapperName of wrapperNames) {
+      const gradlew = path.join(resolvedProj, wrapperName);
+      if (isExistingFile(gradlew)) {
+        gradleWrapperPath = gradlew;
+        break;
+      }
     }
   }
 
@@ -397,10 +448,18 @@ export async function compileAndroidModule(
     detectedWasmTarget
   ) {
     const runner = options.spawnSyncFn ?? spawnSync;
-    const proc = runner(capability.gradleWrapperPath, [detectedWasmTarget.gradleTask], {
+    const gradleTarget = resolveSpawnSyncTarget(
+      capability.gradleWrapperPath,
+      [detectedWasmTarget.gradleTask],
+      options.spawnSyncFn !== undefined,
+    );
+    const proc = runner(gradleTarget.bin, gradleTarget.args, {
       cwd: projectDir,
       encoding: 'utf8',
       timeout: 120_000,
+      ...(gradleTarget.windowsVerbatimArguments
+        ? { windowsVerbatimArguments: true, windowsHide: true }
+        : {}),
     });
     if (proc.error || proc.status !== 0) {
       return {

@@ -13,6 +13,12 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(_WIN32)
+  #define OP_RN_EXPORT __declspec(dllexport)
+#else
+  #define OP_RN_EXPORT __attribute__((visibility("default")))
+#endif
+
 #define OP_RN_MAX_CALLBACKS 256
 #define OP_RN_MAX_NAME_LEN 128
 
@@ -31,47 +37,47 @@ static const char* OP_DEVICE_MODEL = "iPhone 17";
 static const char* OP_OS_NAME = "iOS";
 static const char* OP_OS_VERSION = "27.2";
 
-int32_t op_rn_module_abi_version(void) {
+OP_RN_EXPORT int32_t op_rn_module_abi_version(void) {
   return 1;
 }
 
-const char* op_rn_device_module_name(void) {
+OP_RN_EXPORT const char* op_rn_device_module_name(void) {
   return OP_MODULE_NAME;
 }
 
-const char* op_rn_device_model(void) {
+OP_RN_EXPORT const char* op_rn_device_model(void) {
   return OP_DEVICE_MODEL;
 }
 
-const char* op_rn_device_os_name(void) {
+OP_RN_EXPORT const char* op_rn_device_os_name(void) {
   return OP_OS_NAME;
 }
 
-const char* op_rn_device_os_version(void) {
+OP_RN_EXPORT const char* op_rn_device_os_version(void) {
   return OP_OS_VERSION;
 }
 
-double op_rn_device_screen_width(void) {
+OP_RN_EXPORT double op_rn_device_screen_width(void) {
   return 402.0;
 }
 
-double op_rn_device_screen_height(void) {
+OP_RN_EXPORT double op_rn_device_screen_height(void) {
   return 874.0;
 }
 
-double op_rn_device_screen_scale(void) {
+OP_RN_EXPORT double op_rn_device_screen_scale(void) {
   return 3.0;
 }
 
-int32_t op_rn_device_pixel_width(void) {
+OP_RN_EXPORT int32_t op_rn_device_pixel_width(void) {
   return 1206;
 }
 
-int32_t op_rn_device_pixel_height(void) {
+OP_RN_EXPORT int32_t op_rn_device_pixel_height(void) {
   return 2622;
 }
 
-int32_t op_rn_register_callback_handle(const char* name) {
+OP_RN_EXPORT int32_t op_rn_register_callback_handle(const char* name) {
   if (!name || name[0] == '\0') {
     return -1;
   }
@@ -96,7 +102,7 @@ int32_t op_rn_register_callback_handle(const char* name) {
   return g_callbacks[idx].handle_id;
 }
 
-int32_t op_rn_invoke_callback_handle(int32_t handle_id, int32_t arg) {
+OP_RN_EXPORT int32_t op_rn_invoke_callback_handle(int32_t handle_id, int32_t arg) {
   if (handle_id <= 0 || handle_id > g_callback_count) {
     return -1;
   }
@@ -106,25 +112,25 @@ int32_t op_rn_invoke_callback_handle(int32_t handle_id, int32_t arg) {
   return entry->invocations;
 }
 
-int32_t op_rn_get_callback_invocations(int32_t handle_id) {
+OP_RN_EXPORT int32_t op_rn_get_callback_invocations(int32_t handle_id) {
   if (handle_id <= 0 || handle_id > g_callback_count) {
     return -1;
   }
   return g_callbacks[handle_id - 1].invocations;
 }
 
-int32_t op_rn_get_callback_last_arg(int32_t handle_id) {
+OP_RN_EXPORT int32_t op_rn_get_callback_last_arg(int32_t handle_id) {
   if (handle_id <= 0 || handle_id > g_callback_count) {
     return -1;
   }
   return g_callbacks[handle_id - 1].last_arg;
 }
 
-int32_t op_rn_callback_count(void) {
+OP_RN_EXPORT int32_t op_rn_callback_count(void) {
   return g_callback_count;
 }
 
-void op_rn_reset_callbacks(void) {
+OP_RN_EXPORT void op_rn_reset_callbacks(void) {
   memset(g_callbacks, 0, sizeof(g_callbacks));
   g_callback_count = 0;
 }

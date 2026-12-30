@@ -297,6 +297,7 @@ export interface SpawnProcessGroupOptions {
   cwd: string;
   env?: Record<string, string | undefined>;
   stdio?: 'pipe' | 'ignore';
+  windowsVerbatimArguments?: boolean;
 }
 
 /**
@@ -313,6 +314,8 @@ export function spawnProcessGroup(
     cwd: opts.cwd,
     env: opts.env ? ({ ...process.env, ...opts.env } as NodeJS.ProcessEnv) : process.env,
     detached: process.platform !== 'win32',
+    windowsHide: true,
+    ...(opts.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     stdio: stdioMode === 'pipe' ? ['ignore', 'pipe', 'pipe'] : 'ignore',
   });
   return child;
@@ -329,7 +332,20 @@ function isPidAlive(pid: number): boolean {
 }
 
 function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
-  if (process.platform !== 'win32') {
+  if (process.platform === 'win32') {
+    // On Windows, `process.kill(pid, 'SIGTERM')` only terminates the root `cmd.exe` process via
+    // TerminateProcess and orphans child dev servers (Vite/Node/esbuild). Always kill the full
+    // process tree immediately via `taskkill /t /f`.
+    try {
+      const res = Bun.spawnSync(['taskkill', '/pid', String(pid), '/t', '/f'], {
+        stdout: 'ignore',
+        stderr: 'ignore',
+      });
+      if (res.exitCode === 0) return;
+    } catch {
+      // Fall through to process.kill
+    }
+  } else {
     try {
       process.kill(-pid, signal);
       return;
@@ -714,10 +730,15 @@ export class TauriDevSupervisor {
       ? path.resolve(this.options.projectDir, this.options.beforeDevCommandCwd)
       : path.resolve(this.options.projectDir);
 
-    const shellCmd = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
-    const shellArgs = process.platform === 'win32' ? ['/c', command] : ['-c', command];
+    const isWin = process.platform === 'win32';
+    const shellCmd = isWin ? process.env.ComSpec || 'cmd.exe' : '/bin/sh';
+    const shellArgs = isWin ? ['/d', '/s', '/c', `"${command}"`] : ['-c', command];
 
-    const child = spawnProcessGroup(shellCmd, shellArgs, { cwd, stdio: 'pipe' });
+    const child = spawnProcessGroup(shellCmd, shellArgs, {
+      cwd,
+      stdio: 'pipe',
+      windowsVerbatimArguments: isWin,
+    });
     this.devChild = child;
 
     let stderrTail = '';

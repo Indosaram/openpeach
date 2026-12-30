@@ -1,3 +1,4 @@
+import { spawn as cpSpawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -52,13 +53,20 @@ function safeResolveUnder(rootDir: string, relPath: string): string | null {
 }
 
 export function resolveFlutterBinary(): string | null {
-  const candidates = [
-    process.env.FLUTTER_BIN,
-    Bun.which('flutter'),
-    '/opt/homebrew/bin/flutter',
-    '/usr/local/bin/flutter',
-  ].filter((v): v is string => Boolean(v));
-  for (const bin of candidates) {
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          process.env.FLUTTER_BIN,
+          Bun.which('flutter.bat'),
+          Bun.which('flutter'),
+        ]
+      : [
+          process.env.FLUTTER_BIN,
+          Bun.which('flutter'),
+          '/opt/homebrew/bin/flutter',
+          '/usr/local/bin/flutter',
+        ];
+  for (const bin of candidates.filter((v): v is string => Boolean(v))) {
     if (fs.existsSync(bin)) return bin;
   }
   return null;
@@ -90,10 +98,28 @@ function prepareEphemeralWebBuildDir(appDir: string, workspaceRoot?: string): st
       if (skip.has(entry.name)) continue;
       const src = path.join(srcDir, entry.name);
       const dst = path.join(dstDir, entry.name);
+      const isDirTarget =
+        entry.isDirectory() ||
+        (entry.isSymbolicLink() && (() => { try { return fs.statSync(src).isDirectory(); } catch { return false; } })());
       try {
-        fs.symlinkSync(src, dst, entry.isDirectory() ? 'dir' : 'file');
-      } catch {
-        // ignore existing
+        if (process.platform === 'win32' && isDirTarget) {
+          fs.symlinkSync(src, dst, 'junction');
+        } else {
+          fs.symlinkSync(src, dst, isDirTarget ? 'dir' : 'file');
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP') {
+          if (isDirTarget) {
+            fs.cpSync(src, dst, { recursive: true, force: true });
+          } else {
+            try {
+              fs.linkSync(src, dst);
+            } catch {
+              fs.copyFileSync(src, dst);
+            }
+          }
+        }
       }
     }
   };
@@ -148,16 +174,46 @@ export async function ensureFlutterWebBuild(
     : prepareEphemeralWebBuildDir(appDir, workspaceRoot);
   const targetBuildWebDir = path.join(targetBuildCwd, 'build', 'web');
 
-  const proc = Bun.spawn([flutterBin, 'build', 'web', '--no-wasm-dry-run'], {
-    cwd: targetBuildCwd,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+  let stdout = '';
+  let stderr = '';
+  let exitCode = 1;
+  if (process.platform === 'win32' && /\.(?:bat|cmd)$/i.test(flutterBin)) {
+    const quoteWinCmdArg = (arg: string): string => {
+      if (/[\0\r\n]/.test(arg)) throw new Error('Invalid control character in command argument');
+      if (arg.length === 0) return '""';
+      if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+      return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+    };
+    const cmdLine = `"${[quoteWinCmdArg(flutterBin), 'build', 'web', '--no-wasm-dry-run'].join(' ')}"`;
+    const res = await new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
+      const child = cpSpawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+        cwd: targetBuildCwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+      });
+      let out = '';
+      let err = '';
+      child.stdout?.on('data', (d: Buffer | string) => { out += d.toString(); });
+      child.stderr?.on('data', (d: Buffer | string) => { err += d.toString(); });
+      child.on('error', (e) => resolve({ stdout: out, stderr: e.message, exitCode: 127 }));
+      child.on('close', (c) => resolve({ stdout: out, stderr: err, exitCode: c ?? 1 }));
+    });
+    stdout = res.stdout;
+    stderr = res.stderr;
+    exitCode = res.exitCode;
+  } else {
+    const proc = Bun.spawn([flutterBin, 'build', 'web', '--no-wasm-dry-run'], {
+      cwd: targetBuildCwd,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+  }
 
   if (exitCode !== 0 || !fs.existsSync(path.join(targetBuildWebDir, 'index.html'))) {
     throw new Error(
@@ -175,6 +231,9 @@ export class FlutterProjectAdapter implements LiveProjectAdapter {
   private detection: FlutterProjectDetection | null = null;
   private activeDevice: DevicePreset | null = null;
   private watcher: fs.FSWatcher | null = null;
+  private dirWatchers = new Map<string, { watcher: fs.FSWatcher; ino: number }>();
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopped = false;
   private lastError: HmrErrorMessage | null = null;
   private reloadSeq = 0;
 
@@ -209,23 +268,84 @@ export class FlutterProjectAdapter implements LiveProjectAdapter {
       hasBuiltWebDir: true,
     };
 
+    this.stopped = false;
     if (opts.hmr) {
-      try {
-        let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-        this.watcher = fs.watch(detected.buildWebDirAbs, { recursive: true }, () => {
-          if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(() => {
-            this.reloadSeq += 1;
-            this.broadcast({
-              type: 'tauri_ipc_event',
-              event: 'openpeach:webview_reload',
-              payload: { seq: this.reloadSeq, framework: 'flutter' },
-              timestampMs: Date.now(),
-            });
-          }, 150);
-        });
-      } catch {
-        // optional
+      const ignored = new Set(['.git', 'node_modules']);
+      const triggerReload = () => {
+        if (this.stopped) return;
+        if (this.debounceTimer) clearTimeout(this.debounceTimer);
+        this.debounceTimer = setTimeout(() => {
+          this.debounceTimer = null;
+          if (this.stopped) return;
+          this.reloadSeq += 1;
+          this.broadcast({
+            type: 'tauri_ipc_event',
+            event: 'openpeach:webview_reload',
+            payload: { seq: this.reloadSeq, framework: 'flutter' },
+            timestampMs: Date.now(),
+          });
+        }, 150);
+      };
+      const evictTree = (dirAbs: string) => {
+        const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
+        for (const [k, entry] of Array.from(this.dirWatchers.entries())) {
+          if (k === dirAbs || k.startsWith(prefix)) {
+            try { entry.watcher.close(); } catch {}
+            this.dirWatchers.delete(k);
+          }
+        }
+      };
+      const watchTree = (dirAbs: string) => {
+        if (this.stopped) return;
+        let st: fs.Stats;
+        try { st = fs.lstatSync(dirAbs); } catch { return; }
+        if (!st.isDirectory() || st.isSymbolicLink()) return;
+        const existing = this.dirWatchers.get(dirAbs);
+        if (existing) {
+          if (existing.ino === st.ino) return;
+          evictTree(dirAbs);
+        }
+        try {
+          const w = fs.watch(dirAbs, { recursive: false }, (_ev, rawFilename) => {
+            if (this.stopped) return;
+            if (rawFilename) {
+              const name = String(rawFilename);
+              if (!ignored.has(name)) {
+                const full = path.join(dirAbs, name);
+                try {
+                  const cst = fs.lstatSync(full);
+                  if (cst.isDirectory() && !cst.isSymbolicLink()) watchTree(full);
+                } catch {
+                  evictTree(full);
+                }
+              }
+            }
+            triggerReload();
+          });
+          w.on('error', () => { this.dirWatchers.delete(dirAbs); });
+          this.dirWatchers.set(dirAbs, { watcher: w, ino: st.ino });
+        } catch {
+          return;
+        }
+        try {
+          for (const entry of fs.readdirSync(dirAbs, { withFileTypes: true })) {
+            if (entry.isDirectory() && !entry.isSymbolicLink() && !ignored.has(entry.name)) {
+              watchTree(path.join(dirAbs, entry.name));
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+      if (process.platform === 'linux') {
+        watchTree(builtDir);
+      } else {
+        try {
+          this.watcher = fs.watch(builtDir, { recursive: true }, triggerReload);
+          this.watcher.on('error', () => {});
+        } catch {
+          watchTree(builtDir);
+        }
       }
     }
   }
@@ -317,6 +437,11 @@ export class FlutterProjectAdapter implements LiveProjectAdapter {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     if (this.watcher) {
       try {
         this.watcher.close();
@@ -325,6 +450,14 @@ export class FlutterProjectAdapter implements LiveProjectAdapter {
       }
       this.watcher = null;
     }
+    for (const { watcher } of this.dirWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.dirWatchers.clear();
   }
 }
 

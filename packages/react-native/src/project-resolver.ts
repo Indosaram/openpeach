@@ -446,7 +446,14 @@ function resolveTsconfigAlias(
 // ============================================================================
 
 function parsePackageSpecifier(specifier: string): { pkgName: string; subpath: string } | null {
-  if (!specifier || specifier.startsWith('.') || specifier.startsWith('/') || specifier.startsWith('node:')) {
+  if (
+    !specifier ||
+    specifier.startsWith('.') ||
+    specifier.startsWith('/') ||
+    specifier.startsWith('node:') ||
+    /^[A-Za-z]:[\\/]/.test(specifier) ||
+    path.isAbsolute(specifier)
+  ) {
     return null;
   }
   const parts = specifier.split('/');
@@ -3588,6 +3595,9 @@ export function createProjectResolverPlugin(
       // Exclude `#`-prefixed package.json subpath imports so Bun resolves `package.json#imports` natively.
       if (Object.keys(resolved.tsconfigPaths).length > 0) {
         build.onResolve({ filter: /^[^./#]/ }, (args) => {
+          if (path.isAbsolute(args.path) || /^[A-Za-z]:[\\/]/.test(args.path)) {
+            return undefined;
+          }
           const targets = resolveTsconfigAlias(args.path, resolvedProjectRoot, resolved.tsconfigPaths);
           for (const target of targets) {
             if (STATIC_ASSET_EXT_REGEX.test(target) && isFile(target)) {
@@ -3725,6 +3735,9 @@ export function createProjectResolverPlugin(
       // 8. Local project `node_modules` pure-JS package resolution (plus optional external overlay dirs)
       // Exclude `#`-prefixed package.json subpath imports so Bun resolves `package.json#imports` natively.
       build.onResolve({ filter: /^[^./#]/ }, (args) => {
+        if (path.isAbsolute(args.path) || /^[A-Za-z]:[\\/]/.test(args.path)) {
+          return undefined;
+        }
         const parsed = parsePackageSpecifier(args.path);
         if (
           !parsed ||

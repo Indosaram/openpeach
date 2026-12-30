@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   ExpoImagePicker,
@@ -27,6 +28,47 @@ const CHROME_CANDIDATES = [
   '/usr/bin/google-chrome-stable',
   '/usr/bin/chromium-browser',
   '/usr/bin/chromium',
+  ...(process.platform === 'win32'
+    ? [
+        path.join(
+          process.env.PROGRAMFILES ?? 'C:\\Program Files',
+          'Google',
+          'Chrome',
+          'Application',
+          'chrome.exe',
+        ),
+        path.join(
+          process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)',
+          'Google',
+          'Chrome',
+          'Application',
+          'chrome.exe',
+        ),
+        process.env.LOCALAPPDATA
+          ? path.join(
+              process.env.LOCALAPPDATA,
+              'Google',
+              'Chrome',
+              'Application',
+              'chrome.exe',
+            )
+          : undefined,
+        path.join(
+          process.env.PROGRAMFILES ?? 'C:\\Program Files',
+          'Microsoft',
+          'Edge',
+          'Application',
+          'msedge.exe',
+        ),
+        path.join(
+          process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)',
+          'Microsoft',
+          'Edge',
+          'Application',
+          'msedge.exe',
+        ),
+      ]
+    : []),
 ].filter((candidate): candidate is string => Boolean(candidate));
 const CHROME_BIN = CHROME_CANDIDATES.find((candidate) => fs.existsSync(candidate)) ?? '';
 
@@ -355,7 +397,7 @@ describe('Todo 14 — Headless Chrome CDP Mock Control Panel E2E & Canvas Geomet
 
       const serverPort = 4800 + Math.floor(Math.random() * 200);
       const cdpPort = 9800 + Math.floor(Math.random() * 200);
-      const userDataDir = `/tmp/openpeach-mock-panel-e2e-${Date.now()}`;
+      const userDataDir = path.join(os.tmpdir(), `openpeach-mock-panel-e2e-${Date.now()}`);
 
       const serverProc = Bun.spawn(
         ['bun', 'packages/cli/src/cli.ts', 'serve', '--port', String(serverPort)],

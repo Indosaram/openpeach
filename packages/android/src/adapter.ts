@@ -197,7 +197,8 @@ export class AndroidProjectAdapter implements LiveProjectAdapter {
       return new Response('Not Found', { status: 404 });
     }
 
-    if (!realAsset.startsWith(realRoot + path.sep)) {
+    const rel = path.relative(realRoot, realAsset);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
       return new Response('Forbidden', { status: 403 });
     }
 

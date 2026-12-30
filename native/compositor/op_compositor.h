@@ -4,7 +4,11 @@
 #include <stdint.h>
 
 #if defined(_WIN32)
-  #define OP_COMP_API __declspec(dllexport)
+  #if defined(OPENPEACH_COMPOSITOR_EXPORTS)
+    #define OP_COMP_API __declspec(dllexport)
+  #else
+    #define OP_COMP_API __declspec(dllimport)
+  #endif
 #else
   #define OP_COMP_API __attribute__((visibility("default")))
 #endif

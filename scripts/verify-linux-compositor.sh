@@ -70,7 +70,7 @@ run_linux_pipeline() {
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq
       apt-get install -y -qq --no-install-recommends \
-        build-essential cmake ninja-build pkg-config ca-certificates curl \
+        build-essential cmake ninja-build pkg-config ca-certificates curl unzip \
         libfreetype6-dev libfontconfig1-dev libegl1-mesa-dev libvulkan-dev \
         fonts-dejavu-core
     else

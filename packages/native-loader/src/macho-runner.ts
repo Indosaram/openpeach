@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_DEVICE_PRESET_ID,
   buildDeviceStatusBar,
@@ -201,11 +202,16 @@ function runSync(cmd: string[], opts?: { env?: Record<string, string>; timeoutMs
  * Keeps the compiled dylib outside the npm package tarball (`~/.openpeach/native/` by default).
  */
 export async function ensureOpenPeachUIKitDylib(outDir?: string): Promise<string> {
+  if (process.platform !== 'darwin') {
+    throw new Error(
+      `OpenPeach Zero-VM Mach-O UIKit loader requires macOS Apple Silicon (darwin/arm64), current host: ${process.platform}/${process.arch}.`,
+    );
+  }
   const targetDir = outDir || path.join(os.homedir(), '.openpeach', 'native');
   fs.mkdirSync(targetDir, { recursive: true });
   const dylibPath = path.join(targetDir, 'libOpenPeachUIKit.dylib');
 
-  const moduleDir = path.dirname(new URL(import.meta.url).pathname);
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidateNativeDirs = [
     path.resolve(moduleDir, '../native'),
     path.resolve(moduleDir, '../packages/native-loader/native'),
@@ -367,6 +373,21 @@ function extractFrameworkName(libPath: string): string {
 export async function analyzeMachOForNativeLoader(
   binaryOrIpaPath: string,
 ): Promise<MachOCompatibilityReport> {
+  if (process.platform !== 'darwin') {
+    return {
+      inputPath: binaryOrIpaPath,
+      binaryPath: binaryOrIpaPath,
+      arch: 'unknown',
+      platform: 'unknown',
+      encrypted: false,
+      linkedLibraries: [],
+      supportedFrameworks: [],
+      unsupportedFrameworks: [],
+      undefinedUiKitSymbolCount: 0,
+      canRunZeroVm: false,
+      reason: `Zero-VM Mach-O native loader requires macOS Apple Silicon (darwin/arm64); host is ${process.platform}/${process.arch}.`,
+    };
+  }
   const { binaryPath, cleanupDir } = resolveExecutablePath(binaryOrIpaPath);
   try {
     const fileRes = runSync(['/usr/bin/file', binaryPath]);
@@ -703,6 +724,11 @@ export async function compositeIOSStatusBarOnPng(
 export async function rewriteAndRunMachOZeroVm(
   options: NativeZeroVmOptions,
 ): Promise<NativeZeroVmResult> {
+  if (process.platform !== 'darwin') {
+    throw new Error(
+      `Zero-VM Mach-O native loader requires macOS Apple Silicon (darwin/arm64), current host: ${process.platform}/${process.arch}.`,
+    );
+  }
   const startedAt = Date.now();
   const dylibPath = options.dylibPath || (await ensureOpenPeachUIKitDylib(options.dylibOutDir));
   const dylibDir = path.dirname(dylibPath);

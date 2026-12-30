@@ -796,7 +796,7 @@ function detectProjectType(rootDir: string): {
  * - `../MyLocalPkg/` -> `mylocalpkg`
  */
 export function deriveSwiftPackageIdentity(urlOrPath: string): string {
-  const trimmed = urlOrPath.trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  const trimmed = urlOrPath.trim().replace(/\\/g, '/').replace(/\/+$/, '').replace(/\.git$/i, '');
   if (!trimmed) return '';
   const slashIdx = trimmed.lastIndexOf('/');
   const colonIdx = trimmed.lastIndexOf(':');

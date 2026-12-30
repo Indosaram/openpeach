@@ -239,60 +239,92 @@ function firstExistingPath(candidates: readonly (string | undefined)[]): string 
 export function resolveNativeWasmToolchain(
   overrides?: Partial<NativeWasmToolchain>,
 ): NativeWasmToolchain {
-  const envHome = process.env.HOME?.trim();
+  const exe = (name: string) => (process.platform === 'win32' ? `${name}.exe` : name);
+  const envHome = process.env.HOME?.trim() || process.env.USERPROFILE?.trim();
   const osHome = os.homedir();
-  const swiftToolchainBins = [
-    ...(envHome
-      ? [path.join(envHome, 'Library/Developer/Toolchains/swift-6.4.3-RELEASE.xctoolchain/usr/bin')]
-      : []),
-    path.join(osHome, 'Library/Developer/Toolchains/swift-6.4.3-RELEASE.xctoolchain/usr/bin'),
-  ];
+  const homeRoots = Array.from(new Set([envHome, osHome].filter((h): h is string => Boolean(h))));
+  const swiftToolchainBins: string[] = [];
+  for (const home of homeRoots) {
+    swiftToolchainBins.push(
+      path.join(home, '.swiftly', 'bin'),
+      path.join(home, '.local', 'share', 'swiftly', 'bin'),
+      path.join(home, 'Library', 'Developer', 'Toolchains', 'swift-6.4.3-RELEASE.xctoolchain', 'usr', 'bin'),
+    );
+  }
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      const toolchainsRoot = path.join(localAppData, 'Programs', 'Swift', 'Toolchains');
+      if (fs.existsSync(toolchainsRoot)) {
+        try {
+          for (const entry of fs.readdirSync(toolchainsRoot).sort().reverse()) {
+            swiftToolchainBins.push(path.join(toolchainsRoot, entry, 'usr', 'bin'));
+          }
+        } catch {
+          // ignore unreadable dir
+        }
+      }
+    }
+    const progFiles = process.env.ProgramFiles?.trim();
+    if (progFiles) {
+      swiftToolchainBins.push(path.join(progFiles, 'LLVM', 'bin'));
+    }
+  }
   const swiftSdk = overrides?.swiftSdk ?? DEFAULT_SWIFT_SDK;
   const target = overrides?.target ?? DEFAULT_WASM_TARGET;
+
+  const whichBin = (name: string): string | undefined =>
+    typeof Bun !== 'undefined' ? (Bun.which(name) ?? undefined) : undefined;
 
   const clang =
     overrides?.clang ??
     firstExistingPath([
       process.env.OPENPEACH_WASM_CLANG,
-      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'clang')),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, exe('clang'))),
       '/opt/homebrew/opt/llvm/bin/clang',
+      whichBin('clang'),
     ]) ??
-    'clang';
+    exe('clang');
 
   const clangxx =
     overrides?.clangxx ??
     firstExistingPath([
       process.env.OPENPEACH_WASM_CLANGXX,
-      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'clang++')),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, exe('clang++'))),
       '/opt/homebrew/opt/llvm/bin/clang++',
+      whichBin('clang++'),
     ]) ??
-    'clang++';
+    exe('clang++');
 
   const llvmAr =
     overrides?.llvmAr ??
     firstExistingPath([
       process.env.OPENPEACH_WASM_AR,
-      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'llvm-ar')),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, exe('llvm-ar'))),
       '/opt/homebrew/opt/llvm/bin/llvm-ar',
+      whichBin('llvm-ar'),
     ]) ??
-    'llvm-ar';
+    exe('llvm-ar');
 
   const wasmLd =
     overrides?.wasmLd ??
     firstExistingPath([
       process.env.OPENPEACH_WASM_LD,
-      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'wasm-ld')),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, exe('wasm-ld'))),
       '/opt/homebrew/opt/llvm/bin/wasm-ld',
+      whichBin('wasm-ld'),
     ]) ??
-    'wasm-ld';
+    exe('wasm-ld');
 
   const swift =
     overrides?.swift ??
     firstExistingPath([
       process.env.OPENPEACH_SWIFT,
-      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'swift')),
+      process.env.OPENPEACH_SWIFT_BIN,
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, exe('swift'))),
+      whichBin('swift'),
     ]) ??
-    'swift';
+    exe('swift');
 
   const { sysroot } = resolveWasiSysroot({
     swiftSdk,
@@ -1318,7 +1350,10 @@ export function buildNativePackage(
     }
 
     // Swift source compiled via SwiftWasm
-    const swiftc = path.join(path.dirname(toolchain.swift), 'swiftc');
+    const swiftcName = process.platform === 'win32' ? 'swiftc.exe' : 'swiftc';
+    const swiftc = path.isAbsolute(toolchain.swift)
+      ? path.join(path.dirname(toolchain.swift), swiftcName)
+      : swiftcName;
     const swiftResourceDir = path.join(
       path.dirname(toolchain.sysroot),
       'swift.xctoolchain/usr/lib/swift_static',

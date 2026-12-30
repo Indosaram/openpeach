@@ -113,6 +113,15 @@ function detectLanguage(sourcePath: string): NativeSourceLanguage {
   }
 }
 
+function resolveHostCompiler(candidates: string[]): string {
+  for (const cand of candidates) {
+    if (typeof Bun !== 'undefined' && Bun.which(cand)) {
+      return cand;
+    }
+  }
+  return candidates[0]!;
+}
+
 function buildCompilerCommand(
   language: NativeSourceLanguage,
   sourcePath: string,
@@ -120,21 +129,26 @@ function buildCompilerCommand(
   extraFlags: string[] = []
 ): { compiler: string; args: string[] } {
   const isDarwin = process.platform === 'darwin';
+  const isWin = process.platform === 'win32';
   const sharedFlag = isDarwin ? '-dynamiclib' : '-shared';
+  const picFlags = isWin ? [] : ['-fPIC'];
 
   switch (language) {
-    case 'c':
+    case 'c': {
+      const compiler = resolveHostCompiler(isDarwin ? ['clang', 'cc'] : ['clang', 'gcc', 'cc']);
       return {
-        compiler: 'clang',
-        args: [sharedFlag, '-fPIC', '-O2', sourcePath, '-o', outputPath, ...extraFlags],
+        compiler,
+        args: [sharedFlag, ...picFlags, '-O2', sourcePath, '-o', outputPath, ...extraFlags],
       };
-    case 'cpp':
+    }
+    case 'cpp': {
+      const compiler = resolveHostCompiler(isDarwin ? ['clang++', 'c++'] : ['clang++', 'g++', 'c++']);
       return {
-        compiler: 'clang++',
+        compiler,
         args: [
           sharedFlag,
           '-std=c++20',
-          '-fPIC',
+          ...picFlags,
           '-O2',
           sourcePath,
           '-o',
@@ -142,19 +156,19 @@ function buildCompilerCommand(
           ...extraFlags,
         ],
       };
+    }
     case 'objc':
       return {
         compiler: 'clang',
         args: [
           sharedFlag,
           '-fobjc-arc',
-          '-fPIC',
+          ...picFlags,
           '-O2',
           sourcePath,
           '-o',
           outputPath,
-          '-framework',
-          'Foundation',
+          ...(isDarwin ? ['-framework', 'Foundation'] : []),
           ...extraFlags,
         ],
       };
@@ -165,19 +179,18 @@ function buildCompilerCommand(
           sharedFlag,
           '-std=c++20',
           '-fobjc-arc',
-          '-fPIC',
+          ...picFlags,
           '-O2',
           sourcePath,
           '-o',
           outputPath,
-          '-framework',
-          'Foundation',
+          ...(isDarwin ? ['-framework', 'Foundation'] : []),
           ...extraFlags,
         ],
       };
     case 'swift':
       return {
-        compiler: 'swiftc',
+        compiler: process.env.OPENPEACH_SWIFTC_BIN?.trim() || (isWin ? 'swiftc.exe' : 'swiftc'),
         args: ['-emit-library', '-O', sourcePath, '-o', outputPath, ...extraFlags],
       };
   }
@@ -200,7 +213,7 @@ export function compileNativeModuleSource(
   const defaultOut = path.resolve(
     path.dirname(resolvedSource),
     'build',
-    `lib${stem}.${suffix}`
+    process.platform === 'win32' ? `${stem}.${suffix}` : `lib${stem}.${suffix}`
   );
   const dylibPath = path.resolve(options.outputPath ?? defaultOut);
 
