@@ -415,7 +415,8 @@ function* readInterface(
   fs.writeFileSync(probePath, includes);
   let { exitCode, stdout: tree, stderr } = yield syntaxTree;
   if (exitCode !== 0) throw new CModuleBuildError(`The C headers don't compile:\n${stderr}`);
-  const lengths = arrayLengthProbe(tree, headerDirs);
+  const fileContents = new Map<string, Buffer>();
+  const lengths = arrayLengthProbe(tree, headerDirs, fileContents);
   if (lengths) {
     fs.writeFileSync(probePath, includes + lengths);
     // A length that doesn't compile here is missing from the tree, and its function then unsupported.
@@ -438,7 +439,7 @@ function* readInterface(
   // Mach-O puts an underscore in front of every C name.
   const prefix = platform === 'darwin' ? '_' : '';
   const defined = new Set(symbols.stdout.split('\n').map((symbol) => symbol.trim()));
-  return parseCHeaderInterface(tree, headerDirs, (name) => defined.has(prefix + name));
+  return parseCHeaderInterface(tree, headerDirs, (name) => defined.has(prefix + name), fileContents);
 }
 
 function* buildHostProgram(
