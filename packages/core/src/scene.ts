@@ -632,7 +632,7 @@ export function stepSpring(
 let activeTextMeasurer: TextMeasurer | null = null;
 let textMeasurerVersion = 0;
 
-const TEXT_MEASURE_CACHE_LIMIT = 4096;
+const TEXT_MEASURE_CACHE_LIMIT = 16384;
 const textMeasureCache = new Map<string, TextMetrics>();
 
 /**
@@ -704,6 +704,9 @@ export function measureText(
 
   const cached = textMeasureCache.get(cacheKey);
   if (cached) {
+    // Promote hit to MRU so hot working sets do not thrash under eviction.
+    textMeasureCache.delete(cacheKey);
+    textMeasureCache.set(cacheKey, cached);
     return cached;
   }
 
@@ -768,6 +771,9 @@ export function measureText(
   return result;
 }
 
+const layoutHasPctWidth = new WeakSet<LayoutNode>();
+let hasAnyPctWidthLayout = false;
+
 function shiftLayoutNode(node: LayoutNode, dx: number, dy: number): LayoutNode {
   if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return node;
   return cloneLayoutShifted(node, dx, dy);
@@ -779,11 +785,15 @@ function withModelHeight(node: LayoutNode, newHeight: number): LayoutNode {
     return node;
   }
   const modelRect: Rect = { ...node.modelRect, height: roundedH };
-  return {
+  const out: LayoutNode = {
     ...node,
     modelRect,
     presentationRect: { ...modelRect },
   };
+  if (hasAnyPctWidthLayout && layoutHasPctWidth.has(node)) {
+    layoutHasPctWidth.add(out);
+  }
+  return out;
 }
 
 /**
@@ -2085,6 +2095,9 @@ function cloneLayoutShifted(
       layoutShiftOrigins.set(out, origin ? { from: origin.from, dx: origin.dx, dy: origin.dy } : { from: node, dx, dy });
     }
   }
+  if (hasAnyPctWidthLayout && layoutHasPctWidth.has(node)) {
+    layoutHasPctWidth.add(out);
+  }
   return out;
 }
 
@@ -2967,8 +2980,15 @@ function layoutNode(
         const isPctW = typeof cs?.width === 'string' && cs.width.trim().endsWith('%');
         const pre = preMeasured[idx]!;
         const childW = isPctW ? innerWidth : pre.modelRect.width;
-        if (childW === preMeasureWidths[idx]) {
-          // Same constraints as the pre-measure pass: reuse it instead of laying out again.
+        if (
+          childW === preMeasureWidths[idx] ||
+          (!isPctW &&
+            cs?.minWidth == null &&
+            cs?.maxWidth == null &&
+            (!hasAnyPctWidthLayout || !layoutHasPctWidth.has(pre)))
+        ) {
+          // Constraints that affect child geometry did not change since Pass 1:
+          // reuse `pre` directly via shift instead of re-laying out the subtree.
           laid = shiftLayoutNode(pre, cursorX - pre.modelRect.x, innerY - pre.modelRect.y);
         } else {
           laid = layoutCached(
@@ -3346,8 +3366,9 @@ function layoutNode(
   };
   const glassEffect = node.glassEffect ? { ...node.glassEffect } : undefined;
 
+  let out: LayoutNode;
   if (node.theme === undefined && !activeTheme) {
-    const out = {
+    out = {
       ...node,
       style,
       glassEffect,
@@ -3359,23 +3380,34 @@ function layoutNode(
     if (normalizedVectorDrawList) out.vectorDrawList = normalizedVectorDrawList;
     if (normalizedProps) out.props = normalizedProps;
     if (scrollMetrics) out.scrollMetrics = scrollMetrics;
-    return out;
+  } else {
+    const { theme: _partialTheme, ...nodeFields } = node;
+    out = {
+      ...nodeFields,
+      style,
+      ...(normalizedVectorDrawList ? { vectorDrawList: normalizedVectorDrawList } : {}),
+      ...(normalizedProps ? { props: normalizedProps } : {}),
+      ...(activeTheme ? { theme: activeTheme, borderBox: options.borderBox } : {}),
+      glassEffect,
+      modelRect,
+      presentationRect,
+      presentationTransform,
+      ...(scrollMetrics ? { scrollMetrics } : {}),
+      children: laidOutChildren,
+    };
   }
-
-  const { theme: _partialTheme, ...nodeFields } = node;
-  return {
-    ...nodeFields,
-    style,
-    ...(normalizedVectorDrawList ? { vectorDrawList: normalizedVectorDrawList } : {}),
-    ...(normalizedProps ? { props: normalizedProps } : {}),
-    ...(activeTheme ? { theme: activeTheme, borderBox: options.borderBox } : {}),
-    glassEffect,
-    modelRect,
-    presentationRect,
-    presentationTransform,
-    ...(scrollMetrics ? { scrollMetrics } : {}),
-    children: laidOutChildren,
-  };
+  if (typeof style.width === 'string' && style.width.trim().endsWith('%')) {
+    hasAnyPctWidthLayout = true;
+    layoutHasPctWidth.add(out);
+  } else if (hasAnyPctWidthLayout && style.width == null) {
+    for (let i = 0; i < laidOutFlow.length; i++) {
+      if (layoutHasPctWidth.has(laidOutFlow[i]!)) {
+        layoutHasPctWidth.add(out);
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 function isIdentityPresentationTransform(tr: Partial<PresentationTransform> | undefined): boolean {
