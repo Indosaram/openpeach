@@ -39,20 +39,130 @@ public func vDSP_zvmags(
 /// The discrete Fourier transform of a length, not scaled. Computed in double precision.
 struct Transform: Sendable {
     let count: Int
+    let isPowerOfTwo: Bool
     private let sign: Double
     private let turns: [(Double, Double)]
+    private let bitRev: [Int]
+    private let twiddleRe: [Double]
+    private let twiddleIm: [Double]
 
     init(count: Int, isForward: Bool) {
         self.count = count
-        sign = isForward ? -1 : 1
-        let sign = sign
-        turns = (0..<count).map { i in
-            let angle = sign * 2 * Double.pi * Double(i) / Double(count)
-            return (cos(angle), sin(angle))
+        let sign: Double = isForward ? -1 : 1
+        self.sign = sign
+        if count > 0 && count.nonzeroBitCount == 1 {
+            isPowerOfTwo = true
+            turns = []
+            let bits = count.trailingZeroBitCount
+            var rev = [Int](repeating: 0, count: count)
+            if bits > 0 {
+                let shift = bits - 1
+                for i in 1..<count {
+                    rev[i] = (rev[i >> 1] >> 1) | ((i & 1) << shift)
+                }
+            }
+            bitRev = rev
+
+            let half = count >> 1
+            var twRe = [Double](repeating: 0, count: half)
+            var twIm = [Double](repeating: 0, count: half)
+            let scale = sign * 2.0 * Double.pi / Double(count)
+            for k in 0..<half {
+                let angle = scale * Double(k)
+                twRe[k] = cos(angle)
+                twIm[k] = sin(angle)
+            }
+            twiddleRe = twRe
+            twiddleIm = twIm
+        } else {
+            isPowerOfTwo = false
+            bitRev = []
+            twiddleRe = []
+            twiddleIm = []
+            turns = (0..<count).map { i in
+                let angle = sign * 2 * Double.pi * Double(i) / Double(count)
+                return (cos(angle), sin(angle))
+            }
         }
     }
 
-    func callAsFunction(_ input: [(Double, Double)]) -> [(Double, Double)] { run(input, 0, 1, count) }
+    func callAsFunction(_ input: [(Double, Double)]) -> [(Double, Double)] {
+        if isPowerOfTwo {
+            var re = [Double](repeating: 0, count: count)
+            var im = [Double](repeating: 0, count: count)
+            for i in 0..<count {
+                (re[i], im[i]) = input[i]
+            }
+            executeInPlace(&re, &im)
+            return (0..<count).map { (re[$0], im[$0]) }
+        }
+        return run(input, 0, 1, count)
+    }
+
+    /// In-place iterative bit-reversal radix-2 Cooley-Tukey butterfly pass.
+    func executeInPlace(_ re: inout [Double], _ im: inout [Double]) {
+        let n = count
+        guard n > 1 else { return }
+        re.withUnsafeMutableBufferPointer { reBuf in
+            im.withUnsafeMutableBufferPointer { imBuf in
+                bitRev.withUnsafeBufferPointer { revBuf in
+                    twiddleRe.withUnsafeBufferPointer { twReBuf in
+                        twiddleIm.withUnsafeBufferPointer { twImBuf in
+                            let rePtr = reBuf.baseAddress!
+                            let imPtr = imBuf.baseAddress!
+                            let revPtr = revBuf.baseAddress!
+                            for i in 0..<n {
+                                let j = revPtr[i]
+                                if i < j {
+                                    let tr = rePtr[i]
+                                    rePtr[i] = rePtr[j]
+                                    rePtr[j] = tr
+                                    let ti = imPtr[i]
+                                    imPtr[i] = imPtr[j]
+                                    imPtr[j] = ti
+                                }
+                            }
+
+                            let twRe = twReBuf.baseAddress!
+                            let twIm = twImBuf.baseAddress!
+                            var halfLen = 1
+                            var step = n >> 1
+                            while halfLen < n {
+                                let len = halfLen << 1
+                                var start = 0
+                                while start < n {
+                                    var twIdx = 0
+                                    var idx0 = start
+                                    var idx1 = start + halfLen
+                                    let end0 = idx1
+                                    while idx0 < end0 {
+                                        let wRe = twRe[twIdx]
+                                        let wIm = twIm[twIdx]
+                                        let r1 = rePtr[idx1]
+                                        let i1 = imPtr[idx1]
+                                        let tRe = r1 * wRe - i1 * wIm
+                                        let tIm = r1 * wIm + i1 * wRe
+                                        let r0 = rePtr[idx0]
+                                        let i0 = imPtr[idx0]
+                                        rePtr[idx0] = r0 + tRe
+                                        imPtr[idx0] = i0 + tIm
+                                        rePtr[idx1] = r0 - tRe
+                                        imPtr[idx1] = i0 - tIm
+                                        idx0 &+= 1
+                                        idx1 &+= 1
+                                        twIdx &+= step
+                                    }
+                                    start &+= len
+                                }
+                                halfLen = len
+                                step >>= 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Splits by the smallest factor (Cooley and Tukey), down to primes.
     private func run(_ x: [(Double, Double)], _ start: Int, _ step: Int, _ n: Int) -> [(Double, Double)] {
@@ -105,8 +215,35 @@ public func vDSP_DFT_Execute(
     _ outputRe: UnsafeMutablePointer<Float>, _ outputIm: UnsafeMutablePointer<Float>
 ) {
     let transform = Unmanaged<SetupBox>.fromOpaque(UnsafeRawPointer(setup)).takeUnretainedValue().transform
-    let result = transform((0..<transform.count).map { (Double(inputRe[$0]), Double(inputIm[$0])) })
-    for (i, value) in result.enumerated() { (outputRe[i], outputIm[i]) = (Float(value.0), Float(value.1)) }
+    let n = transform.count
+    if transform.isPowerOfTwo {
+        var re = [Double](repeating: 0, count: n)
+        var im = [Double](repeating: 0, count: n)
+        re.withUnsafeMutableBufferPointer { reBuf in
+            im.withUnsafeMutableBufferPointer { imBuf in
+                let rePtr = reBuf.baseAddress!
+                let imPtr = imBuf.baseAddress!
+                for i in 0..<n {
+                    rePtr[i] = Double(inputRe[i])
+                    imPtr[i] = Double(inputIm[i])
+                }
+            }
+        }
+        transform.executeInPlace(&re, &im)
+        re.withUnsafeBufferPointer { reBuf in
+            im.withUnsafeBufferPointer { imBuf in
+                let rePtr = reBuf.baseAddress!
+                let imPtr = imBuf.baseAddress!
+                for i in 0..<n {
+                    outputRe[i] = Float(rePtr[i])
+                    outputIm[i] = Float(imPtr[i])
+                }
+            }
+        }
+    } else {
+        let result = transform((0..<n).map { (Double(inputRe[$0]), Double(inputIm[$0])) })
+        for (i, value) in result.enumerated() { (outputRe[i], outputIm[i]) = (Float(value.0), Float(value.1)) }
+    }
 }
 
 public func vDSP_DFT_DestroySetup(_ setup: vDSP_DFT_Setup?) {
@@ -139,22 +276,67 @@ public enum vDSP {
 
 public extension vDSP.FFT where T == DSPSplitComplex {
     func forward(input: DSPSplitComplex, output: inout DSPSplitComplex) {
-        let half = ahead.count / 2
-        let all = ahead((0..<ahead.count).map { (Double($0 % 2 == 0 ? input.realp[$0 / 2] : input.imagp[$0 / 2]), 0) })
-        for i in 0..<half { (output.realp[i], output.imagp[i]) = (Float(2 * all[i].0), Float(2 * all[i].1)) }
-        output.imagp[0] = Float(2 * all[half].0)
+        let n = ahead.count
+        let half = n >> 1
+        var re = [Double](repeating: 0, count: n)
+        var im = [Double](repeating: 0, count: n)
+        let inRe = input.realp
+        let inIm = input.imagp
+        re.withUnsafeMutableBufferPointer { reBuf in
+            let rePtr = reBuf.baseAddress!
+            for i in 0..<half {
+                rePtr[i << 1] = Double(inRe[i])
+                rePtr[(i << 1) | 1] = Double(inIm[i])
+            }
+        }
+        ahead.executeInPlace(&re, &im)
+        let outRe = output.realp
+        let outIm = output.imagp
+        re.withUnsafeBufferPointer { reBuf in
+            im.withUnsafeBufferPointer { imBuf in
+                let rePtr = reBuf.baseAddress!
+                let imPtr = imBuf.baseAddress!
+                for i in 0..<half {
+                    outRe[i] = Float(2.0 * rePtr[i])
+                    outIm[i] = Float(2.0 * imPtr[i])
+                }
+                outIm[0] = Float(2.0 * rePtr[half])
+            }
+        }
     }
 
     func inverse(input: DSPSplitComplex, output: inout DSPSplitComplex) {
-        let half = back.count / 2
-        let all = back((0..<back.count).map { i in
-            switch i {
-            case 0: (Double(input.realp[0]), 0)
-            case half: (Double(input.imagp[0]), 0)
-            case ..<half: (Double(input.realp[i]), Double(input.imagp[i]))
-            default: (Double(input.realp[back.count - i]), -Double(input.imagp[back.count - i]))
+        let n = back.count
+        let half = n >> 1
+        var re = [Double](repeating: 0, count: n)
+        var im = [Double](repeating: 0, count: n)
+        let inRe = input.realp
+        let inIm = input.imagp
+        re.withUnsafeMutableBufferPointer { reBuf in
+            im.withUnsafeMutableBufferPointer { imBuf in
+                let rePtr = reBuf.baseAddress!
+                let imPtr = imBuf.baseAddress!
+                rePtr[0] = Double(inRe[0])
+                rePtr[half] = Double(inIm[0])
+                for i in 1..<half {
+                    let r = Double(inRe[i])
+                    let v = Double(inIm[i])
+                    rePtr[i] = r
+                    imPtr[i] = v
+                    rePtr[n - i] = r
+                    imPtr[n - i] = -v
+                }
             }
-        })
-        for i in 0..<half { (output.realp[i], output.imagp[i]) = (Float(all[2 * i].0), Float(all[2 * i + 1].0)) }
+        }
+        back.executeInPlace(&re, &im)
+        let outRe = output.realp
+        let outIm = output.imagp
+        re.withUnsafeBufferPointer { reBuf in
+            let rePtr = reBuf.baseAddress!
+            for i in 0..<half {
+                outRe[i] = Float(rePtr[i << 1])
+                outIm[i] = Float(rePtr[(i << 1) | 1])
+            }
+        }
     }
 }
