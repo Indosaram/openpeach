@@ -5675,7 +5675,7 @@ export async function createBrowserReactNativeAppRuntime(
         keyboardVisible,
         colorScheme: theme.colorScheme,
         dynamicTypeScale: theme.dynamicTypeScale,
-        a11y: accessibilityTree,
+        a11yCount: accessibilityTree?.children?.length ?? 0,
       })
     );
 
