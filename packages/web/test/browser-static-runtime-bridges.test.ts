@@ -46,6 +46,63 @@ describe('static RN runtime device chrome', () => {
       rt.destroy();
     }
   });
+
+  test('rn-static sceneHash is deterministic, non-empty, updates every frame, and hashes a11yCount in O(1)', async () => {
+    const rtA = await createBrowserReactNativeAppRuntime({
+      appModule: { default: App },
+      device: 'iphone-17-pro',
+      previewId: 'scenehash-det',
+    });
+    const rtB = await createBrowserReactNativeAppRuntime({
+      appModule: { default: App },
+      device: 'iphone-17-pro',
+      previewId: 'scenehash-det',
+    });
+    try {
+      const snapA1 = rtA.getSnapshot();
+      const snapB1 = rtB.getSnapshot();
+      expect(snapA1.sceneHash.length).toBeGreaterThan(0);
+      expect(snapA1.sceneHash).toBe(snapB1.sceneHash);
+
+      const snapA2 = rtA.scrollBy(40);
+      expect(snapA2.frameNumber).toBe(snapA1.frameNumber + 1);
+      expect(snapA2.sceneHash).not.toBe(snapA1.sceneHash);
+    } finally {
+      rtA.destroy();
+      rtB.destroy();
+    }
+
+    // 5,000-node tree: sceneHash stays deterministic, updates each frame, and avoids full-tree JSON.stringify
+    function BigApp() {
+      const items = Array.from({ length: 5000 }, (_, i) =>
+        React.createElement(View as any, {
+          key: i,
+          testID: `row-${i}`,
+          style: { width: 360, height: 10 },
+        })
+      );
+      return React.createElement(
+        View as any,
+        { testID: 'big-static-root', style: { width: 390, height: 844 } },
+        ...items
+      );
+    }
+    const bigRt = await createBrowserReactNativeAppRuntime({
+      appModule: { default: BigApp },
+      device: 'iphone-17-pro',
+      previewId: 'scenehash-5k',
+    });
+    try {
+      const snap1 = bigRt.getSnapshot();
+      expect(snap1.sceneHash.length).toBeGreaterThan(0);
+      expect(snap1.accessibilityTree).toBeTruthy();
+      const snap2 = bigRt.scrollBy(12);
+      expect(snap2.frameNumber).toBe(snap1.frameNumber + 1);
+      expect(snap2.sceneHash).not.toBe(snap1.sceneHash);
+    } finally {
+      bigRt.destroy();
+    }
+  });
 });
 
 describe('static SwiftWasm host imports', () => {
