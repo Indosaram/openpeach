@@ -1418,7 +1418,7 @@ function requireSwiftUIProject(projectDir: string): void {
   };
   const isReactNative = () => {
     try {
-      resolveReactNativeProject(projectDir);
+      resolveReactNativeProject(projectDir, { includeDataUris: false });
       return true;
     } catch (err) {
       if (err instanceof ProjectResolutionError) return false;
@@ -1589,7 +1589,7 @@ async function runProject(
   let rnErr: unknown = null;
   try {
     const rnProject = resolveReactNativeProject(resolvedDir, {
-      includeDataUris: true,
+      includeDataUris: false,
       platform,
     });
     await runServe(

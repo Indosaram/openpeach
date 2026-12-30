@@ -183,7 +183,7 @@ export interface LocalPackageResolution {
 export interface ResolveProjectOptions {
   /** HTTP route prefix for static assets. Defaults to `'/assets/project'`. */
   httpRoutePrefix?: string;
-  /** Whether to eagerly compute base64 data URIs for discovered assets. Defaults to `true`. */
+  /** Whether to expose lazy base64 data URIs on discovered assets. Defaults to `true`. */
   includeDataUris?: boolean;
   /** Target platform for platform-specific extension resolution. Defaults to `'ios'`. */
   platform?: 'ios' | 'android' | 'web';
@@ -761,20 +761,19 @@ function isRealPathInsideRoot(rootDir: string, filePath: string): boolean {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-export function buildStaticAssetRecord(
-  projectDir: string,
+function buildStaticAssetRecordFromResolved(
+  resolvedProject: string,
   absolutePath: string,
+  resolvedFile: string,
+  bytes: number,
   httpRoutePrefix = DEFAULT_ASSET_HTTP_PREFIX,
   includeDataUris = true,
   referencedBy: string[] = []
 ): ResolvedProjectAsset | null {
-  if (!isFile(absolutePath)) return null;
   const ext = path.extname(absolutePath).toLowerCase();
   const meta = STATIC_ASSET_MIME_TYPES[ext];
   if (!meta) return null;
 
-  const resolvedProject = safeRealpath(projectDir);
-  const resolvedFile = safeRealpath(absolutePath);
   const rel = toPosix(path.relative(resolvedProject, resolvedFile));
   const safeRel = rel.startsWith('..') ? path.basename(resolvedFile) : rel;
   const prefix = normalizeHttpPrefix(httpRoutePrefix);
@@ -784,22 +783,69 @@ export function buildStaticAssetRecord(
     .join('/');
   const httpRoute = `${prefix}/${encodedRel}`;
 
-  const rawBuf = fs.readFileSync(resolvedFile);
-  const dataUri = includeDataUris
-    ? `data:${meta.mimeType};base64,${rawBuf.toString('base64')}`
-    : '';
-
-  return {
+  const record: ResolvedProjectAsset = {
     absolutePath: path.resolve(absolutePath),
     relativePath: safeRel,
     ext,
     mimeType: meta.mimeType,
     kind: meta.kind,
-    bytes: rawBuf.byteLength,
+    bytes,
     httpRoute,
-    dataUri,
+    dataUri: undefined as unknown as string,
     referencedBy: Array.from(new Set(referencedBy)).sort(),
   };
+
+  if (includeDataUris) {
+    let cachedDataUri: string | undefined;
+    let dataUriLoaded = false;
+    Object.defineProperty(record, 'dataUri', {
+      enumerable: true,
+      configurable: true,
+      get(): string {
+        if (!dataUriLoaded) {
+          dataUriLoaded = true;
+          try {
+            const rawBuf = fs.readFileSync(resolvedFile);
+            cachedDataUri = `data:${meta.mimeType};base64,${rawBuf.toString('base64')}`;
+          } catch {
+            cachedDataUri = '';
+          }
+        }
+        return cachedDataUri ?? '';
+      },
+    });
+  }
+
+  return record;
+}
+
+export function buildStaticAssetRecord(
+  projectDir: string,
+  absolutePath: string,
+  httpRoutePrefix = DEFAULT_ASSET_HTTP_PREFIX,
+  includeDataUris = true,
+  referencedBy: string[] = []
+): ResolvedProjectAsset | null {
+  if (!isFile(absolutePath)) return null;
+  const resolvedProject = safeRealpath(projectDir);
+  const resolvedFile = safeRealpath(absolutePath);
+
+  let bytes: number;
+  try {
+    bytes = fs.statSync(resolvedFile).size;
+  } catch {
+    return null;
+  }
+
+  return buildStaticAssetRecordFromResolved(
+    resolvedProject,
+    absolutePath,
+    resolvedFile,
+    bytes,
+    httpRoutePrefix,
+    includeDataUris,
+    referencedBy
+  );
 }
 
 function walkFiles(dir: string, predicate: (fullPath: string) => boolean, out: string[] = []): string[] {
@@ -911,13 +957,58 @@ function discoverProjectAssets(
   const assets: ResolvedProjectAsset[] = [];
   const assetRouteMap: Record<string, ResolvedProjectAsset> = {};
   const assetsByAbsolutePath: Record<string, ResolvedProjectAsset> = {};
+  const resolvedProjectDir = safeRealpath(projectDir);
+  const realDirCache = new Map<string, string>();
+  const resolveRealDir = (dir: string): string => {
+    let real = realDirCache.get(dir);
+    if (real === undefined) {
+      real = safeRealpath(dir);
+      realDirCache.set(dir, real);
+    }
+    return real;
+  };
 
   for (const [absPath, refs] of refMap.entries()) {
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(absPath);
+    } catch {
+      continue;
+    }
+    let resolvedFile: string;
+    let bytes: number;
+    if (lstat.isSymbolicLink()) {
+      resolvedFile = safeRealpath(absPath);
+      try {
+        const targetStat = fs.statSync(resolvedFile);
+        if (!targetStat.isFile()) continue;
+        bytes = targetStat.size;
+      } catch {
+        continue;
+      }
+    } else if (lstat.isFile()) {
+      resolvedFile = path.join(resolveRealDir(path.dirname(absPath)), path.basename(absPath));
+      bytes = lstat.size;
+    } else {
+      continue;
+    }
+
     // Only files whose real path stays inside the project are servable over HTTP
-    if (!isRealPathInsideRoot(projectDir, absPath)) continue;
-    const record = buildStaticAssetRecord(
-      projectDir,
+    const relFromRoot = path.relative(resolvedProjectDir, resolvedFile);
+    if (
+      relFromRoot === '' ||
+      relFromRoot === '..' ||
+      relFromRoot.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relFromRoot)
+    ) {
+      continue;
+    }
+
+    const record = buildStaticAssetRecordFromResolved(
+      resolvedProjectDir,
       absPath,
+      resolvedFile,
+      bytes,
       httpRoutePrefix,
       includeDataUris,
       Array.from(refs)
@@ -1551,7 +1642,6 @@ export function resolveReactNativeProject(
         : 'bare-rn';
 
   const tsconfigPaths = readTsconfigPaths(resolvedDir);
-  const localPackages = discoverLocalNodeModules(resolvedDir, allDeps, platform);
   const { assets, assetRouteMap, assetsByAbsolutePath } = discoverProjectAssets(
     resolvedDir,
     tsconfigPaths,
@@ -1559,7 +1649,8 @@ export function resolveReactNativeProject(
     includeDataUris
   );
 
-  return {
+  let cachedLocalPackages: Record<string, LocalPackageResolution> | undefined;
+  const resolvedProject: ResolvedReactNativeProject = {
     projectDir: resolvedDir,
     name: pkgName,
     projectKind,
@@ -1572,13 +1663,20 @@ export function resolveReactNativeProject(
     dependencies,
     devDependencies,
     tsconfigPaths,
-    localPackages,
+    get localPackages(): Record<string, LocalPackageResolution> {
+      if (cachedLocalPackages === undefined) {
+        cachedLocalPackages = discoverLocalNodeModules(resolvedDir, allDeps, platform);
+      }
+      return cachedLocalPackages;
+    },
     httpRoutePrefix,
     assets,
     assetRouteMap,
     assetsByAbsolutePath,
     checkedPaths,
   };
+
+  return resolvedProject;
 }
 
 // ============================================================================
@@ -1778,7 +1876,7 @@ export function createProjectResolverPlugin(
   const getOrCreateAsset = (absPath: string): ResolvedProjectAsset | null => {
     const existing = resolved.assetsByAbsolutePath[absPath];
     if (existing) {
-      if (assetMode === 'data-uri' && !existing.dataUri) {
+      if (assetMode !== 'http-route' && !existing.dataUri) {
         const refreshed = buildStaticAssetRecord(
           resolved.projectDir,
           absPath,
