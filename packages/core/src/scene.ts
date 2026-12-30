@@ -2057,7 +2057,13 @@ function cloneLayoutShiftedInner(
       };
 }
 
-function cloneLayoutShifted(node: LayoutNode, dx: number, dy: number, shareImmutable = false): LayoutNode {
+function cloneLayoutShifted(
+  node: LayoutNode,
+  dx: number,
+  dy: number,
+  shareImmutable = false,
+  origin?: { from: LayoutNode; dx: number; dy: number; exact: boolean }
+): LayoutNode {
   const shift = !(Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6);
   shiftCloneExact = true;
   const out = cloneLayoutShiftedInner(
@@ -2070,10 +2076,11 @@ function cloneLayoutShifted(node: LayoutNode, dx: number, dy: number, shareImmut
     (dy | 0) === dy
   );
   if (shareImmutable && shift) {
+    const src = origin ? origin.from : node;
     // Break any prior frame's shift link so continuous scrolling never chains old frames.
-    layoutShiftOrigins.delete(node);
-    if (shiftCloneExact) {
-      layoutShiftOrigins.set(out, { from: node, dx, dy });
+    layoutShiftOrigins.delete(src);
+    if (shiftCloneExact && (!origin || origin.exact)) {
+      layoutShiftOrigins.set(out, origin ? { from: origin.from, dx: origin.dx, dy: origin.dy } : { from: node, dx, dy });
     }
   }
   return out;
@@ -2237,7 +2244,20 @@ function layoutCached(
             return hitResult;
           }
           const first = firstPlace.get(hitResult) ?? { result: hitResult, x: hitX, y: hitY };
-          const shifted = cloneLayoutShifted(first.result, available.x - first.x, available.y - first.y, true);
+          const totalDx = available.x - first.x;
+          const totalDy = available.y - first.y;
+          const incrementalOriginExact =
+            first.result === hitResult ||
+            ((dx | 0) === dx &&
+              (dy | 0) === dy &&
+              ((hitX - first.x) | 0) === hitX - first.x &&
+              ((hitY - first.y) | 0) === hitY - first.y);
+          const shifted = cloneLayoutShifted(first.result, totalDx, totalDy, true, {
+            from: hitResult,
+            dx,
+            dy,
+            exact: incrementalOriginExact,
+          });
           firstPlace.set(shifted, first);
           // Re-anchor cached entry at the latest origin so subsequent frames at this origin
           // become 0-shift reference hits.

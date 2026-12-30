@@ -4843,10 +4843,6 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip
 
         try {
           if (display) {
-            const hasNonAscii = /[^\x00-\x7f]/.test(display);
-            if (hasNonAscii) {
-              ensureWorkerCjkFonts(display);
-            }
             const baseFamilies = st.fontFamily
               ? [st.fontFamily, 'SF Pro', 'sans-serif']
               : ['SF Pro', 'SF Pro Text', 'sans-serif'];

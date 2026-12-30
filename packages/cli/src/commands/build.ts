@@ -1200,6 +1200,10 @@ function buildStaticIndexHtml(
 
   let html = templateHtml.replace('</head>', `${preloadTags.join('\n')}\n</head>`);
   html = html.replace(runtimeTag, injection);
+  html = html.replace(
+    /<link\s+rel="manifest"\s+href="[^"]*"\s*\/>/,
+    '<link rel="manifest" href="./site.webmanifest" />'
+  );
 
   // Ensure zero root-absolute worker fallback literal remains in static HTML
   html = html.replace(
@@ -1344,6 +1348,10 @@ function buildWebViewStaticIndexHtml(
     );
   }
   let html = templateHtml.replace(runtimeTag, injection);
+  html = html.replace(
+    /<link\s+rel="manifest"\s+href="[^"]*"\s*\/>/,
+    '<link rel="manifest" href="./site.webmanifest" />'
+  );
   html = html.replace(": '/compositor-worker.js';", ": 'compositor-worker.js';");
   return html;
 }
