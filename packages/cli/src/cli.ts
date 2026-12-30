@@ -3474,6 +3474,7 @@ async function runServe(
         const files = [...savedFiles];
         savedFiles.clear();
         if (studio) {
+          studio.session.invalidateFileListCache();
           void studio.live.externalChange(files, (file) => studio.session.isStudioWrite(file));
         } else {
           void swiftRebuilds.request(rel);
