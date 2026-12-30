@@ -265,6 +265,15 @@ export interface LoadSwiftWasmOptions {
   fetchFn?: typeof fetch;
   /** When true (default), issues a lightweight HEAD request on warm cache lookup if expectedEtag/expectedSha256 is not explicitly provided. */
   revalidateEtag?: boolean;
+  /**
+   * Controls warm cache revalidation when `expectedEtag`/`expectedSha256` are not explicitly provided:
+   * - `'blocking'` (default when `revalidateEtag !== false`): awaits a `HEAD` request before returning cached bytes.
+   * - `'background'`: returns cached bytes immediately (stale-while-revalidate) and refreshes asynchronously on ETag mismatch.
+   * - `'none'`: skips `HEAD` revalidation (equivalent to `revalidateEtag: false`).
+   */
+  revalidationMode?: 'blocking' | 'background' | 'none';
+  /** Optional hook invoked when `'background'` revalidation completes or fails. */
+  onBackgroundRevalidate?: (result: { updated: boolean; etag: string | null; error?: unknown }) => void;
   /** Disable WebAssembly.compileStreaming (for tests/fallbacks). */
   disableStreaming?: boolean;
 }
@@ -446,7 +455,7 @@ export class MemoryWasmByteCache implements WasmByteCacheStore {
     if (!found) return null;
     return {
       ...found,
-      bytes: new Uint8Array(found.bytes),
+      bytes: found.bytes.subarray(),
     };
   }
 
@@ -454,7 +463,7 @@ export class MemoryWasmByteCache implements WasmByteCacheStore {
     const bytes = assertValidWasmCacheBytes(entry.bytes);
     this.map.set(entry.url, {
       ...entry,
-      bytes: new Uint8Array(bytes),
+      bytes: bytes.subarray(),
       byteLength: bytes.byteLength,
     });
   }
@@ -580,13 +589,18 @@ export class IndexedDBWasmByteCache implements WasmByteCacheStore {
     const bytes = assertValidWasmCacheBytes(entry.bytes);
     const db = await this.openDb();
     if (!db) return;
-    // Store an owned ArrayBuffer/Uint8Array copy — NEVER a WebAssembly.Module
+    // Store raw Uint8Array bytes — NEVER a WebAssembly.Module.
+    // Avoid a redundant full-buffer copy when `bytes` already covers its backing ArrayBuffer.
+    const storedBytes =
+      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes
+        : bytes.slice();
     const record: WasmByteCacheEntry = {
       cacheKey: entry.cacheKey,
       url: entry.url,
       etag: normalizeEtag(entry.etag),
       sha256: entry.sha256 ?? null,
-      bytes: bytes.slice(),
+      bytes: storedBytes,
       byteLength: bytes.byteLength,
       storedAt: entry.storedAt || Date.now(),
     };
@@ -657,6 +671,8 @@ export async function loadSwiftWasmWithCache(
   const cache = options.cache ?? null;
   const expectedEtag = normalizeEtag(options.expectedEtag);
   const expectedSha256 = options.expectedSha256 ?? null;
+  const revalidationMode: 'blocking' | 'background' | 'none' =
+    options.revalidationMode ?? (options.revalidateEtag === false ? 'none' : 'blocking');
   let cacheInvalidated = false;
 
   if (cache) {
@@ -669,7 +685,7 @@ export async function loadSwiftWasmWithCache(
       } else if (expectedSha256 !== null) {
         const cachedSha = cached.sha256 ?? extractSha256FromEtag(cached.etag) ?? (await computeSha256Hex(cached.bytes));
         isFresh = cachedSha === expectedSha256;
-      } else if (options.revalidateEtag !== false) {
+      } else if (revalidationMode === 'blocking') {
         try {
           const headResp = await fetchImpl(options.url, {
             method: 'HEAD',
@@ -685,6 +701,54 @@ export async function loadSwiftWasmWithCache(
           // Offline or HEAD unsupported: serve cached bytes
           isFresh = true;
         }
+      } else if (revalidationMode === 'background') {
+        // Stale-while-revalidate: return cached bytes immediately and refresh asynchronously.
+        void (async () => {
+          try {
+            const headResp = await fetchImpl(options.url, {
+              method: 'HEAD',
+              cache: 'no-store',
+            });
+            if (!headResp.ok) {
+              options.onBackgroundRevalidate?.({ updated: false, etag: cached.etag });
+              return;
+            }
+            const serverEtag = normalizeEtag(headResp.headers.get('etag'));
+            if (!serverEtag || cached.etag === serverEtag) {
+              options.onBackgroundRevalidate?.({ updated: false, etag: cached.etag });
+              return;
+            }
+            const freshResp = await fetchImpl(options.url, { cache: 'no-store' });
+            if (!freshResp.ok) {
+              options.onBackgroundRevalidate?.({
+                updated: false,
+                etag: cached.etag,
+                error: new Error(`Background refresh failed (HTTP ${freshResp.status})`),
+              });
+              return;
+            }
+            const freshBuf = await freshResp.arrayBuffer();
+            const freshBytes = new Uint8Array(freshBuf);
+            const freshEtag = normalizeEtag(freshResp.headers.get('etag')) ?? serverEtag;
+            const freshSha256 =
+              extractSha256FromEtag(freshEtag) ??
+              (!freshEtag ? await computeSha256Hex(freshBytes) : null);
+            const freshVersionToken = freshEtag ?? freshSha256 ?? String(freshBytes.byteLength);
+            await cache.put({
+              cacheKey: buildWasmCacheKey(options.url, freshVersionToken),
+              url: options.url,
+              etag: freshEtag,
+              sha256: freshSha256,
+              bytes: freshBytes,
+              byteLength: freshBytes.byteLength,
+              storedAt: Date.now(),
+            });
+            options.onBackgroundRevalidate?.({ updated: true, etag: freshEtag });
+          } catch (error) {
+            // Swallow background network/storage errors so callers never see unhandled rejections.
+            options.onBackgroundRevalidate?.({ updated: false, etag: cached.etag, error });
+          }
+        })();
       }
 
       if (isFresh) {

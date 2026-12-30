@@ -2591,6 +2591,8 @@ function collectSdkFilesSorted(dir: string): string[] {
   return out;
 }
 
+const DEFAULT_OPENPEACH_SDK_HASH_TTL_MS = 2_000;
+
 interface CachedOpenPeachSdkHash {
   sdkPackageDir: string;
   sdkHash: string;
@@ -2598,6 +2600,7 @@ interface CachedOpenPeachSdkHash {
   compilerFlags: string[];
   files: string[];
   fileStats: Array<{ path: string; mtimeMs: number; size: number }>;
+  checkedAt: number;
 }
 
 const openPeachSdkHashCache = new Map<string, CachedOpenPeachSdkHash>();
@@ -2654,7 +2657,12 @@ function copyWasmWithAppEntrySectionSync(
  * compiler flags. Used to key the prebuilt SDK cache under `.openpeach-cache/swiftwasm`.
  */
 export function computeOpenPeachSdkHash(
-  options: Pick<BuildOpenPeachSdkOptions, 'workspaceRoot' | 'swiftSdk' | 'compilerFlags'> = {}
+  options: Pick<BuildOpenPeachSdkOptions, 'workspaceRoot' | 'swiftSdk' | 'compilerFlags'> & {
+    /** Bypass the in-memory TTL and stat cache to force a fresh disk walk and SHA-256 recomputation. */
+    bypassCache?: boolean;
+    /** Revalidation TTL in milliseconds (defaults to 2000 ms). Pass 0 to always re-stat files. */
+    ttlMs?: number;
+  } = {}
 ): {
   sdkPackageDir: string;
   sdkHash: string;
@@ -2669,15 +2677,28 @@ export function computeOpenPeachSdkHash(
     ...DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS,
     ...(options.compilerFlags ?? []),
   ];
+  const bypassCache = options.bypassCache === true;
+  const ttlMs = options.ttlMs ?? DEFAULT_OPENPEACH_SDK_HASH_TTL_MS;
+
+  const cacheKey = `${sdkPackageDir}\0${swiftSdk}\0${JSON.stringify(compilerFlags)}`;
+  const cached = openPeachSdkHashCache.get(cacheKey);
+  const now = performance.now();
+  if (!bypassCache && cached && ttlMs > 0 && now - cached.checkedAt < ttlMs) {
+    return {
+      sdkPackageDir: cached.sdkPackageDir,
+      sdkHash: cached.sdkHash,
+      swiftSdk: cached.swiftSdk,
+      compilerFlags: [...cached.compilerFlags],
+      files: [...cached.files],
+    };
+  }
 
   const manifestPath = path.join(sdkPackageDir, 'Package.swift');
   const sourcesDir = path.join(sdkPackageDir, 'Sources');
   const sourceFiles = collectSdkFilesSorted(sourcesDir);
   const files = fs.existsSync(manifestPath) ? [manifestPath, ...sourceFiles] : sourceFiles;
 
-  const cacheKey = `${sdkPackageDir}\0${swiftSdk}\0${JSON.stringify(compilerFlags)}`;
-  const cached = openPeachSdkHashCache.get(cacheKey);
-  if (cached && cached.fileStats.length === files.length) {
+  if (!bypassCache && cached && cached.fileStats.length === files.length) {
     let allMatch = true;
     for (let i = 0; i < files.length; i++) {
       const abs = files[i]!;
@@ -2698,6 +2719,7 @@ export function computeOpenPeachSdkHash(
       }
     }
     if (allMatch) {
+      cached.checkedAt = performance.now();
       return {
         sdkPackageDir: cached.sdkPackageDir,
         sdkHash: cached.sdkHash,
@@ -2730,6 +2752,7 @@ export function computeOpenPeachSdkHash(
     compilerFlags: [...compilerFlags],
     files: [...files],
     fileStats,
+    checkedAt: performance.now(),
   });
 
   return {
@@ -4046,9 +4069,12 @@ function cModulesInput(
   };
 }
 
+type OpenPeachSdkHashInfo = ReturnType<typeof computeOpenPeachSdkHash>;
+
 interface PreparedProject {
   scan: ScannedSwiftUIProject;
   cModules: PreparedCModules | undefined;
+  sdkInfo?: OpenPeachSdkHashInfo;
 }
 
 type PrepareProjectOptions = Pick<
@@ -4057,9 +4083,19 @@ type PrepareProjectOptions = Pick<
 >;
 
 /** Scans the project and builds what its own sources need first: Swift packages and C libraries. */
-function* prepareProject(projectDir: string, options: PrepareProjectOptions): Steps<PreparedProject> {
-  const scan = yield* withSwiftPackages(scanSwiftUIProject(projectDir, { env: options.env }), options);
-  return yield* prepareLibraries(scan, options);
+function* prepareProject(
+  projectDir: string,
+  options: PrepareProjectOptions,
+  precomputedSdkInfo?: OpenPeachSdkHashInfo
+): Steps<PreparedProject> {
+  const sdkInfoBox: { value?: OpenPeachSdkHashInfo } = { value: precomputedSdkInfo };
+  const scan = yield* withSwiftPackages(
+    scanSwiftUIProject(projectDir, { env: options.env }),
+    options,
+    sdkInfoBox
+  );
+  const prepared = yield* prepareLibraries(scan, options);
+  return { ...prepared, sdkInfo: sdkInfoBox.value };
 }
 
 function* prepareLibraries(scan: ScannedSwiftUIProject, options: PrepareProjectOptions): Steps<PreparedProject> {
@@ -4069,7 +4105,8 @@ function* prepareLibraries(scan: ScannedSwiftUIProject, options: PrepareProjectO
 
 function swiftPackagesInput(
   scan: ScannedSwiftUIProject,
-  options: PrepareProjectOptions
+  options: PrepareProjectOptions,
+  sdkInfoBox?: { value?: OpenPeachSdkHashInfo }
 ): PrepareSwiftPackagesInput | null {
   if ((options.pipeline ?? scan.pipeline) !== 'framework') return null;
   const packages = resolveExternalSwiftDependencies(scan, []).emittedDependencies;
@@ -4078,6 +4115,8 @@ function swiftPackagesInput(
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
   const sdkPaths = resolveSwiftWasmSdkPaths(swiftSdk);
   if (!sdkPaths) throw new Error(`The Swift SDK "${swiftSdk}" isn't installed, and Swift packages need its modules`);
+  const sdkInfo = sdkInfoBox?.value ?? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk });
+  if (sdkInfoBox) sdkInfoBox.value = sdkInfo;
   return {
     packages: packages.map(({ identity, packageClause, products, traits }) => ({
       identity,
@@ -4090,7 +4129,7 @@ function swiftPackagesInput(
     toolchainModulesDir: path.join(sdkPaths.swiftResourcesPath, 'wasi'),
     // `import Darwin` becomes an import of the module that stands in for it.
     sdkModules: new Set([...OPENPEACH_SDK_PRODUCTS, 'Darwin']),
-    sdkHash: computeOpenPeachSdkHash({ workspaceRoot, swiftSdk }).sdkHash,
+    sdkHash: sdkInfo.sdkHash,
     env: options.env ?? process.env,
   };
 }
@@ -4098,9 +4137,10 @@ function swiftPackagesInput(
 /** Replaces the packages that SwiftPM can't build for wasm by targets compiled with the app. */
 function* withSwiftPackages(
   scan: ScannedSwiftUIProject,
-  options: PrepareProjectOptions
+  options: PrepareProjectOptions,
+  sdkInfoBox?: { value?: OpenPeachSdkHashInfo }
 ): Steps<ScannedSwiftUIProject> {
-  const input = swiftPackagesInput(scan, options);
+  const input = swiftPackagesInput(scan, options, sdkInfoBox);
   if (!input) return scan;
   const replaced = new Set<string>();
   const packageTargets: DiscoveredLocalSwiftPackageTarget[] = [];
@@ -4302,7 +4342,7 @@ export function computeProjectSwiftWasmContentHash(
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, options.sharedCacheDir);
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
-  const { scan, cModules } = runStepsSync(prepareProject(projectDir, options));
+  const { scan, cModules, sdkInfo: preparedSdkInfo } = runStepsSync(prepareProject(projectDir, options));
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const wasmOptMode = normalizeWasmOptMode(options.wasmOpt, options.env);
   const discoveredTargets =
@@ -4322,7 +4362,7 @@ export function computeProjectSwiftWasmContentHash(
       : undefined;
   const sdkInfo =
     pipeline === 'framework'
-      ? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk })
+      ? (preparedSdkInfo ?? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk }))
       : null;
   const packageSwift =
     pipeline === 'framework'
@@ -4384,7 +4424,8 @@ function planSwiftWasmBuild(
   scan: ScannedSwiftUIProject,
   options: BuildSwiftWasmOptions,
   cModules: PreparedCModules | undefined,
-  started: number
+  started: number,
+  precomputedSdkInfo?: OpenPeachSdkHashInfo
 ): SwiftWasmBuildPlan {
   const { workspaceRoot, projectHash, cacheDir } = resolveProjectCacheDir(scan, options);
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, {
@@ -4419,7 +4460,7 @@ function planSwiftWasmBuild(
       : discoveredTargets.map((t) => t.name);
   const sdkInfo =
     pipeline === 'framework'
-      ? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk })
+      ? (precomputedSdkInfo ?? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk }))
       : null;
   const sdkPrebuiltCacheDir = sdkInfo
     ? path.join(sharedCacheDir, `sdk-${sdkInfo.sdkHash.slice(0, 16)}`)
@@ -4895,8 +4936,8 @@ function planSwiftWasmBuild(
     stagedSourcesAreCurrent: () =>
       scanSwiftUIProject(scan.rootDir, { env: options.env }).sourceSha256 === scan.sourceSha256,
     replan: () => {
-      const fresh = runStepsSync(prepareProject(scan.rootDir, options));
-      return planSwiftWasmBuild(fresh.scan, options, fresh.cModules, started);
+      const fresh = runStepsSync(prepareProject(scan.rootDir, options, sdkInfo ?? undefined));
+      return planSwiftWasmBuild(fresh.scan, options, fresh.cModules, started, fresh.sdkInfo ?? sdkInfo ?? undefined);
     },
     locateBuiltWasm,
     complete,
@@ -5660,9 +5701,9 @@ function buildSwiftWasmProjectOnce(projectDir: string, options: BuildSwiftWasmOp
     : options;
 
   const started = performance.now();
-  const { scan, cModules } = runStepsSync(prepareProject(projectDir, effectiveOptions));
+  const { scan, cModules, sdkInfo } = runStepsSync(prepareProject(projectDir, effectiveOptions));
   warnAboutProject({ scan, cModules });
-  const initialPlan = planSwiftWasmBuild(scan, effectiveOptions, cModules, started);
+  const initialPlan = planSwiftWasmBuild(scan, effectiveOptions, cModules, started, sdkInfo);
   const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
     ...res,
     buildProfile: 'full',
@@ -5838,9 +5879,9 @@ async function buildSwiftWasmProjectOnceAsync(
     : options;
 
   const started = performance.now();
-  const { scan, cModules } = await runStepsAsync(prepareProject(projectDir, effectiveOptions));
+  const { scan, cModules, sdkInfo } = await runStepsAsync(prepareProject(projectDir, effectiveOptions));
   warnAboutProject({ scan, cModules });
-  const initialPlan = planSwiftWasmBuild(scan, effectiveOptions, cModules, started);
+  const initialPlan = planSwiftWasmBuild(scan, effectiveOptions, cModules, started, sdkInfo);
   const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
     ...res,
     buildProfile: 'full',
