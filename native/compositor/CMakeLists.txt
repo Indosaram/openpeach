@@ -218,6 +218,15 @@ elseif(WIN32)
     fontsub
     opengl32
   )
+  if(EXISTS "${SKIA_LIB_DIR}/icudtl.dat")
+    configure_file("${SKIA_LIB_DIR}/icudtl.dat" "${CMAKE_BINARY_DIR}/icudtl.dat" COPYONLY)
+    add_custom_command(TARGET openpeach_compositor POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${SKIA_LIB_DIR}/icudtl.dat"
+        "${CMAKE_BINARY_DIR}/icudtl.dat"
+      COMMENT "Copying Skia icudtl.dat alongside openpeach_compositor.dll"
+    )
+  endif()
 elseif(UNIX)
   find_package(PkgConfig QUIET)
   find_library(VULKAN_LIB NAMES vulkan)
