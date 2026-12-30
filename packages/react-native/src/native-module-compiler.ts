@@ -10,6 +10,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolvePackageRoot } from '../../core/src/package-paths.ts';
 import { dlopen, FFIType, ptr, suffix, type FFIFunction } from 'bun:ffi';
 import {
   registerNativeModule,
@@ -303,10 +304,10 @@ export function compileAndLoadDeviceModule(
     forceRebuild?: boolean;
   } = {}
 ): LoadedNativeModule<OpenPeachDeviceNativeModule> {
-  const defaultSource = path.resolve(
-    import.meta.dir,
-    '../native/OpenPeachRNDeviceModule.c'
-  );
+  const localSource = path.resolve(import.meta.dir, '../native/OpenPeachRNDeviceModule.c');
+  const defaultSource = fs.existsSync(localSource)
+    ? localSource
+    : path.join(resolvePackageRoot(), 'packages/react-native/native/OpenPeachRNDeviceModule.c');
 
   return compileAndRegisterNativeModule({
     sourcePath: options.sourcePath ?? defaultSource,
