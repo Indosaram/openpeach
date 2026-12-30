@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import type { CanvasKit } from 'canvaskit-wasm';
 import {
   computeLayout,
   createSkiaTextMeasurer,
+  DEFAULT_MEASURE_CACHE_MAX,
   getSkiaFontProvider,
   getTextMeasurer,
   installSkiaTextMeasurer,
@@ -212,5 +214,197 @@ describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)',
       Math.ceil(w1) + 2
     )!;
     expect(fallback.lines.length).toBe(2);
+  });
+
+  function createCountingCanvasKit(ck: CanvasKit): { ck: CanvasKit; getBuilds: () => number; resetBuilds: () => void } {
+    let builds = 0;
+    const pbProxy = new Proxy(ck.ParagraphBuilder, {
+      get(target, prop, receiver) {
+        if (prop === 'MakeFromFontProvider') {
+          return (...args: Parameters<typeof target.MakeFromFontProvider>) => {
+            builds++;
+            return target.MakeFromFontProvider(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const ckProxy = new Proxy(ck, {
+      get(target, prop, receiver) {
+        if (prop === 'ParagraphBuilder') return pbProxy;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    return {
+      ck: ckProxy,
+      getBuilds: () => builds,
+      resetBuilds: () => {
+        builds = 0;
+      },
+    };
+  }
+
+  test('O(1) LRU eviction keeps hot entries alive at capacity and evicts only the oldest entry', async () => {
+    const rawCk = await getCanvasKit();
+    const provider = getSkiaFontProvider(rawCk).fontProvider;
+    const { ck, getBuilds, resetBuilds } = createCountingCanvasKit(rawCk);
+    const measurer = createSkiaTextMeasurer(ck, provider, { maxEntries: 3 });
+    const style = { fontSize: 16 };
+
+    // Fill cache to capacity: [A, B, C]
+    const a1 = measurer('Alpha', style, Infinity)!;
+    const b1 = measurer('Beta', style, Infinity)!;
+    const c1 = measurer('Gamma', style, Infinity)!;
+    expect(getBuilds()).toBe(3);
+
+    // Touch A to promote it to MRU: [B, C, A]
+    resetBuilds();
+    const a2 = measurer('Alpha', style, Infinity)!;
+    expect(a2).toBe(a1);
+    expect(getBuilds()).toBe(0);
+
+    // Insert D -> should evict B (oldest), keeping C and A: [C, A, D]
+    measurer('Delta', style, Infinity);
+    expect(getBuilds()).toBe(1);
+
+    // A and C must still be cached hits (0 builds); B must miss (1 build)
+    resetBuilds();
+    expect(measurer('Alpha', style, Infinity)).toBe(a1);
+    expect(measurer('Gamma', style, Infinity)).toBe(c1);
+    expect(getBuilds()).toBe(0);
+
+    const b2 = measurer('Beta', style, Infinity)!;
+    expect(getBuilds()).toBe(1);
+    expect(b2).toEqual(b1);
+  });
+
+  test('caches empty-string fallback measurements by style and freezes returned TextMetrics', async () => {
+    const rawCk = await getCanvasKit();
+    const provider = getSkiaFontProvider(rawCk).fontProvider;
+    const { ck, getBuilds, resetBuilds } = createCountingCanvasKit(rawCk);
+    const measurer = createSkiaTextMeasurer(ck, provider);
+    const uncached = createSkiaTextMeasurer(rawCk, provider, { maxEntries: 0 });
+
+    // Empty string, null, undefined across different maxWidths share the same style entry
+    const e1 = measurer('', { fontSize: 16 }, 100)!;
+    expect(getBuilds()).toBe(1);
+    expect(measurer('', { fontSize: 16 }, 300)).toBe(e1);
+    expect(measurer(null, { fontSize: 16 }, 200)).toBe(e1);
+    expect(measurer(undefined, { fontSize: 16 }, Infinity)).toBe(e1);
+    expect(getBuilds()).toBe(1);
+    expect(e1).toEqual(uncached('', { fontSize: 16 }, 100)!);
+
+    // Different fontSize or explicit lineHeight gets its own accurate entry
+    resetBuilds();
+    const e24 = measurer('', { fontSize: 24 }, 200)!;
+    expect(getBuilds()).toBe(1);
+    expect(e24.height).toBeGreaterThan(e1.height);
+    expect(measurer('', { fontSize: 24 }, 400)).toBe(e24);
+    expect(getBuilds()).toBe(1);
+
+    resetBuilds();
+    const explicit = measurer('', { fontSize: 16, lineHeight: 28 }, 200)!;
+    expect(getBuilds()).toBe(0);
+    expect(explicit.height).toBe(28);
+    expect(measurer('', { fontSize: 16, lineHeight: 28 }, 400)).toBe(explicit);
+
+    // Returned metrics (empty and non-empty) are frozen to prevent cache corruption
+    const nonEmpty = measurer('Immutable sample', { fontSize: 16 }, 200)!;
+    expect(Object.isFrozen(e1)).toBe(true);
+    expect(Object.isFrozen(e1.lines)).toBe(true);
+    expect(Object.isFrozen(e1.lineMetrics)).toBe(true);
+    expect(Object.isFrozen(nonEmpty)).toBe(true);
+    expect(Object.isFrozen(nonEmpty.lines)).toBe(true);
+    expect(Object.isFrozen(nonEmpty.lineMetrics)).toBe(true);
+    expect(Object.isFrozen(nonEmpty.lineMetrics![0])).toBe(true);
+  });
+
+  test('exact metric parity across normal, wrapped, CJK/emoji, empty string, and varied styles/widths', async () => {
+    const rawCk = await getCanvasKit();
+    const provider = getSkiaFontProvider(rawCk).fontProvider;
+    const cachedMeasurer = createSkiaTextMeasurer(rawCk, provider);
+    const uncachedMeasurer = createSkiaTextMeasurer(rawCk, provider, { maxEntries: 0 });
+
+    const cases: Array<{ text: string; style: Record<string, unknown>; maxWidth: number }> = [
+      { text: '', style: { fontSize: 15 }, maxWidth: 200 },
+      { text: '', style: { fontSize: 20, lineHeight: 26 }, maxWidth: 120 },
+      { text: 'Normal single line label', style: { fontSize: 17, fontWeight: '600' }, maxWidth: Infinity },
+      { text: 'Wrapped paragraph with multiple words to force line breaks cleanly', style: { fontSize: 15, lineHeight: 22 }, maxWidth: 140 },
+      { text: '안녕하세요 서울 오픈피치 텍스트 측정 테스트', style: { fontSize: 16 }, maxWidth: 120 },
+      { text: '日本語のテキスト計測と改行テスト', style: { fontSize: 16, letterSpacing: 0.5 }, maxWidth: 130 },
+      { text: '🚀 Rocket launch 🎉 with emoji & Latin mix', style: { fontSize: 17 }, maxWidth: 160 },
+      { text: 'Ellipsis truncation test for a very long label', style: { fontSize: 14, maxLines: 1, ellipsis: '…' }, maxWidth: 90 },
+      { text: 'Tabular 123,456.78', style: { fontSize: 16, fontTraits: 2, textAlign: 'right' }, maxWidth: 200 },
+    ];
+
+    // Measure twice to verify both cold miss and warm hit match uncached output identically
+    for (const c of cases) {
+      const expected = uncachedMeasurer(c.text, c.style, c.maxWidth)!;
+      const cold = cachedMeasurer(c.text, c.style, c.maxWidth)!;
+      const warm = cachedMeasurer(c.text, c.style, c.maxWidth)!;
+      expect(cold).toEqual(expected);
+      expect(warm).toBe(cold);
+    }
+  });
+
+  test(
+    'stress test: 2,500 unique strings across repeated frames have 100% hit rate past old 2,048 cliff',
+    async () => {
+      const rawCk = await getCanvasKit();
+      const provider = getSkiaFontProvider(rawCk).fontProvider;
+      const { ck, getBuilds, resetBuilds } = createCountingCanvasKit(rawCk);
+      expect(DEFAULT_MEASURE_CACHE_MAX).toBe(16_384);
+      const measurer = createSkiaTextMeasurer(ck, provider);
+      const style = { fontSize: 15 };
+      const strings = Array.from({ length: 2500 }, (_, i) => `Row item #${i} ($${(i * 1.37).toFixed(2)})`);
+
+      // Frame 1: cold populate (at least 1 ParagraphBuilder per unique string)
+      for (const s of strings) {
+        measurer(s, style, 220);
+      }
+      expect(getBuilds()).toBeGreaterThanOrEqual(2500);
+
+      // Frames 2 & 3: zero Skia rebuilds (no 2,048 cache-clear cliff)
+      resetBuilds();
+      for (let frame = 0; frame < 2; frame++) {
+        for (const s of strings) {
+          measurer(s, style, 220);
+        }
+      }
+      expect(getBuilds()).toBe(0);
+    },
+    20_000
+  );
+
+  test('streaming window with bounded capacity preserves hot working set without cache-wipe thrashing', async () => {
+    const rawCk = await getCanvasKit();
+    const provider = getSkiaFontProvider(rawCk).fontProvider;
+    const { ck, getBuilds, resetBuilds } = createCountingCanvasKit(rawCk);
+    const measurer = createSkiaTextMeasurer(ck, provider, { maxEntries: 256 });
+    const style = { fontSize: 14 };
+
+    const hot = Array.from({ length: 120 }, (_, i) => `Hot header ${i}`);
+    const cold = Array.from({ length: 600 }, (_, i) => `Cold row ${i}`);
+
+    // Prime hot set
+    for (const s of hot) measurer(s, style, 200);
+    expect(getBuilds()).toBe(120);
+
+    // Stream cold items in small batches interleaved with hot-set touches (simulating scrolling)
+    resetBuilds();
+    for (let b = 0; b < 6; b++) {
+      // Touch 100 cold items (120 hot + 100 cold = 220 < 256 capacity)
+      for (let i = b * 100; i < (b + 1) * 100; i++) {
+        measurer(cold[i]!, style, 200);
+      }
+      // Re-measure hot set — every hot item should still be cached!
+      const buildsBeforeHot = getBuilds();
+      for (const s of hot) {
+        measurer(s, style, 200);
+      }
+      expect(getBuilds()).toBe(buildsBeforeHot);
+    }
+    // Only the 600 cold items caused builds; 0 rebuilds of hot items across all 6 frames
+    expect(getBuilds()).toBe(600);
   });
 });
