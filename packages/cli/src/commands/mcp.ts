@@ -735,7 +735,153 @@ export function createMcpServerController(initialOptions: McpServerOptions = {})
   };
 }
 
-type FramingMode = 'newline' | 'content-length';
+export type FramingMode = 'newline' | 'content-length';
+
+export interface McpStdinFramer {
+  push(chunk: Buffer | string): void;
+  end(): void;
+}
+
+/**
+ * Incremental O(N) stdio framer for MCP JSON-RPC streams.
+ * Supports both Content-Length (LSP-style) and newline-delimited framing without
+ * quadratic Buffer.concat reallocations across chunked payloads.
+ */
+export function createMcpStdinFramer(
+  onMessage: (rawJson: string, mode: FramingMode) => void
+): McpStdinFramer {
+  let pendingChunks: Buffer[] = [];
+  let bufferedBytes = 0;
+  let neededBytes: number | null = null;
+  let pendingBodyStart = 0;
+  let framing: FramingMode = 'newline';
+
+  const coalesce = (): Buffer => {
+    if (pendingChunks.length === 0) return Buffer.alloc(0);
+    if (pendingChunks.length === 1) return pendingChunks[0]!;
+    const merged = Buffer.concat(pendingChunks, bufferedBytes);
+    pendingChunks = [merged];
+    return merged;
+  };
+
+  const setRemaining = (rest: Buffer) => {
+    if (rest.length === 0) {
+      pendingChunks = [];
+      bufferedBytes = 0;
+    } else {
+      pendingChunks = [rest];
+      bufferedBytes = rest.length;
+    }
+  };
+
+  const drainBuffer = () => {
+    let buffer = coalesce();
+
+    try {
+      while (buffer.length > 0) {
+        if (neededBytes !== null) {
+          if (buffer.length < neededBytes) break;
+          const body = buffer.subarray(pendingBodyStart, neededBytes).toString('utf8');
+          buffer = buffer.subarray(neededBytes);
+          neededBytes = null;
+          pendingBodyStart = 0;
+          onMessage(body, 'content-length');
+          continue;
+        }
+
+        // Skip leading CR/LF whitespace between messages
+        let offset = 0;
+        while (offset < buffer.length && (buffer[offset] === 0x0d || buffer[offset] === 0x0a)) {
+          offset++;
+        }
+        if (offset > 0) {
+          buffer = buffer.subarray(offset);
+        }
+        if (buffer.length === 0) break;
+
+        const headerProbe = buffer.subarray(0, Math.min(buffer.length, 32)).toString('ascii');
+        if (/^Content-Length:/i.test(headerProbe)) {
+          framing = 'content-length';
+          const crlfIdx = buffer.indexOf('\r\n\r\n');
+          const lfIdx = buffer.indexOf('\n\n');
+          let headerEnd = -1;
+          let sepLen = 0;
+          if (crlfIdx !== -1 && (lfIdx === -1 || crlfIdx < lfIdx)) {
+            headerEnd = crlfIdx;
+            sepLen = 4;
+          } else if (lfIdx !== -1) {
+            headerEnd = lfIdx;
+            sepLen = 2;
+          }
+          if (headerEnd === -1) break;
+
+          const headerText = buffer.subarray(0, headerEnd).toString('ascii');
+          const match = /Content-Length:\s*(\d+)/i.exec(headerText);
+          if (!match) {
+            buffer = buffer.subarray(headerEnd + sepLen);
+            continue;
+          }
+          const contentLength = Number(match[1]);
+          const bodyStart = headerEnd + sepLen;
+          const totalNeeded = bodyStart + contentLength;
+          if (buffer.length < totalNeeded) {
+            neededBytes = totalNeeded;
+            pendingBodyStart = bodyStart;
+            break;
+          }
+
+          const body = buffer.subarray(bodyStart, totalNeeded).toString('utf8');
+          buffer = buffer.subarray(totalNeeded);
+          onMessage(body, 'content-length');
+        } else {
+          const nlIdx = buffer.indexOf(0x0a);
+          if (nlIdx === -1) break;
+          const line = buffer.subarray(0, nlIdx).toString('utf8').trim();
+          buffer = buffer.subarray(nlIdx + 1);
+          if (line.length > 0) {
+            onMessage(line, framing);
+          }
+        }
+      }
+    } finally {
+      setRemaining(buffer);
+    }
+  };
+
+  return {
+    push(chunk: Buffer | string) {
+      const next = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      if (next.length === 0) return;
+      pendingChunks.push(next);
+      bufferedBytes += next.length;
+
+      if (neededBytes !== null) {
+        if (bufferedBytes < neededBytes) return;
+      } else if (next.indexOf(0x0a) === -1) {
+        return;
+      }
+
+      drainBuffer();
+    },
+
+    end() {
+      if (neededBytes !== null) {
+        pendingChunks = [];
+        bufferedBytes = 0;
+        neededBytes = null;
+        pendingBodyStart = 0;
+        return;
+      }
+      if (bufferedBytes === 0) return;
+      const remaining = coalesce().toString('utf8').trim();
+      pendingChunks = [];
+      bufferedBytes = 0;
+      if (remaining.length > 0 && !/^Content-Length:/i.test(remaining)) {
+        onMessage(remaining, framing);
+      }
+    },
+  };
+}
 
 function frameMessage(response: JsonRpcResponse | JsonRpcResponse[], framing: FramingMode): string {
   const json = JSON.stringify(response);
@@ -782,8 +928,6 @@ export async function runMcpCommand(args: string[]): Promise<number> {
   });
   const writeOut = reserveStdout();
 
-  let buffer = Buffer.alloc(0);
-  let framing: FramingMode = 'newline';
   const pending = new Set<Promise<void>>();
 
   const answer = async (rawJson: string, mode: FramingMode) => {
@@ -811,58 +955,14 @@ export async function runMcpCommand(args: string[]): Promise<number> {
     pending.add(job);
   };
 
-  const drainBuffer = () => {
-    while (buffer.length > 0) {
-      // Skip leading CR/LF whitespace between messages
-      while (buffer.length > 0 && (buffer[0] === 0x0d || buffer[0] === 0x0a)) {
-        buffer = buffer.subarray(1);
-      }
-      if (buffer.length === 0) break;
-
-      const headerProbe = buffer.subarray(0, Math.min(buffer.length, 32)).toString('ascii');
-      if (/^Content-Length:/i.test(headerProbe)) {
-        framing = 'content-length';
-        const sepIdx = buffer.indexOf('\r\n\r\n');
-        const sepLen = sepIdx !== -1 ? 4 : 2;
-        const headerEnd = sepIdx !== -1 ? sepIdx : buffer.indexOf('\n\n');
-        if (headerEnd === -1) break;
-
-        const headerText = buffer.subarray(0, headerEnd).toString('ascii');
-        const match = /Content-Length:\s*(\d+)/i.exec(headerText);
-        if (!match) {
-          buffer = buffer.subarray(headerEnd + sepLen);
-          continue;
-        }
-        const contentLength = Number(match[1]);
-        const bodyStart = headerEnd + sepLen;
-        if (buffer.length < bodyStart + contentLength) break;
-
-        const body = buffer.subarray(bodyStart, bodyStart + contentLength).toString('utf8');
-        buffer = buffer.subarray(bodyStart + contentLength);
-        enqueueDispatch(body, 'content-length');
-      } else {
-        const nlIdx = buffer.indexOf(0x0a);
-        if (nlIdx === -1) break;
-        const line = buffer.subarray(0, nlIdx).toString('utf8').trim();
-        buffer = buffer.subarray(nlIdx + 1);
-        if (line.length > 0) {
-          enqueueDispatch(line, framing);
-        }
-      }
-    }
-  };
+  const framer = createMcpStdinFramer(enqueueDispatch);
 
   await new Promise<void>((resolve) => {
     process.stdin.on('data', (chunk: Buffer | string) => {
-      const next = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-      buffer = Buffer.concat([buffer, next]);
-      drainBuffer();
+      framer.push(chunk);
     });
     process.stdin.on('end', () => {
-      const remaining = buffer.toString('utf8').trim();
-      if (remaining.length > 0 && !/^Content-Length:/i.test(remaining)) {
-        enqueueDispatch(remaining, framing);
-      }
+      framer.end();
       void Promise.all(pending).then(() => resolve());
     });
     process.stdin.on('error', () => {
