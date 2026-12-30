@@ -284,68 +284,83 @@ function isExcludedDirectory(dirName: string): boolean {
  * while preserving string literals and newlines.
  */
 function stripSwiftComments(source: string): string {
-  let out = '';
+  if (source.indexOf('//') === -1 && source.indexOf('/*') === -1) {
+    return source;
+  }
+
+  const parts: string[] = [];
+  let sliceStart = 0;
   let i = 0;
   const n = source.length;
   let inString = false;
   let blockDepth = 0;
 
   while (i < n) {
-    const ch = source[i]!;
-    const next = i + 1 < n ? source[i + 1]! : '';
+    const ch = source.charCodeAt(i);
+    const next = i + 1 < n ? source.charCodeAt(i + 1) : 0;
 
     if (blockDepth > 0) {
-      if (ch === '/' && next === '*') {
+      if (ch === 47 /* / */ && next === 42 /* * */) {
         blockDepth += 1;
         i += 2;
-      } else if (ch === '*' && next === '/') {
+      } else if (ch === 42 /* * */ && next === 47 /* / */) {
         blockDepth -= 1;
         i += 2;
+        if (blockDepth === 0) {
+          sliceStart = i;
+        }
       } else {
-        if (ch === '\n') out += '\n';
+        if (ch === 10 /* \n */) parts.push('\n');
         i += 1;
       }
       continue;
     }
 
     if (inString) {
-      out += ch;
-      if (ch === '\\' && i + 1 < n) {
-        out += next;
+      if (ch === 92 /* \ */ && i + 1 < n) {
         i += 2;
         continue;
       }
-      if (ch === '"') {
+      if (ch === 34 /* " */) {
         inString = false;
       }
       i += 1;
       continue;
     }
 
-    if (ch === '"') {
+    if (ch === 34 /* " */) {
       inString = true;
-      out += ch;
       i += 1;
       continue;
     }
 
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < n && source[i] !== '\n') i += 1;
+    if (ch === 47 /* / */ && next === 47 /* / */) {
+      if (i > sliceStart) parts.push(source.slice(sliceStart, i));
+      const nl = source.indexOf('\n', i + 2);
+      if (nl === -1) {
+        sliceStart = n;
+        break;
+      }
+      i = nl;
+      sliceStart = nl;
       continue;
     }
 
-    if (ch === '/' && next === '*') {
+    if (ch === 47 /* / */ && next === 42 /* * */) {
+      if (i > sliceStart) parts.push(source.slice(sliceStart, i));
       blockDepth = 1;
       i += 2;
       continue;
     }
 
-    out += ch;
     i += 1;
   }
 
-  return out;
+  if (blockDepth === 0 && sliceStart < n) {
+    parts.push(source.slice(sliceStart, n));
+  }
+
+  return parts.join('');
 }
 
 /**
@@ -412,8 +427,7 @@ function stripPreviewBlocks(strippedSource: string): string {
   return result;
 }
 
-function isPreviewOnlySwiftFile(source: string): boolean {
-  const stripped = stripSwiftComments(source);
+function isPreviewOnlySwiftFile(stripped: string): boolean {
   if (!/#Preview\b/.test(stripped) && !/\bPreviewProvider\b/.test(stripped)) {
     return false;
   }
@@ -476,7 +490,10 @@ function extractRootViewFromAppBody(appBody: string): string | null {
   return fallbackContainer;
 }
 
-function detectAppEntry(swiftSources: string[]): {
+function detectAppEntry(
+  swiftSources: string[],
+  strippedByPath?: ReadonlyMap<string, string>
+): {
   appStructName: string | null;
   rootViewName: string | null;
   appDelegateName: string | null;
@@ -508,8 +525,7 @@ function detectAppEntry(swiftSources: string[]): {
   let fallbackUIKitMainSwift: string | null = null;
 
   for (const filePath of swiftSources) {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const stripped = stripSwiftComments(raw);
+    const stripped = strippedByPath?.get(filePath) ?? stripSwiftComments(fs.readFileSync(filePath, 'utf8'));
 
     const fileHasSwiftUI = importSwiftUIRe.test(stripped);
     const fileHasUIKit = importUIKitRe.test(stripped);
@@ -1289,8 +1305,28 @@ export function parsePbxprojSwiftPackages(
 ): { dependencies: ScannedSwiftPackageDependency[]; diagnostics: SwiftPackageDiagnostic[] } {
   const dependencies: ScannedSwiftPackageDependency[] = [];
   const diagnostics: SwiftPackageDiagnostic[] = [];
+  if (
+    !content.includes('XCRemoteSwiftPackageReference') &&
+    !content.includes('XCLocalSwiftPackageReference') &&
+    !content.includes('XCSwiftPackageProductDependency') &&
+    !/\.xcframework/i.test(content)
+  ) {
+    return { dependencies, diagnostics };
+  }
+
   const remoteByObjectId = new Map<string, ScannedSwiftPackageDependency>();
   const byIdentity = new Map<string, ScannedSwiftPackageDependency>();
+
+  // Scope to top-level `objects = { ... }` when present so we don't scan the outer wrapper.
+  let searchRegion = content;
+  const objectsMatch = /(?:^|\n)[ \t]*objects[ \t]*=[ \t]*\{/.exec(content);
+  if (objectsMatch) {
+    const objectsOpen = objectsMatch.index + objectsMatch[0].length - 1;
+    const objectsClose = findMatchingDelimiter(content, objectsOpen, '{', '}');
+    if (objectsClose >= 0) {
+      searchRegion = content.slice(objectsOpen + 1, objectsClose);
+    }
+  }
 
   // Scan top-level PBX object entries of the form:
   //   <OBJ_ID> /* optional comment */ = { ... isa = ...; ... };
@@ -1302,12 +1338,13 @@ export function parsePbxprojSwiftPackages(
   }
   const objects: PbxObject[] = [];
   let match: RegExpExecArray | null;
-  while ((match = entryHeaderRe.exec(content)) !== null) {
+  while ((match = entryHeaderRe.exec(searchRegion)) !== null) {
     const id = match[1]!;
     const openBrace = match.index + match[0].length - 1;
-    const closeBrace = findMatchingDelimiter(content, openBrace, '{', '}');
+    const closeBrace = findMatchingDelimiter(searchRegion, openBrace, '{', '}');
     if (closeBrace < 0) continue;
-    const body = content.slice(openBrace + 1, closeBrace);
+    entryHeaderRe.lastIndex = closeBrace + 1;
+    const body = searchRegion.slice(openBrace + 1, closeBrace);
     const isa = extractPbxScalarField(body, 'isa');
     if (
       isa === 'XCRemoteSwiftPackageReference' ||
@@ -1506,7 +1543,8 @@ function xcodeGenRequirement(fields: Record<string, string>): SwiftPackageRequir
 export function scanSwiftPackageDependencies(
   rootDir: string,
   projectType: SwiftProjectType,
-  projectFile: string | null
+  projectFile: string | null,
+  preloadedPbxprojContent?: string
 ): {
   swiftPackageDependencies: ScannedSwiftPackageDependency[];
   resolvedPins: SwiftPackageResolvedPin[];
@@ -1542,9 +1580,9 @@ export function scanSwiftPackageDependencies(
   // 1. Parse .xcodeproj/project.pbxproj if present
   if (projectType === 'xcodeproj' && projectFile) {
     const pbxprojPath = path.join(projectFile, 'project.pbxproj');
-    if (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile()) {
+    if (preloadedPbxprojContent !== undefined || (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile())) {
       try {
-        const content = fs.readFileSync(pbxprojPath, 'utf8');
+        const content = preloadedPbxprojContent ?? fs.readFileSync(pbxprojPath, 'utf8');
         const parsed = parsePbxprojSwiftPackages(content, pbxprojPath);
         for (const dep of parsed.dependencies) mergeDep(dep);
         diagnostics.push(...parsed.diagnostics);
@@ -1646,6 +1684,30 @@ export function scanSwiftPackageDependencies(
   };
 }
 
+interface CachedAssetDigest {
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  sha256: string;
+}
+
+const MAX_ASSET_DIGEST_CACHE_ENTRIES = 4096;
+const assetDigestCache = new Map<string, CachedAssetDigest>();
+
+const MAX_PROJECT_SHA256_CACHE_ENTRIES = 64;
+const projectSourceSha256Cache = new Map<string, string>();
+
+function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
 function computeSourceSha256(
   rootDir: string,
   projectType: SwiftProjectType,
@@ -1657,68 +1719,190 @@ function computeSourceSha256(
   packageResolvedPath: string | null,
   cModules: ScannedCModules | null,
   declaresAssetSymbols: boolean,
-  compilationConditions: string[]
+  compilationConditions: string[],
+  swiftBuffersByPath?: ReadonlyMap<string, Buffer>,
+  pbxprojBuffer?: Buffer
 ): string {
-  const hash = createHash('sha256');
-  hash.update(`projectType:${projectType}\n`);
-  if (!declaresAssetSymbols) hash.update('assetSymbols:off\n');
-  if (compilationConditions.length > 0) hash.update(`conditions:${compilationConditions.join(' ')}\n`);
-  if (projectFile) {
-    hash.update(`projectFile:${toPosixRelative(rootDir, projectFile)}\n`);
-    if (projectType === 'xcodeproj') {
-      const pbxprojPath = path.join(projectFile, 'project.pbxproj');
-      if (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile()) {
-        hash.update(`pbxproj:${toPosixRelative(rootDir, pbxprojPath)}\n`);
-        hash.update(fs.readFileSync(pbxprojPath));
-        hash.update('\n');
+  const updateBeforeAssets = (targets: Array<ReturnType<typeof createHash>>): void => {
+    const feed = (chunk: string | Buffer): void => {
+      for (const h of targets) h.update(chunk);
+    };
+
+    feed(`projectType:${projectType}\n`);
+    if (!declaresAssetSymbols) feed('assetSymbols:off\n');
+    if (compilationConditions.length > 0) feed(`conditions:${compilationConditions.join(' ')}\n`);
+    if (projectFile) {
+      feed(`projectFile:${toPosixRelative(rootDir, projectFile)}\n`);
+      if (projectType === 'xcodeproj') {
+        const pbxprojPath = path.join(projectFile, 'project.pbxproj');
+        if (pbxprojBuffer !== undefined) {
+          feed(`pbxproj:${toPosixRelative(rootDir, pbxprojPath)}\n`);
+          feed(pbxprojBuffer);
+          feed('\n');
+        } else if (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile()) {
+          feed(`pbxproj:${toPosixRelative(rootDir, pbxprojPath)}\n`);
+          feed(fs.readFileSync(pbxprojPath));
+          feed('\n');
+        }
+      } else if (fs.existsSync(projectFile) && fs.statSync(projectFile).isFile()) {
+        feed(`manifest:${toPosixRelative(rootDir, projectFile)}\n`);
+        feed(fs.readFileSync(projectFile));
+        feed('\n');
       }
-    } else if (fs.existsSync(projectFile) && fs.statSync(projectFile).isFile()) {
-      hash.update(`manifest:${toPosixRelative(rootDir, projectFile)}\n`);
-      hash.update(fs.readFileSync(projectFile));
-      hash.update('\n');
+    }
+
+    if (packageResolvedPath && fs.existsSync(packageResolvedPath)) {
+      feed(`packageResolved:${toPosixRelative(rootDir, packageResolvedPath)}\n`);
+      feed(fs.readFileSync(packageResolvedPath));
+      feed('\n');
+    }
+
+    for (const src of swiftSources) {
+      feed(`swift:${toPosixRelative(rootDir, src)}\n`);
+      feed(swiftBuffersByPath?.get(src) ?? fs.readFileSync(src));
+      feed('\n');
+    }
+
+    for (const res of jsonResources) {
+      feed(`json:${res.relativePath}\n`);
+      feed(fs.readFileSync(res.path));
+      feed('\n');
+    }
+  };
+
+  const updateAfterAssets = (targets: Array<ReturnType<typeof createHash>>): void => {
+    const feed = (chunk: string | Buffer): void => {
+      for (const h of targets) h.update(chunk);
+    };
+
+    for (const color of assetColorsets) {
+      feed(`colorset:${color.name}:${color.relativePath}\n`);
+      const contentsPath = path.join(color.colorsetDir, 'Contents.json');
+      if (fs.existsSync(contentsPath) && fs.statSync(contentsPath).isFile()) {
+        feed(fs.readFileSync(contentsPath));
+      }
+      feed('\n');
+    }
+
+    for (const file of cModules ? cModuleFiles(cModules) : []) {
+      feed(`cModule:${toPosixRelative(rootDir, file)}\n`);
+      feed(fs.readFileSync(file));
+      feed('\n');
+    }
+  };
+
+  if (assetImagesets.length === 0) {
+    const exactHash = createHash('sha256');
+    updateBeforeAssets([exactHash]);
+    updateAfterAssets([exactHash]);
+    return exactHash.digest('hex');
+  }
+
+  // Stat each binary asset once and check the bounded (absPath -> ino, size, mtimeNs, ctimeNs, sha256) cache.
+  let allAssetsCached = true;
+  const assetEntries: Array<{
+    asset: ScannedAssetImageset;
+    stat: fs.BigIntStats;
+    cachedSha256: string | null;
+  }> = new Array(assetImagesets.length);
+
+  for (let i = 0; i < assetImagesets.length; i += 1) {
+    const asset = assetImagesets[i]!;
+    const st = fs.statSync(asset.resolvedPath, { bigint: true });
+    const cached = assetDigestCache.get(asset.resolvedPath);
+    if (
+      cached &&
+      cached.ino === st.ino &&
+      cached.size === st.size &&
+      cached.mtimeNs === st.mtimeNs &&
+      cached.ctimeNs === st.ctimeNs
+    ) {
+      assetEntries[i] = { asset, stat: st, cachedSha256: cached.sha256 };
+    } else {
+      allAssetsCached = false;
+      assetEntries[i] = { asset, stat: st, cachedSha256: null };
     }
   }
 
-  if (packageResolvedPath && fs.existsSync(packageResolvedPath)) {
-    hash.update(`packageResolved:${toPosixRelative(rootDir, packageResolvedPath)}\n`);
-    hash.update(fs.readFileSync(packageResolvedPath));
-    hash.update('\n');
-  }
-
-  for (const src of swiftSources) {
-    hash.update(`swift:${toPosixRelative(rootDir, src)}\n`);
-    hash.update(fs.readFileSync(src));
-    hash.update('\n');
-  }
-
-  for (const res of jsonResources) {
-    hash.update(`json:${res.relativePath}\n`);
-    hash.update(fs.readFileSync(res.path));
-    hash.update('\n');
-  }
-
-  for (const asset of assetImagesets) {
-    hash.update(`asset:${asset.name}:${asset.relativePath}\n`);
-    hash.update(fs.readFileSync(asset.resolvedPath));
-    hash.update('\n');
-  }
-
-  for (const color of assetColorsets) {
-    hash.update(`colorset:${color.name}:${color.relativePath}\n`);
-    const contentsPath = path.join(color.colorsetDir, 'Contents.json');
-    if (fs.existsSync(contentsPath) && fs.statSync(contentsPath).isFile()) {
-      hash.update(fs.readFileSync(contentsPath));
+  // Fast path: every binary asset stat matches its cached cryptographic SHA-256 digest.
+  // Compute a collision-resistant project fingerprint without reading any binary PNGs/JPEGs;
+  // on a memo hit we return the exact bit-for-bit identical sourceSha256 immediately.
+  if (allAssetsCached) {
+    const fingerprintHash = createHash('sha256');
+    updateBeforeAssets([fingerprintHash]);
+    for (const entry of assetEntries) {
+      fingerprintHash.update(
+        `asset:${entry.asset.name}:${entry.asset.relativePath}:${entry.cachedSha256!}\n`
+      );
     }
-    hash.update('\n');
+    updateAfterAssets([fingerprintHash]);
+    const fingerprint = fingerprintHash.digest('hex');
+    const cachedProjectDigest = projectSourceSha256Cache.get(fingerprint);
+    if (cachedProjectDigest !== undefined) {
+      return cachedProjectDigest;
+    }
+
+    // Non-asset inputs changed while binary assets stayed unchanged: compute exact SHA-256 once.
+    const exactHash = createHash('sha256');
+    updateBeforeAssets([exactHash]);
+    for (const entry of assetEntries) {
+      exactHash.update(`asset:${entry.asset.name}:${entry.asset.relativePath}\n`);
+      exactHash.update(fs.readFileSync(entry.asset.resolvedPath));
+      exactHash.update('\n');
+    }
+    updateAfterAssets([exactHash]);
+    const exactDigest = exactHash.digest('hex');
+    setBoundedCacheEntry(
+      projectSourceSha256Cache,
+      fingerprint,
+      exactDigest,
+      MAX_PROJECT_SHA256_CACHE_ENTRIES
+    );
+    return exactDigest;
   }
 
-  for (const file of cModules ? cModuleFiles(cModules) : []) {
-    hash.update(`cModule:${toPosixRelative(rootDir, file)}\n`);
-    hash.update(fs.readFileSync(file));
-    hash.update('\n');
+  // Cold scan or modified binary asset: read each binary asset once, compute exact SHA-256
+  // and populate both the per-asset digest cache and the project sourceSha256 memo cache.
+  const exactHash = createHash('sha256');
+  const fingerprintHash = createHash('sha256');
+  updateBeforeAssets([exactHash, fingerprintHash]);
+
+  for (const entry of assetEntries) {
+    const { asset, stat } = entry;
+    const buf = fs.readFileSync(asset.resolvedPath);
+    exactHash.update(`asset:${asset.name}:${asset.relativePath}\n`);
+    exactHash.update(buf);
+    exactHash.update('\n');
+
+    let assetSha256 = entry.cachedSha256;
+    if (assetSha256 === null) {
+      assetSha256 = createHash('sha256').update(buf).digest('hex');
+      setBoundedCacheEntry(
+        assetDigestCache,
+        asset.resolvedPath,
+        {
+          ino: stat.ino,
+          size: stat.size,
+          mtimeNs: stat.mtimeNs,
+          ctimeNs: stat.ctimeNs,
+          sha256: assetSha256,
+        },
+        MAX_ASSET_DIGEST_CACHE_ENTRIES
+      );
+    }
+    fingerprintHash.update(`asset:${asset.name}:${asset.relativePath}:${assetSha256}\n`);
   }
 
-  return hash.digest('hex');
+  updateAfterAssets([exactHash, fingerprintHash]);
+  const exactDigest = exactHash.digest('hex');
+  const fingerprint = fingerprintHash.digest('hex');
+  setBoundedCacheEntry(
+    projectSourceSha256Cache,
+    fingerprint,
+    exactDigest,
+    MAX_PROJECT_SHA256_CACHE_ENTRIES
+  );
+  return exactDigest;
 }
 
 /** Commands already run in this process, so a project that still lacks a file doesn't run them on every scan. */
@@ -1797,11 +1981,15 @@ export function scanSwiftUIProject(
     primaryLinkedFiles = parsedTargets.primaryAppTarget.linkedFiles;
   };
 
+  let pbxprojBuffer: Buffer | undefined;
+  let pbxprojText: string | undefined;
   if (projectType === 'xcodeproj' && projectFile) {
     const pbxprojPath = path.join(projectFile, 'project.pbxproj');
     if (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile()) {
       try {
-        usePrimaryTarget(parsePbxprojTargets(fs.readFileSync(pbxprojPath, 'utf8'), rootDir));
+        pbxprojBuffer = fs.readFileSync(pbxprojPath);
+        pbxprojText = pbxprojBuffer.toString('utf8');
+        usePrimaryTarget(parsePbxprojTargets(pbxprojText, rootDir));
       } catch {
         // Malformed pbxproj diagnostics are already reported by scanSwiftPackageDependencies
       }
@@ -1817,6 +2005,8 @@ export function scanSwiftUIProject(
   }
 
   const swiftSources: string[] = [];
+  const swiftBuffersByPath = new Map<string, Buffer>();
+  const swiftStrippedByPath = new Map<string, string>();
   const excludedTargetSources: string[] = [];
   const assetCatalogs: string[] = [];
   const assetImagesets: ScannedAssetImageset[] = [];
@@ -1854,14 +2044,17 @@ export function scanSwiftUIProject(
           excludedTargetSources.push(fullPath);
           continue;
         }
-        const content = fs.readFileSync(fullPath, 'utf8');
-        if (isPreviewOnlySwiftFile(content)) continue;
+        const rawBuffer = fs.readFileSync(fullPath);
+        const content = rawBuffer.toString('utf8');
         const stripped = stripSwiftComments(content);
+        if (isPreviewOnlySwiftFile(stripped)) continue;
         if (classifyNonAppMainEntryFile(stripped).isNonAppMain) {
           excludedTargetSources.push(fullPath);
           continue;
         }
         swiftSources.push(fullPath);
+        swiftBuffersByPath.set(fullPath, rawBuffer);
+        swiftStrippedByPath.set(fullPath, stripped);
       } else if (entry.name.endsWith('.json') && entry.name !== 'Contents.json') {
         jsonResources.push({
           name: entry.name,
@@ -1940,7 +2133,7 @@ export function scanSwiftUIProject(
     appFramework,
     hasSwiftUIImport,
     hasUIKitImport,
-  } = detectAppEntry(swiftSources);
+  } = detectAppEntry(swiftSources, swiftStrippedByPath);
   const { pipeline, reason: pipelineReason } = resolveOpenPeachPipeline(
     { appFramework, entryKind, hasSwiftUIImport, hasUIKitImport },
     options.env
@@ -1950,7 +2143,7 @@ export function scanSwiftUIProject(
     resolvedPins,
     packageResolvedPath,
     packageDiagnostics,
-  } = scanSwiftPackageDependencies(rootDir, projectType, projectFile);
+  } = scanSwiftPackageDependencies(rootDir, projectType, projectFile, pbxprojText);
 
   const cModules = discoverCModules(primaryBuildSettings, rootDir, swiftSources, options.env, primaryLinkedFiles);
   const [swiftVersion] = expandBuildSetting(primaryBuildSettings, 'SWIFT_VERSION', rootDir, options.env ?? process.env);
@@ -1983,7 +2176,9 @@ export function scanSwiftUIProject(
     packageResolvedPath,
     cModules,
     declaresAssetSymbols,
-    compilationConditions
+    compilationConditions,
+    swiftBuffersByPath,
+    pbxprojBuffer
   );
 
   return {
