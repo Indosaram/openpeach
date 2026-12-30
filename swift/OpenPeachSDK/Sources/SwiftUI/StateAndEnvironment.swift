@@ -154,6 +154,8 @@ internal struct _SubtreeFootprint {
     var lifecycleKeys: Set<String> = []
     var observationIDs: Set<StructuralID> = []
     var cachedSubtreeIDs: Set<StructuralID> = []
+    var mountedNodeIDs: Set<StructuralID> = []
+    var mountedRepresentableIDs: Set<StructuralID> = []
 
     mutating func merge(_ other: _SubtreeFootprint) {
         boxKeys.formUnion(other.boxKeys)
@@ -168,6 +170,8 @@ internal struct _SubtreeFootprint {
         lifecycleKeys.formUnion(other.lifecycleKeys)
         observationIDs.formUnion(other.observationIDs)
         cachedSubtreeIDs.formUnion(other.cachedSubtreeIDs)
+        mountedNodeIDs.formUnion(other.mountedNodeIDs)
+        mountedRepresentableIDs.formUnion(other.mountedRepresentableIDs)
     }
 }
 
@@ -251,6 +255,19 @@ internal final class _OpenPeachStateStore {
             footprintStack[footprintStack.count - 1].merge(finished)
         }
         return finished
+    }
+
+    func recordMountedNode(_ id: StructuralID) {
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].mountedNodeIDs.insert(id)
+        }
+    }
+
+    func recordMountedRepresentable(_ id: StructuralID) {
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].mountedNodeIDs.insert(id)
+            footprintStack[footprintStack.count - 1].mountedRepresentableIDs.insert(id)
+        }
     }
 
     func markSubtreeActive(footprint: _SubtreeFootprint, rootID: StructuralID) {
