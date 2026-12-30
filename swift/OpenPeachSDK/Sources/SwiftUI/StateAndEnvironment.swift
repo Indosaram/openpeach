@@ -206,7 +206,7 @@ internal final class _OpenPeachStateStore {
     private var pendingLifecycleActions: [() -> Void] = []
 
     private var isTrackingRenderPass: Bool = false
-    private var isMeasuring = false
+    internal private(set) var isMeasuring = false
     private var activeBoxKeys: Set<String> = []
     private var activeSubscriptionKeys: Set<String> = []
     private var activeLayerSnapshotKeys: Set<String> = []
