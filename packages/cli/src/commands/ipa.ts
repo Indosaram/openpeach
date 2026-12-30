@@ -35,6 +35,7 @@ import {
   type DevicePreset,
 } from '../../../core/src/index.ts';
 import { encodeSceneDiff } from '../../../streaming/src/index.ts';
+import { refuseForeignRequest } from '../request-guard.ts';
 
 const VALID_MODES = new Set<RequestedIpaMode>([
   'auto',
@@ -436,6 +437,8 @@ export async function runIpaLiveServer(
     port: options.port,
     hostname: '127.0.0.1',
     fetch(req, srv) {
+      const refusal = refuseForeignRequest(req, { port: srv.port ?? options.port, bindHost: '127.0.0.1' });
+      if (refusal) return refusal;
       const url = new URL(req.url);
       if (url.pathname === '/ws') {
         if (srv.upgrade(req)) return undefined;
@@ -467,7 +470,12 @@ export async function runIpaLiveServer(
       }
       if (isWebView && session.webBundleDir && url.pathname.startsWith('/__ipa_webview__')) {
         const sub = url.pathname.slice('/__ipa_webview__'.length) || '/index.html';
-        const rel = sub === '/' ? 'index.html' : decodeURIComponent(sub).replace(/^\/+/, '');
+        let rel: string;
+        try {
+          rel = sub === '/' ? 'index.html' : decodeURIComponent(sub).replace(/^\/+/, '');
+        } catch {
+          return new Response('Invalid asset path', { status: 400 });
+        }
         const resolved = path.resolve(session.webBundleDir, rel);
         const relCheck = path.relative(session.webBundleDir, resolved);
         if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {

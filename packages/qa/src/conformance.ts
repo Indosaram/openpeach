@@ -40,6 +40,7 @@ import {
   writeScreenMetrics,
 } from '../../core/src/scene-commit-format';
 import { resolveSfSymbolPath } from '../../core/src/sf-symbols';
+import { SWIFTWASM_STACK_SIZE_BYTES } from '../../core/src/swiftwasm-shrink';
 import { measureSfSymbolWithAppKit } from '../../core/src/ffi';
 import { getPreferredLanguages, setPreferredLanguages } from '../../core/src/skia-text-measurer';
 import { createTextMeasureImport } from '../../core/src/swift-host-text';
@@ -1000,6 +1001,7 @@ let package = Package(
             linkerSettings: [
                 .unsafeFlags(
                     [
+                        "-Xlinker", "-z", "-Xlinker", "stack-size=${SWIFTWASM_STACK_SIZE_BYTES}",
                         "-Xlinker", "--strip-all",
 ${exportFlags}
                     ],

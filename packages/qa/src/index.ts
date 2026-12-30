@@ -279,6 +279,16 @@ export {
 } from './ipa-loader';
 
 export {
+  comparePage,
+  type PageCapture,
+  type PageCompareOptions,
+  type PageCompareResult,
+  type PageDifference,
+  type PageElement,
+  type PageRect,
+} from './page-compare';
+
+export {
   discoverConnectedIosDevices,
   runIpaTest,
   createIpaInteractiveSession,

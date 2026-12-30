@@ -9,6 +9,7 @@ import {
   getCanvasKit,
   renderSceneWithSkia,
 } from '../src/index.ts';
+import { rasterizeSfSymbolWithAppKit } from '../src/ffi.ts';
 
 const REQUIRED_SYMBOLS = [
   // Navigation
@@ -469,5 +470,32 @@ describe('Track P3 — Cross-Platform Font Metric Calibration', () => {
     expect(getCrossPlatformFontCalibration('Inter', 'Inter')).toEqual(neutral);
     expect(getCrossPlatformFontCalibration('', 'Inter')).toEqual(neutral);
     expect(getCrossPlatformFontCalibration('SF Pro Text', '')).toEqual(neutral);
+  });
+});
+
+describe.skipIf(process.platform !== 'darwin')('system symbols of one color', () => {
+  const draw = (alpha: number) =>
+    rasterizeSfSymbolWithAppKit({
+      symbolName: 'checkmark.circle.fill',
+      widthPt: 40,
+      heightPt: 40,
+      scale: 1,
+      pointSize: 30,
+      mode: 'monochrome',
+      primaryColor: [1, 1, 1, alpha],
+    })!.rgba;
+
+  test('have the opacity of the color', () => {
+    const alphas = draw(0.3).filter((_, i) => i % 4 === 3);
+    expect(Math.max(...alphas)).toBe(Math.round(0.3 * 255));
+  });
+
+  test('show the ground through what they cut out', () => {
+    const rgba = draw(1);
+    const alphaAt = (x: number, y: number) => rgba[(y * 40 + x) * 4 + 3]!;
+    // The row through the middle crosses the circle, the check mark and the circle again.
+    const row = Array.from({ length: 40 }, (_, x) => alphaAt(x, 20));
+    const [first, last] = [row.findIndex((a) => a > 200), row.findLastIndex((a) => a > 200)];
+    expect(Math.min(...row.slice(first, last))).toBeLessThan(60);
   });
 });

@@ -22,10 +22,24 @@ export interface ScannedAssetColorComponents {
   colorSpace: AssetColorSpace;
 }
 
-export interface ScannedAssetColorVariant {
+/** What one entry of a catalog's `Contents.json` is meant for. */
+export interface CatalogVariant {
   appearance: AssetColorAppearance;
   highContrast: boolean;
   idiom: string | null;
+  /** `"1x"`, `"2x"` or `"3x"`; null for a single-scale entry, absent for a colour. */
+  scale?: string | null;
+}
+
+/** What the app shows when it looks a catalog entry up by name. */
+export interface CatalogRequest {
+  idiom: 'iphone' | 'ipad';
+  scale: 2 | 3;
+  style: 'light' | 'dark';
+  highContrast?: boolean;
+}
+
+export interface ScannedAssetColorVariant extends CatalogVariant {
   components: ScannedAssetColorComponents;
 }
 
@@ -40,10 +54,12 @@ export interface ScannedAssetColorset {
   colorsetDir: string;
   /** POSIX-normalized relative path of `Contents.json` (or `.colorset` dir) from `rootDir`. */
   relativePath: string;
-  /** Resolved light / universal color components. */
+  /** What an iPhone shows in light mode; null when the set has no value for any appearance. */
   light: ScannedAssetColorComponents | null;
-  /** Resolved dark-mode color components when declared. */
+  /** What an iPhone shows in dark mode, when that is another value. */
   dark: ScannedAssetColorComponents | null;
+  /** The same two for an iPad, when it shows other values. */
+  pad?: Pick<ScannedAssetColorset, 'light' | 'dark'>;
   /** All parsed variants from `Contents.json`. */
   variants: ScannedAssetColorVariant[];
 }
@@ -63,6 +79,8 @@ export interface AssetSymbolCodegenOptions {
   pipeline?: 'framework';
   existingColorStaticNames?: ReadonlySet<string>;
   existingImageStaticNames?: ReadonlySet<string>;
+  /** False leaves out `Color.name`, `Image(.name)` and the like; colours are still found by name. */
+  declaresSymbols?: boolean;
 }
 
 const SWIFT_KEYWORDS = new Set([
@@ -359,11 +377,102 @@ function parseColorEntryComponents(colorObj: Record<string, unknown>): ScannedAs
   return null;
 }
 
-function idiomRank(idiom: string | null): number {
-  if (idiom === 'universal' || idiom === null) return 3;
-  if (idiom === 'iphone') return 2;
-  if (idiom === 'ipad') return 1;
-  return 0;
+/** The luminosity and contrast an entry of `Contents.json` declares. */
+export function parseCatalogAppearances(entry: {
+  appearances?: Array<{ appearance?: string; value?: string }>;
+}): Pick<CatalogVariant, 'appearance' | 'highContrast'> {
+  const declared = Array.isArray(entry.appearances) ? entry.appearances : [];
+  const luminosity = declared.find((item) => item?.appearance === 'luminosity')?.value;
+  return {
+    appearance: luminosity === 'dark' || luminosity === 'light' ? luminosity : 'any',
+    highContrast: declared.some((item) => item?.appearance === 'contrast' && item.value === 'high'),
+  };
+}
+
+/**
+ * The variant UIKit answers for `request`, or null when it finds none: the closest appearance first, then
+ * the scale, then the device's own entry before the universal one. The order is measured, not documented:
+ * test/fixtures/uikit-catalog-variants.json holds UIKit's answers. `needsAny` is the extra rule for
+ * colours, which UIKit finds only in a set with a value for any appearance.
+ */
+export function pickCatalogVariant<Variant extends CatalogVariant>(
+  variants: readonly Variant[],
+  { idiom, scale, style, highContrast = false }: CatalogRequest,
+  { needsAny = false }: { needsAny?: boolean } = {}
+): Variant | null {
+  const idioms: Array<string | null> = [idiom, 'universal'];
+  const visible = variants.filter((variant) => idioms.includes(variant.idiom ?? 'universal'));
+  if (needsAny && !visible.some((variant) => variant.appearance === 'any' && !variant.highContrast)) return null;
+  const scales: Array<string | null> = scale === 3 ? ['3x', '2x', '1x'] : ['2x', '1x', '3x'];
+  for (const appearance of [style, 'any']) {
+    for (const contrast of highContrast ? [true, false] : [false]) {
+      const matches = visible.filter((variant) => variant.appearance === appearance && variant.highContrast === contrast);
+      const rank = (variant: Variant) =>
+        scales.indexOf(variant.scale ?? '1x') * idioms.length + idioms.indexOf(variant.idiom ?? 'universal');
+      const best = matches.sort((a, b) => rank(a) - rank(b))[0];
+      if (best) return best;
+    }
+  }
+  return null;
+}
+
+export interface CatalogImageFile {
+  /** The name the app's image lookup asks the page for. */
+  name: string;
+  path: string;
+  scale: number;
+}
+
+/**
+ * The files an app's catalog images are served from. A name alone is what an iPhone shows in light mode.
+ * Where the appearance, device or scale changes the file, the other files follow under the name plus those
+ * traits, each after a unit separator: `Logo\u001fdark`, `Logo\u001fdark\u001fpad`, `Logo\u001f2x`.
+ * `UIImage(named:)` in swift/OpenPeachSDK asks for the traits first and for the name alone last.
+ */
+export function catalogImageFiles(
+  imagesets: ReadonlyArray<{
+    name: string;
+    resolvedPath: string;
+    scale: string | null;
+    variants: ReadonlyArray<CatalogVariant & { path: string }>;
+  }>
+): CatalogImageFile[] {
+  const plain: CatalogRequest = { idiom: 'iphone', scale: 3, style: 'light' };
+  const requests = ([3, 2] as const).flatMap((scale) =>
+    (['iphone', 'ipad'] as const).flatMap((idiom) => (['light', 'dark'] as const).map((style) => ({ idiom, scale, style })))
+  );
+  return imagesets.flatMap(({ name, resolvedPath, scale, variants }) => {
+    const file = (key: string, filePath: string, declared: string | null) => ({
+      name: key,
+      path: filePath,
+      scale: Number.parseInt(declared ?? '1x', 10),
+    });
+    if (variants.length === 0) return [file(name, resolvedPath, scale)];
+    // A single-scale vector is as sharp at one scale as at another.
+    const candidates = variants.map(({ scale: declared, ...variant }) => ({
+      ...variant,
+      declared: declared ?? null,
+      scale: declared ?? (/\.(?:svg|pdf)$/i.test(variant.path) ? '3x' : '1x'),
+    }));
+    const pick = (request: CatalogRequest) => pickCatalogVariant(candidates, request);
+    const matters = (trait: 'style' | 'idiom' | 'scale') =>
+      requests.some((request) => pick(request) !== pick({ ...request, [trait]: plain[trait] }));
+    const [style, idiom, scales] = [matters('style'), matters('idiom'), matters('scale')];
+    const base = pick(plain);
+    const files = new Map(base ? [[name, file(name, base.path, base.declared)]] : []);
+    for (const request of requests) {
+      const variant = pick(request);
+      if (!variant || variant === base) continue;
+      const traits = [
+        ...(style ? [request.style] : []),
+        ...(idiom ? [request.idiom === 'ipad' ? 'pad' : 'phone'] : []),
+        ...(scales ? [`${request.scale}x`] : []),
+      ];
+      const key = [name, ...traits].join('\u001f');
+      files.set(key, file(key, variant.path, variant.declared));
+    }
+    return [...files.values()];
+  });
 }
 
 /**
@@ -403,22 +512,8 @@ export function parseColorset(
         const components = parseColorEntryComponents(entry.color);
         if (!components) continue;
 
-        let appearance: AssetColorAppearance = 'any';
-        let highContrast = false;
-        if (Array.isArray(entry.appearances)) {
-          for (const app of entry.appearances) {
-            if (app?.appearance === 'luminosity') {
-              if (app.value === 'dark') appearance = 'dark';
-              else if (app.value === 'light') appearance = 'light';
-            } else if (app?.appearance === 'contrast' && app.value === 'high') {
-              highContrast = true;
-            }
-          }
-        }
-
         variants.push({
-          appearance,
-          highContrast,
+          ...parseCatalogAppearances(entry),
           idiom: typeof entry.idiom === 'string' ? entry.idiom : null,
           components,
         });
@@ -428,21 +523,14 @@ export function parseColorset(
     }
   }
 
-  const pickBest = (predicate: (v: ScannedAssetColorVariant) => boolean): ScannedAssetColorComponents | null => {
-    const candidates = variants.filter(predicate);
-    if (candidates.length === 0) return null;
-    candidates.sort((a, b) => {
-      if (a.highContrast !== b.highContrast) return a.highContrast ? 1 : -1;
-      return idiomRank(b.idiom) - idiomRank(a.idiom);
-    });
-    return candidates[0]!.components;
+  const shownOn = (idiom: CatalogRequest['idiom']) => {
+    const [light, dark] = (['light', 'dark'] as const).map(
+      (style) => pickCatalogVariant(variants, { idiom, scale: 3, style }, { needsAny: true })?.components ?? null
+    );
+    return { light: light ?? null, dark: dark === light ? null : (dark ?? null) };
   };
-
-  const light =
-    pickBest((v) => v.appearance === 'light') ??
-    pickBest((v) => v.appearance === 'any') ??
-    pickBest(() => true);
-  const dark = pickBest((v) => v.appearance === 'dark');
+  const phone = shownOn('iphone');
+  const pad = shownOn('ipad');
 
   return {
     name: logicalName,
@@ -450,8 +538,8 @@ export function parseColorset(
     namespacePath: [...namespacePath],
     colorsetDir,
     relativePath,
-    light,
-    dark,
+    ...phone,
+    ...(pad.light !== phone.light || pad.dark !== phone.dark ? { pad } : {}),
     variants,
   };
 }
@@ -475,25 +563,23 @@ function emitUIColorExpression(components: ScannedAssetColorComponents): string 
 }
 
 function emitColorsetUIColorExpression(colorset: ScannedAssetColorset): string {
-  const light = colorset.light ?? colorset.dark;
-  const dark = colorset.dark;
-  if (!light) {
-    return 'UIColor.label';
-  }
-  const lightExpr = emitUIColorExpression(light);
-  if (!dark) {
-    return lightExpr;
-  }
-  const darkExpr = emitUIColorExpression(dark);
-  if (darkExpr === lightExpr) {
-    return lightExpr;
-  }
-  return `UIColor(dynamicProvider: { traits in traits.userInterfaceStyle == .dark ? ${darkExpr} : ${lightExpr} })`;
+  const shown = ({ light, dark }: Pick<ScannedAssetColorset, 'light' | 'dark'>) => {
+    if (!light) return 'UIColor.clear';
+    const lightExpr = emitUIColorExpression(light);
+    const darkExpr = dark ? emitUIColorExpression(dark) : lightExpr;
+    return darkExpr === lightExpr ? lightExpr : `(traits.userInterfaceStyle == .dark ? ${darkExpr} : ${lightExpr})`;
+  };
+  const phone = shown(colorset);
+  const pad = colorset.pad ? shown(colorset.pad) : phone;
+  // SwiftUI resolves a colour for a style alone, so the device comes from the screen's traits then.
+  const idiom = '(traits.userInterfaceIdiom == .unspecified ? UITraitCollection.current : traits).userInterfaceIdiom';
+  const value = pad === phone ? phone : `(${idiom} == .pad ? ${pad} : ${phone})`;
+  return value.includes('traits.') ? `UIColor(dynamicProvider: { traits in ${value} })` : value;
 }
 
 function emitLegacyColorExpression(colorset: ScannedAssetColorset): string {
-  const c = colorset.light ?? colorset.dark;
-  if (!c) return 'Color.primary';
+  const c = colorset.light;
+  if (!c) return 'Color.clear';
   return `Color(red: ${formatFloat(c.red)}, green: ${formatFloat(c.green)}, blue: ${formatFloat(c.blue)}, opacity: ${formatFloat(c.alpha)})`;
 }
 
@@ -623,7 +709,8 @@ export function generateAssetSymbolsSwift(
   const colorsets = input.assetColorsets ?? [];
   const imagesets = input.assetImagesets ?? [];
 
-  if (colorsets.length === 0 && imagesets.length === 0) {
+  const declaresSymbols = options.declaresSymbols ?? true;
+  if (colorsets.length === 0 && (imagesets.length === 0 || !declaresSymbols)) {
     return null;
   }
 
@@ -658,9 +745,15 @@ export function generateAssetSymbolsSwift(
       }
       lines.push('    }');
       lines.push('}');
+      // `Color("name")` runs in the SDK, which knows no app code, so the module registers its colours before `main`.
+      lines.push('#if arch(wasm32)');
+      lines.push('@used @section(".init_array")');
+      lines.push('let _openPeachRegisterCatalogColors: @convention(c) () -> Void = { _OpenPeachGeneratedColorCatalog.registerAll() }');
+      lines.push('#endif');
       lines.push('#endif');
       lines.push('');
     }
+    if (!declaresSymbols) return lines.join('\n');
 
     lines.push('#if canImport(SwiftUI)');
     lines.push('extension ColorResource {');
@@ -787,4 +880,130 @@ export function generateAssetSymbolsSwift(
   }
 
   return lines.join('\n');
+}
+
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+const SVG_TYPE = 'image/svg+xml';
+/** One point in size, because an image of size 0 is one the browser refuses. */
+const EMPTY_SVG = `<svg xmlns="${SVG_NAMESPACE}" width="1" height="1"/>`;
+const XML_NAME = '[\\p{L}_:][\\p{L}\\p{N}\\p{M}_:.\\-\u00b7]*';
+/** The markup XML 1.0 allows inside a document, one alternative per construct; `name` starts a tag. */
+const XML_MARKUP = new RegExp(
+  '<!--(?:(?!--)[\\s\\S])*-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<\\?(?!xml\\s)[\\s\\S]*?\\?>|' +
+    '(?<doctype><!DOCTYPE(?:[^\\[>"\']|"[^"]*"|\'[^\']*\')*(?:\\[(?<subset>[\\s\\S]*?)\\]\\s*)?>)|' +
+    `</(?<close>${XML_NAME})\\s*>|` +
+    `<(?<open>${XML_NAME})(?<attributes>(?:\\s+${XML_NAME}\\s*=\\s*(?:"[^"<]*"|'[^'<]*'))*)\\s*(?<empty>/?)>|` +
+    '(?<text>[^<]+)',
+  'uy'
+);
+
+/**
+ * Why a browser refuses to show an SVG file, or null when it can. An image that is not well-formed XML
+ * fails as a whole, unlike the same markup inside an HTML page.
+ */
+export function svgProblem(svg: string): string | null {
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/.test(svg)) return 'a character XML does not allow';
+  const source = svg.replace(/^\uFEFF/, '').replace(/^<\?xml\s[^?]*\?>/, '');
+  const entities = new Map([['lt', '<'], ['gt', '>'], ['amp', '&'], ['quot', '"'], ['apos', "'"]]);
+  const undefinedEntity = (text: string) => {
+    for (const [entity, name] of text.matchAll(/&(?:#\d+;|#x[\da-f]+;|([^;&\s]+);)?/giu)) {
+      if (entity === '&' || (name !== undefined && !entities.has(name))) return `undefined entity "${entity}"`;
+    }
+    return null;
+  };
+  const open: Array<{ name: string; prefixes: ReadonlyMap<string, string> }> = [];
+  let hasRoot = false;
+  XML_MARKUP.lastIndex = 0;
+  while (XML_MARKUP.lastIndex < source.length) {
+    const at = XML_MARKUP.lastIndex;
+    const found = XML_MARKUP.exec(source)?.groups;
+    const parent = open.at(-1);
+    if (!found) return `malformed markup at character ${at}`;
+    if (found['doctype'] !== undefined) {
+      if (hasRoot) return 'a DOCTYPE after the root element';
+      for (const [, name, double, single] of (found['subset'] ?? '').matchAll(/<!ENTITY\s+([^\s%]+)\s+(?:"([^"]*)"|'([^']*)')/g)) {
+        entities.set(name!, double ?? single ?? '');
+      }
+    } else if (found['close'] !== undefined) {
+      if (found['close'] !== parent?.name) return `</${found['close']}> closes ${parent ? `<${parent.name}>` : 'nothing'}`;
+      open.pop();
+    } else if (found['open'] !== undefined) {
+      const name = found['open'];
+      if (!parent && hasRoot) return 'more than one root element';
+      const attributes = new Map<string, string>();
+      for (const [, key, double, single] of found['attributes']!.matchAll(/([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        const value = double ?? single ?? '';
+        const problem = undefinedEntity(value) ?? (attributes.has(key!) ? `duplicate attribute "${key}"` : null);
+        if (problem) return problem;
+        attributes.set(key!, value.replace(/&([^;&#]+);/g, (_, entity: string) => entities.get(entity)!));
+      }
+      const prefixes = new Map(parent?.prefixes ?? [['xml', 'http://www.w3.org/XML/1998/namespace']]);
+      for (const [key, value] of attributes) {
+        if (key === 'xmlns') prefixes.set('', value);
+        else if (key.startsWith('xmlns:')) prefixes.set(key.slice('xmlns:'.length), value);
+      }
+      const prefixOf = (qualified: string) => (qualified.includes(':') ? qualified.slice(0, qualified.indexOf(':')) : '');
+      const undeclared = [name, ...attributes.keys()].map(prefixOf).find((p) => p !== '' && p !== 'xmlns' && !prefixes.has(p));
+      if (undeclared !== undefined) return `undeclared namespace prefix "${undeclared}"`;
+      if (!hasRoot && (name.replace(/^.*:/, '') !== 'svg' || prefixes.get(prefixOf(name)) !== SVG_NAMESPACE)) {
+        return `the root element is not <svg xmlns="${SVG_NAMESPACE}">`;
+      }
+      hasRoot = true;
+      if (found['empty'] === '') open.push({ name, prefixes });
+    } else if (found['text'] !== undefined) {
+      if (!parent && found['text'].trim() !== '') return 'text outside the root element';
+      const problem = undefinedEntity(found['text']);
+      if (problem) return problem;
+    }
+  }
+  const unclosed = open.at(-1);
+  if (unclosed) return `<${unclosed.name}> is never closed`;
+  return hasRoot ? null : 'the file is empty';
+}
+
+/**
+ * An SVG's root tag with explicit `width` and `height`. Xcode sizes a vector image by its viewBox when
+ * those are missing or relative, while a browser falls back to 150 points or to the page's width. A file
+ * no browser can show becomes an empty image; the catalog scan warns about it by name.
+ */
+export function svgWithIntrinsicSize(svg: string): string {
+  if (svgProblem(svg) !== null) return EMPTY_SVG;
+  return svg.replace(/<svg\b[^>]*>/, (root) => {
+    const absolute = (name: string) => new RegExp(`\\s${name}\\s*=\\s*["']\\s*[\\d.]+(?:px|pt)?\\s*["']`).test(root);
+    if (absolute('width') && absolute('height')) return root;
+    const viewBox = /\sviewBox\s*=\s*["']\s*([^"']+?)\s*["']/.exec(root)?.[1]?.split(/[\s,]+/);
+    if (viewBox?.length !== 4) return root;
+    const unsized = root.replace(/\s(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*')/g, '');
+    return unsized.replace('<svg', `<svg width="${viewBox[2]}" height="${viewBox[3]}"`);
+  });
+}
+
+/** Files already reported as unreadable, by path and modification time. */
+const reportedImages = new Set<string>();
+
+/**
+ * What the page gets for a catalog image. The page stops the app when the browser cannot decode one, so a
+ * file neither it nor Skia can read, a cut-off PNG or a PDF for example, is served as an empty image.
+ */
+export async function readCatalogImage(filePath: string): Promise<{ body: Uint8Array<ArrayBuffer> | string; contentType: string }> {
+  if (/\.svg$/i.test(filePath)) return { body: svgWithIntrinsicSize(fs.readFileSync(filePath, 'utf8')), contentType: SVG_TYPE };
+  const bytes = new Uint8Array(fs.readFileSync(filePath));
+  const { decodesAsImage } = await import('./skia-renderer.ts');
+  if (await decodesAsImage(bytes)) return { body: bytes, contentType: Bun.file(filePath).type };
+  const version = `${filePath}@${fs.statSync(filePath).mtimeMs}`;
+  if (!reportedImages.has(version)) {
+    reportedImages.add(version);
+    console.warn(`[openpeach] image "${filePath}" stays blank, because it is damaged or in a format browsers cannot show`);
+  }
+  return { body: EMPTY_SVG, contentType: SVG_TYPE };
+}
+
+/** Whether an imageset's `Contents.json` asks for template rendering ("Render As: Template Image"). */
+export function isTemplateImageset(imagesetDir: string): boolean {
+  const contentsPath = path.join(imagesetDir, 'Contents.json');
+  if (!fs.existsSync(contentsPath)) return false;
+  const contents = JSON.parse(fs.readFileSync(contentsPath, 'utf8')) as {
+    properties?: { 'template-rendering-intent'?: string };
+  };
+  return contents.properties?.['template-rendering-intent'] === 'template';
 }

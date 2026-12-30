@@ -43,6 +43,7 @@ import {
   buildSwiftWasmProjectAsync,
   SwiftWasmBuildError,
 } from '../../../core/src/swiftwasm-builder.ts';
+import { C_LIBRARY_MODE_ENV } from '../../../core/src/c-module-library.ts';
 import {
   scanSwiftUIProject,
   SwiftProjectNotFoundError,
@@ -1656,6 +1657,14 @@ export async function buildStaticPreview(
         }
         throw new StaticBuildError(
           `SwiftWasm compilation failed for "${resolvedProjectDir}": ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      if (swiftBuild.cModules?.hostProgram) {
+        const hosted = swiftBuild.cModules.libraries.filter(({ route }) => route === 'host').map(({ name }) => name);
+        throw new StaticBuildError(
+          `"${resolvedProjectDir}" can't be exported: a static export has no server to run its native library (${hosted.join(', ')}), ` +
+            `which isn't available for WebAssembly. Use \`openpeach run "${resolvedProjectDir}"\` instead, ` +
+            `or build with ${C_LIBRARY_MODE_ENV}=wasm to see why the library doesn't compile for WebAssembly.`
         );
       }
       const wasmBytes = new Uint8Array(fs.readFileSync(swiftBuild.wasmPath));

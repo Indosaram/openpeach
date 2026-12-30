@@ -11,6 +11,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveBundledFontsDir } from './package-paths.ts';
+import {
+  readFontLineHeightRatio,
+  readProjectFontFace,
+  splitFontCollection,
+  type ProjectFontFace,
+} from './project-fonts.ts';
 
 export interface SkiaFontProviderTarget {
   registerFont(bytes: ArrayBuffer, family: string): void;
@@ -479,59 +485,11 @@ export function getRegisteredSkiaFontLineHeightRatio(family: string): number | n
   const cached = customFontLineHeightRatioCache.get(key);
   if (cached !== undefined) return cached;
   const buf = getRegisteredSkiaFontData(family);
-  if (!buf || buf.byteLength < 12) {
+  if (!buf) {
     customFontLineHeightRatioCache.set(key, null);
     return null;
   }
-  const view = new DataView(buf);
-  const numTables = view.getUint16(4, false);
-  if (12 + numTables * 16 > buf.byteLength) {
-    customFontLineHeightRatioCache.set(key, null);
-    return null;
-  }
-  let headOff = -1;
-  let headLen = 0;
-  let hheaOff = -1;
-  let hheaLen = 0;
-  for (let i = 0; i < numTables; i++) {
-    const rec = 12 + i * 16;
-    const tag = String.fromCharCode(
-      view.getUint8(rec),
-      view.getUint8(rec + 1),
-      view.getUint8(rec + 2),
-      view.getUint8(rec + 3),
-    );
-    const off = view.getUint32(rec + 8, false);
-    const len = view.getUint32(rec + 12, false);
-    if (tag === 'head') {
-      headOff = off;
-      headLen = len;
-    } else if (tag === 'hhea') {
-      hheaOff = off;
-      hheaLen = len;
-    }
-  }
-  if (
-    headOff < 0 ||
-    hheaOff < 0 ||
-    headLen < 20 ||
-    hheaLen < 10 ||
-    headOff + 20 > buf.byteLength ||
-    hheaOff + 10 > buf.byteLength
-  ) {
-    customFontLineHeightRatioCache.set(key, null);
-    return null;
-  }
-  const unitsPerEm = view.getUint16(headOff + 18, false);
-  if (unitsPerEm <= 0) {
-    customFontLineHeightRatioCache.set(key, null);
-    return null;
-  }
-  const ascender = view.getInt16(hheaOff + 4, false);
-  const descender = view.getInt16(hheaOff + 6, false);
-  const lineGap = view.getInt16(hheaOff + 8, false);
-  const ratio = (ascender - descender + lineGap) / unitsPerEm;
-  const result = Number.isFinite(ratio) && ratio > 0 ? ratio : null;
+  const result = readFontLineHeightRatio(buf);
   customFontLineHeightRatioCache.set(key, result);
   return result;
 }
@@ -1187,4 +1145,192 @@ export async function ensureCjkFontsLoaded(
 export function clearLoadedCjkFonts(): void {
   loadedCjkFontBuffers.clear();
   inflightCjkFetches.clear();
+}
+
+export interface DiscoveredProjectFont extends ProjectFontFace {
+  filePath: string;
+}
+
+const FONT_FILE_RE = /\.(ttf|otf|ttc|otc)$/i;
+/** Directories that never hold an app's own sources or generated resources. */
+const FONT_SCAN_SKIPPED_DIRS = new Set(['node_modules', 'DerivedData', 'Pods', 'intermediates']);
+
+/** Regular files under `dir`, and links to files whose target lies under it too. */
+function listProjectFiles(dir: string, root = fs.realpathSync(dir), out: string[] = []): string[] {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || FONT_SCAN_SKIPPED_DIRS.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) listProjectFiles(full, root, out);
+    else if (entry.isFile() || (entry.isSymbolicLink() && isFileInside(full, root))) out.push(full);
+  }
+  return out;
+}
+
+function isFileInside(link: string, root: string): boolean {
+  if (!fs.existsSync(link)) return false;
+  const target = fs.realpathSync(link);
+  return target.startsWith(root + path.sep) && fs.statSync(target).isFile();
+}
+
+/** Every value stored under `key` anywhere in a parsed document. */
+function valuesForKey(node: unknown, key: string): unknown[] {
+  if (node === null || typeof node !== 'object') return [];
+  return Object.entries(node).flatMap(([k, value]) => [...(k === key ? [value] : []), ...valuesForKey(value, key)]);
+}
+
+function strings(values: readonly unknown[]): string[] {
+  return values.flat().filter((value): value is string => typeof value === 'string');
+}
+
+/**
+ * Reads Apple's binary property list format: a 32-byte trailer locates a table of object offsets
+ * (CoreFoundation, CFBinaryPList.c). Values a font list never holds come back as null.
+ */
+function parseBinaryPlist(bytes: Uint8Array): unknown {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const uint = (at: number, size: number) => {
+    let value = 0;
+    for (let i = 0; i < size; i++) value = value * 256 + view.getUint8(at + i);
+    return value;
+  };
+  const trailer = bytes.byteLength - 32;
+  const offsetSize = uint(trailer + 6, 1);
+  const refSize = uint(trailer + 7, 1);
+  const table = uint(trailer + 24, 8);
+  const read = (index: number, parents: readonly number[]): unknown => {
+    if (parents.includes(index)) throw new RangeError('a property list object contains itself');
+    const at = uint(table + index * offsetSize, offsetSize);
+    const marker = view.getUint8(at);
+    let count = marker & 0xf;
+    let start = at + 1;
+    if (count === 0xf && marker >= 0x40) {
+      // A longer count follows as an integer object of 2^n bytes.
+      const size = 2 ** (view.getUint8(start) & 0xf);
+      count = uint(start + 1, size);
+      start += 1 + size;
+    }
+    const child = (i: number) => read(uint(start + i * refSize, refSize), [...parents, index]);
+    switch (marker >> 4) {
+      case 0x5:
+        return String.fromCharCode(...Array.from({ length: count }, (_, i) => view.getUint8(start + i)));
+      case 0x6:
+        return String.fromCharCode(...Array.from({ length: count }, (_, i) => view.getUint16(start + i * 2)));
+      case 0xa:
+        return Array.from({ length: count }, (_, i) => child(i));
+      case 0xd:
+        return Object.fromEntries(Array.from({ length: count }, (_, i) => [String(child(i)), child(count + i)]));
+      default:
+        return null;
+    }
+  };
+  return read(uint(trailer + 16, 8), []);
+}
+
+const XML_ENTITIES: Readonly<Record<string, string>> = { '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'", '&amp;': '&' };
+
+/** The font files an Info.plist lists, in either of the formats Xcode writes. */
+function plistAppFonts(bytes: Buffer): string[] {
+  if (bytes.subarray(0, 6).toString('latin1') === 'bplist') return strings(valuesForKey(parseBinaryPlist(bytes), 'UIAppFonts'));
+  const list = /<key>UIAppFonts<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(bytes.toString('utf8'));
+  return [...(list?.[1]?.matchAll(/<string>([^<]+)<\/string>/g) ?? [])].map((entry) =>
+    entry[1]!.trim().replace(/&(?:lt|gt|quot|apos|amp);/g, (entity) => XML_ENTITIES[entity]!)
+  );
+}
+
+/** Font files named by `UIAppFonts` in the project's Info.plist files or XcodeGen spec. */
+function listIosAppFonts(projectDir: string): Array<{ filePath: string }> {
+  const files = listProjectFiles(projectDir);
+  const candidates = files.filter((file) => FONT_FILE_RE.test(file));
+  const declared = new Set<string>();
+  for (const file of files) {
+    if (file.endsWith('.plist')) {
+      try {
+        for (const name of plistAppFonts(fs.readFileSync(file))) declared.add(path.basename(name));
+      } catch (err) {
+        if (!(err instanceof RangeError)) throw err;
+        console.warn(`[openpeach] "${file}" is a damaged property list; ignoring the fonts it lists`);
+      }
+    } else if (/^project\.ya?ml$/.test(path.basename(file))) {
+      let spec: unknown;
+      try {
+        spec = Bun.YAML.parse(fs.readFileSync(file, 'utf8'));
+      } catch (err) {
+        console.warn(`[openpeach] "${file}" is not valid YAML; ignoring the fonts it lists:`, err);
+        continue;
+      }
+      for (const name of strings(valuesForKey(spec, 'UIAppFonts'))) declared.add(path.basename(name));
+      // XcodeGen sources may sit outside the project folder.
+      for (const source of strings(valuesForKey(spec, 'path'))) {
+        const full = path.resolve(path.dirname(file), source);
+        if (!path.relative(projectDir, full).startsWith('..') || !fs.existsSync(full)) continue;
+        if (FONT_FILE_RE.test(full)) candidates.push(full);
+        else if (fs.statSync(full).isDirectory()) candidates.push(...listProjectFiles(full).filter((f) => FONT_FILE_RE.test(f)));
+      }
+    }
+  }
+  return [...declared].flatMap((name) => {
+    const filePath = candidates.find((file) => path.basename(file) === name);
+    if (!filePath) console.warn(`[openpeach] UIAppFonts lists "${name}", but the project has no such file`);
+    return filePath ? [{ filePath }] : [];
+  });
+}
+
+/** Files in `res/font` source sets and Gradle's generated resources, by resource name (`R.font.<name>`). */
+function listAndroidFontResources(projectDir: string): Array<{ filePath: string; resourceName: string }> {
+  const byName = new Map<string, string>();
+  for (const file of listProjectFiles(projectDir)) {
+    if (!FONT_FILE_RE.test(file) || path.basename(path.dirname(file)) !== 'font') continue;
+    const name = path.basename(file).replace(FONT_FILE_RE, '');
+    if (!byName.has(name)) byName.set(name, file);
+  }
+  return [...byName].map(([resourceName, filePath]) => ({ filePath, resourceName }));
+}
+
+function readFontFaces(bytes: Uint8Array): Array<{ face: ProjectFontFace; font: Uint8Array }> {
+  try {
+    return splitFontCollection(bytes).flatMap((font) => {
+      const face = readProjectFontFace(font);
+      return face ? [{ face, font }] : [];
+    });
+  } catch (err) {
+    if (err instanceof RangeError) return [];
+    throw err;
+  }
+}
+
+/** Writes one face of a collection to the font cache, where the server serves it like any font file. */
+function cacheCollectionFace(font: Uint8Array): string {
+  const dir = resolveCjkFontCacheDir();
+  const file = path.join(dir, `${computeFontSha256(font)}.ttf`);
+  if (!fs.existsSync(file)) {
+    fs.mkdirSync(dir, { recursive: true });
+    // Renamed into place, so another process never reads half a font.
+    const partial = `${file}.${process.pid}`;
+    fs.writeFileSync(partial, font);
+    fs.renameSync(partial, file);
+  }
+  return file;
+}
+
+/**
+ * Fonts the project ships in its app bundle: `UIAppFonts` on iOS, `res/font` on Android, where the
+ * resource name is one of the names the face answers to.
+ */
+export function discoverProjectFonts(projectDir: string, platform: 'ios' | 'android'): DiscoveredProjectFont[] {
+  const listed: Array<{ filePath: string; resourceName?: string }> =
+    platform === 'ios' ? listIosAppFonts(projectDir) : listAndroidFontResources(projectDir);
+  return listed.flatMap(({ filePath, resourceName }) => {
+    const bytes = new Uint8Array(fs.readFileSync(filePath));
+    const faces = readFontFaces(bytes);
+    if (faces.length === 0) {
+      console.warn(`[openpeach] "${filePath}" is not a readable TrueType/OpenType font; skipping it`);
+      return [];
+    }
+    return faces.map(({ face, font }, index) => ({
+      ...face,
+      // A resource name stands for the first face of a collection.
+      names: resourceName && index === 0 ? [...face.names, resourceName] : face.names,
+      filePath: font === bytes ? filePath : cacheCollectionFace(font),
+    }));
+  });
 }

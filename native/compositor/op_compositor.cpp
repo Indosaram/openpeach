@@ -1,4 +1,5 @@
 #include "op_compositor.h"
+#include "op_backdrop_materials.h"
 #include "op_backend.h"
 #include "op_commit.h"
 
@@ -446,6 +447,19 @@ SkRRect makeLayerRRect(const LayerNode& node, const SkRect& rect) {
   return rrect;
 }
 
+// The measured material a layer shows, if its tint names one.
+std::optional<BackdropMaterial> measuredBackdrop(const LayerNode& node) {
+  if (!std::isfinite(node.backdrop_blur_sigma) || node.backdrop_blur_sigma <= 0.0 ||
+      node.bounds_w <= 0.0 || node.bounds_h <= 0.0) {
+    return std::nullopt;
+  }
+  const Rgba& tint = node.backdrop_tint;
+  return backdropMaterialFor(
+      {tint.r, tint.g, tint.b, tint.a},
+      std::isfinite(node.glass_specular_opacity) && node.glass_specular_opacity > 0.0,
+      static_cast<float>(node.bounds_w), static_cast<float>(node.bounds_h));
+}
+
 // Invariant 1: Compute local visual bounds including shadowRadius + abs(shadowOffset),
 // borderWidth, vector stroke miter outsets, and anti-aliasing guard margin.
 SkRect computeLocalVisualBounds(const LayerNode& node) {
@@ -498,6 +512,16 @@ SkRect computeLocalVisualBounds(const LayerNode& node) {
       shadow_base.outset(blur_pad, blur_pad);
       local.join(shadow_base);
     }
+  }
+
+  // The shadow glass casts
+  const std::optional<BackdropMaterial> material = measuredBackdrop(node);
+  if (material && material->rim && glassShadowOpacity(*material->rim, static_cast<float>(node.bounds_w),
+                                             static_cast<float>(node.bounds_h)) > 0.0f) {
+    SkRect cast = SkRect::MakeWH(static_cast<SkScalar>(node.bounds_w), static_cast<SkScalar>(node.bounds_h));
+    cast.outset(3.0f * kGlassShadowSigma, 3.0f * kGlassShadowSigma);
+    cast.offset(0.0f, kGlassShadowOffsetY);
+    local.join(cast);
   }
 
   // Anti-aliasing / rotated-edge / text-overshoot guard margin on non-empty bounds
@@ -3522,6 +3546,16 @@ struct op_compositor {
             SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, static_cast<SkScalar>(node.shadow_radius)));
       }
       canvas->save();
+      if (!node.has_shadow_path && node.background_color.a <= 0.0) {
+        // A layer without a color casts no shadow within its own outline.
+        if (node.corner_radius > 0.0 && node.corner_curve == OP_CORNER_CURVE_CONTINUOUS) {
+          canvas->clipPath(
+              openpeach::continuousRoundedRect(rect, static_cast<float>(node.corner_radius), node.masked_corners),
+              SkClipOp::kDifference, true);
+        } else {
+          canvas->clipRRect(rrect, SkClipOp::kDifference, true);
+        }
+      }
       canvas->translate(static_cast<SkScalar>(node.shadow_offset_x),
                         static_cast<SkScalar>(node.shadow_offset_y));
       if (node.has_shadow_path) {
@@ -3763,12 +3797,49 @@ struct op_compositor {
     return true;
   }
 
+  std::vector<openpeach::GlassEdge> glass_edges, glass_shadows;
+
+  // The kind of surface a layer lays under what is painted after it, or `under` where it lays none.
+  static openpeach::TextSurface textSurfaceAfter(const openpeach::LayerNode& node, openpeach::TextSurface under) {
+    if (node.backdrop_blur_sigma > 0.0 || node.glass_specular_opacity > 0.0) {
+      return node.backdrop_tint.a > 0.0
+                 ? openpeach::textSurfaceOf(node.backdrop_tint.a, node.glass_specular_opacity > 0.0) : under;
+    }
+    return node.background_color.a >= 0.95 ? openpeach::TextSurface::kNone : under;
+  }
+
+  // The surface a child lays under its later siblings if it covers its parent, as a background does.
+  openpeach::TextSurface textSurfaceBehindSiblings(
+      uint32_t child, const openpeach::LayerNode& parent, openpeach::TextSurface under) {
+    for (auto it = layers.find(child); it != layers.end(); it = layers.find(it->second.children.front())) {
+      const openpeach::LayerNode& view = it->second;
+      if (view.backdrop_blur_sigma > 0.0 || view.glass_specular_opacity > 0.0) {
+        const bool covers = view.bounds_w >= parent.bounds_w * 0.9 && view.bounds_h >= parent.bounds_h * 0.9;
+        return covers ? textSurfaceAfter(view, under) : under;
+      }
+      if (view.children.size() != 1) break;
+    }
+    return under;
+  }
+
+  // Blends a text layer whose runs all have the secondary color; anything else on the layer would be blended too.
+  static sk_sp<SkBlender> secondaryTextBlender(const openpeach::LayerNode& node, openpeach::TextSurface surface) {
+    if (node.content_kind != OP_CONTENT_TEXT || node.text_content.runs.empty() || node.background_color.a > 0.0 ||
+        node.border_width > 0.0 || node.shadow_opacity > 0.0) {
+      return nullptr;
+    }
+    const openpeach::Rgba& color = node.text_content.runs.front().foreground;
+    for (const auto& run : node.text_content.runs) if (!(run.foreground == color)) return nullptr;
+    return openpeach::secondaryTextBlender(surface, {color.r, color.g, color.b, color.a});
+  }
+
   void drawLayerRecursive(
       SkCanvas* canvas,
       uint32_t layer_id,
       const SkIRect& dirty_clip,
       const std::unordered_map<uint32_t, openpeach::FrameLayerRecord>& frame_records,
-      bool on_root_surface = true) {
+      bool on_root_surface = true,
+      openpeach::TextSurface text_surface = openpeach::TextSurface::kNone) {
     // Cull entire subtree if not visible in viewport or doesn't intersect the dirty rect
     auto rit = frame_records.find(layer_id);
     if (rit == frame_records.end() ||
@@ -3825,7 +3896,22 @@ struct op_compositor {
     const bool has_backdrop_tint = node.backdrop_tint.a > 0.0;
     const bool has_glass_specular =
         std::isfinite(node.glass_specular_opacity) && node.glass_specular_opacity > 0.0;
-    if (self_intersects_dirty &&
+    const std::optional<openpeach::BackdropMaterial> material =
+        self_intersects_dirty ? openpeach::measuredBackdrop(node) : std::nullopt;
+    bool painted_material = false;
+    if (material) {
+      const openpeach::BackdropShape shape{
+          rect, rrect,
+          std::min({static_cast<float>(std::max(0.0, node.corner_radius)), rect.width() * 0.5f, rect.height() * 0.5f}),
+          static_cast<float>(node.backdrop_blur_sigma),
+          node.corner_radius > 0.0 && node.corner_curve == OP_CORNER_CURVE_CONTINUOUS, node.masked_corners};
+      SkPixmap pixels;
+      painted_material =
+          (child_on_root_surface && backend && backend->kind() == OP_COMP_BACKEND_CPU && surface && surface->peekPixels(&pixels) &&
+           openpeach::paintBackdropMaterialRaster(canvas, pixels, *material, shape, glass_edges, glass_shadows)) ||
+          openpeach::paintBackdropMaterial(canvas, *material, shape, &glass_shadows);
+    }
+    if (self_intersects_dirty && !painted_material &&
         (has_backdrop_blur || has_backdrop_tint || has_glass_specular) &&
         rect.width() > 0.0f && rect.height() > 0.0f) {
       canvas->save();
@@ -4054,6 +4140,13 @@ struct op_compositor {
     const bool is_leaf = node.children.empty();
     const bool can_use_picture = (node.backdrop_blur_sigma <= 0.0) && !use_mask_layer;
     if (self_intersects_dirty) {
+      const sk_sp<SkBlender> text_blender = secondaryTextBlender(node, text_surface);
+      if (text_blender) {
+        SkPaint text_paint;
+        text_paint.setBlender(text_blender);
+        const SkRect text_bounds = openpeach::computeLocalVisualBounds(node);
+        canvas->saveLayer(&text_bounds, &text_paint);
+      }
       if (can_use_picture) {
         uint64_t cur_img_gen = 0;
         if (node.content_kind == OP_CONTENT_IMAGE) {
@@ -4083,6 +4176,7 @@ struct op_compositor {
       } else {
         drawLayerLocalBody(canvas, node, is_leaf);
       }
+      if (text_blender) canvas->restore();
     }
 
     // Children (with masks_to_bounds, sublayer_transform, and bounds origin scroll offset)
@@ -4105,8 +4199,10 @@ struct op_compositor {
                           static_cast<SkScalar>(-node.bounds_y));
       }
       const auto& sorted_children = getSortedChildren(node);
+      openpeach::TextSurface behind = textSurfaceAfter(node, text_surface);
       for (uint32_t child_id : sorted_children) {
-        drawLayerRecursive(canvas, child_id, dirty_clip, frame_records, child_on_root_surface);
+        drawLayerRecursive(canvas, child_id, dirty_clip, frame_records, child_on_root_surface, behind);
+        behind = textSurfaceBehindSiblings(child_id, node, behind);
       }
       canvas->restore();
 

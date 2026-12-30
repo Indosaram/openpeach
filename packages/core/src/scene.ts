@@ -1732,6 +1732,12 @@ function isEntryValid(node: SceneNodeInput, entry: CrossFrameNodeCache, passId: 
   return true;
 }
 
+/**
+ * Where a moved result was laid out at first. Rects are rounded to hundredths, so moving the last result again
+ * at every frame of a scroll would add up those roundings and leave the contents beside their place.
+ */
+const firstPlace = new WeakMap<LayoutNode, { result: LayoutNode; x: number; y: number }>();
+
 function cloneLayoutShifted(node: LayoutNode, dx: number, dy: number): LayoutNode {
   const shift = !(Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6);
   const moveRect = (r: Rect): Rect =>
@@ -1889,7 +1895,9 @@ function layoutCached(
           if (zeroShift) {
             return hitResult;
           }
-          const shifted = cloneLayoutShifted(hitResult, dx, dy);
+          const first = firstPlace.get(hitResult) ?? { result: hitResult, x: hitX, y: hitY };
+          const shifted = cloneLayoutShifted(first.result, available.x - first.x, available.y - first.y);
+          firstPlace.set(shifted, first);
           // Re-anchor cached entry at the latest origin so subsequent frames at this origin
           // become 0-shift reference hits.
           if (hitSlotIndex === 0) {

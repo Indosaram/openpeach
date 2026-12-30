@@ -29,6 +29,11 @@ import {
   resolveCanvasKitPaths,
   resolveDefaultFontPath,
   installSkiaTextMeasurer,
+  discoverProjectFonts,
+  registerSkiaFont,
+  catalogImageFiles,
+  isTemplateImageset,
+  readCatalogImage,
   type DevicePreset,
   type DevicePresetId,
   type RenderEnvironment,
@@ -40,6 +45,8 @@ import {
   encodeSceneDiff,
   encodeSceneDiffBinary,
   type ClientStreamMessage,
+  type HmrErrorMessage,
+  type HmrUpdateMessage,
   type InputEvent,
   type SceneDiffPacket,
 } from '../../streaming/src/index.ts';
@@ -72,11 +79,18 @@ import {
   serveProjectAsset,
   type ResolvedReactNativeProject,
 } from '../../react-native/src/project-resolver.ts';
+import { AndroidGradleAdapter } from '../../android/src/index.ts';
 import { HmrWatcher } from './hmr-watcher.ts';
+import { buildProjectManifest } from './project-manifest.ts';
+import { refuseForeignRequest } from './request-guard.ts';
 import { normalizeBridgeRootScene } from './bridge-scene.ts';
+import type { CModuleSocketData } from '../../core/src/c-module-host.ts';
+import { C_MODULE_TOKEN_GLOBAL } from '../../web/src/served-page.ts';
+import { CModuleEndpoint, withCModuleSockets } from './c-module-endpoint.ts';
 import { runBuildCommand } from './commands/build.ts';
 import { runShareCommand } from './commands/share.ts';
 import {
+  createAndroidProjectAdapter,
   createProjectAdapter,
   detectAndroidProject,
   detectCapacitorProject,
@@ -155,8 +169,8 @@ const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIM
 
 Usage:
   openpeach open <file.ipa|dir.app> [--port 4173] [--device <preset>] [--headless] [--screenshot <file.png>] [--json] Open an unencrypted .ipa or .app bundle directly (live Simulator via ARM64 repack, or Browser Studio for RN/WebView)
-  openpeach run <dir|file.ipa> [--port 4173] [--host 127.0.0.1] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
-  openpeach studio [dir] [--port 4173] [--host 0.0.0.0] [--device iphone-17-pro] [--embedded off|auto|force] Launch "Develop iOS in iOS" Studio over LAN with live SwiftWasm rebuild, Quick-Mods, Undo, and AI chat-to-code
+  openpeach run <dir|file.ipa> [--port 4173] [--host 127.0.0.1] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] [-- <app args...>] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
+  openpeach studio [dir] [--port 4173] [--host 0.0.0.0] [--device iphone-17-pro] [--embedded off|auto|force] [-- <app args...>] Launch "Develop iOS in iOS" Studio over LAN with live SwiftWasm rebuild, Quick-Mods, Undo, and AI chat-to-code
   openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] [--update-manifest] Serve static preview under /previews/<id>/ and optionally update previews.json
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--update-manifest] [--dry-run] Upload static preview via pure-Bun AWS SigV4
@@ -211,7 +225,7 @@ function isLiveAdapterRunContext(
 }
 
 const RUN_USAGE =
-  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force]';
+  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] [-- <app args...>]';
 
 const VALID_TARGETS: readonly TargetPlatform[] = [
   'demo',
@@ -725,15 +739,18 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const exitCode = await runIpaOpenCommand(ipaPath, args, devicePreset, Number.isFinite(port) ? port : 4173);
   process.exit(exitCode);
 } else if (cmd === 'run') {
-  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(args);
+  const { ownArgs, launchArguments } = splitLaunchArguments(args);
+  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(ownArgs);
   if (dirArg.toLowerCase().endsWith('.ipa') || dirArg.toLowerCase().endsWith('.app')) {
+    refuseLaunchArguments(launchArguments);
     const { runIpaLiveServer } = await import('./commands/ipa.ts');
     await runIpaLiveServer(dirArg, { port, devicePreset });
   } else {
-    await runProject(dirArg, { port, host, hmr, devicePreset, deviceExplicit, embeddedMode });
+    await runProject(dirArg, { port, host, hmr, devicePreset, deviceExplicit, embeddedMode, launchArguments });
   }
 } else if (cmd === 'studio') {
-  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseStudioArgs(args);
+  const { ownArgs, launchArguments } = splitLaunchArguments(args);
+  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseStudioArgs(ownArgs);
   await runProject(dirArg, {
     port,
     host,
@@ -742,6 +759,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
     deviceExplicit,
     embeddedMode,
     studioMode: true,
+    launchArguments,
   });
 } else if (cmd === 'build') {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
@@ -855,7 +873,23 @@ function parseRunArgs(cliArgs: string[]): {
 }
 
 const STUDIO_USAGE =
-  'Usage: openpeach studio [dir] [--port 4173] [--host 0.0.0.0] [--device iphone-17-pro] [--embedded off|auto|force] [--no-hmr]';
+  'Usage: openpeach studio [dir] [--port 4173] [--host 0.0.0.0] [--device iphone-17-pro] [--embedded off|auto|force] [--no-hmr] [-- <app args...>]';
+
+function refuseLaunchArguments(launchArguments: readonly string[]): void {
+  if (launchArguments.length === 0) return;
+  console.error(
+    `Error: This project can't take the arguments after "--": ${launchArguments.join(' ')}\n` +
+      'Only SwiftUI apps and Android apps built with Gradle can. Run it again without them.'
+  );
+  process.exit(1);
+}
+
+/** Splits `run`/`studio` arguments at the first `--`: the rest belongs to the app and is passed on as it is. */
+function splitLaunchArguments(cliArgs: string[]): { ownArgs: string[]; launchArguments: string[] } {
+  const separator = cliArgs.indexOf('--');
+  if (separator < 0) return { ownArgs: cliArgs, launchArguments: [] };
+  return { ownArgs: cliArgs.slice(0, separator), launchArguments: cliArgs.slice(separator + 1) };
+}
 
 function parseStudioArgs(cliArgs: string[]): {
   dirArg: string;
@@ -973,9 +1007,14 @@ async function runProject(
     deviceExplicit: boolean;
     embeddedMode?: EmbeddedSwiftMode;
     studioMode?: boolean;
+    launchArguments: readonly string[];
   }
 ) {
-  const serveOpts = { host: options.host, studioMode: options.studioMode };
+  const serveOpts = {
+    host: options.host,
+    studioMode: options.studioMode,
+    launchArguments: options.launchArguments,
+  };
   const resolvedDir = path.resolve(dirArg);
   if (!fs.existsSync(resolvedDir)) {
     console.error(`Error: Project directory does not exist: ${resolvedDir}\n${RUN_USAGE}`);
@@ -1173,7 +1212,13 @@ async function runProject(
       options.devicePreset,
       options.deviceExplicit
     );
-    const adapter = createProjectAdapter('android', resolvedDir);
+    let adapter: ReturnType<typeof createAndroidProjectAdapter>;
+    try {
+      adapter = createAndroidProjectAdapter(resolvedDir, { launchArguments: options.launchArguments });
+    } catch (err) {
+      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
     await runServe(
       options.port,
       'demo',
@@ -1408,13 +1453,20 @@ async function runServe(
   initialDevice: DevicePreset = resolveDevicePreset('iphone-17-pro'),
   watchDir?: string,
   runContext?: RunProjectContext,
-  serverOptions?: { host?: string; studioMode?: boolean }
+  serverOptions?: { host?: string; studioMode?: boolean; launchArguments?: readonly string[] }
 ) {
   const bindHost = serverOptions?.host ?? '127.0.0.1';
   const studioMode = Boolean(serverOptions?.studioMode);
+  const launchArguments = serverOptions?.launchArguments ?? [];
+  if (runContext?.kind !== 'swiftui' && !(isLiveAdapterRunContext(runContext) && runContext.adapter instanceof AndroidGradleAdapter)) {
+    refuseLaunchArguments(launchArguments);
+  }
   const studioSession = studioMode && runContext ? new StudioSession(runContext.projectDir) : null;
   const studioPreviewBridge = studioSession ? new StudioPreviewBridge() : null;
   const studioTunnelManager = studioSession ? new StudioTunnelManager() : null;
+  // The browser draws the bundled fonts, so scenes laid out here are measured with them too, not with
+  // this Mac's SF Pro.
+  process.env.OPENPEACH_DISABLE_CORETEXT ??= '1';
   const splitSdkPack = buildSplitSdkPack({ repoRoot: REPO_ROOT });
   let activeDevice: DevicePreset = initialDevice;
   let session = await createTargetSession(initialTarget, activeDevice);
@@ -1431,7 +1483,10 @@ async function runServe(
 
   const swiftImageMap = new Map<string, string>();
   const swiftJsonMap = new Map<string, string>();
+  let swiftImageScales: Record<string, number> = {};
+  let swiftTemplateImages: string[] = [];
   let activeSwiftWasmPath: string | null = null;
+  const cModules = new CModuleEndpoint();
   let swiftWatcher: fs.FSWatcher | null = null;
   let swiftDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let swiftReloadVersion = 0;
@@ -1440,11 +1495,15 @@ async function runServe(
 
   function refreshSwiftAssetMaps(scan: ScannedSwiftUIProject, build: SwiftWasmBuildResult) {
     activeSwiftWasmPath = build.wasmPath;
+    cModules.serve(build.cModules?.hostProgram ?? null);
     swiftImageMap.clear();
-    for (const img of scan.assetImagesets) {
-      swiftImageMap.set(img.name, img.resolvedPath);
-      swiftImageMap.set(img.name.toLowerCase(), img.resolvedPath);
+    const images = catalogImageFiles(scan.assetImagesets);
+    for (const img of images) {
+      swiftImageMap.set(img.name, img.path);
+      swiftImageMap.set(img.name.toLowerCase(), img.path);
     }
+    swiftImageScales = Object.fromEntries(images.map((img) => [img.name, img.scale]));
+    swiftTemplateImages = scan.assetImagesets.filter((img) => isTemplateImageset(img.imagesetDir)).map((img) => img.name);
     swiftJsonMap.clear();
     for (const res of scan.jsonResources) {
       swiftJsonMap.set(res.name, res.path);
@@ -1454,6 +1513,13 @@ async function runServe(
         swiftJsonMap.set(name, absPath);
       }
     }
+  }
+
+  /** Fonts bundled with the running app; Gradle may generate them, so they are looked up on demand. */
+  function projectFonts() {
+    if (runContext?.kind === 'swiftui') return discoverProjectFonts(runContext.projectDir, 'ios');
+    if (runContext?.kind === 'android') return discoverProjectFonts(runContext.projectDir, 'android');
+    return [];
   }
 
   function createRnHmrWatcher(context: Extract<RunProjectContext, { kind: 'rn' }>): HmrWatcher {
@@ -1470,6 +1536,12 @@ async function runServe(
     await hmrWatcher.start();
   } else if (runContext?.kind === 'swiftui') {
     refreshSwiftAssetMaps(runContext.swiftScan, runContext.swiftBuild);
+  } else if (runContext?.kind === 'android') {
+    // Android scenes are laid out in this process.
+    for (const font of projectFonts()) {
+      const bytes = new Uint8Array(fs.readFileSync(font.filePath));
+      for (const name of font.names) registerSkiaFont(name, bytes);
+    }
   } else if (watchDir) {
     hmrWatcher = new HmrWatcher({ projectDir: watchDir });
     await hmrWatcher.start();
@@ -1552,6 +1624,26 @@ async function runServe(
     return packet;
   }
 
+  /**
+   * Keyframe of what this server is running. A project without a scene of its own (SwiftUI renders in
+   * the page, a failed build renders nothing) has none: the demo session must not stand in for it.
+   */
+  function currentKeyframe(demoKeyframe: () => SceneDiffPacket): SceneDiffPacket | null {
+    const project = hmrWatcher?.getInitialKeyframePacket() ?? activeAdapter?.getInitialKeyframePacket?.() ?? null;
+    return project ?? (runContext ? null : demoKeyframe());
+  }
+
+  /** The project's scene as the HTTP API reports it; without its fields when it has not drawn. */
+  function projectScenePayload() {
+    const packet = currentKeyframe(() => makePacket(true));
+    return {
+      frameNumber: packet?.frameNumber,
+      sceneHash: packet?.sceneHash,
+      scene: packet?.fullScene,
+      accessibilityTree: packet?.accessibilityTree,
+    };
+  }
+
   async function switchTarget(nextTarget: TargetPlatform) {
     session = await createTargetSession(nextTarget, activeDevice);
     activeTarget = session.target;
@@ -1562,7 +1654,10 @@ async function runServe(
   }
 
   async function switchDevice(nextDeviceId: DevicePresetId | string) {
-    activeDevice = resolveDevicePreset(nextDeviceId);
+    const nextDevice = resolveDevicePreset(nextDeviceId);
+    // A project's app may refuse a device it can't run on, and then everything stays as it was.
+    const adapterPacket = (await activeAdapter?.onDeviceChange?.(nextDevice)) ?? null;
+    activeDevice = nextDevice;
     // A cached rn-external scene skips runReactNativeApp, so point the expo bridges at the device here.
     applyDeviceToExpoBridges(activeDevice);
     loop.setDeviceProfile(activeDevice.id);
@@ -1573,19 +1668,121 @@ async function runServe(
     }
     if (runContext?.kind === 'rn' && hmrWatcher) {
       // The RN root's viewport and SafeAreaView insets are fixed per watcher, so remount for the new device.
-      await hmrWatcher.stop();
-      hmrWatcher = createRnHmrWatcher(runContext);
-      await hmrWatcher.start();
-      hmrWatcher.onMessage((msg) => {
+      await remountRnProject(runContext, hmrWatcher);
+    }
+    if (adapterPacket) broadcastSceneDiff(server, adapterPacket);
+  }
+
+  /** Mounts the project from scratch. The running one stays when its replacement fails to start. */
+  async function remountRnProject(context: Extract<RunProjectContext, { kind: 'rn' }>, previous: HmrWatcher) {
+    const next = createRnHmrWatcher(context);
+    try {
+      await next.start();
+    } catch (err) {
+      await next.stop();
+      throw err;
+    }
+    hmrWatcher = next;
+    next.onMessage((msg) => {
+      server.publish(SCENE_TOPIC, JSON.stringify(msg));
+    });
+    await previous.stop();
+  }
+
+  /** Has every page start the SwiftUI app again, from the wasm this server serves now. */
+  function reloadSwiftApp(changedFile?: string) {
+    swiftReloadVersion += 1;
+    server.publish(
+      SCENE_TOPIC,
+      JSON.stringify({
+        type: 'swiftwasm_reload',
+        version: swiftReloadVersion,
+        wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
+        changedFile,
+      })
+    );
+  }
+
+  function stopForwardingAdapterMessages() {
+    adapterUnsubscribe?.();
+    adapterUnsubscribe = null;
+  }
+
+  function forwardAdapterMessages(adapter: LiveProjectAdapter) {
+    stopForwardingAdapterMessages();
+    adapterUnsubscribe = adapter.onMessage((msg) => {
+      if (msg.type === 'scene_diff') {
+        broadcastSceneDiff(server, msg);
+      } else {
         server.publish(SCENE_TOPIC, JSON.stringify(msg));
-      });
-    }
-    if (activeAdapter?.onDeviceChange) {
-      const adapterPacket = await activeAdapter.onDeviceChange(activeDevice);
-      if (adapterPacket) {
-        broadcastSceneDiff(server, adapterPacket);
       }
+    });
+  }
+
+  function projectError(): HmrErrorMessage | null {
+    return hmrWatcher?.getStats().lastError ?? activeAdapter?.getLastHmrError?.() ?? null;
+  }
+
+  /** An error the page shows in its banner, above the project's own when it has one. */
+  function projectNotice(notice: string): HmrErrorMessage {
+    const current = projectError();
+    return {
+      type: 'hmr_error',
+      version: 0,
+      changedFile: '',
+      phase: 'evaluate',
+      rebuildMs: 0,
+      timestampMs: Date.now(),
+      ...current,
+      error: current ? `${notice}\n\n${current.error}` : notice,
+    };
+  }
+
+  /** Starts the project's own app again and shows it. Throws the reason when that isn't possible. */
+  async function restartProject(context: RunProjectContext): Promise<void> {
+    const began = Date.now();
+    if (context.kind === 'swiftui') {
+      reloadSwiftApp();
+      return;
     }
+    if (context.kind === 'rn' && hmrWatcher) {
+      await remountRnProject(context, hmrWatcher);
+    } else if (context.kind === 'android' && activeAdapter) {
+      // What the start reports is in the state sent below.
+      stopForwardingAdapterMessages();
+      await activeAdapter.start({
+        projectDir: context.projectDir,
+        device: activeDevice,
+        hmr: context.hmr,
+        openpeachPort: server.port ?? port,
+      });
+      forwardAdapterMessages(activeAdapter);
+    } else {
+      throw new Error(`Reset App can't restart a ${context.kind} app. Reload this page to start its web view again.`);
+    }
+    const packet = currentKeyframe(() => makePacket(true));
+    if (packet) broadcastSceneDiff(server, packet);
+    const error = projectError();
+    if (error) {
+      server.publish(SCENE_TOPIC, JSON.stringify(error));
+    } else if (packet) {
+      // Takes what a page still shows of an error or a refusal off its screen.
+      const timestampMs = Date.now();
+      const rebuildMs = timestampMs - began;
+      const update: HmrUpdateMessage = {
+        type: 'hmr_update', version: 0, changedFile: '', rebuildMs, bundleMs: rebuildMs, timestampMs, statePreserved: false, diff: packet,
+      };
+      server.publish(SCENE_TOPIC, JSON.stringify(update));
+    }
+  }
+
+  /** The answer to a request that only OpenPeach's demo apps can fulfil. */
+  function refuseForProject(error: string): Response {
+    return Response.json({ error }, { status: 409 });
+  }
+
+  function qaReplayRefusal(context: RunProjectContext): string {
+    return `Run QA Replay plays the steps of OpenPeach's demo app, so it can't replay "${path.basename(context.projectDir)}".`;
   }
 
   async function resetSession(targetOverride?: TargetPlatform) {
@@ -1616,11 +1813,26 @@ async function runServe(
     return live;
   }
 
-  const server = Bun.serve<WsClientData>({
+  const server = Bun.serve<WsClientData | CModuleSocketData>({
     hostname: bindHost,
     port,
     async fetch(req, srv) {
       const { pathname, searchParams } = parsePathnameAndSearch(req.url);
+
+      // Tauri's web view calls these from its own origin, and the adapter checks Host, origin and token itself.
+      if (!(runContext?.kind === 'tauri' && pathname.startsWith('/api/tauri/'))) {
+        const webViewUrl = runContext?.kind === 'tauri' ? runContext.adapter.getRunConfig().tauriProxyUrl : null;
+        const refusal = refuseForeignRequest(req, {
+          port: srv.port ?? port,
+          bindHost,
+          publicUrl: studioTunnelManager?.getStatus().publicUrl,
+          webViewOrigin: pathname === '/ws' && typeof webViewUrl === 'string' ? new URL(webViewUrl).origin : null,
+        });
+        if (refusal) return refusal;
+      }
+
+      const cModuleResponse = await cModules.handle(req, srv);
+      if (cModuleResponse) return cModuleResponse;
 
       if (pathname === '/ws') {
         const clientId = `client-${nextClientNum++}`;
@@ -1688,18 +1900,7 @@ async function runServe(
                     refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
                   }
                 : undefined,
-            onReloadBroadcast: (changedFile) => {
-              swiftReloadVersion += 1;
-              srv.publish(
-                SCENE_TOPIC,
-                JSON.stringify({
-                  type: 'swiftwasm_reload',
-                  version: swiftReloadVersion,
-                  wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
-                  changedFile,
-                })
-              );
-            },
+            onReloadBroadcast: reloadSwiftApp,
           });
           if (studioResp) return studioResp;
         } finally {
@@ -1743,7 +1944,7 @@ async function runServe(
             hmr: runContext.hmr,
             wasmUrl: '/assets/swiftwasm/app.wasm',
             jsonResources: Array.from(swiftJsonMap.keys()),
-            imageAssets: runContext.swiftScan.assetImagesets.map((a) => a.name),
+            imageAssets: Object.keys(swiftImageScales),
             ...studioExtras,
           });
         }
@@ -1812,6 +2013,9 @@ async function runServe(
             });
           }
         }
+        if (!rawTarget && runContext) {
+          return Response.json({ error: `"${runContext.projectDir}" has not rendered a scene` }, { status: 404 });
+        }
         if (!rawTarget || rawTarget === activeTarget) {
           return Response.json(buildScenePayload());
         }
@@ -1833,6 +2037,7 @@ async function runServe(
       }
 
       if (pathname === '/api/target' && req.method === 'POST') {
+        if (runContext) return refuseForProject("This server runs a project, so it can't switch to one of OpenPeach's demo apps.");
         let body: { target?: string };
         try {
           body = (await req.json()) as { target?: string };
@@ -1875,13 +2080,11 @@ async function runServe(
         }
         try {
           await switchDevice(body.device ?? '');
-          const packet = hmrWatcher
-            ? hmrWatcher.getInitialKeyframePacket()
-            : activeAdapter?.getInitialKeyframePacket?.() ?? makePacket(true);
-          broadcastSceneDiff(srv, packet);
+          const packet = currentKeyframe(() => makePacket(true));
+          if (packet) broadcastSceneDiff(srv, packet);
           return Response.json({
             device: activeDevice,
-            ...buildScenePayload(),
+            ...(runContext ? projectScenePayload() : buildScenePayload()),
           });
         } catch (err) {
           return Response.json(
@@ -1927,6 +2130,7 @@ async function runServe(
       }
 
       if (pathname === '/api/qa/run' && req.method === 'POST') {
+        if (runContext) return refuseForProject(qaReplayRefusal(runContext));
         await resetSession('demo');
         const qa = new QARunner(loop);
         const trace = runDefaultQAFlow(qa);
@@ -1944,10 +2148,22 @@ async function runServe(
       }
 
       if (pathname === '/api/reset' && req.method === 'POST') {
+        if (runContext) {
+          try {
+            await restartProject(runContext);
+          } catch (err) {
+            return refuseForProject(err instanceof Error ? err.message : String(err));
+          }
+          return Response.json(projectScenePayload());
+        }
         await resetSession();
         const packet = makePacket(true);
         broadcastSceneDiff(srv, packet);
         return Response.json(buildScenePayload());
+      }
+
+      if (runContext && (pathname === '/api/recording' || pathname === '/api/recording/scrub')) {
+        return refuseForProject("OpenPeach has no recording of this app. It records its own demo apps only.");
       }
 
       if (pathname === '/api/recording' && req.method === 'GET') {
@@ -1975,6 +2191,7 @@ async function runServe(
       }
 
       if (pathname === '/api/go-live' && req.method === 'POST') {
+        if (runContext) return Response.json(projectScenePayload());
         const body = (await req.json()) as { frameNumber?: number; timestampMs?: number };
         await goLiveAtTarget(body);
         const packet = makePacket(true);
@@ -2033,6 +2250,28 @@ async function runServe(
         return new Response('Compiled SwiftWasm binary not found', { status: 404 });
       }
 
+      if (pathname === '/assets/project/manifest.json' && req.method === 'GET') {
+        const manifest = buildProjectManifest(
+          {
+            imageScales: swiftImageScales,
+            templateImages: swiftTemplateImages,
+            launchArguments,
+            hostsCModules: cModules.isHosting,
+          },
+          projectFonts
+        );
+        return Response.json(manifest, { headers: { 'Cache-Control': 'no-cache' } });
+      }
+
+      if (pathname.startsWith('/assets/project/fonts/') && req.method === 'GET') {
+        const font = projectFonts().find((f) => encodeURIComponent(path.basename(f.filePath)) === path.basename(pathname));
+        if (font) {
+          return new Response(Bun.file(font.filePath), {
+            headers: { 'Content-Type': getMimeTypeForAsset(font.filePath), 'Cache-Control': 'no-cache' },
+          });
+        }
+      }
+
       if (pathname.startsWith('/assets/project/') && req.method === 'GET') {
         if (runContext?.kind === 'rn') {
           const served = serveProjectAsset(runContext.rnProject, pathname);
@@ -2075,16 +2314,18 @@ async function runServe(
 
         if (runContext?.kind === 'swiftui') {
           if (pathname.startsWith('/assets/project/images/')) {
-            const rawFile = path.basename(pathname);
+            // Namespaced catalog names hold slashes, which arrive percent-encoded.
+            let rawFile: string;
+            try {
+              rawFile = decodeURIComponent(pathname.slice('/assets/project/images/'.length));
+            } catch {
+              return new Response('Invalid asset path', { status: 400 });
+            }
             const baseName = rawFile.replace(/\.(jpg|jpeg|png|webp|svg)$/i, '');
             const found = swiftImageMap.get(baseName) ?? swiftImageMap.get(baseName.toLowerCase());
             if (found && fs.existsSync(found)) {
-              return new Response(Bun.file(found), {
-                headers: {
-                  'Content-Type': getMimeTypeForAsset(found),
-                  'Cache-Control': 'public, max-age=86400',
-                },
-              });
+              const { body, contentType } = await readCatalogImage(found);
+              return new Response(body, { headers: { 'Content-Type': contentType, 'Cache-Control': 'no-cache' } });
             }
           } else if (pathname.startsWith('/assets/project/resources/')) {
             const rawFile = path.basename(pathname);
@@ -2296,8 +2537,12 @@ async function runServe(
           );
           // The first paint is already the studio, not the developer dashboard it replaces.
           if (studioMode) html = html.replace('<body>', '<body class="studio-mode-active studio-mode-open">');
+          const cModuleToken = runContext?.kind === 'swiftui' ? cModules.pageToken(req, srv) : null;
+          if (cModuleToken) {
+            html = html.replace('</head>', `  <script>window.${C_MODULE_TOKEN_GLOBAL} = '${cModuleToken}';</script>\n</head>`);
+          }
           return new Response(html, {
-            headers: { 'Content-Type': mime },
+            headers: { 'Content-Type': mime, ...(cModuleToken ? { 'Cache-Control': 'no-store' } : {}) },
           });
         }
         return new Response(Bun.file(absPath), {
@@ -2314,7 +2559,7 @@ async function runServe(
 
       return new Response('Not Found', { status: 404 });
     },
-    websocket: {
+    websocket: withCModuleSockets<WsClientData>({
       open(ws) {
         const { clientId, encoding } = ws.data;
         sockets.set(clientId, ws);
@@ -2354,24 +2599,21 @@ async function runServe(
         );
 
         // Send full keyframe to newly joined client
-        const adapterKeyframe = activeAdapter?.getInitialKeyframePacket?.() ?? null;
-        const keyframe = hmrWatcher
-          ? hmrWatcher.getInitialKeyframePacket()
-          : adapterKeyframe ??
-            encodeSceneDiff(null, loop.scene, {
-              pathScheme: 'positional',
-              seq: streamSeq,
-              frameNumber: loop.frameNumber,
-              displayTimestampMs: loop.displayTimestampMs,
-              sceneHash: loop.computeSceneHash(),
-              sentAtMs: Date.now(),
-              forceKeyframe: true,
-              accessibilityTree: buildAccessibilityTree(loop.scene),
-              springStates: loop.springs,
-            });
-        sendSceneDiffToSocket(ws, keyframe);
-        const activeHmrError =
-          hmrWatcher?.getStats().lastError ?? activeAdapter?.getLastHmrError?.() ?? null;
+        const keyframe = currentKeyframe(() =>
+          encodeSceneDiff(null, loop.scene, {
+            pathScheme: 'positional',
+            seq: streamSeq,
+            frameNumber: loop.frameNumber,
+            displayTimestampMs: loop.displayTimestampMs,
+            sceneHash: loop.computeSceneHash(),
+            sentAtMs: Date.now(),
+            forceKeyframe: true,
+            accessibilityTree: buildAccessibilityTree(loop.scene),
+            springStates: loop.springs,
+          })
+        );
+        if (keyframe) sendSceneDiffToSocket(ws, keyframe);
+        const activeHmrError = projectError();
         if (activeHmrError) {
           ws.send(JSON.stringify(activeHmrError));
         }
@@ -2474,15 +2716,16 @@ async function runServe(
         }
 
         if (msg.type === 'request_keyframe') {
-          const keyframe =
-            hmrWatcher?.getInitialKeyframePacket() ??
-            activeAdapter?.getInitialKeyframePacket?.() ??
-            makePacket(true);
-          sendSceneDiffToSocket(ws, keyframe);
+          const keyframe = currentKeyframe(() => makePacket(true));
+          if (keyframe) sendSceneDiffToSocket(ws, keyframe);
           return;
         }
 
         if (msg.type === 'qa_run') {
+          if (runContext) {
+            ws.send(JSON.stringify(projectNotice(qaReplayRefusal(runContext))));
+            return;
+          }
           await resetSession('demo');
           const qa = new QARunner(loop);
           runDefaultQAFlow(qa);
@@ -2495,12 +2738,25 @@ async function runServe(
         }
 
         if (msg.type === 'reset') {
+          if (runContext) {
+            try {
+              await restartProject(runContext);
+            } catch (err) {
+              ws.send(JSON.stringify(projectNotice(err instanceof Error ? err.message : String(err))));
+            }
+            return;
+          }
           await resetSession();
           broadcastSceneDiff(server, makePacket(true));
           return;
         }
 
         if (msg.type === 'go_live') {
+          if (runContext) {
+            const keyframe = currentKeyframe(() => makePacket(true));
+            if (keyframe) sendSceneDiffToSocket(ws, keyframe);
+            return;
+          }
           await goLiveAtTarget({ frameNumber: msg.frameNumber, timestampMs: msg.timestampMs });
           broadcastSceneDiff(server, makePacket(true));
         }
@@ -2537,7 +2793,7 @@ async function runServe(
           })
         );
       },
-    },
+    }),
   });
 
   if (hmrWatcher) {
@@ -2547,6 +2803,7 @@ async function runServe(
   }
 
   const shutdownServer = async () => {
+    cModules.close();
     if (studioTunnelManager) {
       studioTunnelManager.stop();
     }
@@ -2565,10 +2822,7 @@ async function runServe(
     if (hmrWatcher) {
       await hmrWatcher.stop();
     }
-    if (adapterUnsubscribe) {
-      adapterUnsubscribe();
-      adapterUnsubscribe = null;
-    }
+    stopForwardingAdapterMessages();
     if (activeAdapter) {
       await activeAdapter.stop();
     }
@@ -2579,13 +2833,7 @@ async function runServe(
   process.once('SIGTERM', () => void shutdownServer());
 
   if (activeAdapter && isLiveAdapterKind(runContext?.kind)) {
-    adapterUnsubscribe = activeAdapter.onMessage((msg) => {
-      if (msg.type === 'scene_diff') {
-        broadcastSceneDiff(server, msg);
-      } else {
-        server.publish(SCENE_TOPIC, JSON.stringify(msg));
-      }
-    });
+    forwardAdapterMessages(activeAdapter);
     try {
       await activeAdapter.start({
         projectDir: runContext.projectDir,
@@ -2598,10 +2846,7 @@ async function runServe(
         console.error(`[openpeach] Warning: ${startupWarning}`);
       }
     } catch (err) {
-      if (adapterUnsubscribe) {
-        adapterUnsubscribe();
-        adapterUnsubscribe = null;
-      }
+      stopForwardingAdapterMessages();
       await activeAdapter.stop().catch(() => {});
       server.stop(true);
       console.error(
@@ -2620,16 +2865,7 @@ async function runServe(
         }),
       onBuilt(rebuilt, changedFile) {
         refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
-        swiftReloadVersion += 1;
-        server.publish(
-          SCENE_TOPIC,
-          JSON.stringify({
-            type: 'swiftwasm_reload',
-            version: swiftReloadVersion,
-            wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
-            changedFile,
-          })
-        );
+        reloadSwiftApp(changedFile);
       },
       onError(err, changedFile) {
         server.publish(

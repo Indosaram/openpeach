@@ -1,0 +1,12 @@
+[package]
+name = "tally-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "tally"
+path = "rust/lib.rs"
+
+# Keeps cargo from looking for a workspace above the fixture, wherever the repository is checked out.
+[workspace]

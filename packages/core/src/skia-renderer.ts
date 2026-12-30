@@ -69,6 +69,14 @@ import { computeSfSymbolDrawRect } from './sf-symbol-placement.ts';
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-system-font.ts';
 import { getPreferredLanguages } from './skia-text-measurer.ts';
 import {
+  addTextWithSystemGlyphs,
+  createSystemTextWidth,
+  textIndexFromParagraph,
+  type SystemGlyphPiece,
+  type SystemGlyphStyle,
+  type SystemTextWidth,
+} from './system-glyphs.ts';
+import {
   composeNodeTransform,
   computeLayout,
   getTextMeasurer,
@@ -106,6 +114,7 @@ import {
   type ThemeEnvironment,
 } from './theme-tokens.ts';
 import { parseColorRGBA } from './color.ts';
+import { backdropMaterialFor, beginSecondaryText, paintBackdropMaterial, textSurfaceOf, type TextSurface } from './backdrop-materials.ts';
 import {
   NativeCompositorSession,
   OP_COMP_FLAG,
@@ -281,6 +290,7 @@ export function reloadSkiaDefaultFonts(
   lastDefaultFontResult = defaultFonts;
   fontProviderEnvKey = computeFontEnvPolicyKey();
   SKIA_TEXT_MEASURE_CACHE.clear();
+  SKIA_NATURAL_LINE_METRICS_CACHE.clear();
   return { fontProvider: provider, fontLoaded: loadedAny, defaultFonts };
 }
 
@@ -303,6 +313,7 @@ function initFontProvider(ck: CanvasKit): { fontProvider: TypefaceFontProvider; 
     fontProviderInstance = null;
     fontLoadedFlag = false;
     SKIA_TEXT_MEASURE_CACHE.clear();
+    SKIA_NATURAL_LINE_METRICS_CACHE.clear();
   }
 
   const provider = ck.TypefaceFontProvider.Make();
@@ -466,8 +477,11 @@ function buildSkiaParagraph(
   provider: TypefaceFontProvider,
   text: string,
   style: NodeStyle,
-  colorOverride?: string
-): { builder: ParagraphBuilder; paragraph: Paragraph } {
+  colorOverride?: string,
+  /** For measuring only: the width of text no registered font covers, which another renderer draws. */
+  systemGlyphWidth?: SystemTextWidth,
+  lineWidth?: number
+): { builder: ParagraphBuilder; paragraph: Paragraph; pieces: SystemGlyphPiece[] } {
   const fontSize = style.fontSize ?? 16;
   // RN iOS pins every line to exactly `lineHeight` (minimumLineHeight = maximumLineHeight),
   // also when it is below the font's natural line height.
@@ -503,30 +517,41 @@ function buildSkiaParagraph(
       ? [{ name: 'tnum', value: 1 }]
       : undefined;
 
+  const textStyle = {
+    color: toSkiaColor(ck, colorOverride ?? style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+    fontFamilies: families,
+    fontSize,
+    letterSpacing,
+    fontStyle: {
+      weight: mapFontWeight(ck, style.fontWeight),
+    },
+    fontVariations: [
+      { axis: 'wght', value: numericWeight },
+      { axis: 'opsz', value: fontSize },
+    ],
+    fontFeatures: baseFontFeatures,
+    heightMultiplier,
+    halfLeading: heightMultiplier !== undefined,
+  };
   const paraStyle = new ck.ParagraphStyle({
     applyRoundingHack: false,
     textAlign: mapTextAlign(ck, style.textAlign),
     maxLines: typeof style.maxLines === 'number' && style.maxLines > 0 ? style.maxLines : undefined,
     ellipsis: typeof style.ellipsis === 'string' ? style.ellipsis : style.maxLines ? '…' : undefined,
-    textStyle: {
-      color: toSkiaColor(ck, colorOverride ?? style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]),
-      fontFamilies: resolveFontFamilies(style),
-      fontSize,
-      letterSpacing,
-      fontStyle: {
-        weight: mapFontWeight(ck, style.fontWeight),
-      },
-      fontVariations: [
-        { axis: 'wght', value: numericWeight },
-        { axis: 'opsz', value: fontSize },
-      ],
-      fontFeatures: baseFontFeatures,
-      heightMultiplier,
-      halfLeading: heightMultiplier !== undefined,
-    } as Record<string, unknown>,
+    textStyle: textStyle as Record<string, unknown>,
   });
 
   const builder = ck.ParagraphBuilder.MakeFromFontProvider(paraStyle, provider);
+  const pieces: SystemGlyphPiece[] = [];
+  const addText = (added: string, addedStyle: typeof textStyle, glyphs: SystemGlyphStyle) => {
+    if (systemGlyphWidth) {
+      pieces.push(...addTextWithSystemGlyphs(ck, provider, builder, added, addedStyle, glyphs, systemGlyphWidth));
+    } else {
+      pieces.push({ text: added, system: false });
+      builder.addText(added);
+    }
+  };
+  const glyphs = { fontSize, fontWeight: numericWeight, letterSpacing: explicitKern, lineWidth };
   if (Array.isArray(style.textRuns) && style.textRuns.length > 1) {
     for (const run of style.textRuns) {
       const runSize = run.fontSize ?? fontSize;
@@ -555,7 +580,7 @@ function buildSkiaParagraph(
           : (runOptical ?? 0) + (runExplicitKern ?? 0);
       const runTraits = run.fontTraits ?? style.fontTraits ?? 0;
       const runFontFeatures = (runTraits & 2) !== 0 ? [{ name: 'tnum', value: 1 }] : undefined;
-      const runTextStyle = new ck.TextStyle({
+      const runTextStyle = {
         color: toSkiaColor(ck, run.color ?? colorOverride ?? style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]),
         fontFamilies: runFamilies,
         fontSize: runSize,
@@ -570,9 +595,9 @@ function buildSkiaParagraph(
         fontFeatures: runFontFeatures,
         heightMultiplier,
         halfLeading: heightMultiplier !== undefined,
-      } as Record<string, unknown>);
-      builder.pushStyle(runTextStyle);
-      builder.addText(run.text);
+      };
+      builder.pushStyle(new ck.TextStyle(runTextStyle as Record<string, unknown>));
+      addText(run.text, runTextStyle, { fontSize: runSize, fontWeight: runWeight, letterSpacing: runExplicitKern, lineWidth });
       builder.pop();
     }
   } else if (opticalTracking !== undefined && /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(text)) {
@@ -582,33 +607,26 @@ function buildSkiaParagraph(
       const seg = m[0];
       const isCjkSeg = /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(seg[0]!);
       if (isCjkSeg) {
-        const cjkStyle = new ck.TextStyle({
-          color: toSkiaColor(ck, colorOverride ?? style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]),
-          fontFamilies: families,
-          fontSize,
-          letterSpacing: explicitKern,
-          fontStyle: { weight: mapFontWeight(ck, style.fontWeight) },
-          fontVariations: [
-            { axis: 'wght', value: numericWeight },
-            { axis: 'opsz', value: fontSize },
-          ],
-          fontFeatures: baseFontFeatures,
-          heightMultiplier,
-          halfLeading: heightMultiplier !== undefined,
-        } as Record<string, unknown>);
-        builder.pushStyle(cjkStyle);
-        builder.addText(seg);
+        const cjkStyle = { ...textStyle, letterSpacing: explicitKern };
+        builder.pushStyle(new ck.TextStyle(cjkStyle as Record<string, unknown>));
+        addText(seg, cjkStyle, glyphs);
         builder.pop();
       } else {
-        builder.addText(seg);
+        addText(seg, textStyle, glyphs);
       }
     }
   } else {
-    builder.addText(text);
+    addText(text, textStyle, glyphs);
   }
   const paragraph = builder.build();
-  return { builder, paragraph };
+  return { builder, paragraph, pieces };
 }
+
+/** The width a browser on this machine gives text in the system's fonts, asked from CoreText on a Mac. */
+const hostSystemTextWidth: SystemTextWidth = (text, style) =>
+  (isTruthyEnvFlag(process.env.OPENPEACH_DISABLE_SYSTEM_FONTS)
+    ? null
+    : measureSingleLineWidthWithCoreText({ ...style, text, maxWidthPt: Infinity })) ?? createSystemTextWidth()(text, style);
 
 // ---------------------------------------------------------------------------
 // 3. Real Skia Text Shaping & Measurement
@@ -616,9 +634,54 @@ function buildSkiaParagraph(
 
 const SKIA_TEXT_MEASURE_CACHE = new Map<string, SkiaTextMetrics>();
 const SKIA_TEXT_MEASURE_CACHE_MAX = 2048;
+const SKIA_NATURAL_LINE_METRICS_CACHE = new Map<string, { height: number; descent: number } | null>();
+
+function getNaturalLineMetrics(
+  ck: CanvasKit,
+  provider: TypefaceFontProvider,
+  style: NodeStyle
+): { height: number; descent: number } | null {
+  const fontSize = style.fontSize ?? 16;
+  const families = resolveFontFamilies(style);
+  const weight = resolveNumericFontWeight(style.fontWeight);
+  const key = `${families.join(',')}|${fontSize}|${weight}`;
+  const cached = SKIA_NATURAL_LINE_METRICS_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  let b: ParagraphBuilder | null = null;
+  let p: Paragraph | null = null;
+  try {
+    const ps = new ck.ParagraphStyle({
+      applyRoundingHack: false,
+      textStyle: {
+        fontFamilies: families,
+        fontSize,
+        fontStyle: { weight: mapFontWeight(ck, style.fontWeight) },
+        fontVariations: [
+          { axis: 'wght', value: weight },
+          { axis: 'opsz', value: fontSize },
+        ],
+      },
+    });
+    b = ck.ParagraphBuilder.MakeFromFontProvider(ps, provider);
+    b.addText(' ');
+    p = b.build();
+    p.layout(1e6);
+    const lm = p.getLineMetrics()[0];
+    const res = lm ? { height: lm.height, descent: lm.descent } : null;
+    if (SKIA_NATURAL_LINE_METRICS_CACHE.size > 256) SKIA_NATURAL_LINE_METRICS_CACHE.clear();
+    SKIA_NATURAL_LINE_METRICS_CACHE.set(key, res);
+    return res;
+  } catch {
+    return null;
+  } finally {
+    p?.delete();
+    b?.delete();
+  }
+}
 
 onCustomFontRegistryChange(() => {
   SKIA_TEXT_MEASURE_CACHE.clear();
+  SKIA_NATURAL_LINE_METRICS_CACHE.clear();
   setTextMeasurer(getTextMeasurer());
 });
 
@@ -674,19 +737,22 @@ function measureTextSyncWithSkia(
   let builder: ParagraphBuilder | null = null;
   let paragraph: Paragraph | null = null;
   try {
-    const built = buildSkiaParagraph(ck, provider, content, style);
+    const built = buildSkiaParagraph(ck, provider, content, style, undefined, hostSystemTextWidth, layoutWidth);
     builder = built.builder;
     paragraph = built.paragraph;
     paragraph.layout(layoutWidth);
 
+    const indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
     const rawMetrics = paragraph.getLineMetrics();
     const lineMetrics: TextLineMetric[] = [];
     const lines: string[] = [];
+    let longestWithTrailingSpace = 0;
 
     for (const lm of rawMetrics) {
+      const startIndex = indexOf(lm.startIndex);
       lineMetrics.push({
-        startIndex: lm.startIndex,
-        endIndex: lm.endIndex,
+        startIndex,
+        endIndex: indexOf(lm.endIndex),
         width: lm.width,
         height: lm.height,
         baseline: lm.baseline,
@@ -697,10 +763,30 @@ function measureTextSyncWithSkia(
         typeof lm.endExcludingWhitespaces === 'number' && lm.endExcludingWhitespaces >= lm.startIndex
           ? lm.endExcludingWhitespaces
           : lm.endIndex;
-      lines.push(content.slice(lm.startIndex, sliceEnd));
+      lines.push(content.slice(startIndex, indexOf(sliceEnd)));
+      let lineW = lm.width;
+      if (
+        rawMetrics.length > 1 &&
+        !lm.isHardBreak &&
+        typeof lm.endExcludingWhitespaces === 'number' &&
+        lm.endIndex > lm.endExcludingWhitespaces &&
+        typeof paragraph.getRectsForRange === 'function'
+      ) {
+        const rects = paragraph.getRectsForRange(
+          lm.endExcludingWhitespaces,
+          lm.endIndex,
+          ck.RectHeightStyle.Tight,
+          ck.RectWidthStyle.Tight
+        );
+        for (const r of rects) {
+          const rightEdge = (r.rect[2] ?? 0) - lm.left;
+          if (rightEdge > lineW) lineW = rightEdge;
+        }
+      }
+      if (lineW > longestWithTrailingSpace) longestWithTrailingSpace = lineW;
     }
 
-    const longestLine = paragraph.getLongestLine();
+    const longestLine = Math.max(paragraph.getLongestLine(), longestWithTrailingSpace);
     const maxIntrinsic = paragraph.getMaxIntrinsicWidth();
     const isSingleLineTruncated =
       lines.length === 1 &&
@@ -715,7 +801,7 @@ function measureTextSyncWithSkia(
         : lines.length <= 1
           ? Math.min(layoutWidth, Math.max(longestLine, maxIntrinsic))
           : longestLine > 0
-            ? longestLine
+            ? Math.min(layoutWidth, longestLine)
             : Math.min(layoutWidth, maxIntrinsic);
     let effectiveLineCount = Math.max(1, lines.length);
 
@@ -771,6 +857,8 @@ function measureTextSyncWithSkia(
 
     // On macOS, align system SF Pro text width & wrapping with CoreText (same engine as rasterizeTextWithCoreText)
     const canMeasureWithCoreText =
+      !isTruthyEnvFlag(process.env.OPENPEACH_DISABLE_CORETEXT) &&
+      !isTruthyEnvFlag(process.env.OPENPEACH_DISABLE_SYSTEM_FONTS) &&
       !refinedWithSingleLineCT &&
       !isCjkText &&
       isSystemSF &&
@@ -1545,6 +1633,24 @@ function drawLiquidGlass(
           : 0.42;
   const specularTop = Number.isFinite(rawSpec) ? Math.min(1, Math.max(0, rawSpec)) : 0;
 
+  const material =
+    style.backdropTint && sigma > 0
+      ? backdropMaterialFor(parseColorRGBA(style.backdropTint), specularTop > 0, w, h)
+      : null;
+  if (material) {
+    const corners = shouldUseContinuousCorner(clampedR, style.cornerCurve)
+      ? makeContinuousRoundedRectPath(ck, 0, 0, w, h, clampedR)
+      : null;
+    const clip = () =>
+      clipRoundedOrRect(ck, canvas, 0, 0, w, h, clampedR, style.cornerCurve, style.maskedCorners);
+    const maskedCorners = style.maskedCorners ?? 15;
+    try {
+      if (paintBackdropMaterial(ck, canvas, material, { w, h, radius: clampedR, sigma, corners, maskedCorners, clip, bitmapSize: openLayers === 0 ? surfaceSize : null })) return;
+    } finally {
+      corners?.delete();
+    }
+  }
+
   let blurFilter: ImageFilter | null = null;
   let satColorFilter: ReturnType<CanvasKit['ColorFilter']['MakeMatrix']> | null = null;
   let backdropFilter: ImageFilter | null = null;
@@ -1558,15 +1664,7 @@ function drawLiquidGlass(
     //    Apple CABackdropLayer applies ~1.8x saturation boost for Liquid Glass (.regular)
     //    and ~1.5x saturation boost for system Material layers.
     canvas.save();
-    if (clampedR > 0) {
-      if (style.maskedCorners !== undefined && (style.maskedCorners & 15) !== 15) {
-        clipRoundedOrRect(ck, canvas, 0, 0, w, h, clampedR, style.cornerCurve, style.maskedCorners);
-      } else {
-        canvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
-      }
-    } else {
-      canvas.clipRect(rect, ck.ClipOp.Intersect, true);
-    }
+    clipRoundedOrRect(ck, canvas, 0, 0, w, h, clampedR, style.cornerCurve, style.maskedCorners);
 
     const hasPartialMask =
       style.maskedCorners !== undefined && (style.maskedCorners & 15) !== 15;
@@ -1971,6 +2069,18 @@ function drawLiquidGlass(
   }
 }
 
+/** The surface under a node: its kind for secondary text, and whether it is light. */
+interface Vibrancy {
+  surface: TextSurface;
+  isLight: boolean;
+}
+
+function vibrancyOver(tint: string, isGlass: boolean): Vibrancy {
+  const rgba = parseColorRGBA(tint);
+  const isLight = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2] > 0.7 && rgba[3] >= 0.35;
+  return { surface: textSurfaceOf(rgba, isGlass), isLight };
+}
+
 function drawFillOrGradient(
   ck: CanvasKit,
   canvas: Canvas,
@@ -1978,7 +2088,7 @@ function drawFillOrGradient(
   h: number,
   radius: number,
   style: NodeStyle,
-  vibrancyMode: 'none' | 'light' | 'dark-glass' | 'dark-material' = 'none'
+  vibrancyMode: Vibrancy | null = null
 ): void {
   const grad = style.linearGradient;
   if (grad && Array.isArray(grad.colors) && grad.colors.length >= 2) {
@@ -2066,7 +2176,7 @@ function drawFillOrGradient(
       paint.setAntiAlias(true);
       paint.setStyle(ck.PaintStyle.Fill);
       if (
-        vibrancyMode === 'light' &&
+        vibrancyMode?.isLight &&
         r < 0.15 &&
         g < 0.15 &&
         b < 0.15 &&
@@ -3201,8 +3311,7 @@ function drawNodeText(
   h: number,
   node: LayoutNode,
   style: NodeStyle,
-  renderScale: number = 3,
-  vibrancyMode: 'none' | 'light' | 'dark-glass' | 'dark-material' = 'none'
+  renderScale: number = 3
 ): void {
   const isTextNode =
     node.type === 'Text' ||
@@ -3486,21 +3595,6 @@ function drawNodeText(
                 });
               })()
             : collectInlineTextSpans(node, baseWeight, display);
-        const isVibrantLightSecondary =
-          vibrancyMode === 'light' &&
-          (rgbaCol[0] ?? 0) < 0.3 &&
-          (rgbaCol[1] ?? 0) < 0.3 &&
-          (rgbaCol[2] ?? 0) < 0.3 &&
-          (rgbaCol[3] ?? 1) >= 0.45 &&
-          (rgbaCol[3] ?? 1) <= 0.68;
-        const isVibrantDarkSecondary =
-          (vibrancyMode === 'dark-glass' || vibrancyMode === 'dark-material') &&
-          (rgbaCol[0] ?? 0) > 0.85 &&
-          (rgbaCol[1] ?? 0) > 0.85 &&
-          (rgbaCol[2] ?? 0) > 0.85 &&
-          (rgbaCol[3] ?? 1) >= 0.45 &&
-          (rgbaCol[3] ?? 1) <= 0.62;
-        const vibrantDarkAdd = vibrancyMode === 'dark-glass' ? 0.32 : 0.43;
         const totalMat =
           typeof (canvas as unknown as { getTotalMatrix?: () => number[] }).getTotalMatrix === 'function'
             ? (canvas as unknown as { getTotalMatrix: () => number[] }).getTotalMatrix()
@@ -3519,10 +3613,10 @@ function drawNodeText(
           scale: renderScale,
           fontSize,
           fontWeight: baseWeight,
-          colorR: isVibrantLightSecondary ? 0.40 : isVibrantDarkSecondary ? vibrantDarkAdd : (rgbaCol[0] ?? 0),
-          colorG: isVibrantLightSecondary ? 0.40 : isVibrantDarkSecondary ? vibrantDarkAdd : (rgbaCol[1] ?? 0),
-          colorB: isVibrantLightSecondary ? 0.40 : isVibrantDarkSecondary ? vibrantDarkAdd : (rgbaCol[2] ?? 0),
-          colorA: isVibrantLightSecondary || isVibrantDarkSecondary ? 1.0 : (rgbaCol[3] ?? 1),
+          colorR: rgbaCol[0] ?? 0,
+          colorG: rgbaCol[1] ?? 0,
+          colorB: rgbaCol[2] ?? 0,
+          colorA: rgbaCol[3] ?? 1,
           textAlign:
             style.textAlign === 'center'
               ? 'center'
@@ -3557,11 +3651,6 @@ function drawNodeText(
           if (ctImg) {
             const imgPaint = new ck.Paint();
             imgPaint.setAntiAlias(true);
-            if (isVibrantLightSecondary) {
-              imgPaint.setBlendMode(ck.BlendMode.Difference);
-            } else if (isVibrantDarkSecondary) {
-              imgPaint.setBlendMode(ck.BlendMode.Plus);
-            }
             try {
               const dstW = ctBitmap.widthPx / renderScale;
               const dstH = ctBitmap.heightPx / renderScale;
@@ -3678,7 +3767,18 @@ function drawNodeText(
         }
       }
       if (!drewWithCoreText) {
-        canvas.drawParagraph(paragraph, padLeft, yOffset);
+        let drawY = yOffset;
+        if (typeof style.lineHeight === 'number' && style.lineHeight > 0) {
+          const lms = paragraph.getLineMetrics();
+          const firstLine = lms[0];
+          if (firstLine) {
+            const nat = getNaturalLineMetrics(ck, provider, style);
+            if (nat && style.lineHeight < nat.height - 0.01) {
+              drawY += (style.lineHeight - nat.descent) - firstLine.baseline;
+            }
+          }
+        }
+        canvas.drawParagraph(paragraph, padLeft, drawY);
       }
     }
 
@@ -4066,6 +4166,11 @@ function isBackFacing3D(t: readonly number[]): boolean {
   return (xx - x0) * (yy - y0) - (yx - y0) * (xy - x0) <= 0;
 }
 
+/** Layers that `paintNode` has open. Without one, the pixels of the canvas are what the next node is drawn on. */
+let openLayers = 0;
+/** The surface of `renderSceneWithSkia` in pixels. */
+let surfaceSize = { width: 0, height: 0 };
+
 function paintNode(
   ck: CanvasKit,
   canvas: Canvas,
@@ -4076,7 +4181,7 @@ function paintNode(
   telemetry: SkiaPaintTelemetry,
   activeTheme?: ThemeEnvironment,
   parentMatrix: AffineMatrix2D | null = null,
-  vibrancyMode: 'none' | 'light' | 'dark-glass' | 'dark-material' = 'none'
+  vibrancyMode: Vibrancy | null = null
 ): void {
   if (!node) return;
   const r = node.presentationRect ?? node.modelRect;
@@ -4148,7 +4253,9 @@ function paintNode(
   let opacityPaint: Paint | null = null;
   let maskPaint: Paint | null = null;
   const usedOpacityLayer = opacity < 0.999;
+  const opensLayer = usedOpacityLayer || hasMask;
 
+  if (opensLayer) openLayers++;
   try {
     if (usedOpacityLayer) {
       opacityPaint = new ck.Paint();
@@ -4259,7 +4366,12 @@ function paintNode(
       }
 
       // 5. Real Skia Paragraph text (if any)
-      drawNodeText(ck, canvas, provider, r.width, r.height, node, style, options.scale ?? 3, vibrancyMode);
+      const isVibrant =
+        vibrancyMode !== null &&
+        typeof node.text === 'string' &&
+        beginSecondaryText(ck, canvas, vibrancyMode.surface, parseColorRGBA(style.color));
+      drawNodeText(ck, canvas, provider, r.width, r.height, node, style, options.scale ?? 3);
+      if (isVibrant) canvas.restore();
 
       // 6. Optional hitbox debug overlay
       if (options.showHitboxes && node.testID) {
@@ -4292,18 +4404,15 @@ function paintNode(
           .map((entry) => entry.child);
       }
 
-      let childVibrancy: 'none' | 'light' | 'dark-glass' | 'dark-material' = vibrancyMode;
+      let childVibrancy = vibrancyMode;
       if (glass) {
         const tintSrc = style.backdropTint ?? glass.tintColor;
         if (tintSrc) {
-          const rgba = parseColorRGBA(tintSrc);
-          const lum = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2];
           const isGlassSurface = (style.glassSpecularOpacity ?? glass.specularOpacity ?? 0) > 0;
-          childVibrancy =
-            lum > 0.7 && rgba[3] >= 0.35 ? 'light' : isGlassSurface ? 'dark-glass' : 'dark-material';
+          childVibrancy = vibrancyOver(tintSrc, isGlassSurface);
         }
       } else if (style.backgroundColor && parseColorRGBA(style.backgroundColor)[3] >= 0.95) {
-        childVibrancy = 'none';
+        childVibrancy = null;
       }
 
       const paintChildrenWithSiblingVibrancy = (clipRect: ClipBounds) => {
@@ -4323,12 +4432,9 @@ function paintNode(
             if (coversParent) {
               const tintSrc = bgCandidate?.style?.backdropTint ?? childGlass.tintColor;
               if (tintSrc) {
-                const rgba = parseColorRGBA(tintSrc);
-                const lum = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2];
                 const isGlassSurface =
                   (bgCandidate?.style?.glassSpecularOpacity ?? childGlass.specularOpacity ?? 0) > 0;
-                activeVibrancy =
-                  lum > 0.7 && rgba[3] >= 0.35 ? 'light' : isGlassSurface ? 'dark-glass' : 'dark-material';
+                activeVibrancy = vibrancyOver(tintSrc, isGlassSurface);
               }
             }
           }
@@ -4384,6 +4490,7 @@ function paintNode(
       canvas.restore();
     }
   } finally {
+    if (opensLayer) openLayers--;
     maskPaint?.delete();
     opacityPaint?.delete();
   }
@@ -4509,6 +4616,7 @@ export async function renderSceneWithSkia(
       virtualizedRenderedItems: 0,
     };
     const rootClip: ClipBounds = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
+    surfaceSize = { width: pixelWidth, height: pixelHeight };
 
     canvas.save();
     canvas.scale(scale, scale);
@@ -4678,6 +4786,13 @@ export async function renderOpcmWithSkia(
 // ---------------------------------------------------------------------------
 // 5. Pure-Bun PNG <-> RGBA Codec via CanvasKit
 // ---------------------------------------------------------------------------
+
+/** Whether Skia, which is also what the browser's compositor draws with, can read an encoded image. */
+export async function decodesAsImage(bytes: Uint8Array): Promise<boolean> {
+  const image = (await getCanvasKit()).MakeImageFromEncoded(bytes);
+  image?.delete();
+  return image !== null;
+}
 
 /**
  * Decodes PNG bytes into raw RGBA_8888 pixel data using CanvasKit.

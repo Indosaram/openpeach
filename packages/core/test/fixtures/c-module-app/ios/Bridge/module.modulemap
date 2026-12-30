@@ -1,0 +1,4 @@
+module TallyCore {
+    header "tally.h"
+    export *
+}

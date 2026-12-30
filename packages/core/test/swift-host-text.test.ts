@@ -228,4 +228,27 @@ describe('op_text_measure over the Skia measurer', () => {
       truncated: false,
     });
   });
+
+  test('non-system fonts omit SF Pro optical-tracking slack and wrapped paragraphs include trailing space width', async () => {
+    const ck = await getCanvasKit();
+    const provider = getSkiaFontProvider(ck).fontProvider;
+    const measurer = createSkiaTextMeasurer(ck, provider);
+    // Single-line custom font width should match renderer width without extra 0.5pt SF Pro slack.
+    const single = label([run('Browser', { fontFamily: 'Courier', fontSize: 14 })], { numberOfLines: 1 });
+    const singleScene = commitTextToSceneText(single);
+    const singlePainted = await measureTextWithSkia(singleScene.text, singleScene.style, Infinity);
+    const singleMeasured = measureCommitText(single, 0, measurer);
+    expect(singleMeasured.width).toBe(singlePainted.width);
+
+    // Multi-line wrapped paragraph width includes trailing space on the longest wrapped line (matching CoreText/SwiftUI).
+    const wrapped = label([run('Alpha beta gamma delta epsilon', { fontFamily: 'Courier', fontSize: 14 })], { numberOfLines: 0 });
+    const wrappedMeasured = measureCommitText(wrapped, 140, measurer);
+    const wrappedNoSpace = measureCommitText(
+      label([run('Alpha beta gamma', { fontFamily: 'Courier', fontSize: 14 })], { numberOfLines: 1 }),
+      0,
+      measurer
+    );
+    expect(wrappedMeasured.lineCount).toBeGreaterThan(1);
+    expect(wrappedMeasured.width).toBeGreaterThan(wrappedNoSpace.width + 1);
+  });
 });

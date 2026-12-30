@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import {
   createDefaultOpenPeachHostImports,
   instantiateSwiftWasmApp,
@@ -295,6 +295,18 @@ describe('SwiftWasm framework commit channel & host imports (Track T7)', () => {
     for (const name of OPENPEACH_HOST_DEFAULT_FUNCTIONS) {
       expect(typeof defaults[name]).toBe('function');
       expect(defaults[name]()).toBe(0);
+    }
+  });
+
+  test('says why a frame was refused', async () => {
+    const said = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const commit = encodeCommit({ sequence: 1, ops: [{ op: 'destroy', id: 7 }] });
+      const handle = await instantiateSwiftWasmApp({ wasmBytes: buildFrameworkTestWasm(commit) });
+      handle.runLoopTick({ timestamp: 0, frameIndex: 1 });
+      expect(said.mock.calls).toEqual([['OpenPeach: a frame was refused: layer 7 does not exist']]);
+    } finally {
+      said.mockRestore();
     }
   });
 

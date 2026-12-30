@@ -15,6 +15,8 @@ import type { CanvasKit, EmbindEnumEntity, Paragraph, ParagraphBuilder, Typeface
 import type { NodeStyle, TextLineMetric, TextMeasurer, TextMetrics } from './scene.ts';
 import { resolveDevicePreset } from './device-presets.ts';
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-system-font.ts';
+import { projectFontLineHeightRatio } from './project-fonts.ts';
+import { addTextWithSystemGlyphs, textIndexFromParagraph, type SystemGlyphPiece } from './system-glyphs.ts';
 
 const MEASURE_CACHE_MAX = 2048;
 
@@ -142,8 +144,9 @@ function buildParagraph(
   ck: CanvasKit,
   provider: TypefaceFontProvider,
   text: string,
-  style: NodeStyle
-): { builder: ParagraphBuilder; paragraph: Paragraph } {
+  style: NodeStyle,
+  lineWidth: number
+): { builder: ParagraphBuilder; paragraph: Paragraph; pieces: SystemGlyphPiece[] } {
   const fontSize = style.fontSize ?? 16;
   const heightMultiplier =
     style.lineHeight && style.lineHeight > fontSize * 1.19 && fontSize > 0
@@ -177,26 +180,32 @@ function buildParagraph(
       ? [{ name: 'tnum', value: 1 }]
       : undefined;
 
+  const textStyle = {
+    fontFamilies: families,
+    fontSize,
+    letterSpacing,
+    fontStyle: { weight: mapFontWeight(ck, numericWeight) },
+    fontVariations: [
+      { axis: 'wght', value: numericWeight },
+      { axis: 'opsz', value: fontSize },
+    ],
+    fontFeatures: baseFontFeatures,
+    heightMultiplier,
+    halfLeading: heightMultiplier !== undefined,
+  };
   const paraStyle = new ck.ParagraphStyle({
+    // SkParagraph's rounding hack floors the layout width to a whole point, so text laid out at its
+    // own fractional width would lose its last letters.
+    applyRoundingHack: false,
     textAlign: mapTextAlign(ck, style.textAlign),
     maxLines: typeof style.maxLines === 'number' && style.maxLines > 0 ? style.maxLines : undefined,
     ellipsis: typeof style.ellipsis === 'string' ? style.ellipsis : style.maxLines ? '…' : undefined,
-    textStyle: {
-      fontFamilies: families,
-      fontSize,
-      letterSpacing,
-      fontStyle: { weight: mapFontWeight(ck, numericWeight) },
-      fontVariations: [
-        { axis: 'wght', value: numericWeight },
-        { axis: 'opsz', value: fontSize },
-      ],
-      fontFeatures: baseFontFeatures,
-      heightMultiplier,
-      halfLeading: heightMultiplier !== undefined,
-    } as Record<string, unknown>,
+    textStyle: textStyle as Record<string, unknown>,
   });
 
   const builder = ck.ParagraphBuilder.MakeFromFontProvider(paraStyle, provider);
+  const pieces: SystemGlyphPiece[] = [];
+  const glyphs = { fontSize, fontWeight: numericWeight, letterSpacing: explicitKern, lineWidth };
   if (Array.isArray(style.textRuns) && style.textRuns.length > 1) {
     for (const run of style.textRuns) {
       const runSize = run.fontSize ?? fontSize;
@@ -225,22 +234,28 @@ function buildParagraph(
           : (runOptical ?? 0) + (runExplicitKern ?? 0);
       const runTraits = run.fontTraits ?? style.fontTraits ?? 0;
       const runFontFeatures = (runTraits & 2) !== 0 ? [{ name: 'tnum', value: 1 }] : undefined;
-      builder.pushStyle(
-        new ck.TextStyle({
-          fontFamilies: runFamilies,
+      const runTextStyle = {
+        fontFamilies: runFamilies,
+        fontSize: runSize,
+        letterSpacing: runLetterSpacing,
+        fontStyle: { weight: mapFontWeight(ck, runWeight) },
+        fontVariations: [
+          { axis: 'wght', value: runWeight },
+          { axis: 'opsz', value: runSize },
+        ],
+        fontFeatures: runFontFeatures,
+        heightMultiplier,
+        halfLeading: heightMultiplier !== undefined,
+      };
+      builder.pushStyle(new ck.TextStyle(runTextStyle as Record<string, unknown>));
+      pieces.push(
+        ...addTextWithSystemGlyphs(ck, provider, builder, run.text, runTextStyle, {
           fontSize: runSize,
-          letterSpacing: runLetterSpacing,
-          fontStyle: { weight: mapFontWeight(ck, runWeight) },
-          fontVariations: [
-            { axis: 'wght', value: runWeight },
-            { axis: 'opsz', value: runSize },
-          ],
-          fontFeatures: runFontFeatures,
-          heightMultiplier,
-          halfLeading: heightMultiplier !== undefined,
-        } as Record<string, unknown>)
+          fontWeight: runWeight,
+          letterSpacing: runExplicitKern,
+          lineWidth,
+        })
       );
-      builder.addText(run.text);
       builder.pop();
     }
   } else if (opticalTracking !== undefined && /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(text)) {
@@ -253,31 +268,18 @@ function buildParagraph(
       const seg = m[0];
       const isCjkSeg = /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(seg[0]!);
       if (isCjkSeg) {
-        builder.pushStyle(
-          new ck.TextStyle({
-            fontFamilies: families,
-            fontSize,
-            letterSpacing: explicitKern,
-            fontStyle: { weight: mapFontWeight(ck, numericWeight) },
-            fontVariations: [
-              { axis: 'wght', value: numericWeight },
-              { axis: 'opsz', value: fontSize },
-            ],
-            fontFeatures: baseFontFeatures,
-            heightMultiplier,
-            halfLeading: heightMultiplier !== undefined,
-          } as Record<string, unknown>)
-        );
-        builder.addText(seg);
+        const cjkTextStyle = { ...textStyle, letterSpacing: explicitKern };
+        builder.pushStyle(new ck.TextStyle(cjkTextStyle as Record<string, unknown>));
+        pieces.push(...addTextWithSystemGlyphs(ck, provider, builder, seg, cjkTextStyle, glyphs));
         builder.pop();
       } else {
-        builder.addText(seg);
+        pieces.push(...addTextWithSystemGlyphs(ck, provider, builder, seg, textStyle, glyphs));
       }
     }
   } else {
-    builder.addText(text);
+    pieces.push(...addTextWithSystemGlyphs(ck, provider, builder, text, textStyle, glyphs));
   }
-  return { builder, paragraph: builder.build() };
+  return { builder, paragraph: builder.build(), pieces };
 }
 
 function measureWithParagraph(
@@ -292,17 +294,21 @@ function measureWithParagraph(
   let builder: ParagraphBuilder | null = null;
   let paragraph: Paragraph | null = null;
   try {
-    const built = buildParagraph(ck, provider, content, style);
+    const built = buildParagraph(ck, provider, content, style, layoutWidth);
     builder = built.builder;
     paragraph = built.paragraph;
     paragraph.layout(layoutWidth);
 
+    const rawMetrics = paragraph.getLineMetrics();
     const lineMetrics: TextLineMetric[] = [];
     const lines: string[] = [];
-    for (const lm of paragraph.getLineMetrics()) {
+    const indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
+    let longestWithTrailingSpace = 0;
+    for (const lm of rawMetrics) {
+      const startIndex = indexOf(lm.startIndex);
       lineMetrics.push({
-        startIndex: lm.startIndex,
-        endIndex: lm.endIndex,
+        startIndex,
+        endIndex: indexOf(lm.endIndex),
         width: lm.width,
         height: lm.height,
         baseline: lm.baseline,
@@ -313,10 +319,30 @@ function measureWithParagraph(
         typeof lm.endExcludingWhitespaces === 'number' && lm.endExcludingWhitespaces >= lm.startIndex
           ? lm.endExcludingWhitespaces
           : lm.endIndex;
-      lines.push(content.slice(lm.startIndex, sliceEnd));
+      lines.push(content.slice(startIndex, indexOf(sliceEnd)));
+      let lineW = lm.width;
+      if (
+        rawMetrics.length > 1 &&
+        !lm.isHardBreak &&
+        typeof lm.endExcludingWhitespaces === 'number' &&
+        lm.endIndex > lm.endExcludingWhitespaces &&
+        typeof paragraph.getRectsForRange === 'function'
+      ) {
+        const rects = paragraph.getRectsForRange(
+          lm.endExcludingWhitespaces,
+          lm.endIndex,
+          ck.RectHeightStyle.Tight,
+          ck.RectWidthStyle.Tight
+        );
+        for (const r of rects) {
+          const rightEdge = (r.rect[2] ?? 0) - lm.left;
+          if (rightEdge > lineW) lineW = rightEdge;
+        }
+      }
+      if (lineW > longestWithTrailingSpace) longestWithTrailingSpace = lineW;
     }
 
-    const longestLine = paragraph.getLongestLine();
+    const longestLine = Math.max(paragraph.getLongestLine(), longestWithTrailingSpace);
     const maxIntrinsic = paragraph.getMaxIntrinsicWidth();
     const isSingleLineTruncated =
       lines.length === 1 &&
@@ -331,7 +357,7 @@ function measureWithParagraph(
         : lines.length <= 1
           ? Math.min(layoutWidth, Math.max(longestLine, maxIntrinsic))
           : longestLine > 0
-            ? longestLine
+            ? Math.min(layoutWidth, longestLine)
             : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
     // Without an explicit lineHeight the line box is UIFont.lineHeight, not Skia's whole-point line.
@@ -345,9 +371,13 @@ function measureWithParagraph(
       (fontSize *
         (IOS_SYSTEM_FONT_VERTICAL_METRICS.ascender + IOS_SYSTEM_FONT_VERTICAL_METRICS.descender)) /
       IOS_SYSTEM_FONT_VERTICAL_METRICS.unitsPerEm;
+    const families = resolveFontFamilies(style);
+    const projectFontRatio = projectFontLineHeightRatio(families[0]!);
     const height =
       style.lineHeight == null && fontSize > 0
-        ? lineCnt > 1 && extraLineSpacing > 0
+        ? projectFontRatio !== null
+          ? Math.ceil((lineCnt * fontSize * projectFontRatio + (lineCnt - 1) * extraLineSpacing) * scale) / scale
+          : lineCnt > 1 && extraLineSpacing > 0
           ? Math.ceil(
               (lineCnt * naturalSystemLineH + (lineCnt - 1) * extraLineSpacing) * scale
             ) / scale
@@ -355,8 +385,14 @@ function measureWithParagraph(
         : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
     // Skia Paragraph with negative SF Pro optical tracking wraps when laid out at exact
-    // maxIntrinsicWidth; keep 0.5pt slack so browser compositor-worker draws on one line.
-    const widthSlack = 0.5;
+    // maxIntrinsicWidth; keep 0.5pt slack only for system SF Pro, not custom fonts.
+    const usesSystemSF =
+      !style.fontFamily ||
+      families[0] === 'System' ||
+      families[0] === 'SF Pro' ||
+      families[0] === 'SF Pro Text' ||
+      families[0] === 'SF Pro Display';
+    const widthSlack = usesSystemSF ? 0.5 : 0;
     return {
       width: Math.min(layoutWidth, Math.ceil((measuredWidth + widthSlack) * scale) / scale),
       height,

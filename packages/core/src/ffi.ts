@@ -1586,7 +1586,9 @@ int op_rasterize_sf_symbol(
             }
             cfg = [cfg configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:cols]];
         } else {
-            cfg = [cfg configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[c0]]];
+            // The color is laid over the drawn symbol. As a palette it would fill what the symbol cuts out, such as the
+            // check mark of checkmark.circle.fill, and AppKit would apply its alpha twice.
+            cfg = [cfg configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationPreferringMonochrome]];
         }
 
         NSImage *img = [base imageWithSymbolConfiguration:cfg];
@@ -1644,6 +1646,11 @@ int op_rasterize_sf_symbol(
                        fromRect:NSZeroRect
                       operation:NSCompositingOperationSourceOver
                        fraction:1.0];
+                if (mode == 0) {
+                    CGContextSetBlendMode(ctx, kCGBlendModeSourceIn);
+                    CGContextSetFillColorWithColor(ctx, c0.CGColor);
+                    CGContextFillRect(ctx, CGRectMake(0.0, 0.0, (CGFloat)boxW, (CGFloat)boxH));
+                }
                 [NSGraphicsContext restoreGraphicsState];
                 CGContextRestoreGState(ctx);
             };

@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { OP_WASM_EXPORTS } from './scene-commit-format.ts';
+import { SWIFT_TASK_EXECUTOR_LINKER_ARGUMENT } from './swift-task-executor.ts';
 import { getSwiftPmSdksDirs } from './swift-sdk-resolver.ts';
 
 /**
@@ -25,10 +26,18 @@ export const OPENPEACH_SDK_DEPENDENCY_GRAPH: Record<string, readonly string[]> =
   OpenPeachCommit: [],
   OpenPeachFoundation: [],
   OpenPeachObservation: [],
-  CoreGraphics: [],
+  CoreGraphics: ['OpenPeachFoundation'],
   QuartzCore: ['OpenPeachFoundation', 'CoreGraphics', 'OpenPeachCommit'],
   CoreText: ['CoreGraphics', 'OpenPeachCommit'],
-  UIKit: ['OpenPeachFoundation', 'CoreGraphics', 'QuartzCore', 'CoreText', 'OpenPeachCommit'],
+  UIKit: [
+    'OpenPeachFoundation',
+    'CoreGraphics',
+    'ImageIO',
+    'QuartzCore',
+    'CoreText',
+    'OpenPeachCommit',
+    'UniformTypeIdentifiers',
+  ],
   SwiftUI: [
     'OpenPeachFoundation',
     'OpenPeachObservation',
@@ -38,32 +47,51 @@ export const OPENPEACH_SDK_DEPENDENCY_GRAPH: Record<string, readonly string[]> =
     'OpenPeachCommit',
     'UIKit',
     'Combine',
+    'UniformTypeIdentifiers',
   ],
-  Combine: [],
-  CoreLocation: [],
+  CoreLocation: ['OpenPeachCommit'],
   LocalAuthentication: [],
   CoreMotion: [],
   CoreBluetooth: [],
   UniformTypeIdentifiers: [],
   OSLog: [],
   os: ['OSLog'],
+  Combine: [],
   MapKit: ['CoreLocation', 'CoreGraphics', 'UIKit', 'SwiftUI'],
-  AVKit: ['UIKit', 'SwiftUI'],
-  PhotosUI: ['UIKit', 'SwiftUI'],
+  AVKit: ['AVFoundation', 'UIKit', 'SwiftUI'],
+  CoreTransferable: ['UniformTypeIdentifiers'],
+  PhotosUI: ['CoreTransferable', 'UIKit', 'SwiftUI', 'UniformTypeIdentifiers'],
+  OpenPeachMach: [],
+  Metal: [],
+  NaturalLanguage: [],
   Charts: ['CoreGraphics', 'QuartzCore', 'UIKit', 'SwiftUI'],
-  SwiftData: ['SwiftUI'],
+  SwiftData: ['OpenPeachFoundation', 'SwiftUI'],
   StoreKit: ['SwiftUI'],
   AuthenticationServices: ['UIKit', 'SwiftUI'],
-  WeatherKit: ['CoreLocation'],
+  WeatherKit: ['CoreLocation', 'OpenPeachCommit'],
   ActivityKit: ['UserNotifications'],
-  AppIntents: ['SwiftUI'],
+  AppIntents: ['OpenPeachFoundation', 'SwiftUI'],
   WidgetKit: ['CoreGraphics', 'SwiftUI', 'AppIntents', 'ActivityKit'],
-  AVFoundation: ['OpenPeachFoundation'],
+  AVFoundation: ['OpenPeachFoundation', 'CoreGraphics', 'AVFAudio', 'CoreMedia', 'CoreVideo'],
   Speech: ['OpenPeachFoundation', 'AVFoundation'],
   Network: ['OpenPeachFoundation'],
-  WebKit: ['CoreGraphics', 'UIKit'],
-  UserNotifications: [],
+  WebKit: ['OpenPeachFoundation', 'CoreGraphics', 'QuartzCore', 'UIKit', 'Network'],
+  UserNotifications: ['OpenPeachFoundation'],
   SpriteKit: ['OpenPeachFoundation', 'CoreGraphics', 'QuartzCore', 'UIKit', 'SwiftUI', 'OpenPeachCommit'],
+  AVFAudio: ['OpenPeachFoundation', 'CoreMedia'],
+  CoreVideo: ['OpenPeachFoundation', 'CoreGraphics'],
+  CoreMedia: ['OpenPeachFoundation', 'CoreVideo'],
+  VideoToolbox: ['OpenPeachFoundation', 'CoreGraphics', 'CoreMedia'],
+  ImageIO: ['OpenPeachFoundation', 'CoreGraphics', 'OpenPeachCommit'],
+  Security: [],
+  SafariServices: ['OpenPeachFoundation', 'UIKit', 'WebKit'],
+  GameController: ['OpenPeachFoundation'],
+  BackgroundTasks: ['OpenPeachFoundation'],
+  Vision: [],
+  VisionKit: ['OpenPeachFoundation', 'UIKit', 'Vision'],
+  CoreML: ['OpenPeachFoundation', 'CoreVideo'],
+  Accelerate: ['OpenPeachFoundation'],
+  CryptoKit: [],
   ExpoModulesCore: ['OpenPeachFoundation', 'CoreGraphics', 'CoreText', 'UIKit', 'OpenPeachCommit'],
 };
 
@@ -78,7 +106,6 @@ export const CANONICAL_SDK_PRODUCT_ORDER: readonly string[] = [
   'CoreGraphics',
   'QuartzCore',
   'CoreText',
-  'Combine',
   'UIKit',
   'SwiftUI',
   'CoreLocation',
@@ -88,9 +115,14 @@ export const CANONICAL_SDK_PRODUCT_ORDER: readonly string[] = [
   'UniformTypeIdentifiers',
   'OSLog',
   'os',
+  'Combine',
   'MapKit',
   'AVKit',
+  'CoreTransferable',
   'PhotosUI',
+  'OpenPeachMach',
+  'Metal',
+  'NaturalLanguage',
   'Charts',
   'SwiftData',
   'StoreKit',
@@ -105,6 +137,20 @@ export const CANONICAL_SDK_PRODUCT_ORDER: readonly string[] = [
   'WebKit',
   'UserNotifications',
   'SpriteKit',
+  'AVFAudio',
+  'CoreVideo',
+  'CoreMedia',
+  'VideoToolbox',
+  'ImageIO',
+  'Security',
+  'SafariServices',
+  'GameController',
+  'BackgroundTasks',
+  'Vision',
+  'VisionKit',
+  'CoreML',
+  'Accelerate',
+  'CryptoKit',
   'ExpoModulesCore',
 ];
 
@@ -225,7 +271,7 @@ function stripSwiftCommentsAndStrings(source: string): string {
 }
 
 const SWIFT_IMPORT_RE =
-  /(?:^|[;\n])[ \t]*(?:@(?:_exported|preconcurrency|testable|implementationOnly|retroactive)[ \t]+)*(?:(?:public|internal|package|fileprivate|private)[ \t]+)?import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)/g;
+  /(?:^|[;\n])[ \t]*(?:@(?:_exported|preconcurrency|testable|_implementationOnly|implementationOnly|retroactive)[ \t]+)*(?:(?:public|internal|package|fileprivate|private)[ \t]+)?import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)/g;
 
 /**
  * Extracts all top-level Swift module names imported by `source`.
@@ -282,6 +328,8 @@ export function resolveRequiredOpenPeachSdkProducts(
 
   for (const mod of directImports) {
     enqueue(mod);
+    // Its stand-in adds the Mach headers to WASI's libc.
+    if (mod === 'Darwin') enqueue('OpenPeachMach');
     // Toolchain `Observation` pairs with `OpenPeachObservation` bridge on wasm32.
     if (mod === 'Observation') {
       enqueue('OpenPeachObservation');
@@ -878,10 +926,41 @@ export function canUseDirectSdkLink(params: {
   return { eligible: true };
 }
 
+/**
+ * Shadow stack of a linked app. Both link paths need it spelled out: swift-driver passes
+ * `-z stack-size=131072` (128 KiB), which nested SwiftUI views overflow into the app's data.
+ *
+ * Measured with VStack { HStack { child.padding(1) } } nested n deep (Swift 6.4.3, 2026-12-30):
+ * n = 20 takes 151,128 bytes, 100 takes 693,848 and 200 takes 1,372,248. Deeper trees end in the
+ * browser's own "Maximum call stack size exceeded": in Chrome after at most 1,921,352 bytes, in
+ * WebKit after 2,520,936. An app whose views hold more data uses more bytes per call, so this leaves
+ * three times that for the browser to report the overflow before the app's data is reached.
+ */
+export const SWIFTWASM_STACK_SIZE_BYTES = 8 * 1024 * 1024;
+
+/** What `wasm-ld` needs for any app. swift-driver's stack size comes first, and it takes the last one. */
+export const SDK_APP_LINKER_ARGUMENTS: readonly string[] = [
+  '-z',
+  `stack-size=${SWIFTWASM_STACK_SIZE_BYTES}`,
+  SWIFT_TASK_EXECUTOR_LINKER_ARGUMENT,
+  // OpenPeachCommit/wasi_cf_equal.c, without which comparing two Swift objects can trap.
+  '--wrap=CFEqual',
+];
+
+/** What the page calls in an app: the engine's entry points, links to the app, and WebKit's if it has web views. */
+export const SDK_APP_EXPORTS: readonly string[] = [
+  ...Object.keys(OP_WASM_EXPORTS),
+  'op_open_url',
+  'op_web_view_poll',
+  'op_web_view_batch',
+  'op_web_view_deliver',
+];
+
 interface DirectLinkObjectState {
   sdkHash: string;
   swiftLanguageMode: 'v5' | 'v6';
   linkedSdkProducts: string[];
+  cModulesKey?: string;
   files: Record<string, { sha256: string; objectPath: string }>;
 }
 
@@ -893,6 +972,8 @@ export interface DirectLinkBuildInput {
   stagedSwiftFiles: string[];
   requiredSdkProducts: string[];
   appLanguageMode: 'v5' | 'v6';
+  /** How to compile and link against the C modules the app imports. */
+  cModules?: { swiftcFlags: string[]; linkerArguments: string[]; key: string };
   outputWasmPath: string;
 }
 
@@ -932,6 +1013,7 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
     prevState !== null &&
     prevState.sdkHash === input.manifest.sdkHash &&
     prevState.swiftLanguageMode === input.appLanguageMode &&
+    prevState.cModulesKey === input.cModules?.key &&
     JSON.stringify(prevState.linkedSdkProducts) === JSON.stringify(input.requiredSdkProducts);
 
   const fileEntries = input.stagedSwiftFiles.map((absPath) => {
@@ -986,6 +1068,7 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
     input.manifest.releaseDir,
     ...input.manifest.cIncludeDirs.flatMap((inc) => ['-I', inc]),
     ...input.manifest.moduleMapFiles.flatMap((mm) => ['-Xcc', `-fmodule-map-file=${mm}`]),
+    ...(input.cModules?.swiftcFlags ?? []),
     '-Xcc',
     '-ffunction-sections',
     '-Xcc',
@@ -1058,7 +1141,7 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
   );
 
   const wasmLdExec = input.manifest.wasmLdPath ?? resolveWasmLdBinary()!;
-  const exportArgs = Object.keys(OP_WASM_EXPORTS).map((sym) => `--export-if-defined=${sym}`);
+  const exportArgs = SDK_APP_EXPORTS.map((sym) => `--export-if-defined=${sym}`);
 
   const linkCommand = [
     wasmLdExec,
@@ -1071,16 +1154,19 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
     ...fileEntries.map((e) => e.objectPath),
     ...(icuStubObj && fs.existsSync(icuStubObj) ? [icuStubObj] : []),
     ...sdkArchives,
+    ...(input.cModules?.linkerArguments ?? []),
     ...input.manifest.stdlibLinkFlags,
     input.manifest.builtinsLibPath,
     '--error-limit=20',
     '--threads=1',
     '--global-base=4096',
     '--table-base=4096',
-    '-z',
-    'stack-size=131072',
+    ...SDK_APP_LINKER_ARGUMENTS,
     '--gc-sections',
     '--strip-all',
+    // Object files pad every address to 5 bytes. wasm-opt does this too, but doesn't run on an edit:
+    // a small app then took 23,418,948 bytes instead of 21,354,797, and no less time to link.
+    '--compress-relocations',
     ...exportArgs,
     '-o',
     input.outputWasmPath,
@@ -1090,6 +1176,7 @@ function buildDirectCompileAndLinkPlan(input: DirectLinkBuildInput) {
     sdkHash: input.manifest.sdkHash,
     swiftLanguageMode: input.appLanguageMode,
     linkedSdkProducts: [...input.requiredSdkProducts],
+    ...(input.cModules ? { cModulesKey: input.cModules.key } : {}),
     files: Object.fromEntries(
       fileEntries.map((e) => [e.relKey, { sha256: e.sha256, objectPath: e.objectPath }]),
     ),

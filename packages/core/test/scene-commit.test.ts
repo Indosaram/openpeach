@@ -1097,3 +1097,33 @@ describe('SceneCommitApplier — 2,000-layer commit benchmark', () => {
     expect(medianMs).toBeLessThan(2);
   });
 });
+
+describe('several windows', () => {
+  const atLevel = (id: number, value: number): CommitOp => ({
+    op: 'setLayer',
+    id,
+    fields: [{ field: OP_FIELD.Z_POSITION.id, value: { type: OP_VT.F64, value } }],
+  });
+  const roots = (sequence: number, ops: CommitOp[]) => encodeCommit({ sequence, ops });
+  const keys = (applier: SceneCommitApplier) => applier.toSceneInput()?.children?.map((window) => window.key);
+
+  test('lie over each other by level, and a hidden one is not there', () => {
+    const applier = new SceneCommitApplier();
+    applier.applyBytes(
+      roots(1, [
+        { op: 'create', id: 1, kind: OP_KIND.ROOT },
+        { op: 'create', id: 2, kind: OP_KIND.ROOT },
+        { op: 'create', id: 3, kind: OP_KIND.ROOT },
+        atLevel(2, 2001),
+        atLevel(3, 1000),
+      ])
+    );
+    expect(keys(applier)).toEqual(['layer:1', 'layer:3', 'layer:2']);
+    expect(applier.toSceneInput()).toBe(applier.toSceneInput());
+    expect(applier.toSceneInput({ rootId: 2 })?.key).toBe('layer:2');
+
+    const hide: CommitOp = { op: 'setLayer', id: 2, fields: [{ field: OP_FIELD.HIDDEN.id, value: { type: OP_VT.U32, value: 1 } }] };
+    applier.applyBytes(roots(2, [hide, { op: 'destroy', id: 3 }]));
+    expect(applier.toSceneInput()?.key).toBe('layer:1');
+  });
+});

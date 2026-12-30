@@ -3231,7 +3231,7 @@ async function readBoundedJson<T>(req: Request, maxBytes: number): Promise<T> {
   }
 }
 
-function checkSameOriginForMutation(req: Request, url: URL): Response | null {
+export function checkSameOriginForMutation(req: Request, url: URL): Response | null {
   const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
   if (secFetchSite === 'cross-site') {
     return Response.json(

@@ -113,6 +113,28 @@ describe('SwiftWasm content-hashed shared cache & cross-process build lock', () 
     expect(hSdkChanged).not.toBe(h1);
   });
 
+  test('the content hash of a project changes with the code that is added to every app', () => {
+    const projectDir = makeTempDir('openpeach-added-code-');
+    createFixtureSwiftUIApp(projectDir);
+    const hashWith = (comment: string) => {
+      const script = `
+        const start = 'export const SWIFT_TASK_EXECUTOR = \`';
+        Bun.plugin({ setup: (build) => build.onLoad({ filter: /swift-task-executor\\.ts$/ }, async ({ path }) => ({
+          loader: 'ts', contents: (await Bun.file(path).text()).replace(start, start + '// ${comment}\\n'),
+        })) });
+        const { computeProjectSwiftWasmContentHash } = await import('${REPO_ROOT}/packages/core/src/swiftwasm-builder.ts');
+        console.log(computeProjectSwiftWasmContentHash('${projectDir}', { pipeline: 'framework' }).contentHash);
+      `;
+      const { stdout, stderr } = Bun.spawnSync([process.execPath, '-e', script]);
+      expect(stderr.toString()).toBe('');
+      return stdout.toString().trim();
+    };
+    const hash = hashWith('one');
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashWith('one')).toBe(hash);
+    expect(hashWith('two')).not.toBe(hash);
+  });
+
   test('resolveSharedSwiftWasmCacheDir defaults to <repo>/.openpeach-cache/swiftwasm and respects OPENPEACH_SWIFTWASM_CACHE_DIR', () => {
     const saved = process.env[SHARED_SWIFTWASM_CACHE_ENV];
     try {

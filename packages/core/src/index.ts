@@ -159,6 +159,8 @@ export type {
   NativeCompositorCreateOptions,
 } from './compositor-ffi.ts';
 export { createSkiaTextMeasurer } from './skia-text-measurer.ts';
+export { readProjectFontFace, resolveProjectFont, setProjectFonts } from './project-fonts.ts';
+export type { ProjectManifest, ProjectFontFace, ProjectFontInstance } from './project-fonts.ts';
 
 export {
   FocusManager,
@@ -410,7 +412,11 @@ export {
   sanitizeSwiftNamespaceIdentifier,
   readCatalogProvidesNamespace,
   parseColorset,
+  catalogImageFiles,
   generateAssetSymbolsSwift,
+  isTemplateImageset,
+  readCatalogImage,
+  svgWithIntrinsicSize,
 } from './xcassets-codegen.ts';
 export type {
   AssetColorSpace,
@@ -556,6 +562,7 @@ export {
   loadCachedCjkFontsSync,
   ensureCjkFontsLoaded,
   clearLoadedCjkFonts,
+  discoverProjectFonts,
 } from './font-registry.ts';
 export type {
   SkiaFontProviderTarget,

@@ -30,10 +30,14 @@ import {
   OP_SCREEN_METRICS,
   OP_STATUS,
   OP_STYLE,
+  OP_TICK,
   screenMetricsFromDevicePreset,
   writeScreenMetrics,
   type ScreenOrientation,
 } from './scene-commit-format.ts';
+import { createCModuleImports, openCModuleTransport, type CModuleTransport } from './c-module-bridge.ts';
+import { C_MODULE_INTERFACE_SECTION, type CModuleInterface } from './c-module-interface.ts';
+import { encodedImageSize } from './encoded-image-size.ts';
 import { createTextMeasureImport } from './swift-host-text.ts';
 import {
   createLocationWeatherBridge,
@@ -349,6 +353,12 @@ export interface SwiftWasmAppHandle {
   dispatchKey(phase: number, keyCode: number, modifiers?: number, timestamp?: number): number;
   /** Inserts UTF-8 text via `op_alloc` + `op_insert_text` + `op_free`. */
   insertText(text: string): void;
+  /** Opens a link in the running app (SwiftUI's `onOpenURL`). Returns whether the app took it. */
+  openURL(url: string): boolean;
+  /** The next batch of messages from the app's web views as JSON, or `null` if there is none. */
+  pollWebViews(): string | null;
+  /** Hands the app a JSON array of what happened in its web views. */
+  deliverWebViews(events: string): void;
   /** Calls `op_delete_backward` if exported. */
   deleteBackward(): void;
   /** Updates device/orientation/colorScheme backing `op_screen_metrics` and notifies `op_screen_did_change`. */
@@ -723,12 +733,12 @@ export async function loadSwiftWasmWithCache(
   let wasmCompileMs: number;
 
   if (canStream) {
-    const bytesClone = resp.clone();
+    const allBytes = resp.clone().arrayBuffer();
     const compileStart = nowMs();
     try {
       const [mod, arrayBuf] = await Promise.all([
         WebAssembly.compileStreaming(Promise.resolve(resp)),
-        bytesClone.arrayBuffer(),
+        allBytes,
       ]);
       const doneMs = nowMs();
       compiledModule = mod;
@@ -737,8 +747,9 @@ export async function loadSwiftWasmWithCache(
       wasmFetchMs = Number(Math.max(0.01, doneMs - fetchStart).toFixed(2));
       wasmCompileMs = Number(Math.max(0.01, doneMs - compileStart).toFixed(2));
     } catch {
-      // Fallback if response MIME/stream is incompatible with compileStreaming
-      const arrayBuf = await bytesClone.arrayBuffer();
+      // Fallback if response MIME/stream is incompatible with compileStreaming.
+      // A module that isn't valid fails again here, with its error.
+      const arrayBuf = await allBytes;
       wasmFetchMs = Number(Math.max(0.01, nowMs() - fetchStart).toFixed(2));
       rawBytes = new Uint8Array(arrayBuf);
       const fallbackCompileStart = nowMs();
@@ -1297,6 +1308,10 @@ const ERRNO_NOSYS = 52;
 const FILETYPE_CHARACTER_DEVICE = 2;
 const FILETYPE_DIRECTORY = 3;
 const FILETYPE_REGULAR_FILE = 4;
+/** `__WASI_RIGHTS_*` of wasi-libc's wasip1.h. */
+const ALL_RIGHTS = 0xffffffffffffffffn;
+/** Without FD_SEEK and FD_TELL, isatty() is true and libc writes each line at once, not each full buffer. */
+const TERMINAL_RIGHTS = ALL_RIGHTS & ~((1n << 2n) | (1n << 5n));
 
 function normalizeVirtualPath(raw: string): string {
   let p = raw.replace(/\\/g, '/').trim();
@@ -1322,8 +1337,36 @@ function encodeUleb128(value: number): number[] {
 }
 
 /**
- * Appends a standard WebAssembly custom section (`openpeach.entry`) carrying the
- * real Swift `@main` App struct or `UIApplicationDelegate` type name.
+ * Appends a standard WebAssembly custom section, unless the module already ends with the same one.
+ */
+export function appendWasmCustomSection(
+  wasmBytes: Uint8Array,
+  sectionName: string,
+  payload: string
+): Uint8Array {
+  const encoder = new TextEncoder();
+  const nameBytes = encoder.encode(sectionName);
+  const payloadBytes = encoder.encode(payload);
+  const nameLenBytes = encodeUleb128(nameBytes.byteLength);
+  const sectionPayloadLen = nameLenBytes.length + nameBytes.byteLength + payloadBytes.byteLength;
+  const section = new Uint8Array([0x00, ...encodeUleb128(sectionPayloadLen), ...nameLenBytes, ...nameBytes, ...payloadBytes]);
+  const start = wasmBytes.byteLength - section.byteLength;
+  if (start >= 0 && section.every((byte, at) => wasmBytes[start + at] === byte)) return wasmBytes;
+  const out = new Uint8Array(wasmBytes.byteLength + section.byteLength);
+  out.set(wasmBytes);
+  out.set(section, wasmBytes.byteLength);
+  return out;
+}
+
+function readWasmCustomSection(module: WebAssembly.Module, sectionName: string): string | null {
+  if (typeof WebAssembly.Module.customSections !== 'function') return null;
+  const last = WebAssembly.Module.customSections(module, sectionName).at(-1);
+  return last ? new TextDecoder().decode(new Uint8Array(last)) : null;
+}
+
+/**
+ * Appends a custom section (`openpeach.entry`) carrying the real Swift `@main` App struct or
+ * `UIApplicationDelegate` type name.
  */
 export function appendWasmAppEntrySection(
   wasmBytes: Uint8Array,
@@ -1331,65 +1374,7 @@ export function appendWasmAppEntrySection(
 ): Uint8Array {
   const trimmed = appEntryName.trim();
   if (!trimmed) return wasmBytes;
-  const encoder = new TextEncoder();
-  const nameBytes = encoder.encode(OPENPEACH_WASM_APP_ENTRY_SECTION);
-  const payloadBytes = encoder.encode(trimmed);
-  const nameLenBytes = encodeUleb128(nameBytes.byteLength);
-  const sectionPayloadLen = nameLenBytes.length + nameBytes.byteLength + payloadBytes.byteLength;
-  const sectionLenBytes = encodeUleb128(sectionPayloadLen);
-  const sectionSize = 1 + sectionLenBytes.length + sectionPayloadLen;
-  // Avoid duplicating the exact same trailing custom section on repeated calls.
-  if (wasmBytes.byteLength >= sectionSize) {
-    const start = wasmBytes.byteLength - sectionSize;
-    let matches = wasmBytes[start] === 0x00;
-    let idx = start + 1;
-    if (matches) {
-      for (const b of sectionLenBytes) {
-        if (wasmBytes[idx++] !== b) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) {
-      for (const b of nameLenBytes) {
-        if (wasmBytes[idx++] !== b) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) {
-      for (const b of nameBytes) {
-        if (wasmBytes[idx++] !== b) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) {
-      for (const b of payloadBytes) {
-        if (wasmBytes[idx++] !== b) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) return wasmBytes;
-  }
-  const out = new Uint8Array(wasmBytes.byteLength + sectionSize);
-  let offset = 0;
-  out.set(wasmBytes, offset);
-  offset += wasmBytes.byteLength;
-  out[offset++] = 0x00;
-  out.set(sectionLenBytes, offset);
-  offset += sectionLenBytes.length;
-  out.set(nameLenBytes, offset);
-  offset += nameLenBytes.length;
-  out.set(nameBytes, offset);
-  offset += nameBytes.byteLength;
-  out.set(payloadBytes, offset);
-  return out;
+  return appendWasmCustomSection(wasmBytes, OPENPEACH_WASM_APP_ENTRY_SECTION, trimmed);
 }
 
 /**
@@ -1397,13 +1382,7 @@ export function appendWasmAppEntrySection(
  * `openpeach.entry` custom section, or `null` when none was recorded.
  */
 export function readWasmAppEntryName(module: WebAssembly.Module): string | null {
-  if (typeof WebAssembly.Module.customSections !== 'function') return null;
-  const sections = WebAssembly.Module.customSections(module, OPENPEACH_WASM_APP_ENTRY_SECTION);
-  if (!sections || sections.length === 0) return null;
-  const last = sections[sections.length - 1];
-  if (!last) return null;
-  const decoded = new TextDecoder().decode(new Uint8Array(last)).trim();
-  return decoded.length > 0 ? decoded : null;
+  return readWasmCustomSection(module, OPENPEACH_WASM_APP_ENTRY_SECTION)?.trim() || null;
 }
 
 export interface InstantiateSwiftWasmOptions {
@@ -1458,6 +1437,18 @@ export interface InstantiateSwiftWasmOptions {
   registerFont?: (bytes: Uint8Array) => string | null | undefined;
   /** Optional Phase B HTTP Range deferred pack loader for on-demand fonts, ICU/Unicode tables, and assets. */
   deferredPackLoader?: DeferredPackLoader;
+  /**
+   * What the app was launched with, passed on unchanged as its WASI arguments behind the app name
+   * (`CommandLine.arguments`, `ProcessInfo.processInfo.arguments`).
+   */
+  launchArguments?: readonly string[];
+  /** Reaches the C library of an app that needs one hosted (defaults to the page's dev server). */
+  cModuleTransport?: CModuleTransport;
+  /**
+   * Runs after one of the C library's threads called back into the app, which then has work for its
+   * next run-loop tick. Without it, `runLoopTick()` keeps asking for frames so none is missed.
+   */
+  onCModuleCallback?: () => void;
   /** When true (default), invokes `op_app_init()` automatically after WASI `_start` if exported. */
   autoInit?: boolean;
 }
@@ -1513,7 +1504,7 @@ export async function instantiateSwiftWasmApp(
     dv.setBigUint64(ptr + 56, nowNs, true);
   }
 
-  const argv = ['openpeach_app.wasm'];
+  let argv: readonly string[] = ['openpeach_app.wasm'];
   const envVars: string[] = ['OPENPEACH_RUNTIME=swiftwasm'];
 
   const wasi: Record<string, (...args: any[]) => any> = {
@@ -1603,8 +1594,9 @@ export async function instantiateSwiftWasmApp(
       // 0: fs_filetype (u8), 2: fs_flags (u16), 8: fs_rights_base (u64), 16: fs_rights_inheriting (u64)
       dv.setUint8(statPtr, filetype);
       dv.setUint16(statPtr + 2, 0, true);
-      dv.setBigUint64(statPtr + 8, 0xffffffffffffffffn, true);
-      dv.setBigUint64(statPtr + 16, 0xffffffffffffffffn, true);
+      const rights = filetype === FILETYPE_CHARACTER_DEVICE ? TERMINAL_RIGHTS : ALL_RIGHTS;
+      dv.setBigUint64(statPtr + 8, rights, true);
+      dv.setBigUint64(statPtr + 16, rights, true);
       return ERRNO_SUCCESS;
     },
     fd_fdstat_set_flags() {
@@ -2095,6 +2087,7 @@ export async function instantiateSwiftWasmApp(
         return OP_STATUS.OK;
       } catch (err) {
         if (err instanceof CommitFormatError || err instanceof CommitApplyError) {
+          console.error(`OpenPeach: a frame was refused: ${err.message}`);
           return OP_STATUS.INVALID;
         }
         throw err;
@@ -2128,8 +2121,16 @@ export async function instantiateSwiftWasmApp(
       const name = decoder.decode(getU8().subarray(namePtr, namePtr + nameLength));
       let cached = imageIdsByName.get(name);
       if (!cached) {
-        const resolved = options.resolveImageInfo?.(name);
-        if (resolved) {
+        const dataImage = /^data:image\/[^,]*;base64,/i.exec(name);
+        const resolved = dataImage ? null : options.resolveImageInfo?.(name);
+        if (dataImage) {
+          const size = encodedImageSize(Uint8Array.from(atob(name.slice(dataImage[0].length)), (char) => char.charCodeAt(0)));
+          if (!size) return OP_STATUS.NOT_FOUND;
+          const id = nextImageId++;
+          cached = { id, ...size, scale: 1 };
+          imageIdsByName.set(name, cached);
+          resolvedImagesById.set(id, { imageBase64: name });
+        } else if (resolved) {
           const id =
             typeof resolved.id === 'number' && Number.isInteger(resolved.id) && resolved.id > 0
               ? resolved.id
@@ -2286,16 +2287,26 @@ export async function instantiateSwiftWasmApp(
   }
 
   let instance: WebAssembly.Instance;
-  const instStartMs = nowMs();
-  if (resolvedModule) {
-    instance = await WebAssembly.instantiate(resolvedModule, imports);
-  } else if (resolvedBytes) {
-    const result = await WebAssembly.instantiate(resolvedBytes, imports);
-    resolvedModule = result.module;
-    instance = result.instance;
-  } else {
-    throw new Error('No WebAssembly module or bytes available for instantiation.');
+  let instStartMs = nowMs();
+  if (!resolvedModule) {
+    if (!resolvedBytes) throw new Error('No WebAssembly module or bytes available for instantiation.');
+    resolvedModule = await WebAssembly.compile(resolvedBytes);
   }
+  const cModuleInterface = readWasmCustomSection(resolvedModule, C_MODULE_INTERFACE_SECTION);
+  if (cModuleInterface !== null) {
+    const launchStartMs = nowMs();
+    const transport = options.cModuleTransport ?? (await openCModuleTransport());
+    // Foundation derives the app's directories from these.
+    envVars.push(`HOME=${transport.homeDirectory}`, `TMPDIR=${transport.homeDirectory}/tmp`);
+    imports.env = createCModuleImports({
+      interface: JSON.parse(cModuleInterface) as CModuleInterface,
+      transport,
+      exports: () => instance.exports,
+      onPosted: () => options.onCModuleCallback?.(),
+    });
+    instStartMs += nowMs() - launchStartMs;
+  }
+  instance = await WebAssembly.instantiate(resolvedModule, imports);
   const instDurationMs = nowMs() - instStartMs;
 
   const resolvedAppName: string | null =
@@ -2303,9 +2314,8 @@ export async function instantiateSwiftWasmApp(
       ? options.appName.trim()
       : options.appName === null
         ? null
-        : resolvedModule
-          ? readWasmAppEntryName(resolvedModule)
-          : null;
+        : readWasmAppEntryName(resolvedModule);
+  if (options.launchArguments) argv = [resolvedAppName ?? argv[0]!, ...options.launchArguments];
 
   const exp = instance.exports as Record<string, any>;
   memory = exp.memory as WebAssembly.Memory;
@@ -2346,6 +2356,36 @@ export async function instantiateSwiftWasmApp(
       }
     : null;
   let hasRecordedFirstRender = false;
+
+  /** Calls an export that takes UTF-8 text, in memory the app allocates for it. */
+  function passText(text: string, receive: WebAssembly.ExportValue | undefined): number | undefined {
+    if (typeof receive !== 'function') return undefined;
+    const call = receive as (ptr: number, len: number) => number | undefined;
+    const bytes = encoder.encode(text);
+    const len = bytes.byteLength;
+    if (len === 0) return call(0, 0);
+    const alloc =
+      typeof exp.op_alloc === 'function'
+        ? (exp.op_alloc as (n: number) => number)
+        : typeof exp.op_app_alloc === 'function'
+          ? (exp.op_app_alloc as (n: number) => number)
+          : null;
+    const free =
+      typeof exp.op_free === 'function'
+        ? (exp.op_free as (p: number) => void)
+        : typeof exp.op_app_free === 'function'
+          ? (p: number) => (exp.op_app_free as (p: number, n: number) => void)(p, len)
+          : null;
+    if (!alloc) return undefined;
+    const ptr = alloc(len);
+    if (!ptr) return undefined;
+    try {
+      getU8().set(bytes, ptr);
+      return call(ptr, len);
+    } finally {
+      free?.(ptr);
+    }
+  }
 
   function readOutputBufferText(preferGeneric = true): string {
     const getPtr =
@@ -2575,7 +2615,9 @@ export async function instantiateSwiftWasmApp(
       frameClockState.targetTimestamp = frameClock?.targetTimestamp ?? timestamp + duration;
       frameClockState.frameIndex = frameClock?.frameIndex ?? frameClockState.frameIndex + 1;
       if (typeof exp.op_run_loop_tick === 'function') {
-        return (exp.op_run_loop_tick as () => number)();
+        const status = (exp.op_run_loop_tick as () => number)();
+        const mustKeepTicking = cModuleInterface !== null && !options.onCModuleCallback;
+        return mustKeepTicking ? status | OP_TICK.NEEDS_FRAME : status;
       }
       return 0;
     },
@@ -2614,35 +2656,22 @@ export async function instantiateSwiftWasmApp(
       }
       return 0;
     },
+    pollWebViews() {
+      if (typeof exp.op_web_view_poll !== 'function') return null;
+      const count = (exp.op_web_view_poll as () => number)();
+      if (count === 0) return null;
+      const at = (exp.op_web_view_batch as () => number)();
+      return decoder.decode(getU8().slice(at, at + count));
+    },
+    deliverWebViews(events: string) {
+      const status = passText(events, exp.op_web_view_deliver);
+      if (status !== 0) throw new Error(`The app's web views can't read ${events}`);
+    },
+    openURL(url: string) {
+      return passText(url, exp.op_open_url) === 1;
+    },
     insertText(text: string) {
-      if (typeof exp.op_insert_text !== 'function') return;
-      const bytes = encoder.encode(text);
-      const len = bytes.byteLength;
-      if (len === 0) {
-        (exp.op_insert_text as (ptr: number, len: number) => void)(0, 0);
-        return;
-      }
-      const alloc =
-        typeof exp.op_alloc === 'function'
-          ? (exp.op_alloc as (n: number) => number)
-          : typeof exp.op_app_alloc === 'function'
-            ? (exp.op_app_alloc as (n: number) => number)
-            : null;
-      const free =
-        typeof exp.op_free === 'function'
-          ? (exp.op_free as (p: number) => void)
-          : typeof exp.op_app_free === 'function'
-            ? (p: number) => (exp.op_app_free as (p: number, n: number) => void)(p, len)
-            : null;
-      if (!alloc) return;
-      const ptr = alloc(len);
-      if (!ptr) return;
-      try {
-        getU8().set(bytes, ptr);
-        (exp.op_insert_text as (p: number, l: number) => void)(ptr, len);
-      } finally {
-        free?.(ptr);
-      }
+      passText(text, exp.op_insert_text);
     },
     deleteBackward() {
       if (typeof exp.op_delete_backward === 'function') {

@@ -25,8 +25,24 @@ import {
   type SwiftPackageDiagnostic,
   type SwiftPipeline,
 } from './swiftui-project-scanner.ts';
-import { OP_WASM_EXPORTS } from './scene-commit-format.ts';
-import { appendWasmAppEntrySection } from './swiftwasm-runtime.ts';
+import { appendWasmAppEntrySection, appendWasmCustomSection } from './swiftwasm-runtime.ts';
+import { C_MODULE_INTERFACE_SECTION } from './c-module-interface.ts';
+import { runStepsAsync, runStepsSync, type Steps } from './command-steps.ts';
+import { SWIFT_TASK_EXECUTOR } from './swift-task-executor.ts';
+import { lowerBlocks, lowerDarwin, lowerSelectors, usesDarwin } from './swift-objc-lowering.ts';
+import {
+  prepareSwiftPackages,
+  rejectFailedSwiftPackages,
+  type PackageSources,
+  type PrepareSwiftPackagesInput,
+} from './swift-package-library.ts';
+import {
+  prepareCModules,
+  type CLibraryMode,
+  type CModuleHostProgram,
+  type PreparedCModules,
+  type PrepareCModulesInput,
+} from './c-module-library.ts';
 import {
   buildSdkLinkManifest,
   canUseDirectSdkLink,
@@ -39,10 +55,13 @@ import {
   readSdkLinkManifest,
   resolveRequiredOpenPeachSdkProducts,
   resolveWasmLdBinary,
+  resolveSwiftWasmSdkPaths,
   resolveWasmOptBinary,
   runWasmOptAsync,
   runWasmOptSync,
   SDK_LINK_MANIFEST_FILENAME,
+  SDK_APP_EXPORTS,
+  SDK_APP_LINKER_ARGUMENTS,
   WASM_OPT_OZ_FLAGS,
   writeSdkLinkManifest,
   type DirectLinkBuildInput,
@@ -124,7 +143,11 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'Combine',
   'MapKit',
   'AVKit',
+  'CoreTransferable',
   'PhotosUI',
+  'OpenPeachMach',
+  'Metal',
+  'NaturalLanguage',
   'Charts',
   'SwiftData',
   'StoreKit',
@@ -139,6 +162,21 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'WebKit',
   'UserNotifications',
   'SpriteKit',
+  'AVFAudio',
+  'CoreVideo',
+  'CoreMedia',
+  'VideoToolbox',
+  'ImageIO',
+  'Security',
+  'SafariServices',
+  'GameController',
+  'BackgroundTasks',
+  'Vision',
+  'VisionKit',
+  'CoreML',
+  'Accelerate',
+  'CryptoKit',
+  'ExpoModulesCore',
 ] as const;
 
 export const DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS = [
@@ -363,6 +401,11 @@ export interface BuildSwiftWasmOptions {
   wasmOpt?: boolean | WasmOptMode;
   /** Disable direct `swiftc` + `wasm-ld` manifest linking and force SwiftPM. */
   disableDirectLink?: boolean;
+  /**
+   * How libraries behind the app's C modules reach it: linked into the `.wasm`, or hosted next to
+   * the dev server (defaults to `OPENPEACH_C_LIBRARIES`, then `'auto'`: linked in when they compile).
+   */
+  cLibraries?: CLibraryMode;
   /** Cross-process lock acquisition timeout (ms). */
   lockTimeoutMs?: number;
   /** Age threshold for stale lock recovery (ms). */
@@ -487,6 +530,8 @@ export interface ResolvedSwiftPackageEntry {
   revision?: string;
   version?: string;
   branch?: string;
+  /** Traits the project asks for, instead of the package's default ones. */
+  traits?: string[];
   products: Array<{ name: string; package: string }>;
 }
 
@@ -517,6 +562,9 @@ export interface DiscoveredLocalSwiftPackageTarget {
   rawDependencies: string[];
   /** Detected Swift language mode (`'v5'` or `'v6'`) for this local package. */
   languageMode: SwiftLanguageMode;
+  /** Of a target in C or C++, which has no Swift files: the folder with its module's headers. */
+  publicHeadersPath?: string;
+  settings?: PackageSources['settings'];
 }
 
 export interface StagedSwiftSourceEntry {
@@ -594,6 +642,26 @@ export interface SwiftWasmBuildResult {
   resolvedExternalDependencies: ResolvedExternalDependenciesResult;
   /** Structured diagnostics from scanning and resolving external SwiftPM dependencies. */
   packageDiagnostics: SwiftPackageDiagnostic[];
+  /** Libraries behind the app's C modules, when it imports any. */
+  cModules?: SwiftWasmCModules;
+}
+
+export interface SwiftWasmCModules {
+  libraries: PreparedCModules['libraries'];
+  /** Program the dev server has to run for this app (`CModuleHost`), or `null` when it needs none. */
+  hostProgram: CModuleHostProgram | null;
+  /** Functions the bridge to the hosted library can't carry; the app throws when it calls one. */
+  unsupportedFunctions: Array<{ name: string; reason: string }>;
+}
+
+function describeCModules({ libraries, hosted }: PreparedCModules): SwiftWasmCModules {
+  return {
+    libraries,
+    hostProgram: hosted?.program ?? null,
+    unsupportedFunctions: (hosted?.interface.functions ?? []).flatMap((fn) =>
+      'unsupported' in fn ? [{ name: fn.name, reason: fn.unsupported }] : []
+    ),
+  };
 }
 
 interface CacheMeta {
@@ -1107,7 +1175,7 @@ export function discoverAvailableSdkTargets(workspaceRoot: string): DiscoveredSd
  * (`.swiftLanguageMode(.v5)`) vs Swift 6 concurrency-safe defaults (`.swiftLanguageMode(.v6)`).
  */
 export function detectAppSwiftLanguageMode(
-  scan: Pick<ScannedSwiftUIProject, 'projectType' | 'projectFile' | 'swiftSources'>
+  scan: Pick<ScannedSwiftUIProject, 'projectType' | 'projectFile' | 'swiftSources' | 'swiftVersion'>
 ): SwiftLanguageMode {
   if (scan.projectFile && path.basename(scan.projectFile).startsWith('Package')) {
     try {
@@ -1142,6 +1210,9 @@ export function detectAppSwiftLanguageMode(
     }
     return 'v5';
   }
+
+  // XcodeGen's project.yml says it for the app target.
+  if (scan.swiftVersion) return Number.parseInt(scan.swiftVersion, 10) < 6 ? 'v5' : 'v6';
 
   // Standalone Swift directory: inspect sources for legacy Swift 5 concurrency patterns
   for (const filePath of scan.swiftSources) {
@@ -1318,8 +1389,11 @@ export function resolveExternalSwiftDependencies(
     emittedDependencies.push({
       identity: dep.identity,
       url: effectiveUrl,
-      packageClause,
+      packageClause: dep.traits
+        ? packageClause.replace(/\)$/, `, traits: [${dep.traits.map((trait) => `"${escapeSwiftString(trait)}"`).join(', ')}])`)
+        : packageClause,
       pinningStrategy,
+      ...(dep.traits ? { traits: dep.traits } : {}),
       ...(revision ? { revision } : {}),
       ...(version ? { version } : {}),
       ...(branch ? { branch } : {}),
@@ -2272,6 +2346,46 @@ function detectFallbackViewName(scan: ScannedSwiftUIProject): string {
   return firstFound ?? 'ContentView';
 }
 
+/** Declares a local package's target in the app's manifest. `sdkEntries` is what every target may import. */
+function localTargetBlock(
+  target: DiscoveredLocalSwiftPackageTarget,
+  sdkEntries: readonly string[],
+  externalProducts: ReadonlyMap<string, string>
+): string {
+  const dependencies = new Set(target.localDependencies.map((name) => `"${escapeSwiftString(name)}"`));
+  if (target.publicHeadersPath === undefined) {
+    for (const entry of sdkEntries) dependencies.add(entry);
+    for (const name of target.rawDependencies) {
+      const product = externalProducts.get(name);
+      if (product) dependencies.add(product);
+    }
+  } else {
+    // C code sees the SDK's C headers only.
+    for (const entry of sdkEntries) if (entry.includes('"OpenPeachMach"')) dependencies.add(entry);
+  }
+  const settings = {
+    cSettings: target.settings?.cSettings ?? [],
+    cxxSettings: target.settings?.cxxSettings ?? [],
+    swiftSettings: [
+      target.languageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)',
+      ...(target.settings?.swiftSettings ?? []),
+    ],
+  };
+  const lines = [
+    `name: "${escapeSwiftString(target.name)}"`,
+    `dependencies: [${[...dependencies].join(', ')}]`,
+    ...(target.publicHeadersPath === undefined
+      ? []
+      : [`publicHeadersPath: "${escapeSwiftString(target.publicHeadersPath)}"`]),
+    ...Object.entries(settings).flatMap(([argument, values]) =>
+      values.length === 0 || (argument === 'swiftSettings' && target.publicHeadersPath !== undefined)
+        ? []
+        : [`${argument}: [\n${values.map((value) => `                ${value},\n`).join('')}            ]`]
+    ),
+  ];
+  return `        .target(\n${lines.map((line) => `            ${line}`).join(',\n')}\n        ),`;
+}
+
 /**
  * Generates an ephemeral `Package.swift` for the framework pipeline (`UIKit` / `QuartzCore` /
  * `OpenPeachSDK`), linking the app executable against the local `swift/OpenPeachSDK` package
@@ -2283,7 +2397,9 @@ export function generateFrameworkPackageSwift(
   externalDependencies?: ResolvedExternalDependenciesResult,
   localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[] = [],
   requiredSdkProducts?: readonly string[],
-  includeWasiDarwinShim: boolean = false
+  includeWasiDarwinShim: boolean = false,
+  cModules?: Pick<PreparedCModules, 'swiftcFlags' | 'linkerArguments'>,
+  compilationConditions: readonly string[] = []
 ): string {
   const emittedExt = filterRedundantExternalDependencies(
     externalDependencies?.emittedDependencies ?? [],
@@ -2315,23 +2431,16 @@ export function generateFrameworkPackageSwift(
   }
 
   const darwinTargetBlock = includeWasiDarwinShim
-    ? `        .target(\n            name: "OpenPeachWasiDarwin",\n            path: "Sources/OpenPeachWasiDarwin"\n        ),\n`
+    ? `        .target(\n            name: "OpenPeachWasiDarwin",\n            dependencies: [.product(name: "OpenPeachMach", package: "OpenPeachSDK")],\n            path: "Sources/OpenPeachWasiDarwin"\n        ),\n`
     : '';
   const localTargetBlocks = localPackageTargets
-    .map((localTarget) => {
-      const deps: string[] = [
-        ...sdkProductEntries,
-        ...(includeWasiDarwinShim ? ['"OpenPeachWasiDarwin"'] : []),
-        ...localTarget.localDependencies.map((d) => `"${escapeSwiftString(d)}"`),
-      ];
-      for (const rawDep of localTarget.rawDependencies) {
-        const extProd = externalProductByName.get(rawDep);
-        if (extProd && !deps.includes(extProd)) deps.push(extProd);
-      }
-      const localLangMode =
-        localTarget.languageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)';
-      return `        .target(\n            name: "${escapeSwiftString(localTarget.name)}",\n            dependencies: [${deps.join(', ')}],\n            swiftSettings: [\n                ${localLangMode},\n            ]\n        ),`;
-    })
+    .map((localTarget) =>
+      localTargetBlock(
+        localTarget,
+        [...sdkProductEntries, ...(includeWasiDarwinShim ? ['"OpenPeachWasiDarwin"'] : [])],
+        externalProductByName
+      )
+    )
     .join('\n');
 
   const execDepEntries: string[] = [
@@ -2350,14 +2459,30 @@ export function generateFrameworkPackageSwift(
   const execDeps = execDepEntries.join(', ');
   const langModeSetting =
     appLanguageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)';
-  const exportFlags = Object.keys(OP_WASM_EXPORTS)
+  const exportFlags = SDK_APP_EXPORTS
     .map((sym) => `                        "-Xlinker", "--export-if-defined=${sym}",`)
     .join('\n');
+
+  const linkerFlags = [...SDK_APP_LINKER_ARGUMENTS, ...(cModules?.linkerArguments ?? [])]
+    .map((argument) => `                        "-Xlinker", "${escapeSwiftString(argument)}",`)
+    .join('\n');
+  const cModuleSettings = cModules
+    ? `\n                .unsafeFlags([${cModules.swiftcFlags.map((flag) => `"${escapeSwiftString(flag)}"`).join(', ')}]),`
+    : '';
+  const conditionSettings = compilationConditions
+    .map((name) => `\n                .define("${escapeSwiftString(name)}"),`)
+    .join('');
 
   const localTargetsPrefix =
     darwinTargetBlock + (localTargetBlocks.length > 0 ? `${localTargetBlocks}\n` : '');
 
-  return `// swift-tools-version: 6.0
+  // A dependency's traits came with 6.1, and a target's default isolation with 6.2.
+  const toolsVersion = localTargetBlocks.includes('.defaultIsolation(')
+    ? '6.2'
+    : externalDependencies?.emittedDependencies.some(({ traits }) => traits)
+      ? '6.1'
+      : '6.0';
+  return `// swift-tools-version: ${toolsVersion}
 import PackageDescription
 
 let package = Package(
@@ -2373,13 +2498,14 @@ ${localTargetsPrefix}        .executableTarget(
             name: "${TARGET_NAME}",
             dependencies: [${execDeps}],
             swiftSettings: [
-                ${langModeSetting},
+                ${langModeSetting},${conditionSettings}${cModuleSettings}
             ],
             linkerSettings: [
                 .unsafeFlags(
                     [
                         "-Xlinker", "--gc-sections",
                         "-Xlinker", "--strip-all",
+${linkerFlags}
 ${exportFlags}
                     ],
                     .when(platforms: [.wasi])
@@ -2804,19 +2930,10 @@ export function generatePackageSwift(
     return `        .target(\n            name: "${target.name}"${depsLine}\n        ),`;
   });
 
-  const localTargetBlocks = localPackageTargets.map((localTarget) => {
-    const deps: string[] = [
-      ...discoveredTargets.map((t) => `"${escapeSwiftString(t.name)}"`),
-      ...localTarget.localDependencies.map((d) => `"${escapeSwiftString(d)}"`),
-    ];
-    for (const rawDep of localTarget.rawDependencies) {
-      const extProd = externalProductByName.get(rawDep);
-      if (extProd && !deps.includes(extProd)) deps.push(extProd);
-    }
-    const localLangMode =
-      localTarget.languageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)';
-    return `        .target(\n            name: "${escapeSwiftString(localTarget.name)}",\n            dependencies: [${deps.join(', ')}],\n            swiftSettings: [\n                ${localLangMode},\n            ]\n        ),`;
-  });
+  const sdkTargets = discoveredTargets.map((t) => `"${escapeSwiftString(t.name)}"`);
+  const localTargetBlocks = localPackageTargets.map((localTarget) =>
+    localTargetBlock(localTarget, sdkTargets, externalProductByName)
+  );
 
   const targetBlocks = [...sdkTargetBlocks, ...localTargetBlocks].join('\n');
 
@@ -3235,12 +3352,7 @@ function sanitizeSwiftSourceForWasm(
         : '$1import OpenPeachFoundation'
     );
   }
-  if (/\bcanImport\(\s*Darwin\s*\)/.test(transformed)) {
-    transformed = transformed.replace(/\bcanImport\(\s*Darwin\s*\)/g, 'canImport(OpenPeachWasiDarwin)');
-  }
-  if (/^\s*import\s+Darwin\b/m.test(transformed)) {
-    transformed = transformed.replace(/^(\s*)import\s+Darwin\b/gm, '$1import OpenPeachWasiDarwin');
-  }
+  transformed = lowerDarwin(transformed);
   if (transformed.includes('.formatted(date:')) {
     transformed = transformed.replace(/\.formatted\(\s*date:/g, '._openPeachFormatted(date:');
   }
@@ -3261,13 +3373,11 @@ function sanitizeSwiftSourceForWasm(
       'OpenPeachFoundation.OpenPeachByteCountFormatter'
     );
   }
-  // Non-Darwin SwiftWasm has no Objective-C runtime: strip @objc attributes and lower #selector(...) to string literals.
+  // Non-Darwin SwiftWasm has no Objective-C runtime: strip @objc attributes and lower selectors and blocks.
   if (transformed.includes('@objc')) {
     transformed = transformed.replace(/@objc(?:\s*\([^)]*\))?\s+/g, '');
   }
-  if (transformed.includes('#selector(')) {
-    transformed = transformed.replace(/#selector\(\s*([^)]+?)\s*\)/g, '"$1"');
-  }
+  transformed = lowerBlocks(lowerSelectors(transformed));
   // OpenPeachSDK provides an iOS-compatible SwiftUI + UIKit runtime on WASI: treat `#if os(iOS)` as true on WASI.
   if (transformed.includes('os(iOS)')) {
     transformed = transformed.replace(
@@ -3349,6 +3459,9 @@ function collectLocalOwnedSwiftFiles(
   return { ownedFiles, localPackageDirs: Array.from(dirSet) };
 }
 
+/** Files of a target in C or C++, with the headers it includes. */
+const C_SOURCE_EXTENSIONS = 'c,cc,cpp,cxx,h,hh,hpp,hxx,inc,def,modulemap';
+
 function syncLocalPackageTargets(
   cacheDir: string,
   localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[],
@@ -3378,6 +3491,14 @@ function syncLocalPackageTargets(
     const expectedFiles = new Set<string>();
     const existingColorStaticNames = new Set<string>();
     const existingImageStaticNames = new Set<string>();
+
+    if (target.publicHeadersPath !== undefined) {
+      for (const file of new Bun.Glob(`**/*.{${C_SOURCE_EXTENSIONS}}`).scanSync(target.sourceDir)) {
+        const destPath = path.join(destRoot, file);
+        expectedFiles.add(destPath);
+        writeFileIfChanged(destPath, fs.readFileSync(path.join(target.sourceDir, file), 'utf8'));
+      }
+    }
 
     const stagedEntries = computeStagedSwiftRelativePaths(target.sourceDir, target.swiftFiles);
     for (const entry of stagedEntries) {
@@ -3504,7 +3625,7 @@ function syncAppSources(
       assetColorsets: scan.assetColorsets ?? [],
       assetImagesets: scan.assetImagesets ?? [],
     },
-    { pipeline, existingColorStaticNames }
+    { pipeline, existingColorStaticNames, declaresSymbols: scan.declaresAssetSymbols ?? true }
   );
   if (generatedAssetsSwift !== null) {
     const generatedAssetsPath = path.join(appSourcesRoot, 'GeneratedAssetSymbols.swift');
@@ -3535,13 +3656,13 @@ function generateFrameworkWasmBridgeSwift(scan: ScannedSwiftUIProject): string |
     return `import Foundation
 @_exported import Observation
 import OpenPeachObservation
-`;
+${SWIFT_TASK_EXECUTOR}`;
   }
   return `import Foundation
 @_exported import Observation
 import OpenPeachObservation
 import UIKit
-
+${SWIFT_TASK_EXECUTOR}
 @main
 struct OpenPeachFrameworkEntry {
     static func main() {
@@ -3566,6 +3687,13 @@ function syncJsonResources(
     expectedFiles.add(destPath);
     writeFileIfChanged(destPath, fs.readFileSync(res.path));
     resourceFiles[res.name] = destPath;
+  }
+  // `Bundle.main` reads its dictionary from the file next to the executable.
+  if (scan.infoPlist) {
+    const destPath = path.join(resourcesDir, 'Info.plist');
+    expectedFiles.add(destPath);
+    writeFileIfChanged(destPath, scan.infoPlist);
+    resourceFiles['Info.plist'] = destPath;
   }
 
   for (const existing of collectFilesRecursive(resourcesDir)) {
@@ -3641,11 +3769,6 @@ function assertCacheOutsideProjectDir(cacheDir: string, projectRootDir: string):
   }
 }
 
-/**
- * Scans a SwiftUI project read-only, resolves external SwiftPM dependencies,
- * and materializes an ephemeral SwiftPM workspace under `cacheRoot/<project-hash>/`
- * (NEVER inside the scanned project directory).
- */
 function computeRequiredFrameworkSdkProducts(
   scan: ScannedSwiftUIProject,
   localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[]
@@ -3655,23 +3778,201 @@ function computeRequiredFrameworkSdkProducts(
     ...localPackageTargets.flatMap((t) => t.swiftFiles),
   ];
   const fwBridge = generateFrameworkWasmBridgeSwift(scan);
-  return resolveRequiredOpenPeachSdkProducts(allSwiftFiles, fwBridge ? [fwBridge] : []);
+  const hasCTargets = localPackageTargets.some(({ publicHeadersPath }) => publicHeadersPath !== undefined);
+  return resolveRequiredOpenPeachSdkProducts(allSwiftFiles, [
+    ...(fwBridge ? [fwBridge] : []),
+    ...(hasCTargets ? ['import OpenPeachMach'] : []),
+  ]);
 }
 
-export function prepareEphemeralSwiftWasmPackage(
-  projectDir: string,
-  options: BuildSwiftWasmOptions = {}
-): PreparedEphemeralSwiftWasmPackage {
+function resolveProjectCacheDir(
+  scan: ScannedSwiftUIProject,
+  options: Pick<BuildSwiftWasmOptions, 'workspaceRoot' | 'cacheRoot'>
+): { workspaceRoot: string; projectHash: string; cacheDir: string } {
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const cacheRoot = path.resolve(
     options.cacheRoot ?? path.join(workspaceRoot, '.build/swiftwasm-cache')
   );
-
-  const scan = scanSwiftUIProject(projectDir, { env: options.env });
-  const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const projectHash = sha256Hex(scan.rootDir).slice(0, 16);
   const cacheDir = path.join(cacheRoot, projectHash);
   assertCacheOutsideProjectDir(cacheDir, scan.rootDir);
+  return { workspaceRoot, projectHash, cacheDir };
+}
+
+/** What it takes to build the libraries behind the project's C modules, or `null` if it has none. */
+function cModulesInput(
+  scan: ScannedSwiftUIProject,
+  options: Pick<BuildSwiftWasmOptions, 'workspaceRoot' | 'cacheRoot' | 'swiftSdk' | 'cLibraries' | 'env'>
+): PrepareCModulesInput | null {
+  if (!scan.cModules) return null;
+  const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
+  const sdkPaths = resolveSwiftWasmSdkPaths(swiftSdk);
+  if (!sdkPaths) throw new Error(`The Swift SDK "${swiftSdk}" isn't installed, and C modules need its headers`);
+  return {
+    cModules: scan.cModules,
+    projectDir: scan.rootDir,
+    workDir: path.join(resolveProjectCacheDir(scan, options).cacheDir, 'c-modules'),
+    swiftcExec: resolveSwiftcExecutable(),
+    wasiSysroot: sdkPaths.sdkRootPath,
+    mode: options.cLibraries,
+    env: options.env,
+  };
+}
+
+interface PreparedProject {
+  scan: ScannedSwiftUIProject;
+  cModules: PreparedCModules | undefined;
+}
+
+type PrepareProjectOptions = Pick<
+  BuildSwiftWasmOptions,
+  'workspaceRoot' | 'cacheRoot' | 'swiftSdk' | 'cLibraries' | 'env' | 'pipeline'
+>;
+
+/** Scans the project and builds what its own sources need first: Swift packages and C libraries. */
+function* prepareProject(projectDir: string, options: PrepareProjectOptions): Steps<PreparedProject> {
+  const scan = yield* withSwiftPackages(scanSwiftUIProject(projectDir, { env: options.env }), options);
+  return yield* prepareLibraries(scan, options);
+}
+
+function* prepareLibraries(scan: ScannedSwiftUIProject, options: PrepareProjectOptions): Steps<PreparedProject> {
+  const input = cModulesInput(scan, options);
+  return { scan, cModules: input ? yield* prepareCModules(input) : undefined };
+}
+
+function swiftPackagesInput(
+  scan: ScannedSwiftUIProject,
+  options: PrepareProjectOptions
+): PrepareSwiftPackagesInput | null {
+  if ((options.pipeline ?? scan.pipeline) !== 'framework') return null;
+  const packages = resolveExternalSwiftDependencies(scan, []).emittedDependencies;
+  if (packages.length === 0) return null;
+  const { workspaceRoot, cacheDir } = resolveProjectCacheDir(scan, options);
+  const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
+  const sdkPaths = resolveSwiftWasmSdkPaths(swiftSdk);
+  if (!sdkPaths) throw new Error(`The Swift SDK "${swiftSdk}" isn't installed, and Swift packages need its modules`);
+  return {
+    packages: packages.map(({ identity, packageClause, products, traits }) => ({
+      identity,
+      packageClause,
+      products: products.map(({ name }) => name),
+      traits,
+    })),
+    workDir: path.join(cacheDir, 'swift-packages'),
+    swiftExec: resolveSwiftExecutable(),
+    toolchainModulesDir: path.join(sdkPaths.swiftResourcesPath, 'wasi'),
+    // `import Darwin` becomes an import of the module that stands in for it.
+    sdkModules: new Set([...OPENPEACH_SDK_PRODUCTS, 'Darwin']),
+    sdkHash: computeOpenPeachSdkHash({ workspaceRoot, swiftSdk }).sdkHash,
+    env: options.env ?? process.env,
+  };
+}
+
+/** Replaces the packages that SwiftPM can't build for wasm by targets compiled with the app. */
+function* withSwiftPackages(
+  scan: ScannedSwiftUIProject,
+  options: PrepareProjectOptions
+): Steps<ScannedSwiftUIProject> {
+  const input = swiftPackagesInput(scan, options);
+  if (!input) return scan;
+  const replaced = new Set<string>();
+  const packageTargets: DiscoveredLocalSwiftPackageTarget[] = [];
+  const diagnostics: SwiftPackageDiagnostic[] = [];
+  const preparedPackages = yield* prepareSwiftPackages(input);
+  for (const prepared of preparedPackages) {
+    if (prepared.route === 'swiftpm') continue;
+    replaced.add(prepared.identity);
+    if (prepared.route === 'sources') {
+      for (const { sources, exclude, dependencies, ...target } of prepared.targets) {
+        packageTargets.push({
+          ...target,
+          manifestPath: path.join(target.packageDir, 'Package.swift'),
+          swiftFiles: collectLocalTargetSwiftFiles(target.sourceDir, target.packageDir, exclude, sources),
+          localDependencies: dependencies,
+          rawDependencies: dependencies,
+        });
+      }
+      continue;
+    }
+    const names = prepared.targets.map(({ name }) => name);
+    for (const { name, file } of prepared.targets) {
+      const sourceDir = path.dirname(file);
+      const imported = names.filter((other) => other !== name && extractSwiftImports(fs.readFileSync(file, 'utf8')).includes(other));
+      packageTargets.push({
+        name,
+        packageDir: path.dirname(sourceDir),
+        manifestPath: file,
+        sourceDir,
+        swiftFiles: [file],
+        localDependencies: imported,
+        rawDependencies: imported,
+        languageMode: 'v6',
+      });
+    }
+    diagnostics.push({
+      code: 'PACKAGE_INTERFACE_ONLY',
+      severity: 'warning',
+      message: `The app gets only the public interface of the package "${prepared.identity}", and what it calls there fails at run time: ${prepared.reason}`,
+      packageIdentity: prepared.identity,
+    });
+  }
+  const files = packageTargets.flatMap(({ swiftFiles }) => swiftFiles).map((file) => fs.readFileSync(file, 'utf8'));
+  return {
+    ...scan,
+    sourceSha256: sha256Hex([scan.sourceSha256, ...preparedPackages.map(({ key }) => key), ...files].join('\0')),
+    swiftPackageDependencies: scan.swiftPackageDependencies.filter(({ identity }) => !replaced.has(identity)),
+    packageDiagnostics: [...scan.packageDiagnostics, ...diagnostics],
+    packageTargets,
+  };
+}
+
+function projectPackageTargets(
+  scan: ScannedSwiftUIProject,
+  reservedTargetNames: ReadonlySet<string>
+): DiscoveredLocalSwiftPackageTarget[] {
+  return [...discoverLocalSwiftPackageTargets(scan.rootDir, reservedTargetNames), ...(scan.packageTargets ?? [])];
+}
+
+/** Whether a failed build can work with only the interface of the package that broke it. */
+function* rejectFailedPackages(
+  projectDir: string,
+  options: PrepareProjectOptions,
+  error: unknown
+): Steps<boolean> {
+  if (!(error instanceof SwiftWasmBuildError)) return false;
+  const input = swiftPackagesInput(scanSwiftUIProject(projectDir, { env: options.env }), options);
+  if (!input) return false;
+  const errors = error.diagnostics.filter(({ severity }) => severity === 'error');
+  return rejectFailedSwiftPackages(input, yield* prepareSwiftPackages(input), errors);
+}
+
+/** The app builds, but a part of it won't work. */
+function warnAboutProject({ scan, cModules }: PreparedProject): void {
+  for (const { code, message } of scan.packageDiagnostics) {
+    if (code === 'PACKAGE_INTERFACE_ONLY' || code === 'MISSING_PROJECT_FILE') console.warn(`[openpeach] ${message}`);
+  }
+  for (const { name, reason } of cModules ? describeCModules(cModules).unsupportedFunctions : []) {
+    console.warn(`[openpeach] A call of the C function ${name} will fail: it ${reason}`);
+  }
+}
+
+/**
+ * Scans a SwiftUI project read-only, resolves external SwiftPM dependencies,
+ * and materializes an ephemeral SwiftPM workspace under `cacheRoot/<project-hash>/`
+ * (NEVER inside the scanned project directory).
+ *
+ * It fetches nothing, so the package has the project's dependencies as declared. A build first
+ * resolves them, and compiles those that need OpenPeachSDK together with the app.
+ */
+export function prepareEphemeralSwiftWasmPackage(
+  projectDir: string,
+  options: BuildSwiftWasmOptions = {}
+): PreparedEphemeralSwiftWasmPackage {
+  const { scan, cModules } = runStepsSync(
+    prepareLibraries(scanSwiftUIProject(projectDir, { env: options.env }), options)
+  );
+  const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
+  const { workspaceRoot, projectHash, cacheDir } = resolveProjectCacheDir(scan, options);
 
   const discoveredTargets =
     pipeline === 'framework' ? [] : discoverAvailableSdkTargets(workspaceRoot);
@@ -3680,7 +3981,7 @@ export function prepareEphemeralSwiftWasmPackage(
     ...discoveredTargets.map((t) => t.name),
     ...(pipeline === 'framework' ? OPENPEACH_SDK_PRODUCTS : []),
   ]);
-  const localPackageTargets = discoverLocalSwiftPackageTargets(scan.rootDir, reservedTargetNames);
+  const localPackageTargets = projectPackageTargets(scan, reservedTargetNames);
   const localOwnedSwiftFiles = collectLocalOwnedSwiftFiles(localPackageTargets, scan.rootDir);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
@@ -3699,7 +4000,10 @@ export function prepareEphemeralSwiftWasmPackage(
           appLanguageMode,
           resolvedExternalDependencies,
           localPackageTargets,
-          linkedSdkProducts
+          linkedSdkProducts,
+          false,
+          cModules,
+          scan.compilationConditions
         )
       : generatePackageSwift(
           discoveredTargets,
@@ -3747,7 +4051,16 @@ export function computeProjectSwiftWasmContentHash(
   projectDir: string,
   options: Pick<
     BuildSwiftWasmOptions,
-    'workspaceRoot' | 'sharedCacheDir' | 'swiftSdk' | 'swiftLanguageMode' | 'compilerFlags' | 'pipeline' | 'env' | 'wasmOpt'
+    | 'workspaceRoot'
+    | 'cacheRoot'
+    | 'sharedCacheDir'
+    | 'swiftSdk'
+    | 'swiftLanguageMode'
+    | 'compilerFlags'
+    | 'pipeline'
+    | 'env'
+    | 'wasmOpt'
+    | 'cLibraries'
   > = {}
 ): {
   contentHash: string;
@@ -3762,7 +4075,7 @@ export function computeProjectSwiftWasmContentHash(
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, options.sharedCacheDir);
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
-  const scan = scanSwiftUIProject(projectDir, { env: options.env });
+  const { scan, cModules } = runStepsSync(prepareProject(projectDir, options));
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const wasmOptMode = normalizeWasmOptMode(options.wasmOpt, options.env);
   const discoveredTargets =
@@ -3772,7 +4085,7 @@ export function computeProjectSwiftWasmContentHash(
     ...discoveredTargets.map((t) => t.name),
     ...(pipeline === 'framework' ? OPENPEACH_SDK_PRODUCTS : []),
   ]);
-  const localPackageTargets = discoverLocalSwiftPackageTargets(scan.rootDir, reservedTargetNames);
+  const localPackageTargets = projectPackageTargets(scan, reservedTargetNames);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
@@ -3791,7 +4104,10 @@ export function computeProjectSwiftWasmContentHash(
           appLanguageMode,
           resolvedExternalDependencies,
           localPackageTargets,
-          linkedSdkProducts
+          linkedSdkProducts,
+          false,
+          cModules,
+          scan.compilationConditions
         )
       : generatePackageSwift(
           discoveredTargets,
@@ -3806,7 +4122,7 @@ export function computeProjectSwiftWasmContentHash(
   const toolchainHash =
     pipeline === 'framework'
       ? sha256Hex(
-          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\nsdkProducts:${(linkedSdkProducts ?? []).join(',')}\nwasmOpt:${wasmOptMode}\n`
+          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\nsdkProducts:${(linkedSdkProducts ?? []).join(',')}\nbridgeSource:${generateFrameworkWasmBridgeSwift(scan)}\nwasmOpt:${wasmOptMode}\n${cModules ? `cModules:${cModules.key}\n` : ''}`
         )
       : computeToolchainHash(
           workspaceRoot,
@@ -3838,25 +4154,19 @@ export function computeProjectSwiftWasmContentHash(
 }
 
 function planSwiftWasmBuild(
-  projectDir: string,
-  options: BuildSwiftWasmOptions
+  scan: ScannedSwiftUIProject,
+  options: BuildSwiftWasmOptions,
+  cModules: PreparedCModules | undefined,
+  started: number
 ): SwiftWasmBuildPlan {
-  const started = performance.now();
-  const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
-  const cacheRoot = path.resolve(
-    options.cacheRoot ?? path.join(workspaceRoot, '.build/swiftwasm-cache')
-  );
+  const { workspaceRoot, projectHash, cacheDir } = resolveProjectCacheDir(scan, options);
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, {
     sharedCacheDir: options.sharedCacheDir,
   });
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
 
-  const scan = scanSwiftUIProject(projectDir, { env: options.env });
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const wasmOptMode = normalizeWasmOptMode(options.wasmOpt, options.env);
-  const projectHash = sha256Hex(scan.rootDir).slice(0, 16);
-  const cacheDir = path.join(cacheRoot, projectHash);
-  assertCacheOutsideProjectDir(cacheDir, scan.rootDir);
   const cachedWasmPath = path.join(cacheDir, 'app.wasm');
   const cacheMetaPath = path.join(cacheDir, 'cache-meta.json');
 
@@ -3867,7 +4177,7 @@ function planSwiftWasmBuild(
     ...discoveredTargets.map((t) => t.name),
     ...(pipeline === 'framework' ? OPENPEACH_SDK_PRODUCTS : []),
   ]);
-  const localPackageTargets = discoverLocalSwiftPackageTargets(scan.rootDir, reservedTargetNames);
+  const localPackageTargets = projectPackageTargets(scan, reservedTargetNames);
   const localOwnedSwiftFiles = collectLocalOwnedSwiftFiles(localPackageTargets, scan.rootDir);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
@@ -3889,9 +4199,9 @@ function planSwiftWasmBuild(
     : undefined;
   const needsWasiDarwinShim =
     pipeline === 'framework' &&
-    scan.swiftSources.some((filePath) => {
+    [...scan.swiftSources, ...localPackageTargets.flatMap(({ swiftFiles }) => swiftFiles)].some((filePath) => {
       try {
-        return /\bimport\s+Darwin\b/.test(fs.readFileSync(filePath, 'utf8'));
+        return usesDarwin(fs.readFileSync(filePath, 'utf8'));
       } catch {
         return false;
       }
@@ -3904,7 +4214,9 @@ function planSwiftWasmBuild(
           resolvedExternalDependencies,
           localPackageTargets,
           linkedSdkProducts,
-          needsWasiDarwinShim
+          needsWasiDarwinShim,
+          cModules,
+          scan.compilationConditions
         )
       : generatePackageSwift(
           discoveredTargets,
@@ -3920,7 +4232,7 @@ function planSwiftWasmBuild(
   const toolchainHash =
     pipeline === 'framework'
       ? sha256Hex(
-          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\nsdkProducts:${(linkedSdkProducts ?? []).join(',')}\nwasmOpt:${wasmOptMode}\n`
+          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\nsdkProducts:${(linkedSdkProducts ?? []).join(',')}\nbridgeSource:${generateFrameworkWasmBridgeSwift(scan)}\nwasmOpt:${wasmOptMode}\n${cModules ? `cModules:${cModules.key}\n` : ''}`
         )
       : computeToolchainHash(
           workspaceRoot,
@@ -3943,6 +4255,8 @@ function planSwiftWasmBuild(
   const sharedCachePath = path.join(sharedCacheDir, `${contentHash}.wasm`);
 
   const resolveResourcesForCacheHit = (): Record<string, string> => {
+    // The dictionary depends on build settings that aren't a part of the wasm's key.
+    if (scan.infoPlist) return syncJsonResources(cacheDir, scan);
     if (scan.jsonResources.length === 0) return {};
     const resourceFiles: Record<string, string> = {};
     const resourcesDir = path.join(cacheDir, 'resources');
@@ -3993,6 +4307,7 @@ function planSwiftWasmBuild(
       appLanguageMode,
       resolvedExternalDependencies,
       packageDiagnostics: resolvedExternalDependencies.diagnostics,
+      ...(cModules ? { cModules: describeCModules(cModules) } : {}),
     };
   };
 
@@ -4080,6 +4395,7 @@ function planSwiftWasmBuild(
           stagedSwiftFiles,
           requiredSdkProducts: linkedSdkProducts ?? [],
           appLanguageMode,
+          cModules,
           outputWasmPath: directOutputWasmPath,
         };
       } else {
@@ -4173,9 +4489,14 @@ function planSwiftWasmBuild(
       const summary = firstErr
         ? `${firstErr.file}:${firstErr.line}:${firstErr.column}: ${firstErr.message}`
         : (stderr || stdout || 'unknown SwiftWasm compiler failure').trim().split('\n')[0]!;
+      const notBuilt = combined.includes('undefined symbol') ? (cModules?.notBuilt ?? []) : [];
+      const hint =
+        notBuilt.length > 0
+          ? `\nThe app links ${notBuilt.join(', ')}, and no Cargo package near the project builds a library of that name.`
+          : '';
 
       throw new SwiftWasmBuildError({
-        message: `SwiftWasm build failed (exit ${proc.exitCode}): ${summary}`,
+        message: `SwiftWasm build failed (exit ${proc.exitCode}): ${summary}${hint}`,
         exitCode: proc.exitCode,
         stdout,
         stderr,
@@ -4221,9 +4542,17 @@ function planSwiftWasmBuild(
     const uniqueSuffix = `${process.pid}.${Date.now()}`;
     const tmpShared = `${sharedCachePath}.tmp.${uniqueSuffix}`;
     const appEntryName = scan.appStructName ?? scan.appDelegateName ?? null;
-    if (appEntryName) {
-      const rawWasm = new Uint8Array(fs.readFileSync(builtWasmPath));
-      fs.writeFileSync(tmpShared, appendWasmAppEntrySection(rawWasm, appEntryName));
+    if (appEntryName || cModules?.hosted) {
+      let wasm: Uint8Array = new Uint8Array(fs.readFileSync(builtWasmPath));
+      if (appEntryName) wasm = appendWasmAppEntrySection(wasm, appEntryName);
+      if (cModules?.hosted) {
+        wasm = appendWasmCustomSection(
+          wasm,
+          C_MODULE_INTERFACE_SECTION,
+          JSON.stringify(cModules.hosted.interface)
+        );
+      }
+      fs.writeFileSync(tmpShared, wasm);
     } else {
       copyFileFastSync(builtWasmPath, tmpShared);
     }
@@ -4284,6 +4613,7 @@ function planSwiftWasmBuild(
       appLanguageMode,
       resolvedExternalDependencies,
       packageDiagnostics: resolvedExternalDependencies.diagnostics,
+      ...(cModules ? { cModules: describeCModules(cModules) } : {}),
     };
   };
 
@@ -4942,6 +5272,15 @@ export function buildSwiftWasmProject(
   projectDir: string,
   options: BuildSwiftWasmOptions = {}
 ): SwiftWasmBuildResult {
+  try {
+    return buildSwiftWasmProjectOnce(projectDir, options);
+  } catch (error) {
+    if (!runStepsSync(rejectFailedPackages(projectDir, options, error))) throw error;
+    return buildSwiftWasmProject(projectDir, options);
+  }
+}
+
+function buildSwiftWasmProjectOnce(projectDir: string, options: BuildSwiftWasmOptions): SwiftWasmBuildResult {
   const swiftExec = resolveSwiftExecutable();
   const selection = selectSwiftWasmProfile({
     embeddedMode: options.embeddedMode,
@@ -4991,7 +5330,10 @@ export function buildSwiftWasmProject(
       }
     : options;
 
-  const plan = planSwiftWasmBuild(projectDir, effectiveOptions);
+  const started = performance.now();
+  const { scan, cModules } = runStepsSync(prepareProject(projectDir, effectiveOptions));
+  warnAboutProject({ scan, cModules });
+  const plan = planSwiftWasmBuild(scan, effectiveOptions, cModules, started);
   const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
     ...res,
     buildProfile: 'full',
@@ -5099,6 +5441,18 @@ export async function buildSwiftWasmProjectAsync(
   projectDir: string,
   options: BuildSwiftWasmOptions = {}
 ): Promise<SwiftWasmBuildResult> {
+  try {
+    return await buildSwiftWasmProjectOnceAsync(projectDir, options);
+  } catch (error) {
+    if (!(await runStepsAsync(rejectFailedPackages(projectDir, options, error)))) throw error;
+    return buildSwiftWasmProjectAsync(projectDir, options);
+  }
+}
+
+async function buildSwiftWasmProjectOnceAsync(
+  projectDir: string,
+  options: BuildSwiftWasmOptions
+): Promise<SwiftWasmBuildResult> {
   const swiftExec = resolveSwiftExecutable();
   const selection = selectSwiftWasmProfile({
     embeddedMode: options.embeddedMode,
@@ -5148,7 +5502,10 @@ export async function buildSwiftWasmProjectAsync(
       }
     : options;
 
-  const plan = planSwiftWasmBuild(projectDir, effectiveOptions);
+  const started = performance.now();
+  const { scan, cModules } = await runStepsAsync(prepareProject(projectDir, effectiveOptions));
+  warnAboutProject({ scan, cModules });
+  const plan = planSwiftWasmBuild(scan, effectiveOptions, cModules, started);
   const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
     ...res,
     buildProfile: 'full',
