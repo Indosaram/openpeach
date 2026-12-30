@@ -190,6 +190,9 @@ export function commitTextToSceneText(text: CommitText): SceneText {
       text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
     style.ellipsis = truncates ? '\u2026' : '';
   }
+  if (text.numberOfLines !== 1) {
+    style.lineBreakStrategy = 'standard';
+  }
   return { text: content, style, runs };
 }
 

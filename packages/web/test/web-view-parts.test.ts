@@ -252,4 +252,23 @@ describe('touch pointer and hover media queries in web views', () => {
     expect(out).toContain('@media (max-width: -1px) and (max-width: -1px) { .b { color: blue; } }');
     expect(out).toContain('content: "(pointer: coarse)"');
   });
+
+  test('rewrites -apple-system to SF Pro / system-ui stack and injects mobile iOS typography defaults', async () => {
+    const css = 'body { font-family: -apple-system, sans-serif; } .x { --my-apple-system-var: 1; }';
+    const out = await maker().style(css, 'app://page/');
+    expect(out).toContain('"SF Pro Text", "SF Pro Display", system-ui');
+    expect(out).toContain('--my-apple-system-var: 1');
+
+    // Also test page() injects low-specificity mobile iOS typography defaults even when color-scheme is set
+    const savedDOMParser = globalThis.DOMParser;
+    if (typeof savedDOMParser === 'function') {
+      const html = await maker().page({
+        url: 'app://page/',
+        html: '<!doctype html><html><head><meta name="color-scheme" content="light"><style>body{font-family:-apple-system}</style></head><body><p>Hi</p></body></html>',
+      });
+      expect(html).toContain('-webkit-text-size-adjust:100%');
+      expect(html).toContain('-webkit-font-smoothing:antialiased');
+      expect(html).toContain('font-kerning:normal');
+    }
+  });
 });

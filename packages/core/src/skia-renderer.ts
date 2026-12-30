@@ -67,7 +67,7 @@ import {
 } from './ffi.ts';
 import { computeSfSymbolDrawRect } from './sf-symbol-placement.ts';
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-system-font.ts';
-import { getPreferredLanguages } from './skia-text-measurer.ts';
+import { findOrphanWordBreakText, getPreferredLanguages } from './skia-text-measurer.ts';
 import {
   addTextWithSystemGlyphs,
   createSystemTextWidth,
@@ -728,7 +728,7 @@ function measureTextSyncWithSkia(
           .join(',')
       : '';
   const langKey = getPreferredLanguages().join(',');
-  const cacheKey = `${pixelScale}|${langKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontTraits ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
+  const cacheKey = `${pixelScale}|${langKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontTraits ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${style.lineBreakStrategy ?? ''}|${runsKey}|${layoutWidth}|${content}`;
   const cached = SKIA_TEXT_MEASURE_CACHE.get(cacheKey);
   if (cached) {
     return cached;
@@ -737,13 +737,49 @@ function measureTextSyncWithSkia(
   let builder: ParagraphBuilder | null = null;
   let paragraph: Paragraph | null = null;
   try {
-    const built = buildSkiaParagraph(ck, provider, content, style, undefined, hostSystemTextWidth, layoutWidth);
+    let built = buildSkiaParagraph(ck, provider, content, style, undefined, hostSystemTextWidth, layoutWidth);
     builder = built.builder;
     paragraph = built.paragraph;
     paragraph.layout(layoutWidth);
 
-    const indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
-    const rawMetrics = paragraph.getLineMetrics();
+    let indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
+    let rawMetrics = paragraph.getLineMetrics();
+    if (
+      style.lineBreakStrategy === 'standard' &&
+      Number.isFinite(layoutWidth) &&
+      style.maxLines !== 1 &&
+      !(Array.isArray(style.textRuns) && style.textRuns.length > 1)
+    ) {
+      const candidateText = findOrphanWordBreakText(content, rawMetrics, indexOf, style.maxLines);
+      if (candidateText !== null) {
+        const candBuilt = buildSkiaParagraph(
+          ck,
+          provider,
+          candidateText,
+          style,
+          undefined,
+          hostSystemTextWidth,
+          layoutWidth
+        );
+        candBuilt.paragraph.layout(layoutWidth);
+        const candMetrics = candBuilt.paragraph.getLineMetrics();
+        if (
+          candMetrics.length === rawMetrics.length &&
+          candBuilt.paragraph.getLongestLine() <= layoutWidth + 0.01
+        ) {
+          paragraph.delete();
+          builder.delete();
+          built = candBuilt;
+          builder = candBuilt.builder;
+          paragraph = candBuilt.paragraph;
+          rawMetrics = candMetrics;
+          indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
+        } else {
+          candBuilt.paragraph.delete();
+          candBuilt.builder.delete();
+        }
+      }
+    }
     const lineMetrics: TextLineMetric[] = [];
     const lines: string[] = [];
     let longestWithTrailingSpace = 0;
@@ -3378,7 +3414,7 @@ function drawNodeText(
         typeof (style as Record<string, unknown>).__placeholderColor === 'string'
           ? ((style as Record<string, unknown>).__placeholderColor as string)
           : '#8E8E93';
-      const built = buildSkiaParagraph(
+      let built = buildSkiaParagraph(
         ck,
         provider,
         display,
@@ -3388,6 +3424,40 @@ function drawNodeText(
       builder = built.builder;
       paragraph = built.paragraph;
       paragraph.layout(innerW);
+      if (
+        style.lineBreakStrategy === 'standard' &&
+        Number.isFinite(innerW) &&
+        style.maxLines !== 1 &&
+        !(Array.isArray(style.textRuns) && style.textRuns.length > 1)
+      ) {
+        const rawMetrics = paragraph.getLineMetrics();
+        const indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
+        const candidateText = findOrphanWordBreakText(display, rawMetrics, indexOf, style.maxLines);
+        if (candidateText !== null) {
+          const candBuilt = buildSkiaParagraph(
+            ck,
+            provider,
+            candidateText,
+            style,
+            isPlaceholder ? placeholderColor : style.color ?? '#1C1C1E'
+          );
+          candBuilt.paragraph.layout(innerW);
+          const candMetrics = candBuilt.paragraph.getLineMetrics();
+          if (
+            candMetrics.length === rawMetrics.length &&
+            candBuilt.paragraph.getLongestLine() <= innerW + 0.01
+          ) {
+            paragraph.delete();
+            builder.delete();
+            built = candBuilt;
+            builder = candBuilt.builder;
+            paragraph = candBuilt.paragraph;
+          } else {
+            candBuilt.paragraph.delete();
+            candBuilt.builder.delete();
+          }
+        }
+      }
 
       const isVerticallyCentered =
         node.type === 'TextInput' || node.props?.textVerticalAlign === 'center';

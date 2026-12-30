@@ -913,6 +913,7 @@ function computeLocalContentKey(node, r, isRoot, vecKey) {
     st.letterSpacing ?? null,
     st.maxLines || 0,
     st.ellipsis || '',
+    st.lineBreakStrategy || '',
     st.padding ?? null,
     st.paddingHorizontal ?? null,
     st.paddingVertical ?? null,
@@ -4862,7 +4863,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip
               typeof st.fontTraits === 'number' && (st.fontTraits & 2) !== 0
                 ? [{ name: 'tnum', value: 1 }]
                 : undefined;
-            const buildParagraph = (heightMultiplier, halfLeading) => {
+            const buildParagraph = (heightMultiplier, halfLeading, textOverride = display) => {
               const styleExtras = layoutTextStyleExtras(st, fontSize);
               const textStyle = {
                 color: skiaColor(ck, baseColor, [0.11, 0.11, 0.118, 1]),
@@ -4909,10 +4910,10 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip
                   addText(run.text || '', runTextStyle, runSt, runSize, runColor);
                   builder.pop();
                 }
-              } else if (/[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(display)) {
+              } else if (/[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(textOverride)) {
                 const cjkRe = /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+|[^\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+/g;
                 let m;
-                while ((m = cjkRe.exec(display)) !== null) {
+                while ((m = cjkRe.exec(textOverride)) !== null) {
                   const seg = m[0];
                   if (/[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(seg[0])) {
                     const cjkTextStyle = { ...textStyle, letterSpacing: textTracking(st, fontSize).explicitKern };
@@ -4924,12 +4925,67 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip
                   }
                 }
               } else {
-                addText(display, textStyle, st, fontSize, baseColor);
+                addText(textOverride, textStyle, st, fontSize, baseColor);
               }
               return builder.build();
             };
-            paragraph = buildParagraph(heightMult, heightMult !== undefined);
+            let activeDisplay = display;
+            paragraph = buildParagraph(heightMult, heightMult !== undefined, activeDisplay);
             paragraph.layout(innerW);
+            if (
+              st.lineBreakStrategy === 'standard' &&
+              Number.isFinite(innerW) &&
+              st.maxLines !== 1 &&
+              !(Array.isArray(st.textRuns) && st.textRuns.length > 1)
+            ) {
+              const rawLm = paragraph.getLineMetrics();
+              if (rawLm.length >= 2) {
+                let chars = null;
+                let pStart = 0;
+                const truncated = st.maxLines > 0 && rawLm.length >= st.maxLines && rawLm[rawLm.length - 1].endIndex < display.length;
+                if (!truncated) {
+                  for (let li = 0; li < rawLm.length; li++) {
+                    const lm = rawLm[li];
+                    if (!lm.isHardBreak && li !== rawLm.length - 1) continue;
+                    if (li - pStart + 1 >= 2) {
+                      const ls = lm.startIndex;
+                      const le = typeof lm.endExcludingWhitespaces === 'number' && lm.endExcludingWhitespaces >= ls ? lm.endExcludingWhitespaces : lm.endIndex;
+                      const lt = display.slice(ls, le);
+                      if (lt.length > 0 && !/\s/.test(lt)) {
+                        const prev = rawLm[li - 1];
+                        const pe = typeof prev.endExcludingWhitespaces === 'number' && prev.endExcludingWhitespaces >= prev.startIndex ? prev.endExcludingWhitespaces : prev.endIndex;
+                        if (/\s/.test(display.slice(prev.startIndex, pe)) && ls > 0 && display[ls - 1] === ' ') {
+                          if (!chars) chars = Array.from(display);
+                          if (chars.length === display.length && chars[ls - 1] === ' ') chars[ls - 1] = '\u00A0';
+                        }
+                      }
+                    }
+                    pStart = li + 1;
+                  }
+                }
+                if (chars) {
+                  const candText = chars.join('');
+                  const prevPara = paragraph;
+                  const prevBuilder = builder;
+                  const prevPieces = pieces;
+                  pieces = [];
+                  const candPara = buildParagraph(heightMult, heightMult !== undefined, candText);
+                  candPara.layout(innerW);
+                  if (candPara.getLineMetrics().length === rawLm.length && candPara.getLongestLine() <= innerW + 0.01) {
+                    prevPara.delete();
+                    prevBuilder.delete();
+                    paragraph = candPara;
+                    activeDisplay = candText;
+                  } else {
+                    candPara.delete();
+                    builder.delete();
+                    paragraph = prevPara;
+                    builder = prevBuilder;
+                    pieces = prevPieces;
+                  }
+                }
+              }
+            }
             // SkParagraph's line breaker sums unkerned clusters, so text whose shaped width fits the
             // box can still wrap by a fraction of a point. Give the breaker that fraction back.
             if (
@@ -4953,7 +5009,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip
               paragraph.delete();
               builder.delete();
               pieces = [];
-              paragraph = buildParagraph((firstLine.height + st.lineSpacing) / fontSize, false);
+              paragraph = buildParagraph((firstLine.height + st.lineSpacing) / fontSize, false, activeDisplay);
               paragraph.layout(layoutWidth);
               firstLineShift = firstLine.baseline - paragraph.getLineMetrics()[0].baseline;
               paraH = paragraph.getHeight() - st.lineSpacing;

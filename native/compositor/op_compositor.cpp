@@ -1618,6 +1618,7 @@ struct CombinedCacheEntry {
   uint64_t byte_size = 0;
   sk_sp<SkImage> image;
   std::shared_ptr<skia::textlayout::Paragraph> paragraph;
+  SkScalar baseline_y_shift = 0.0f;
 };
 
 class CombinedLruCache {
@@ -1671,16 +1672,20 @@ class CombinedLruCache {
     return true;
   }
 
-  std::shared_ptr<skia::textlayout::Paragraph> getParagraph(uint64_t glyph_key) {
+  std::shared_ptr<skia::textlayout::Paragraph> getParagraph(
+      uint64_t glyph_key,
+      SkScalar* out_baseline_y_shift = nullptr) {
     auto it = map_.find(glyph_key);
     if (it == map_.end()) return nullptr;
     list_.splice(list_.begin(), list_, it->second);
+    if (out_baseline_y_shift) *out_baseline_y_shift = it->second->baseline_y_shift;
     return it->second->paragraph;
   }
 
   void putParagraph(uint64_t glyph_key,
                     std::shared_ptr<skia::textlayout::Paragraph> para,
-                    uint64_t estimated_bytes) {
+                    uint64_t estimated_bytes,
+                    SkScalar baseline_y_shift = 0.0f) {
     if (!para) return;
     eraseKey(glyph_key);
     if (estimated_bytes > budget_bytes_) return;
@@ -1691,6 +1696,7 @@ class CombinedLruCache {
     entry.key = glyph_key;
     entry.byte_size = estimated_bytes;
     entry.paragraph = std::move(para);
+    entry.baseline_y_shift = baseline_y_shift;
     list_.push_front(std::move(entry));
     map_[glyph_key] = list_.begin();
     current_bytes_ += estimated_bytes;
@@ -3298,6 +3304,51 @@ struct op_compositor {
     return subtree_bounds;
   }
 
+  SkScalar computeNegativeLeadingYShift(
+      const openpeach::TextData& text_data,
+      skia::textlayout::Paragraph* built) {
+    if (!built || text_data.runs.empty()) return 0.0f;
+    const double min_lh = text_data.min_line_height;
+    const double max_lh = text_data.max_line_height;
+    double explicit_lh = 0.0;
+    if (min_lh > 0.0 && min_lh == max_lh) {
+      explicit_lh = min_lh;
+    } else if (max_lh > 0.0) {
+      explicit_lh = max_lh;
+    }
+    if (explicit_lh <= 0.0) return 0.0f;
+
+    std::vector<skia::textlayout::LineMetrics> line_metrics;
+    built->getLineMetrics(line_metrics);
+    if (line_metrics.empty()) return 0.0f;
+
+    // Measure natural single-line height & descent without heightOverride for the primary run.
+    const auto& run0 = text_data.runs.front();
+    skia::textlayout::ParagraphStyle nat_ps;
+    auto nat_builder = skia::textlayout::ParagraphBuilder::make(nat_ps, font_collection, unicode);
+    if (!nat_builder) return 0.0f;
+    skia::textlayout::TextStyle nat_ts;
+    configureCalibratedTextStyle(nat_ts, run0, 1.0, nullptr);
+    nat_ts.setHeightOverride(false);
+    nat_ts.setHalfLeading(false);
+    nat_builder->pushStyle(nat_ts);
+    nat_builder->addText("Hg", 2);
+    nat_builder->pop();
+    auto nat_para = nat_builder->Build();
+    if (!nat_para) return 0.0f;
+    nat_para->layout(10000.0f);
+    std::vector<skia::textlayout::LineMetrics> nat_metrics;
+    nat_para->getLineMetrics(nat_metrics);
+    if (nat_metrics.empty()) return 0.0f;
+    const double nat_height = nat_metrics[0].fHeight;
+    const double nat_descent = nat_metrics[0].fDescent;
+    if (explicit_lh >= nat_height - 0.01) return 0.0f;
+
+    // Apple TextKit / SwiftUI pins negative-leading baseline to (lineHeight - descent)
+    // instead of Skia's halfLeading shifting glyphs downward.
+    return static_cast<SkScalar>((explicit_lh - nat_descent) - line_metrics[0].fBaseline);
+  }
+
   void drawTextContent(SkCanvas* canvas, const openpeach::LayerNode& node) {
     if (!font_collection || !unicode || node.text_content.runs.empty()) return;
 
@@ -3305,9 +3356,10 @@ struct op_compositor {
         node.bounds_w > 0.0 ? static_cast<SkScalar>(node.bounds_w) : static_cast<SkScalar>(width);
     const uint64_t glyph_key =
         openpeach::hashTextData(node.text_content, max_width) ^ (font_generation * 0x9E3779B97F4A7C15ULL);
-    auto cached_para = lru_cache.getParagraph(glyph_key);
+    SkScalar cached_y_shift = 0.0f;
+    auto cached_para = lru_cache.getParagraph(glyph_key, &cached_y_shift);
     if (cached_para) {
-      cached_para->paint(canvas, 0.0f, 0.0f);
+      cached_para->paint(canvas, 0.0f, cached_y_shift);
       return;
     }
 
@@ -3333,7 +3385,8 @@ struct op_compositor {
     std::unique_ptr<skia::textlayout::Paragraph> built = builder->Build();
     if (!built) return;
     built->layout(max_width);
-    built->paint(canvas, 0.0f, 0.0f);
+    const SkScalar y_shift = computeNegativeLeadingYShift(node.text_content, built.get());
+    built->paint(canvas, 0.0f, y_shift);
 
     // Store shaped paragraph / glyph bitmap footprint in combined <= 128 MB LRU cache
     const uint64_t est_bytes = std::max<uint64_t>(
@@ -3341,7 +3394,7 @@ struct op_compositor {
         static_cast<uint64_t>(total_chars) *
             static_cast<uint64_t>(std::max(12.0, max_font_size) * std::max(12.0, max_font_size)));
     std::shared_ptr<skia::textlayout::Paragraph> shared_para(std::move(built));
-    lru_cache.putParagraph(glyph_key, std::move(shared_para), est_bytes);
+    lru_cache.putParagraph(glyph_key, std::move(shared_para), est_bytes, y_shift);
   }
 
   void drawImageContent(SkCanvas* canvas, const openpeach::LayerNode& node, const SkRect& rect) {
@@ -3716,7 +3769,11 @@ struct op_compositor {
 
   // Draws the local-space content of a layer (shadow, background/gradient, content, and
   // optionally border if leaf). Independent of position/transform/opacity (Invariant 6).
-  void drawLayerLocalBody(SkCanvas* canvas, const openpeach::LayerNode& node, bool include_border) {
+  void drawLayerLocalBody(
+      SkCanvas* canvas,
+      const openpeach::LayerNode& node,
+      bool include_border,
+      bool unrounded_clip = false) {
     const SkRect rect = SkRect::MakeXYWH(
         0.0f, 0.0f,
         static_cast<SkScalar>(std::max(0.0, node.bounds_w)),
@@ -3777,7 +3834,7 @@ struct op_compositor {
             pos_ptr,
             static_cast<int>(node.gradient.colors.size()),
             SkTileMode::kClamp));
-        if (node.corner_radius > 0.0) {
+        if (!unrounded_clip && node.corner_radius > 0.0) {
           canvas->drawRRect(rrect, gp);
         } else {
           canvas->drawRect(rect, gp);
@@ -3786,7 +3843,7 @@ struct op_compositor {
         SkPaint bg;
         bg.setAntiAlias(true);
         bg.setColor(node.background_color.toSkColor());
-        if (node.corner_radius > 0.0) {
+        if (!unrounded_clip && node.corner_radius > 0.0) {
           canvas->drawRRect(rrect, bg);
         } else {
           canvas->drawRect(rect, bg);
@@ -3799,10 +3856,10 @@ struct op_compositor {
     if (has_content) {
       canvas->save();
       if (node.masks_to_bounds && rect.width() > 0.0f && rect.height() > 0.0f) {
-        if (node.corner_radius > 0.0) {
+        if (!unrounded_clip && node.corner_radius > 0.0) {
           canvas->clipRRect(rrect, true);
         } else {
-          canvas->clipRect(rect, true);
+          canvas->clipRect(rect, !unrounded_clip);
         }
       }
       if (node.content_kind == OP_CONTENT_TEXT) {
@@ -4346,7 +4403,22 @@ struct op_compositor {
 
     // Invariant 6: Local-space SkPicture caching (transform/opacity independent)
     const bool is_leaf = node.children.empty();
-    const bool can_use_picture = (node.backdrop_blur_sigma <= 0.0) && !use_mask_layer;
+    const bool isolate_rounded_clip =
+        !is_leaf &&
+        node.masks_to_bounds &&
+        node.corner_radius > 0.0 &&
+        rect.width() > 0.0f &&
+        rect.height() > 0.0f &&
+        !use_mask_layer &&
+        !has_backdrop_blur &&
+        !has_backdrop_tint &&
+        !has_glass_specular &&
+        node.shadow_opacity <= 0.0 &&
+        node.border_width <= 0.0;
+    if (isolate_rounded_clip) {
+      canvas->saveLayer(&rect, nullptr);
+    }
+    const bool can_use_picture = (node.backdrop_blur_sigma <= 0.0) && !use_mask_layer && !isolate_rounded_clip;
     if (self_intersects_dirty) {
       const sk_sp<SkBlender> text_blender = secondaryTextBlender(node, text_surface);
       if (text_blender) {
@@ -4391,7 +4463,7 @@ struct op_compositor {
           }
         }
       } else {
-        drawLayerLocalBody(canvas, node, is_leaf);
+        drawLayerLocalBody(canvas, node, is_leaf, isolate_rounded_clip);
       }
       if (text_blender) canvas->restore();
     }
@@ -4400,7 +4472,9 @@ struct op_compositor {
     if (!is_leaf) {
       canvas->save();
       if (node.masks_to_bounds && rect.width() > 0.0f && rect.height() > 0.0f) {
-        if (node.corner_radius > 0.0) {
+        if (isolate_rounded_clip) {
+          canvas->clipRect(rect, false);
+        } else if (node.corner_radius > 0.0) {
           canvas->clipRRect(rrect, true);
         } else {
           canvas->clipRect(rect, true);
@@ -4417,11 +4491,34 @@ struct op_compositor {
       }
       const auto& sorted_children = getSortedChildren(node);
       openpeach::TextSurface behind = textSurfaceAfter(node, text_surface);
+      const bool child_root = child_on_root_surface && !isolate_rounded_clip;
       for (uint32_t child_id : sorted_children) {
-        drawLayerRecursive(canvas, child_id, dirty_clip, frame_records, child_on_root_surface, behind);
+        drawLayerRecursive(canvas, child_id, dirty_clip, frame_records, child_root, behind);
         behind = textSurfaceBehindSiblings(child_id, node, behind);
       }
       canvas->restore();
+
+      if (isolate_rounded_clip) {
+        // Apply single-pass AA rounded alpha mask over the isolated background+children layer
+        // to avoid double-AA color fringing along curved corners.
+        SkPaint mask_layer_paint;
+        mask_layer_paint.setBlendMode(SkBlendMode::kDstIn);
+        SkPaint mask_fill_paint;
+        mask_fill_paint.setAntiAlias(true);
+        mask_fill_paint.setStyle(SkPaint::kFill_Style);
+        mask_fill_paint.setColor(SK_ColorWHITE);
+        canvas->saveLayer(&rect, &mask_layer_paint);
+        if (node.corner_curve == OP_CORNER_CURVE_CONTINUOUS) {
+          canvas->drawPath(
+              openpeach::continuousRoundedRect(
+                  rect, static_cast<float>(node.corner_radius), node.masked_corners),
+              mask_fill_paint);
+        } else {
+          canvas->drawRRect(rrect, mask_fill_paint);
+        }
+        canvas->restore();
+        canvas->restore();
+      }
 
       // Draw border above children for non-leaf layers
       if (self_intersects_dirty && node.border_width > 0.0 && node.border_color.a > 0.0 &&

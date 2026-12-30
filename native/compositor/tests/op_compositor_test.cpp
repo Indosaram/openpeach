@@ -819,6 +819,121 @@ void testSemanticsRoundTripAndVersionMismatch() {
   op_comp_destroy(comp);
 }
 
+void testRoundedClipAAIsolationAndNegativeLeadingBaseline() {
+  // 1. Rounded-clip AA isolation: an opaque blue child completely covering a bright red rounded
+  //    parent (masks_to_bounds=1, corner_radius=16) over a white root must NOT bleed red along
+  //    the curved corner antialiasing edge.
+  {
+    int32_t st = 0;
+    op_comp_handle_t comp = op_comp_create(64, 64, 1.0f, OP_COMP_BACKEND_CPU, &st);
+    CHECK(st == OP_COMP_OK && comp != nullptr, "Rounded-clip AA CPU compositor created");
+    if (comp) {
+      CommitBuilder cb(1);
+      cb.addCreate(1, OP_KIND_ROOT);
+      cb.addSetRectLayer(1, 0, 0, 64, 64, 1.0, 1.0, 1.0, 1.0, 0.0);
+      cb.addCreate(2, OP_KIND_LAYER);
+      cb.addSetRectLayer(2, 8, 8, 48, 48, 1.0, 0.0, 0.0, 1.0, 16.0);  // bright red parent
+      cb.beginRecord(OP_CODE_SET_LAYER);
+      cb.appendU32(2);
+      cb.appendU32(1);
+      cb.appendU16(OP_FIELD_MASKS_TO_BOUNDS);
+      cb.appendU8(OP_VT_U32);
+      cb.appendU8(0);
+      cb.appendU32(1);
+      cb.endRecord();
+      cb.addCreate(3, OP_KIND_LAYER);
+      cb.addSetRectLayer(3, 0, 0, 48, 48, 0.0, 0.0, 1.0, 1.0, 0.0);  // opaque blue child
+      cb.addInsert(2, 3, 0);
+      cb.addInsert(1, 2, 0);
+
+      auto buf = cb.finish();
+      CHECK(op_comp_commit_and_render(comp, buf.data(), buf.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+            "Rounded-clip AA commit rendered");
+      std::vector<uint8_t> rgba(64u * 64u * 4u, 0);
+      CHECK(op_comp_read_pixels(comp, rgba.data(), rgba.size()) == OP_COMP_OK,
+            "Rounded-clip AA readback ok");
+
+      // On every pixel in the white+blue composite, R must equal G (both come only from white
+      // background blending with pure blue), never exceeding G due to red parent fringe bleed!
+      int maxRedBleed = 0;
+      for (size_t i = 0; i < rgba.size(); i += 4) {
+        int bleed = static_cast<int>(rgba[i]) - static_cast<int>(rgba[i + 1]);
+        if (bleed > maxRedBleed) maxRedBleed = bleed;
+      }
+      CHECK(maxRedBleed <= 2,
+            "Rounded-clip AA isolation eliminates red parent background bleed on curved corners");
+      op_comp_destroy(comp);
+    }
+  }
+
+  // 2. Negative-leading baseline alignment: explicit lineHeight (24pt) below natural font height
+  //    (~38pt for 32pt font) pins baseline to (lineHeight - descent), shifting ink upward relative
+  //    to a positive-leading lineHeight (48pt) and keeping ink inside y < 24.
+  auto firstInkY = [&](double explicitLineHeight) -> int {
+    int32_t st = 0;
+    op_comp_handle_t comp = op_comp_create(128, 64, 1.0f, OP_COMP_BACKEND_CPU, &st);
+    if (st != OP_COMP_OK || !comp) return -1;
+    CommitBuilder cb(1);
+    cb.addCreate(1, OP_KIND_ROOT);
+    cb.addSetRectLayer(1, 0, 0, 128, 64, 1.0, 1.0, 1.0, 1.0, 0.0);
+    cb.addCreate(2, OP_KIND_TEXT);
+    cb.addSetRectLayer(2, 0, 8, 128, 48, 1.0, 1.0, 1.0, 0.0, 0.0);
+    cb.addInsert(1, 2, 0);
+    cb.beginRecord(OP_CODE_SET_CONTENT);
+    cb.appendU32(2);
+    cb.appendU32(OP_CONTENT_TEXT);
+    cb.appendU32(OP_TEXT_ALIGN_LEFT);
+    cb.appendU32(OP_LINE_BREAK_WORD_WRAP);
+    cb.appendU32(1);  // maxLines
+    cb.appendU32(1);  // run_count
+    cb.appendF64(0.0);                 // line_spacing
+    cb.appendF64(explicitLineHeight);  // min_line_height
+    cb.appendF64(explicitLineHeight);  // max_line_height
+    cb.appendF64(0.0);                 // line_height_multiple
+    cb.appendString("H");
+    cb.appendString("");  // system font
+    cb.appendF64(32.0);   // font_size
+    cb.appendF64(0.0);    // regular
+    cb.appendU32(0);
+    cb.appendF64(0.0); cb.appendF64(0.0); cb.appendF64(0.0); cb.appendF64(1.0);
+    cb.appendF64(0.0);
+    cb.appendU32(0);
+    cb.appendU32(0);
+    cb.appendF64(0.0);
+    cb.endRecord();
+
+    auto buf = cb.finish();
+    int firstY = -1;
+    if (op_comp_commit_and_render(comp, buf.data(), buf.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK) {
+      std::vector<uint8_t> rgba(128u * 64u * 4u, 0);
+      if (op_comp_read_pixels(comp, rgba.data(), rgba.size()) == OP_COMP_OK) {
+        for (int y = 0; y < 64 && firstY < 0; ++y) {
+          for (int x = 0; x < 128; ++x) {
+            if (rgba[(static_cast<size_t>(y) * 128u + x) * 4u] < 200) {
+              firstY = y;
+              break;
+            }
+          }
+        }
+      }
+    }
+    op_comp_destroy(comp);
+    return firstY;
+  };
+
+  const int negLeadingY = firstInkY(24.0);
+  const int posLeadingY = firstInkY(48.0);
+  CHECK(negLeadingY >= 0 && posLeadingY >= 0, "Both negative and positive leading text render ink");
+  // With layer at y=8 and lineHeight=24 (natural ~38, descent ~7.7):
+  //   negative-leading pins baseline at 8 + (24 - 7.7) = 24.3, cap height ~23 -> top ink around y=2..8
+  //   without fix, Skia halfLeading shifts baseline down by ~6px -> top ink around y=11+
+  //   positive-leading (48pt) centers text -> top ink around y=20+
+  CHECK(negLeadingY < posLeadingY - 8,
+        "Negative-leading baseline alignment shifts glyphs upward relative to positive leading");
+  CHECK(negLeadingY <= 8,
+        "Negative-leading baseline pins baseline to lineHeight - descent instead of halfLeading downward shift");
+}
+
 }  // namespace
 
 int main() {
@@ -829,6 +944,7 @@ int main() {
   testMeasuredBackdropMaterials();
   testTypographyWeightsTrackingEllipsis();
   testSemanticsRoundTripAndVersionMismatch();
+  testRoundedClipAAIsolationAndNegativeLeadingBaseline();
   if (g_failures != 0) {
     std::cerr << "op_compositor_tests FAILED with " << g_failures << " failure(s)\n";
     return 1;

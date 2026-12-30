@@ -282,6 +282,71 @@ function buildParagraph(
   return { builder, paragraph: builder.build(), pieces };
 }
 
+/**
+ * CoreText `NSLineBreakStrategy.standard` (.pushOut) helper: when a multi-line paragraph would
+ * leave a single orphan word alone on its last line, binds the penultimate word to that orphan
+ * word with a non-breaking space (`\u00A0`) so both move to the last line together.
+ * Returns the candidate text (same UTF-16 length as `content`) or `null` if no rewrite applies.
+ */
+export function findOrphanWordBreakText(
+  content: string,
+  rawMetrics: ReadonlyArray<{
+    startIndex: number;
+    endIndex: number;
+    endExcludingWhitespaces?: number;
+    isHardBreak?: boolean;
+  }>,
+  indexOf: (idx: number) => number,
+  maxLines?: number
+): string | null {
+  if (rawMetrics.length < 2) return null;
+  if (typeof maxLines === 'number' && maxLines > 0 && rawMetrics.length >= maxLines) {
+    const lastEnd = indexOf(rawMetrics[rawMetrics.length - 1]!.endIndex);
+    if (lastEnd < content.length) return null;
+  }
+
+  let chars: string[] | null = null;
+  let paraStartLine = 0;
+  for (let i = 0; i < rawMetrics.length; i++) {
+    const lm = rawMetrics[i]!;
+    const isLastOfPara = Boolean(lm.isHardBreak) || i === rawMetrics.length - 1;
+    if (!isLastOfPara) continue;
+
+    const lineCount = i - paraStartLine + 1;
+    if (lineCount >= 2) {
+      const lastStart = indexOf(lm.startIndex);
+      const lastEndRaw =
+        typeof lm.endExcludingWhitespaces === 'number' && lm.endExcludingWhitespaces >= lm.startIndex
+          ? lm.endExcludingWhitespaces
+          : lm.endIndex;
+      const lastEnd = indexOf(lastEndRaw);
+      const lastText = content.slice(lastStart, lastEnd);
+      // Orphan = single non-empty word with no internal whitespace on the last line
+      if (lastText.length > 0 && !/\s/.test(lastText)) {
+        const prev = rawMetrics[i - 1]!;
+        const prevStart = indexOf(prev.startIndex);
+        const prevEndRaw =
+          typeof prev.endExcludingWhitespaces === 'number' && prev.endExcludingWhitespaces >= prev.startIndex
+            ? prev.endExcludingWhitespaces
+            : prev.endIndex;
+        const prevEnd = indexOf(prevEndRaw);
+        const prevText = content.slice(prevStart, prevEnd);
+        // Penultimate line must have >= 2 words so pulling its last word down doesn't empty it
+        if (/\s/.test(prevText) && lastStart > 0 && content[lastStart - 1] === ' ') {
+          if (!chars) chars = Array.from(content);
+          // Only bind when UTF-16 index matches single-code-unit ASCII space at lastStart - 1
+          if (chars.length === content.length && chars[lastStart - 1] === ' ') {
+            chars[lastStart - 1] = '\u00A0';
+          }
+        }
+      }
+    }
+    paraStartLine = i + 1;
+  }
+
+  return chars ? chars.join('') : null;
+}
+
 function measureWithParagraph(
   ck: CanvasKit,
   provider: TypefaceFontProvider,
@@ -294,15 +359,44 @@ function measureWithParagraph(
   let builder: ParagraphBuilder | null = null;
   let paragraph: Paragraph | null = null;
   try {
-    const built = buildParagraph(ck, provider, content, style, layoutWidth);
+    let built = buildParagraph(ck, provider, content, style, layoutWidth);
     builder = built.builder;
     paragraph = built.paragraph;
     paragraph.layout(layoutWidth);
 
-    const rawMetrics = paragraph.getLineMetrics();
+    let rawMetrics = paragraph.getLineMetrics();
+    let indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
+    if (
+      style.lineBreakStrategy === 'standard' &&
+      Number.isFinite(layoutWidth) &&
+      style.maxLines !== 1 &&
+      !(Array.isArray(style.textRuns) && style.textRuns.length > 1)
+    ) {
+      const candidateText = findOrphanWordBreakText(content, rawMetrics, indexOf, style.maxLines);
+      if (candidateText !== null) {
+        const candBuilt = buildParagraph(ck, provider, candidateText, style, layoutWidth);
+        candBuilt.paragraph.layout(layoutWidth);
+        const candMetrics = candBuilt.paragraph.getLineMetrics();
+        if (
+          candMetrics.length === rawMetrics.length &&
+          candBuilt.paragraph.getLongestLine() <= layoutWidth + 0.01
+        ) {
+          paragraph.delete();
+          builder.delete();
+          built = candBuilt;
+          builder = candBuilt.builder;
+          paragraph = candBuilt.paragraph;
+          rawMetrics = candMetrics;
+          indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
+        } else {
+          candBuilt.paragraph.delete();
+          candBuilt.builder.delete();
+        }
+      }
+    }
+
     const lineMetrics: TextLineMetric[] = [];
     const lines: string[] = [];
-    const indexOf = (index: number) => textIndexFromParagraph(built.pieces, index);
     let longestWithTrailingSpace = 0;
     for (const lm of rawMetrics) {
       const startIndex = indexOf(lm.startIndex);
@@ -438,7 +532,7 @@ export function createSkiaTextMeasurer(ck: CanvasKit, provider: TypefaceFontProv
             .join(',')
         : '';
     const langKey = preferredLanguagesState.join(',');
-    const key = `${langKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.fontTraits ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
+    const key = `${langKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.fontTraits ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${style.lineBreakStrategy ?? ''}|${runsKey}|${layoutWidth}|${content}`;
     const cached = cache.get(key);
     if (cached) return cached;
     const result = measureWithParagraph(ck, provider, content, style, layoutWidth);

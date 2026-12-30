@@ -179,4 +179,38 @@ describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)',
       restore();
     }
   });
+
+  test('lineBreakStrategy "standard" prevents single-word orphans without adding lines while preserving default greedy wrap', async () => {
+    const ck = await getCanvasKit();
+    const measurer = createSkiaTextMeasurer(ck, getSkiaFontProvider(ck).fontProvider);
+    // Find a width where greedy wrapping leaves a single orphan word ("today") on line 2,
+    // while pulling "device" down onto line 2 still fits in 2 lines.
+    const text = 'Tap to connect your device today';
+    const full = measurer(text, { fontSize: 17 }, Infinity)!;
+    const prefix = measurer('Tap to connect your device', { fontSize: 17 }, Infinity)!;
+    const testWidth = Math.ceil(prefix.width) + 2;
+    expect(testWidth).toBeLessThan(full.width);
+
+    const greedy = measurer(text, { fontSize: 17 }, testWidth)!;
+    expect(greedy.lines).toEqual(['Tap to connect your device', 'today']);
+
+    const standard = measurer(text, { fontSize: 17, lineBreakStrategy: 'standard' }, testWidth)!;
+    expect(standard.lines.length).toBe(2);
+    expect(standard.lines[1]!.replace(/\u00A0/g, ' ')).toBe('device today');
+    expect(standard.lines[0]).toBe('Tap to connect your');
+
+    // Painter measureTextWithSkia matches the live measurer identically
+    const painted = await measureTextWithSkia(text, { fontSize: 17, lineBreakStrategy: 'standard' }, testWidth);
+    expect(painted.lines).toEqual(standard.lines);
+
+    // When pulling the penultimate word would force a 3rd line, fall back cleanly to 2 lines
+    const narrowTwoWords = 'Supercalifragilistic expialidocious';
+    const w1 = measurer('Supercalifragilistic', { fontSize: 17 }, Infinity)!.width;
+    const fallback = measurer(
+      narrowTwoWords,
+      { fontSize: 17, lineBreakStrategy: 'standard' },
+      Math.ceil(w1) + 2
+    )!;
+    expect(fallback.lines.length).toBe(2);
+  });
 });

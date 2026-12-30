@@ -1,7 +1,5 @@
 import Foundation
 
-#if os(WASI)
-
 /// Pure-Swift Gregorian calendar helper that avoids ICU data tables in WASI builds
 /// where `icudt76_dat` is stubbed to keep `.wasm` binaries compact.
 internal enum _OpenPeachGregorian {
@@ -13,6 +11,72 @@ internal enum _OpenPeachGregorian {
         "January", "February", "March", "April", "May", "June",
         "July", "August", "September", "October", "November", "December",
     ]
+
+    /// Parses a standard POSIX `TZ` offset string (e.g. `UTC-9:00`, `UTC+7:00`, `UTC-5:30`, `KST-9`,
+    /// `PST8PDT`) into seconds east of UTC (`secondsFromGMT`), or `nil` if not a POSIX offset.
+    /// Per IEEE 1003.1 POSIX `TZ`, positive offsets are west of UTC and negative offsets are east of UTC.
+    static func parsePosixTimeZoneOffsetSeconds(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") else { return nil }
+        if trimmed == "UTC" || trimmed == "GMT" || trimmed == "Z" { return 0 }
+
+        var idx = trimmed.startIndex
+        if trimmed[idx] == "<" {
+            guard let close = trimmed.firstIndex(of: ">") else { return nil }
+            idx = trimmed.index(after: close)
+        } else {
+            let nameStart = idx
+            while idx < trimmed.endIndex, trimmed[idx].isASCII && trimmed[idx].isLetter {
+                idx = trimmed.index(after: idx)
+            }
+            guard idx > nameStart else { return nil }
+        }
+        guard idx < trimmed.endIndex else { return nil }
+
+        // POSIX sign: '+' or omitted = west of UTC (negative secondsFromGMT); '-' = east of UTC (positive secondsFromGMT).
+        var posixSign = 1
+        if trimmed[idx] == "+" {
+            posixSign = 1
+            idx = trimmed.index(after: idx)
+        } else if trimmed[idx] == "-" {
+            posixSign = -1
+            idx = trimmed.index(after: idx)
+        }
+
+        func readDigits() -> Int? {
+            let start = idx
+            while idx < trimmed.endIndex, trimmed[idx].isASCII && trimmed[idx].isNumber {
+                idx = trimmed.index(after: idx)
+            }
+            guard idx > start else { return nil }
+            return Int(trimmed[start..<idx])
+        }
+
+        guard let hours = readDigits(), hours <= 24 else { return nil }
+        var minutes = 0
+        var seconds = 0
+        if idx < trimmed.endIndex, trimmed[idx] == ":" {
+            idx = trimmed.index(after: idx)
+            guard let m = readDigits(), m < 60 else { return nil }
+            minutes = m
+            if idx < trimmed.endIndex, trimmed[idx] == ":" {
+                idx = trimmed.index(after: idx)
+                guard let s = readDigits(), s < 60 else { return nil }
+                seconds = s
+            }
+        }
+        let magnitude = hours * 3600 + minutes * 60 + seconds
+        return -posixSign * magnitude
+    }
+
+    static func localTimeZoneOffsetSeconds(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int {
+        if let tz = environment["TZ"], let parsed = parsePosixTimeZoneOffsetSeconds(tz) {
+            return parsed
+        }
+        return TimeZone.current.secondsFromGMT()
+    }
 
     /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> (year, month, day)).
     static func civilFromDays(_ zInput: Int64) -> (year: Int, month: Int, day: Int) {
@@ -41,8 +105,12 @@ internal enum _OpenPeachGregorian {
         return era * 146097 + Int64(doe) - 719468
     }
 
-    static func components(from date: Date, timeZoneOffsetSeconds: Int = 0) -> (year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) {
-        let totalSecs = Int64(floor(date.timeIntervalSince1970)) + Int64(timeZoneOffsetSeconds)
+    static func components(
+        from date: Date,
+        timeZoneOffsetSeconds: Int? = nil
+    ) -> (year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) {
+        let offset = timeZoneOffsetSeconds ?? localTimeZoneOffsetSeconds()
+        let totalSecs = Int64(floor(date.timeIntervalSince1970)) + Int64(offset)
         let days = totalSecs >= 0 ? (totalSecs / 86400) : ((totalSecs - 86399) / 86400)
         let secOfDay = Int(totalSecs - days * 86400)
         let (y, m, d) = civilFromDays(days)
@@ -52,10 +120,18 @@ internal enum _OpenPeachGregorian {
         return (y, m, d, hour, minute, second)
     }
 
-    static func date(year: Int, month: Int, day: Int, hour: Int = 0, minute: Int = 0, second: Int = 0) -> Date? {
+    static func date(
+        year: Int,
+        month: Int,
+        day: Int,
+        hour: Int = 0,
+        minute: Int = 0,
+        second: Int = 0,
+        timeZoneOffsetSeconds: Int = 0
+    ) -> Date? {
         guard month >= 1, month <= 12, day >= 1, day <= 31 else { return nil }
         let days = daysFromCivil(year: year, month: month, day: day)
-        let secs = Double(days) * 86400.0 + Double(hour * 3600 + minute * 60 + second)
+        let secs = Double(days) * 86400.0 + Double(hour * 3600 + minute * 60 + second) - Double(timeZoneOffsetSeconds)
         return Date(timeIntervalSince1970: secs)
     }
 
@@ -70,30 +146,32 @@ internal enum _OpenPeachGregorian {
         return "\(value)"
     }
 
-    static func formatAbbreviatedDate(_ date: Date) -> String {
-        let c = components(from: date)
+    static func formatAbbreviatedDate(_ date: Date, timeZoneOffsetSeconds: Int? = nil) -> String {
+        let c = components(from: date, timeZoneOffsetSeconds: timeZoneOffsetSeconds)
         let monthStr = abbreviatedMonths[max(0, min(11, c.month - 1))]
         return "\(c.day) \(monthStr) \(c.year)"
     }
 
-    static func formatLongDate(_ date: Date) -> String {
-        let c = components(from: date)
+    static func formatLongDate(_ date: Date, timeZoneOffsetSeconds: Int? = nil) -> String {
+        let c = components(from: date, timeZoneOffsetSeconds: timeZoneOffsetSeconds)
         let monthStr = fullMonths[max(0, min(11, c.month - 1))]
         return "\(monthStr) \(c.day), \(c.year)"
     }
 
-    static func formatNumericDate(_ date: Date) -> String {
-        let c = components(from: date)
+    static func formatNumericDate(_ date: Date, timeZoneOffsetSeconds: Int? = nil) -> String {
+        let c = components(from: date, timeZoneOffsetSeconds: timeZoneOffsetSeconds)
         return "\(c.month)/\(c.day)/\(c.year)"
     }
 
-    static func formatShortTime(_ date: Date) -> String {
-        let c = components(from: date)
+    static func formatShortTime(_ date: Date, timeZoneOffsetSeconds: Int? = nil) -> String {
+        let c = components(from: date, timeZoneOffsetSeconds: timeZoneOffsetSeconds)
         let isPM = c.hour >= 12
         let hour12 = c.hour % 12 == 0 ? 12 : c.hour % 12
         return "\(hour12):\(pad2(c.minute)) \(isPM ? "PM" : "AM")"
     }
 }
+
+#if os(WASI)
 
 /// WASI-safe `DateFormatter` subclass that parses and formats common ISO/Gregorian date
 /// formats without relying on ICU data tables (which are stubbed in wasm32 builds).
@@ -101,6 +179,7 @@ open class DateFormatter: Foundation.DateFormatter, @unchecked Sendable {
     private var _customDateFormat: String?
     private var _customDateStyle: Foundation.DateFormatter.Style = .none
     private var _customTimeStyle: Foundation.DateFormatter.Style = .none
+    private var _customTimeZone: TimeZone?
 
     open override var dateFormat: String! {
         get { _customDateFormat ?? "yyyy-MM-dd" }
@@ -115,6 +194,22 @@ open class DateFormatter: Foundation.DateFormatter, @unchecked Sendable {
     open override var timeStyle: Foundation.DateFormatter.Style {
         get { _customTimeStyle }
         set { _customTimeStyle = newValue }
+    }
+
+    open override var timeZone: TimeZone! {
+        get {
+            _customTimeZone
+                ?? TimeZone(secondsFromGMT: _OpenPeachGregorian.localTimeZoneOffsetSeconds())
+                ?? .current
+        }
+        set { _customTimeZone = newValue }
+    }
+
+    private func effectiveTimeZoneOffsetSeconds(for date: Date? = nil) -> Int {
+        if let tz = _customTimeZone {
+            return date.map { tz.secondsFromGMT(for: $0) } ?? tz.secondsFromGMT()
+        }
+        return _OpenPeachGregorian.localTimeZoneOffsetSeconds()
     }
 
     /// The fields of a template in the order and with the 12-hour clock of the English texts above.
@@ -176,18 +271,30 @@ open class DateFormatter: Foundation.DateFormatter, @unchecked Sendable {
         var hour = 0
         var minute = 0
         var second = 0
+        var isExplicitUTC = false
         if let timePart {
+            isExplicitUTC = timePart.hasSuffix("Z") || timePart.hasSuffix("z")
             let cleanTime = timePart.trimmingCharacters(in: CharacterSet(charactersIn: "Zz"))
             let tParts = cleanTime.split(separator: ":").compactMap { Int($0.prefix(2)) }
             if tParts.count >= 1 { hour = tParts[0] }
             if tParts.count >= 2 { minute = tParts[1] }
             if tParts.count >= 3 { second = tParts[2] }
         }
-        return _OpenPeachGregorian.date(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
+        let offset = isExplicitUTC ? 0 : effectiveTimeZoneOffsetSeconds()
+        return _OpenPeachGregorian.date(
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            timeZoneOffsetSeconds: offset
+        )
     }
 
     open override func string(from date: Date) -> String {
-        let c = _OpenPeachGregorian.components(from: date)
+        let offset = effectiveTimeZoneOffsetSeconds(for: date)
+        let c = _OpenPeachGregorian.components(from: date, timeZoneOffsetSeconds: offset)
         if let fmt = _customDateFormat, !fmt.isEmpty {
             var out = fmt
             out = out.replacingOccurrences(of: "yyyy", with: _OpenPeachGregorian.pad4(c.year))
@@ -209,34 +316,37 @@ open class DateFormatter: Foundation.DateFormatter, @unchecked Sendable {
         case .none:
             break
         case .short:
-            parts.append(_OpenPeachGregorian.formatNumericDate(date))
+            parts.append(_OpenPeachGregorian.formatNumericDate(date, timeZoneOffsetSeconds: offset))
         case .medium:
-            parts.append(_OpenPeachGregorian.formatAbbreviatedDate(date))
+            parts.append(_OpenPeachGregorian.formatAbbreviatedDate(date, timeZoneOffsetSeconds: offset))
         case .long, .full:
-            parts.append(_OpenPeachGregorian.formatLongDate(date))
+            parts.append(_OpenPeachGregorian.formatLongDate(date, timeZoneOffsetSeconds: offset))
         @unknown default:
-            parts.append(_OpenPeachGregorian.formatAbbreviatedDate(date))
+            parts.append(_OpenPeachGregorian.formatAbbreviatedDate(date, timeZoneOffsetSeconds: offset))
         }
         if _customTimeStyle != .none {
-            parts.append(_OpenPeachGregorian.formatShortTime(date))
+            parts.append(_OpenPeachGregorian.formatShortTime(date, timeZoneOffsetSeconds: offset))
         }
-        return parts.isEmpty ? _OpenPeachGregorian.formatAbbreviatedDate(date) : parts.joined(separator: ", ")
+        return parts.isEmpty
+            ? _OpenPeachGregorian.formatAbbreviatedDate(date, timeZoneOffsetSeconds: offset)
+            : parts.joined(separator: ", ")
     }
 }
 
 public extension Date {
     /// WASI-safe formatter used by `OpenPeachFoundation` when ICU data is stubbed.
     func _openPeachFormatted(date: Date.FormatStyle.DateStyle, time: Date.FormatStyle.TimeStyle) -> String {
+        let offset = _OpenPeachGregorian.localTimeZoneOffsetSeconds()
         var parts: [String] = []
         if date == .abbreviated {
-            parts.append(_OpenPeachGregorian.formatAbbreviatedDate(self))
+            parts.append(_OpenPeachGregorian.formatAbbreviatedDate(self, timeZoneOffsetSeconds: offset))
         } else if date == .numeric {
-            parts.append(_OpenPeachGregorian.formatNumericDate(self))
+            parts.append(_OpenPeachGregorian.formatNumericDate(self, timeZoneOffsetSeconds: offset))
         } else if date == .long || date == .complete {
-            parts.append(_OpenPeachGregorian.formatLongDate(self))
+            parts.append(_OpenPeachGregorian.formatLongDate(self, timeZoneOffsetSeconds: offset))
         }
         if time != .omitted {
-            parts.append(_OpenPeachGregorian.formatShortTime(self))
+            parts.append(_OpenPeachGregorian.formatShortTime(self, timeZoneOffsetSeconds: offset))
         }
         return parts.joined(separator: ", ")
     }

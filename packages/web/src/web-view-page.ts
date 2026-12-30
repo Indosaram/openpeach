@@ -37,8 +37,11 @@ const JAVASCRIPT = /^(?:|(?:text|application)\/(?:x-)?(?:java|ecma)script)$/i;
 const LATE = 'img[src],input[src],audio[src],video[src],video[poster],source[src],track[src],embed[src],object[data],iframe[src],iframe[srcdoc]';
 const CSS_ADDRESS = /(@import\s+)?(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^"')\s]+))\s*\)|(?<=@import\s+)(?:"([^"]*)"|'([^']*)'))/gi;
 
-/** WebKit's older name of `system-ui` (FontFamilySpecificationCoreText), which Chrome does not know. */
+/** WebKit's `-apple-system` system UI font stack for cross-platform Chrome parity with iOS WKWebView. */
 const APPLE_SYSTEM_FONT = /(?<![\w-])-apple-system(?![\w-])/g;
+const APPLE_SYSTEM_FONT_STACK = '"SF Pro Text", "SF Pro Display", system-ui';
+const MOBILE_TYPOGRAPHY_BASE_CSS =
+  ':where(:root){-webkit-text-size-adjust:100%;-webkit-font-smoothing:antialiased;font-kerning:normal}';
 const NAMES_SCHEME = /(?<!prefers-)color-scheme/;
 /** Mobile iOS WKWebView pointer/hover media feature queries (`pointer: coarse`, `hover: none`). */
 const TOUCH_MEDIA_TRUE = /\(\s*(?:(?:any-)?pointer\s*:\s*coarse|(?:any-)?hover\s*:\s*none)\s*\)/gi;
@@ -96,7 +99,7 @@ export class PageMaker {
 
   /** A style sheet that needs nothing more from the app. */
   async style(source: string, base: string): Promise<string> {
-    const css = rewriteTouchMediaQueries(source.replaceAll(APPLE_SYSTEM_FONT, 'system-ui'));
+    const css = rewriteTouchMediaQueries(source.replaceAll(APPLE_SYSTEM_FONT, APPLE_SYSTEM_FONT_STACK));
     if (NAMES_SCHEME.test(css)) this.namesScheme = true;
     const found = [...css.matchAll(CSS_ADDRESS)];
     const parts = await Promise.all(
@@ -269,6 +272,7 @@ export class PageMaker {
     add('script', {}, scriptText(`(${webViewAgent})(${JSON.stringify(agent)}, ${rewriteScript})`));
     for (const script of options.startScripts) add('script', {}, scriptText(rewriteScript(script)));
     if (options.hidden.length > 0) add('style', {}, `${options.hidden.join(',')}{display:none!important}`);
+    add('style', {}, MOBILE_TYPOGRAPHY_BASE_CSS);
     // A frame whose colour scheme differs from the page around it is painted on an opaque ground, so a
     // page that names none takes the app's and keeps the black text WebKit gives it.
     if (!this.namesScheme && !page.querySelector('meta[name=color-scheme i], [style*=color-scheme]')) {

@@ -1638,6 +1638,9 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
       text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
     style.ellipsis = truncates ? '\u2026' : '';
   }
+  if (text.numberOfLines !== 1) {
+    style.lineBreakStrategy = 'standard';
+  }
   node.props = {
     ...(node.props ?? {}),
     textVerticalAlign: 'center',

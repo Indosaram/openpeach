@@ -398,6 +398,8 @@ export interface NodeStyle {
   textAlign?: 'left' | 'center' | 'right' | 'justify' | 'start' | 'end';
   maxLines?: number;
   ellipsis?: string;
+  /** CoreText-style orphan-word wrapping strategy ('standard' avoids single-word last-line orphans). */
+  lineBreakStrategy?: 'none' | 'standard';
   /** Per-run rich text styles preserved from multi-run CommitText / AttributedString. */
   textRuns?: TextRunStyle[];
   svgPath?: string;

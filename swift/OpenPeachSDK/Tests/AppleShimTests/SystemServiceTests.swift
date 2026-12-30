@@ -304,4 +304,35 @@ import UniformTypeIdentifiers
         #expect(rect(place["clip"]) == [50, 50, 60, 60])
         #expect(try !poll().contains { $0["op"] as? String == "place" }, "a view that stays is not reported again")
     }
+
+    // MARK: - Local Timezone (POSIX TZ) Date Formatting
+
+    @Test func gregorianParsesPosixTzAndFormatsLocalTime() throws {
+        #expect(_OpenPeachGregorian.parsePosixTimeZoneOffsetSeconds("UTC-9:00") == 9 * 3600)
+        #expect(_OpenPeachGregorian.parsePosixTimeZoneOffsetSeconds("UTC+7:00") == -7 * 3600)
+        #expect(_OpenPeachGregorian.parsePosixTimeZoneOffsetSeconds("UTC-5:30") == 5 * 3600 + 30 * 60)
+        #expect(_OpenPeachGregorian.parsePosixTimeZoneOffsetSeconds("UTC+0:00") == 0)
+        #expect(_OpenPeachGregorian.parsePosixTimeZoneOffsetSeconds("KST-9") == 9 * 3600)
+        #expect(_OpenPeachGregorian.parsePosixTimeZoneOffsetSeconds("PST8PDT") == -8 * 3600)
+        #expect(_OpenPeachGregorian.parsePosixTimeZoneOffsetSeconds("Asia/Seoul") == nil)
+        #expect(_OpenPeachGregorian.parsePosixTimeZoneOffsetSeconds("") == nil)
+
+        // 2026-06-15T00:00:00Z
+        let utcMidnight = try #require(_OpenPeachGregorian.date(year: 2026, month: 6, day: 15, hour: 0, minute: 0, second: 0, timeZoneOffsetSeconds: 0))
+        let kst = _OpenPeachGregorian.localTimeZoneOffsetSeconds(environment: ["TZ": "UTC-9:00"])
+        let pdt = _OpenPeachGregorian.localTimeZoneOffsetSeconds(environment: ["TZ": "UTC+7:00"])
+        #expect(kst == 32400)
+        #expect(pdt == -25200)
+
+        #expect(_OpenPeachGregorian.formatAbbreviatedDate(utcMidnight, timeZoneOffsetSeconds: kst) == "15 Jun 2026")
+        #expect(_OpenPeachGregorian.formatShortTime(utcMidnight, timeZoneOffsetSeconds: kst) == "9:00 AM")
+        #expect(_OpenPeachGregorian.formatAbbreviatedDate(utcMidnight, timeZoneOffsetSeconds: pdt) == "14 Jun 2026")
+        #expect(_OpenPeachGregorian.formatShortTime(utcMidnight, timeZoneOffsetSeconds: pdt) == "5:00 PM")
+
+        // Round-trip local midnight in KST back to civil components
+        let kstMidnight = try #require(_OpenPeachGregorian.date(year: 2026, month: 6, day: 15, hour: 0, minute: 0, second: 0, timeZoneOffsetSeconds: kst))
+        #expect(kstMidnight.timeIntervalSince1970 == utcMidnight.timeIntervalSince1970 - 32400)
+        let roundTrip = _OpenPeachGregorian.components(from: kstMidnight, timeZoneOffsetSeconds: kst)
+        #expect(roundTrip.year == 2026 && roundTrip.month == 6 && roundTrip.day == 15 && roundTrip.hour == 0)
+    }
 }

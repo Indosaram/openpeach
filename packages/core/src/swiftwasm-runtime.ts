@@ -1420,6 +1420,20 @@ export function readWasmAppEntryName(module: WebAssembly.Module): string | null 
   return readWasmCustomSection(module, OPENPEACH_WASM_APP_ENTRY_SECTION)?.trim() || null;
 }
 
+/**
+ * Formats a JS `Date.prototype.getTimezoneOffset()` (minutes west of UTC, e.g. `-540` for UTC+9,
+ * `+420` for UTC-7) as a standard POSIX `TZ` string (`UTC-9:00`, `UTC+7:00`, `UTC+0:00`).
+ * POSIX `TZ` uses the same sign convention as JS `getTimezoneOffset()` (positive = west of UTC).
+ */
+export function formatPosixTzFromOffsetMinutes(offsetMinutes: number): string {
+  const total = Math.trunc(Number.isFinite(offsetMinutes) ? offsetMinutes : 0);
+  const sign = total >= 0 ? '+' : '-';
+  const abs = Math.abs(total);
+  const hours = Math.floor(abs / 60);
+  const mins = abs % 60;
+  return `UTC${sign}${hours}:${String(mins).padStart(2, '0')}`;
+}
+
 export interface InstantiateSwiftWasmOptions {
   wasmBytes?: ArrayBuffer | Uint8Array;
   wasmModule?: WebAssembly.Module;
@@ -1464,6 +1478,8 @@ export interface InstantiateSwiftWasmOptions {
   colorScheme?: 'light' | 'dark';
   /** Monotonic host clock in seconds backing `op_clock_now` and `op_presentation_value` (defaults to `performance.now() / 1000`). */
   clockNow?: () => number;
+  /** Optional host timezone offset in minutes west of UTC (same sign as `Date.prototype.getTimezoneOffset()`). Defaults to the host's local timezone. */
+  timeZoneOffsetMinutes?: number;
   /** Text measurer provider backing `op_text_measure` (defaults to `getTextMeasurer`). */
   textMeasurer?: () => TextMeasurer | null;
   /** Resolves named or bundle images for `op_image_info` and maps image ids into `SceneCommitApplier`. */
@@ -1540,7 +1556,14 @@ export async function instantiateSwiftWasmApp(
   }
 
   let argv: readonly string[] = ['openpeach_app.wasm'];
-  const envVars: string[] = ['OPENPEACH_RUNTIME=swiftwasm'];
+  const tzOffsetMinutes =
+    typeof options.timeZoneOffsetMinutes === 'number' && Number.isFinite(options.timeZoneOffsetMinutes)
+      ? options.timeZoneOffsetMinutes
+      : new Date().getTimezoneOffset();
+  const envVars: string[] = [
+    'OPENPEACH_RUNTIME=swiftwasm',
+    `TZ=${formatPosixTzFromOffsetMinutes(tzOffsetMinutes)}`,
+  ];
 
   const wasi: Record<string, (...args: any[]) => any> = {
     args_sizes_get(argcPtr: number, argvBufSizePtr: number) {
