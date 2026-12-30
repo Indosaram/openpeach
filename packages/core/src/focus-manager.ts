@@ -97,44 +97,218 @@ function clampIndex(value: unknown, maxLen: number): number {
 }
 
 const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
+const INITIAL_LOCAL_WINDOW = 64;
 
 /**
- * Grapheme cluster boundaries of `text` as ascending UTF-16 indices, including 0 and
- * `text.length`. Iterates segments rather than using `Segments#containing`, which
- * returns wrong clusters in Bun for ZWJ sequences.
+ * True for BMP code units that can never act as Extend, ZWJ, SpacingMark, Prepend,
+ * Hangul Jamo L/V/T, Indic conjunct, Extended_Pictographic, Regional Indicator, or
+ * surrogate: ASCII (0x00..0x7F), CJK Unified Ideographs (0x4E00..0x9FFF), and
+ * precomposed Hangul Syllables (0xAC00..0xD7A3).
  */
-function graphemeBoundaries(text: string): number[] {
+function isSimpleBmpCodeUnit(code: number): boolean {
+  return (
+    code < 0x80 ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xac00 && code <= 0xd7a3)
+  );
+}
+
+/**
+ * True when `pos` is a guaranteed, context-free grapheme cluster boundary in `text`
+ * (either string start/end, or between two simple BMP code units excluding `\r\n`).
+ * No UAX #29 state (RI parity, ZWJ, Indic conjuncts, Hangul Jamo, Prepend/Extend)
+ * can cross such a boundary.
+ */
+function isSafeSimpleBoundary(text: string, pos: number): boolean {
+  if (pos <= 0 || pos >= text.length) return true;
+  const prev = text.charCodeAt(pos - 1);
+  const curr = text.charCodeAt(pos);
+  if (!isSimpleBmpCodeUnit(prev) || !isSimpleBmpCodeUnit(curr)) return false;
+  return !(prev === 0x0d && curr === 0x0a);
+}
+
+function isRegionalIndicatorAt(text: string, pos: number): boolean {
+  if (pos < 0 || pos + 1 >= text.length) return false;
+  if (text.charCodeAt(pos) !== 0xd83c) return false;
+  const low = text.charCodeAt(pos + 1);
+  return low >= 0xdde6 && low <= 0xddff;
+}
+
+/**
+ * Aligns a candidate window start so it never splits a UTF-16 surrogate pair and
+ * preserves Regional Indicator (U+1F1E6..U+1F1FF) pair parity from the start of
+ * any contiguous RI run.
+ */
+function alignWindowStart(text: string, pos: number): number {
+  let start = pos;
+  if (start <= 0) return 0;
+  const c = text.charCodeAt(start);
+  if (c >= 0xdc00 && c <= 0xdfff) {
+    const prev = text.charCodeAt(start - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) {
+      start -= 1;
+    }
+  }
+  if (start <= 0) return 0;
+
+  if (isRegionalIndicatorAt(text, start) && isRegionalIndicatorAt(text, start - 2)) {
+    let riBefore = 0;
+    let cursor = start - 2;
+    while (cursor >= 0 && isRegionalIndicatorAt(text, cursor)) {
+      riBefore += 1;
+      cursor -= 2;
+    }
+    if ((riBefore & 1) === 1) {
+      start -= 2;
+    }
+  }
+  return start;
+}
+
+function alignWindowEnd(text: string, pos: number): number {
+  let end = pos;
+  if (end >= text.length) return text.length;
+  const prev = text.charCodeAt(end - 1);
+  const curr = text.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+    end += 1;
+  }
+  return end;
+}
+
+/**
+ * Segments a bounded local window around `anchor` using `Intl.Segmenter` (iterating
+ * segments rather than using `Segments#containing`, which returns wrong clusters in
+ * Bun for ZWJ sequences). Returns ascending UTF-16 boundaries in full-text coordinates
+ * along with whether each window edge landed on a guaranteed safe boundary.
+ */
+function localGraphemeBoundaries(
+  text: string,
+  anchor: number,
+  radius: number
+): { boundaries: number[]; start: number; end: number; startIsSafe: boolean; endIsSafe: boolean } {
+  const len = text.length;
+  const minStart = Math.max(0, anchor - radius);
+  let start = minStart;
+  let startIsSafe = start === 0;
+  for (let p = Math.min(anchor - 1, len - 1); p >= minStart; p--) {
+    if (isSafeSimpleBoundary(text, p)) {
+      start = p;
+      startIsSafe = true;
+      break;
+    }
+  }
+  if (!startIsSafe) {
+    start = alignWindowStart(text, start);
+    startIsSafe = start === 0 || isSafeSimpleBoundary(text, start);
+  }
+
+  const maxEnd = Math.min(len, anchor + radius);
+  let end = maxEnd;
+  let endIsSafe = end === len;
+  for (let p = Math.max(anchor + 1, 1); p <= maxEnd; p++) {
+    if (isSafeSimpleBoundary(text, p)) {
+      end = p;
+      endIsSafe = true;
+      break;
+    }
+  }
+  if (!endIsSafe) {
+    end = alignWindowEnd(text, end);
+    endIsSafe = end === len || isSafeSimpleBoundary(text, end);
+  }
+
+  const slice = start === 0 && end === len ? text : text.slice(start, end);
   const boundaries: number[] = [];
-  for (const { index } of graphemeSegmenter.segment(text)) boundaries.push(index);
-  boundaries.push(text.length);
-  return boundaries;
+  for (const { index: segIdx } of graphemeSegmenter.segment(slice)) {
+    boundaries.push(start + segIdx);
+  }
+  boundaries.push(end);
+  return { boundaries, start, end, startIsSafe, endIsSafe };
 }
 
 /** UTF-16 index of the grapheme boundary before `index` (0 at the start). */
-function prevGraphemeBoundary(text: string, index: number): number {
-  const boundaries = graphemeBoundaries(text);
-  for (let i = boundaries.length - 1; i >= 0; i--) {
-    if (boundaries[i]! < index) return boundaries[i]!;
+export function prevGraphemeBoundary(text: string, index: number): number {
+  const len = text.length;
+  if (index <= 0 || len === 0) return 0;
+  if (index > len) return len;
+  if (Number.isInteger(index) && isSafeSimpleBoundary(text, index - 1)) {
+    return index - 1;
   }
-  return 0;
+
+  const anchor = Math.floor(index);
+  let radius = INITIAL_LOCAL_WINDOW;
+  while (true) {
+    const { boundaries, start, end, startIsSafe, endIsSafe } = localGraphemeBoundaries(
+      text,
+      anchor,
+      radius
+    );
+    let matchIdx = -1;
+    for (let i = boundaries.length - 1; i >= 0; i--) {
+      if (boundaries[i]! < index) {
+        matchIdx = i;
+        break;
+      }
+    }
+
+    const leftOk = startIsSafe || matchIdx >= 2;
+    const rightOk = endIsSafe || (matchIdx >= 0 && matchIdx < boundaries.length - 2);
+    if ((leftOk && rightOk) || (start === 0 && end === len)) {
+      return matchIdx >= 0 ? boundaries[matchIdx]! : 0;
+    }
+    radius = Math.min(len, radius * 4);
+  }
 }
 
 /** UTF-16 index of the grapheme boundary after `index` (`text.length` at the end). */
-function nextGraphemeBoundary(text: string, index: number): number {
-  for (const boundary of graphemeBoundaries(text)) {
-    if (boundary > index) return boundary;
+export function nextGraphemeBoundary(text: string, index: number): number {
+  const len = text.length;
+  if (index < 0) return 0;
+  if (index >= len) return len;
+  if (Number.isInteger(index) && isSafeSimpleBoundary(text, index + 1)) {
+    return index + 1;
   }
-  return text.length;
+
+  const anchor = Math.floor(index);
+  let radius = INITIAL_LOCAL_WINDOW;
+  while (true) {
+    const { boundaries, start, end, startIsSafe, endIsSafe } = localGraphemeBoundaries(
+      text,
+      anchor,
+      radius
+    );
+    let matchIdx = -1;
+    for (let i = 0; i < boundaries.length; i++) {
+      if (boundaries[i]! > index) {
+        matchIdx = i;
+        break;
+      }
+    }
+
+    const leftOk = startIsSafe || matchIdx >= 2;
+    const rightOk = endIsSafe || (matchIdx >= 0 && matchIdx < boundaries.length - 2);
+    if ((leftOk && rightOk) || (start === 0 && end === len)) {
+      return matchIdx >= 0 ? boundaries[matchIdx]! : len;
+    }
+    radius = Math.min(len, radius * 4);
+  }
 }
 
 /** Snaps `index` down to the start of the grapheme cluster that contains it. */
-function floorGraphemeBoundary(text: string, index: number): number {
-  return index <= 0 ? 0 : prevGraphemeBoundary(text, index + 1);
+export function floorGraphemeBoundary(text: string, index: number): number {
+  if (index <= 0 || text.length === 0) return 0;
+  if (index >= text.length) return text.length;
+  if (Number.isInteger(index) && isSafeSimpleBoundary(text, index)) return index;
+  return prevGraphemeBoundary(text, index + 1);
 }
 
 /** Snaps `index` up to the end of the grapheme cluster it falls inside. */
-function ceilGraphemeBoundary(text: string, index: number): number {
-  return index >= text.length ? text.length : nextGraphemeBoundary(text, index - 1);
+export function ceilGraphemeBoundary(text: string, index: number): number {
+  if (index >= text.length) return text.length;
+  if (index <= 0) return 0;
+  if (Number.isInteger(index) && isSafeSimpleBoundary(text, index)) return index;
+  return nextGraphemeBoundary(text, index - 1);
 }
 
 function isSingleGrapheme(text: string): boolean {
