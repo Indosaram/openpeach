@@ -8,7 +8,7 @@ import Foundation
 import Network
 import OSLog
 import StoreKit
-import SwiftData
+@testable import SwiftData
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
@@ -458,6 +458,114 @@ struct AppleShimTests {
         let fetched = try container.mainContext.fetch(descriptor)
         #expect(fetched.map(\.name) == ["Beta", "Alpha"])
         #expect(try container.mainContext.fetchCount(descriptor) == 2)
+    }
+
+    @Test("SwiftData pagination pushdown safety: fetchLimit 0, negative bounds, predicate, and custom SortDescriptor")
+    func swiftDataPaginationPushdownSafety() throws {
+        // 1. Wire-payload & canPushDownPagination guards
+        let defaultPaged = FetchDescriptor<SampleSwiftDataRecord>(fetchLimit: 10, fetchOffset: 5)
+        let defaultPlan = ModelContext.buildQueryPayload(for: defaultPaged)
+        #expect(defaultPlan.canPushDownPagination == true)
+        #expect(defaultPlan.payload["offset"] as? Int == 5)
+        #expect(defaultPlan.payload["limit"] as? Int == 10)
+
+        let zeroLimit = FetchDescriptor<SampleSwiftDataRecord>(fetchLimit: 0, fetchOffset: 2)
+        let zeroPlan = ModelContext.buildQueryPayload(for: zeroLimit)
+        #expect(zeroPlan.canPushDownPagination == true)
+        #expect(zeroPlan.payload["limit"] as? Int == 0)
+        #expect(zeroPlan.payload["offset"] as? Int == 2)
+
+        let negativeBounds = FetchDescriptor<SampleSwiftDataRecord>(fetchLimit: -3, fetchOffset: -7)
+        let negativePlan = ModelContext.buildQueryPayload(for: negativeBounds)
+        #expect(negativePlan.canPushDownPagination == true)
+        #expect(negativePlan.payload["limit"] == nil)
+        #expect(negativePlan.payload["offset"] == nil)
+
+        let withPredicate = FetchDescriptor<SampleSwiftDataRecord>(
+            predicate: Predicate { $0.name.hasPrefix("P") },
+            fetchLimit: 2,
+            fetchOffset: 1
+        )
+        let predicatePlan = ModelContext.buildQueryPayload(for: withPredicate)
+        #expect(predicatePlan.canPushDownPagination == false)
+        #expect(predicatePlan.payload["limit"] == nil)
+        #expect(predicatePlan.payload["offset"] == nil)
+
+        let withKeyPathSort = FetchDescriptor<SampleSwiftDataRecord>(
+            sortBy: [SortDescriptor(\.createdAt, order: .reverse)],
+            fetchLimit: 2,
+            fetchOffset: 1
+        )
+        let keyPathSortPlan = ModelContext.buildQueryPayload(for: withKeyPathSort)
+        #expect(keyPathSortPlan.canPushDownPagination == false)
+        #expect(keyPathSortPlan.payload["limit"] == nil)
+        #expect(keyPathSortPlan.payload["offset"] == nil)
+
+        let withEmptyPropertySort = FetchDescriptor<SampleSwiftDataRecord>(
+            sortBy: [SortDescriptor(property: "", order: .forward)],
+            fetchLimit: 2,
+            fetchOffset: 1
+        )
+        let emptyPropPlan = ModelContext.buildQueryPayload(for: withEmptyPropertySort)
+        #expect(emptyPropPlan.canPushDownPagination == false)
+        #expect(emptyPropPlan.payload["sort"] == nil)
+        #expect(emptyPropPlan.payload["limit"] == nil)
+        #expect(emptyPropPlan.payload["offset"] == nil)
+
+        let withMixedSort = FetchDescriptor<SampleSwiftDataRecord>(
+            sortBy: [SortDescriptor(property: "name", order: .forward), SortDescriptor(\.createdAt, order: .reverse)],
+            fetchLimit: 2,
+            fetchOffset: 1
+        )
+        let mixedSortPlan = ModelContext.buildQueryPayload(for: withMixedSort)
+        #expect(mixedSortPlan.canPushDownPagination == false)
+        #expect(mixedSortPlan.payload["limit"] == nil)
+        #expect(mixedSortPlan.payload["offset"] == nil)
+
+        let withWireSort = FetchDescriptor<SampleSwiftDataRecord>(
+            sortBy: [SortDescriptor(property: "name", order: .reverse)],
+            fetchLimit: 3,
+            fetchOffset: 2
+        )
+        let wireSortPlan = ModelContext.buildQueryPayload(for: withWireSort)
+        #expect(wireSortPlan.canPushDownPagination == true)
+        #expect(wireSortPlan.payload["limit"] as? Int == 3)
+        #expect(wireSortPlan.payload["offset"] as? Int == 2)
+        #expect((wireSortPlan.payload["sort"] as? [[String: Any]])?.count == 1)
+
+        // 2. End-to-end ModelContext.fetch() behavior with predicate, custom sort, limit=0, negative bounds
+        let schema = Schema([SampleSwiftDataRecord.self])
+        let container = ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let ctx = container.mainContext
+        try ctx.delete(model: SampleSwiftDataRecord.self)
+
+        let seeded = [
+            SampleSwiftDataRecord(name: "P-One", createdAt: Date(timeIntervalSince1970: 10)),
+            SampleSwiftDataRecord(name: "Skip-A", createdAt: Date(timeIntervalSince1970: 20)),
+            SampleSwiftDataRecord(name: "P-Two", createdAt: Date(timeIntervalSince1970: 30)),
+            SampleSwiftDataRecord(name: "Skip-B", createdAt: Date(timeIntervalSince1970: 40)),
+            SampleSwiftDataRecord(name: "P-Three", createdAt: Date(timeIntervalSince1970: 50)),
+        ]
+        for item in seeded {
+            ctx.insert(item)
+        }
+
+        #expect(try ctx.fetch(FetchDescriptor<SampleSwiftDataRecord>(fetchLimit: 0)).isEmpty)
+        #expect(try ctx.fetch(FetchDescriptor<SampleSwiftDataRecord>(fetchLimit: -5, fetchOffset: -2)).count == 5)
+        #expect(try ctx.fetch(FetchDescriptor<SampleSwiftDataRecord>(fetchLimit: 2, fetchOffset: 99)).isEmpty)
+
+        // Predicate + KeyPath sort + offset/limit must filter & sort BEFORE slicing
+        let filteredPaged = try ctx.fetch(
+            FetchDescriptor<SampleSwiftDataRecord>(
+                predicate: Predicate { $0.name.hasPrefix("P-") },
+                sortBy: [SortDescriptor(\.createdAt, order: .reverse)],
+                fetchLimit: 2,
+                fetchOffset: 1
+            )
+        )
+        #expect(filteredPaged.map(\.name) == ["P-Two", "P-One"])
+
+        try ctx.delete(model: SampleSwiftDataRecord.self)
     }
 
     // MARK: - AuthenticationServices

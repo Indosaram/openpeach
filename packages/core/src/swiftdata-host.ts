@@ -281,6 +281,56 @@ interface StoredIdbRecord {
   updatedAt: number;
 }
 
+interface SqliteRawRow {
+  id: string;
+  entity: string;
+  properties_json: string;
+  updated_at: number;
+}
+
+interface SqlitePreparedStatements {
+  upsert: any;
+  delete: any;
+  clearEntity: any;
+  clearAll: any;
+  selectByPk: any;
+  selectEntity: any;
+  selectPage: any;
+  selectByUpdatedAt: any;
+  countBeforeUpdatedAt: any;
+}
+
+const MAX_SAFE_SQLITE_INDEX = Number.MAX_SAFE_INTEGER - 2;
+
+function decodeSqliteRow(r: SqliteRawRow): SwiftDataRow {
+  let props: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(r.properties_json);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      props = parsed as Record<string, unknown>;
+    }
+  } catch {
+    props = {};
+  }
+  return {
+    id: r.id,
+    entity: r.entity,
+    properties: props,
+    updatedAt: r.updated_at,
+  };
+}
+
+function findExactPkClause(
+  clauses: ParsedFilterClause[]
+): { found: true; id: string | null } | { found: false } {
+  for (const clause of clauses) {
+    if (clause.field === 'id' && clause.op === 'eq') {
+      return { found: true, id: typeof clause.value === 'string' ? clause.value : null };
+    }
+  }
+  return { found: false };
+}
+
 /**
  * Preview-scoped SwiftData persistence host supporting both `bun:sqlite` and `IndexedDB`.
  */
@@ -291,9 +341,10 @@ export class SwiftDataHostStore {
   readonly sqlitePath: string | null;
 
   private sqliteDb: any = null;
+  private sqliteStmts: SqlitePreparedStatements | null = null;
   private idbFactory: IDBFactory | null = null;
   private idbDb: IDBDatabase | null = null;
-  private readonly mirror = new Map<string, SwiftDataRow>();
+  private readonly mirror = new Map<string, Map<string, SwiftDataRow>>();
   private readonly pendingWrites = new Set<Promise<void>>();
   private writeFailure: Error | null = null;
   private initPromise: Promise<void>;
@@ -359,18 +410,70 @@ export class SwiftDataHostStore {
     }
 
     const db = new Database(targetPath, { create: true });
-    db.run('PRAGMA journal_mode = WAL;');
-    db.run('PRAGMA busy_timeout = 5000;');
-    db.run(`
-      CREATE TABLE IF NOT EXISTS swiftdata_models (
-        entity TEXT NOT NULL,
-        id TEXT NOT NULL,
-        properties_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (entity, id)
-      );
-    `);
-    this.sqliteDb = db;
+    const prepared: any[] = [];
+    const prepare = (sql: string): any => {
+      const stmt = db.prepare(sql);
+      prepared.push(stmt);
+      return stmt;
+    };
+    try {
+      db.run('PRAGMA journal_mode = WAL;');
+      db.run('PRAGMA busy_timeout = 5000;');
+      db.run(`
+        CREATE TABLE IF NOT EXISTS swiftdata_models (
+          entity TEXT NOT NULL,
+          id TEXT NOT NULL,
+          properties_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (entity, id)
+        );
+      `);
+      db.run(`
+        CREATE INDEX IF NOT EXISTS idx_swiftdata_entity_updated
+          ON swiftdata_models(entity, updated_at, id);
+      `);
+      const stmts: SqlitePreparedStatements = {
+        upsert: prepare(
+          'INSERT OR REPLACE INTO swiftdata_models (entity, id, properties_json, updated_at) VALUES (?, ?, ?, ?)'
+        ),
+        delete: prepare('DELETE FROM swiftdata_models WHERE entity = ? AND id = ?'),
+        clearEntity: prepare('DELETE FROM swiftdata_models WHERE entity = ?'),
+        clearAll: prepare('DELETE FROM swiftdata_models'),
+        selectByPk: prepare(
+          'SELECT id, entity, properties_json, updated_at FROM swiftdata_models WHERE entity = ? AND id = ?'
+        ),
+        selectEntity: prepare(
+          'SELECT id, entity, properties_json, updated_at FROM swiftdata_models WHERE entity = ?'
+        ),
+        selectPage: prepare(
+          'SELECT id, entity, properties_json, updated_at FROM swiftdata_models WHERE entity = ? ORDER BY updated_at ASC, id ASC LIMIT ? OFFSET ?'
+        ),
+        selectByUpdatedAt: prepare(
+          'SELECT id, entity, properties_json, updated_at FROM swiftdata_models WHERE entity = ? AND updated_at = ?'
+        ),
+        countBeforeUpdatedAt: prepare(
+          'SELECT COUNT(*) AS cnt FROM swiftdata_models WHERE entity = ? AND updated_at < ?'
+        ),
+      };
+      this.sqliteDb = db;
+      this.sqliteStmts = stmts;
+    } catch (err) {
+      for (const stmt of prepared) {
+        try {
+          stmt.finalize?.();
+        } catch {
+          // ignore finalize errors during init rollback
+        }
+      }
+      try {
+        db.close();
+      } catch {
+        // ignore close errors during init rollback
+      }
+      this.sqliteStmts = null;
+      this.sqliteDb = null;
+      throw err;
+    }
   }
 
   private async initIndexedDb(): Promise<void> {
@@ -403,10 +506,17 @@ export class SwiftDataHostStore {
       getAllReq.onerror = () => reject(getAllReq.error ?? new Error('IndexedDB getAll failed'));
     });
 
+    if (this.closed) return;
+
     this.mirror.clear();
     for (const rec of persisted) {
       if (rec && typeof rec.entity === 'string' && typeof rec.id === 'string') {
-        this.mirror.set(this.rowKey(rec.entity, rec.id), {
+        let entityMap = this.mirror.get(rec.entity);
+        if (!entityMap) {
+          entityMap = new Map<string, SwiftDataRow>();
+          this.mirror.set(rec.entity, entityMap);
+        }
+        entityMap.set(rec.id, {
           id: rec.id,
           entity: rec.entity,
           properties: rec.properties ?? {},
@@ -484,26 +594,24 @@ export class SwiftDataHostStore {
           const props = req.properties && typeof req.properties === 'object' ? req.properties : {};
           const now = Date.now();
 
-          if (this.backend === 'sqlite' && this.sqliteDb) {
-            const stmt = this.sqliteDb.prepare(
-              'INSERT OR REPLACE INTO swiftdata_models (entity, id, properties_json, updated_at) VALUES (?, ?, ?, ?)'
-            );
-            try {
-              stmt.run(req.entity, req.id, JSON.stringify(props), now);
-            } finally {
-              stmt.finalize();
-            }
+          if (this.backend === 'sqlite' && this.sqliteDb && this.sqliteStmts) {
+            this.sqliteStmts.upsert.run(req.entity, req.id, JSON.stringify(props), now);
             return { ok: true, affected: 1 };
           }
 
-          const key = this.rowKey(req.entity, req.id);
-          this.mirror.set(key, {
+          let entityMap = this.mirror.get(req.entity);
+          if (!entityMap) {
+            entityMap = new Map<string, SwiftDataRow>();
+            this.mirror.set(req.entity, entityMap);
+          }
+          entityMap.set(req.id, {
             id: req.id,
             entity: req.entity,
             properties: { ...props },
             updatedAt: now,
           });
           if (this.backend === 'indexeddb') {
+            const key = this.rowKey(req.entity, req.id);
             const record: StoredIdbRecord = {
               rowKey: key,
               entity: req.entity,
@@ -523,22 +631,19 @@ export class SwiftDataHostStore {
             return { ok: true, affected: 0 };
           }
 
-          if (this.backend === 'sqlite' && this.sqliteDb) {
-            const stmt = this.sqliteDb.prepare(
-              'DELETE FROM swiftdata_models WHERE entity = ? AND id = ?'
-            );
-            try {
-              const info = stmt.run(req.entity, req.id);
-              const affected = typeof info?.changes === 'number' ? info.changes : 0;
-              return { ok: true, affected };
-            } finally {
-              stmt.finalize();
-            }
+          if (this.backend === 'sqlite' && this.sqliteDb && this.sqliteStmts) {
+            const info = this.sqliteStmts.delete.run(req.entity, req.id);
+            const affected = typeof info?.changes === 'number' ? info.changes : 0;
+            return { ok: true, affected };
           }
 
-          const key = this.rowKey(req.entity, req.id);
-          const existed = this.mirror.delete(key);
+          const entityMap = this.mirror.get(req.entity);
+          const existed = entityMap ? entityMap.delete(req.id) : false;
+          if (entityMap && entityMap.size === 0) {
+            this.mirror.delete(req.entity);
+          }
           if (this.backend === 'indexeddb') {
+            const key = this.rowKey(req.entity, req.id);
             this.enqueueIdbWrite((store) => {
               store.delete(key);
             });
@@ -547,40 +652,37 @@ export class SwiftDataHostStore {
         }
 
         case 'clear': {
-          if (this.backend === 'sqlite' && this.sqliteDb) {
+          if (this.backend === 'sqlite' && this.sqliteDb && this.sqliteStmts) {
             if (req.entity) {
-              const stmt = this.sqliteDb.prepare('DELETE FROM swiftdata_models WHERE entity = ?');
-              try {
-                const info = stmt.run(req.entity);
-                return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
-              } finally {
-                stmt.finalize();
-              }
-            }
-            const stmt = this.sqliteDb.prepare('DELETE FROM swiftdata_models');
-            try {
-              const info = stmt.run();
+              const info = this.sqliteStmts.clearEntity.run(req.entity);
               return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
-            } finally {
-              stmt.finalize();
             }
+            const info = this.sqliteStmts.clearAll.run();
+            return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
           }
 
           let removed = 0;
           if (req.entity) {
-            for (const [k, row] of Array.from(this.mirror.entries())) {
-              if (row.entity === req.entity) {
-                this.mirror.delete(k);
-                removed += 1;
-                if (this.backend === 'indexeddb') {
-                  this.enqueueIdbWrite((store) => {
-                    store.delete(k);
-                  });
-                }
+            const entityMap = this.mirror.get(req.entity);
+            if (entityMap) {
+              removed = entityMap.size;
+              const keysToDelete =
+                this.backend === 'indexeddb'
+                  ? Array.from(entityMap.keys(), (id) => this.rowKey(req.entity!, id))
+                  : null;
+              this.mirror.delete(req.entity);
+              if (keysToDelete && keysToDelete.length > 0) {
+                this.enqueueIdbWrite((store) => {
+                  for (const key of keysToDelete) {
+                    store.delete(key);
+                  }
+                });
               }
             }
           } else {
-            removed = this.mirror.size;
+            for (const entityMap of this.mirror.values()) {
+              removed += entityMap.size;
+            }
             this.mirror.clear();
             if (this.backend === 'indexeddb') {
               this.enqueueIdbWrite((store) => {
@@ -603,6 +705,125 @@ export class SwiftDataHostStore {
     }
   }
 
+  /**
+   * Index-backed default-order pagination for SQLite (`ORDER BY updated_at ASC, id ASC`).
+   * Guards `updated_at` ties across page boundaries with `localeCompare` tie-breaking so
+   * results remain 100% identical to `applyQueryModifiers` even for mixed-case or non-ASCII IDs.
+   */
+  private querySqliteDefaultPage(entity: string, offset: number, limit: number | null): SwiftDataRow[] {
+    if (offset > MAX_SAFE_SQLITE_INDEX) {
+      return [];
+    }
+    const effectiveLimit = limit !== null && limit <= MAX_SAFE_SQLITE_INDEX ? limit : null;
+    const stmts = this.sqliteStmts!;
+    const hasPrev = offset > 0;
+    const fetchOffset = hasPrev ? offset - 1 : 0;
+    const fetchLimit = effectiveLimit !== null ? effectiveLimit + (hasPrev ? 1 : 0) + 1 : -1;
+
+    const windowRows = stmts.selectPage.all(entity, fetchLimit, fetchOffset) as SqliteRawRow[];
+    const startIdx = hasPrev ? 1 : 0;
+    const prevRow = hasPrev ? windowRows[0] : undefined;
+    const pageRows =
+      effectiveLimit !== null
+        ? windowRows.slice(startIdx, startIdx + effectiveLimit)
+        : windowRows.slice(startIdx);
+    const nextRow =
+      effectiveLimit !== null && windowRows.length > startIdx + effectiveLimit
+        ? windowRows[startIdx + effectiveLimit]
+        : undefined;
+
+    if (pageRows.length === 0) {
+      return [];
+    }
+
+    const minT = pageRows[0]!.updated_at;
+    const maxT = pageRows[pageRows.length - 1]!.updated_at;
+    const leftTie = prevRow !== undefined && prevRow.updated_at === minT;
+    const rightTie = nextRow !== undefined && nextRow.updated_at === maxT;
+
+    if (!leftTie && !rightTie) {
+      let hasInternalTie = false;
+      for (let i = 1; i < pageRows.length; i++) {
+        if (pageRows[i]!.updated_at === pageRows[i - 1]!.updated_at) {
+          hasInternalTie = true;
+          break;
+        }
+      }
+      if (hasInternalTie) {
+        pageRows.sort((a, b) => a.updated_at - b.updated_at || a.id.localeCompare(b.id));
+      }
+      return pageRows.map(decodeSqliteRow);
+    }
+
+    if (minT === maxT) {
+      const tieRows = stmts.selectByUpdatedAt.all(entity, minT) as SqliteRawRow[];
+      tieRows.sort((a, b) => a.id.localeCompare(b.id));
+      const beforeCount = hasPrev
+        ? ((stmts.countBeforeUpdatedAt.get(entity, minT) as { cnt: number } | null)?.cnt ?? 0)
+        : 0;
+      const localStart = Math.max(0, offset - beforeCount);
+      const sliced =
+        effectiveLimit !== null
+          ? tieRows.slice(localStart, localStart + effectiveLimit)
+          : tieRows.slice(localStart);
+      return sliced.map(decodeSqliteRow);
+    }
+
+    const orderedRaw: SqliteRawRow[] = [];
+
+    if (leftTie) {
+      const tieRows = stmts.selectByUpdatedAt.all(entity, minT) as SqliteRawRow[];
+      tieRows.sort((a, b) => a.id.localeCompare(b.id));
+      const beforeCount =
+        (stmts.countBeforeUpdatedAt.get(entity, minT) as { cnt: number } | null)?.cnt ?? 0;
+      const localStart = Math.max(0, offset - beforeCount);
+      for (let i = localStart; i < tieRows.length; i++) {
+        orderedRaw.push(tieRows[i]!);
+      }
+    } else {
+      const leftRows = pageRows.filter((r) => r.updated_at === minT);
+      if (leftRows.length > 1) {
+        leftRows.sort((a, b) => a.id.localeCompare(b.id));
+      }
+      for (const r of leftRows) orderedRaw.push(r);
+    }
+
+    const middleRows = pageRows.filter((r) => r.updated_at > minT && r.updated_at < maxT);
+    if (middleRows.length > 1) {
+      let hasMiddleTie = false;
+      for (let i = 1; i < middleRows.length; i++) {
+        if (middleRows[i]!.updated_at === middleRows[i - 1]!.updated_at) {
+          hasMiddleTie = true;
+          break;
+        }
+      }
+      if (hasMiddleTie) {
+        middleRows.sort((a, b) => a.updated_at - b.updated_at || a.id.localeCompare(b.id));
+      }
+    }
+    for (const r of middleRows) orderedRaw.push(r);
+
+    if (rightTie) {
+      const remaining = effectiveLimit !== null ? effectiveLimit - orderedRaw.length : -1;
+      if (remaining > 0) {
+        const tieRows = stmts.selectByUpdatedAt.all(entity, maxT) as SqliteRawRow[];
+        tieRows.sort((a, b) => a.id.localeCompare(b.id));
+        const take = Math.min(remaining, tieRows.length);
+        for (let i = 0; i < take; i++) {
+          orderedRaw.push(tieRows[i]!);
+        }
+      }
+    } else {
+      const rightRows = pageRows.filter((r) => r.updated_at === maxT);
+      if (rightRows.length > 1) {
+        rightRows.sort((a, b) => a.id.localeCompare(b.id));
+      }
+      for (const r of rightRows) orderedRaw.push(r);
+    }
+
+    return orderedRaw.map(decodeSqliteRow);
+  }
+
   /** Synchronous query handler for `openpeach_host.db_query`. */
   query(req: SwiftDataQueryRequest): SwiftDataQueryResponse {
     if (this.closed) {
@@ -617,54 +838,79 @@ export class SwiftDataHostStore {
       return { ok: false, code: 'INVALID_FILTER', error: parsedFilter.error };
     }
 
-    try {
-      let allEntityRows: SwiftDataRow[] = [];
+    const hasLimit = typeof req.limit === 'number' && Number.isFinite(req.limit) && req.limit >= 0;
+    const limit = hasLimit ? Math.floor(req.limit!) : null;
+    if (limit === 0) {
+      return { ok: true, rows: [] };
+    }
 
-      if (this.backend === 'sqlite' && this.sqliteDb) {
-        const stmt = this.sqliteDb.prepare(
-          'SELECT id, entity, properties_json, updated_at FROM swiftdata_models WHERE entity = ?'
-        );
-        let dbRows: Array<{
-          id: string;
-          entity: string;
-          properties_json: string;
-          updated_at: number;
-        }>;
-        try {
-          dbRows = stmt.all(req.entity) as Array<{
-            id: string;
-            entity: string;
-            properties_json: string;
-            updated_at: number;
-          }>;
-        } finally {
-          stmt.finalize();
+    const offset =
+      typeof req.offset === 'number' && Number.isFinite(req.offset) && req.offset > 0
+        ? Math.floor(req.offset)
+        : 0;
+
+    try {
+      const pkClause = findExactPkClause(parsedFilter.clauses);
+      if (pkClause.found) {
+        if (pkClause.id === null) {
+          return { ok: true, rows: [] };
         }
-        for (const r of dbRows) {
-          let props: Record<string, unknown> = {};
-          try {
-            props = JSON.parse(r.properties_json) as Record<string, unknown>;
-          } catch {
-            props = {};
+        let candidateRows: SwiftDataRow[] = [];
+        if (this.backend === 'sqlite' && this.sqliteDb && this.sqliteStmts) {
+          const dbRow = this.sqliteStmts.selectByPk.get(req.entity, pkClause.id) as
+            | SqliteRawRow
+            | null
+            | undefined;
+          if (dbRow) {
+            candidateRows = [decodeSqliteRow(dbRow)];
           }
-          allEntityRows.push({
-            id: r.id,
-            entity: r.entity,
-            properties: props,
-            updatedAt: r.updated_at,
-          });
-        }
-      } else {
-        for (const row of this.mirror.values()) {
-          if (row.entity === req.entity) {
-            allEntityRows.push({
-              id: row.id,
-              entity: row.entity,
-              properties: { ...row.properties },
-              updatedAt: row.updatedAt,
-            });
+        } else {
+          const row = this.mirror.get(req.entity)?.get(pkClause.id);
+          if (row) {
+            candidateRows = [
+              {
+                id: row.id,
+                entity: row.entity,
+                properties: { ...row.properties },
+                updatedAt: row.updatedAt,
+              },
+            ];
           }
         }
+        if (candidateRows.length === 0) {
+          return { ok: true, rows: [] };
+        }
+        const filtered = applyQueryModifiers(candidateRows, req, parsedFilter.clauses);
+        return { ok: true, rows: filtered };
+      }
+
+      if (this.backend === 'sqlite' && this.sqliteDb && this.sqliteStmts) {
+        const hasCustomSort = Array.isArray(req.sort) && req.sort.length > 0;
+        if (parsedFilter.clauses.length === 0 && !hasCustomSort && (hasLimit || offset > 0)) {
+          return { ok: true, rows: this.querySqliteDefaultPage(req.entity, offset, limit) };
+        }
+
+        const dbRows = this.sqliteStmts.selectEntity.all(req.entity) as SqliteRawRow[];
+        const allEntityRows: SwiftDataRow[] = new Array(dbRows.length);
+        for (let i = 0; i < dbRows.length; i++) {
+          allEntityRows[i] = decodeSqliteRow(dbRows[i]!);
+        }
+        const filtered = applyQueryModifiers(allEntityRows, req, parsedFilter.clauses);
+        return { ok: true, rows: filtered };
+      }
+
+      const entityMap = this.mirror.get(req.entity);
+      if (!entityMap || entityMap.size === 0) {
+        return { ok: true, rows: [] };
+      }
+      const allEntityRows: SwiftDataRow[] = [];
+      for (const row of entityMap.values()) {
+        allEntityRows.push({
+          id: row.id,
+          entity: row.entity,
+          properties: { ...row.properties },
+          updatedAt: row.updatedAt,
+        });
       }
 
       const filtered = applyQueryModifiers(allEntityRows, req, parsedFilter.clauses);
@@ -739,22 +985,36 @@ export class SwiftDataHostStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.sqliteDb) {
+    const stmts = this.sqliteStmts;
+    this.sqliteStmts = null;
+    if (stmts) {
+      for (const stmt of Object.values(stmts)) {
+        try {
+          stmt.finalize?.();
+        } catch {
+          // ignore finalize errors
+        }
+      }
+    }
+    const db = this.sqliteDb;
+    this.sqliteDb = null;
+    if (db) {
       try {
-        this.sqliteDb.close();
+        db.close();
       } catch {
         // ignore close errors
       }
-      this.sqliteDb = null;
     }
-    if (this.idbDb) {
+    const idb = this.idbDb;
+    this.idbDb = null;
+    if (idb) {
       try {
-        this.idbDb.close();
+        idb.close();
       } catch {
         // ignore close errors
       }
-      this.idbDb = null;
     }
+    this.mirror.clear();
   }
 }
 

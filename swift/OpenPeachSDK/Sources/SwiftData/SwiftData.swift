@@ -485,19 +485,20 @@ private final class NativeInMemorySwiftDataFallback: @unchecked Sendable {
 }
 
 private enum SwiftDataHostBridge {
-    private static func callHost(isQuery: Bool, payload: [String: Any]) -> [String: Any] {
+    private static func callHost(isQuery: Bool, payload: [String: Any]) -> (response: [String: Any], handledByHost: Bool) {
         #if os(WASI)
         guard let reqData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
-            return ["ok": false, "code": "ENCODE_ERROR", "error": "Failed to serialize SwiftData request"]
+            return (["ok": false, "code": "ENCODE_ERROR", "error": "Failed to serialize SwiftData request"], true)
         }
         let hostPath = isQuery ? "/.openpeach_host/db_query" : "/.openpeach_host/db_exec"
         let fd = hostPath.withCString { cPath in
             WASILibc.open(cPath, WASILibc.O_RDWR)
         }
         guard fd >= 0 else {
-            return isQuery
+            let fallback = isQuery
                 ? NativeInMemorySwiftDataFallback.shared.query(payload)
                 : NativeInMemorySwiftDataFallback.shared.exec(payload)
+            return (fallback, false)
         }
         defer { _ = WASILibc.close(fd) }
 
@@ -507,7 +508,7 @@ private enum SwiftDataHostBridge {
             return WASILibc.write(fd, base, reqBytes.count)
         }
         if written < 0 {
-            return ["ok": false, "code": "HOST_WRITE_ERROR", "error": "Failed to write to openpeach_host"]
+            return (["ok": false, "code": "HOST_WRITE_ERROR", "error": "Failed to write to openpeach_host"], true)
         }
 
         var responseData = Data()
@@ -524,27 +525,33 @@ private enum SwiftDataHostBridge {
         }
 
         if responseData.isEmpty {
-            return isQuery
+            let fallback = isQuery
                 ? NativeInMemorySwiftDataFallback.shared.query(payload)
                 : NativeInMemorySwiftDataFallback.shared.exec(payload)
+            return (fallback, false)
         }
 
         if let decoded = (try? JSONSerialization.jsonObject(with: responseData)) as? [String: Any] {
-            return decoded
+            return (decoded, true)
         }
-        return ["ok": false, "code": "DECODE_ERROR", "error": "Invalid JSON returned by openpeach_host"]
+        return (["ok": false, "code": "DECODE_ERROR", "error": "Invalid JSON returned by openpeach_host"], true)
         #else
-        return isQuery
+        let fallback = isQuery
             ? NativeInMemorySwiftDataFallback.shared.query(payload)
             : NativeInMemorySwiftDataFallback.shared.exec(payload)
+        return (fallback, false)
         #endif
     }
 
     static func exec(_ payload: [String: Any]) -> [String: Any] {
-        callHost(isQuery: false, payload: payload)
+        callHost(isQuery: false, payload: payload).response
     }
 
     static func query(_ payload: [String: Any]) -> [String: Any] {
+        callHost(isQuery: true, payload: payload).response
+    }
+
+    static func queryWithHostStatus(_ payload: [String: Any]) -> (response: [String: Any], handledByHost: Bool) {
         callHost(isQuery: true, payload: payload)
     }
 }
@@ -683,7 +690,9 @@ public final class ModelContext: @unchecked Sendable {
         ])
     }
 
-    public func fetch<T: PersistentModel>(_ descriptor: FetchDescriptor<T> = FetchDescriptor<T>()) throws -> [T] {
+    internal static func buildQueryPayload<T: PersistentModel>(
+        for descriptor: FetchDescriptor<T>
+    ) -> (payload: [String: Any], canPushDownPagination: Bool) {
         let entity = T.entityName
         var payload: [String: Any] = [
             "entity": entity
@@ -691,17 +700,36 @@ public final class ModelContext: @unchecked Sendable {
         if let rawFilter = descriptor.rawFilterJSON {
             payload["rawFilterJSON"] = rawFilter
         }
+        let allSortsWireExpressible = descriptor.sortBy.allSatisfy { sd in
+            guard let prop = sd.propertyName else { return false }
+            return !prop.isEmpty
+        }
         if !descriptor.sortBy.isEmpty {
             let sortSpecs: [[String: Any]] = descriptor.sortBy.compactMap { sd in
-                guard let prop = sd.propertyName else { return nil }
+                guard let prop = sd.propertyName, !prop.isEmpty else { return nil }
                 return ["property": prop, "order": sd.order.rawValue]
             }
             if !sortSpecs.isEmpty {
                 payload["sort"] = sortSpecs
             }
         }
+        let canPushDownPagination = descriptor.predicate == nil && allSortsWireExpressible
+        if canPushDownPagination {
+            if let offset = descriptor.fetchOffset, offset > 0 {
+                payload["offset"] = offset
+            }
+            if let limit = descriptor.fetchLimit, limit >= 0 {
+                payload["limit"] = limit
+            }
+        }
+        return (payload, canPushDownPagination)
+    }
 
-        let resp = SwiftDataHostBridge.query(payload)
+    public func fetch<T: PersistentModel>(_ descriptor: FetchDescriptor<T> = FetchDescriptor<T>()) throws -> [T] {
+        let entity = T.entityName
+        let (payload, canPushDownPagination) = Self.buildQueryPayload(for: descriptor)
+
+        let (resp, handledByHost) = SwiftDataHostBridge.queryWithHostStatus(payload)
         if (resp["ok"] as? Bool) == false {
             let code = resp["code"] as? String ?? "QUERY_ERROR"
             let message = resp["error"] as? String ?? "SwiftData query failed"
@@ -747,11 +775,13 @@ public final class ModelContext: @unchecked Sendable {
                 return false
             }
         }
-        if let offset = descriptor.fetchOffset, offset > 0 {
-            results = offset < results.count ? Array(results.dropFirst(offset)) : []
-        }
-        if let limit = descriptor.fetchLimit, limit >= 0 {
-            results = Array(results.prefix(limit))
+        if !(handledByHost && canPushDownPagination) {
+            if let offset = descriptor.fetchOffset, offset > 0 {
+                results = offset < results.count ? Array(results.dropFirst(offset)) : []
+            }
+            if let limit = descriptor.fetchLimit, limit >= 0 {
+                results = Array(results.prefix(limit))
+            }
         }
         return results
     }
