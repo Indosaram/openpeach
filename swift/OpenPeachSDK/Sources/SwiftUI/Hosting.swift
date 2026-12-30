@@ -582,6 +582,19 @@ internal final class _ViewReconciler {
         return (view, coordinator, false)
     }
 
+    func markSubtreeActive(footprint: _SubtreeFootprint) {
+        for id in footprint.mountedNodeIDs where mountedNodes[id] != nil {
+            if visitedIDs.insert(id).inserted {
+                currentMetrics.totalNodeCount += 1
+                currentMetrics.reusedViewCount += 1
+                currentMetrics.reusedLayerCount += 1
+            }
+        }
+        for id in footprint.mountedRepresentableIDs where mountedRepresentables[id] != nil {
+            visitedIDs.insert(id)
+        }
+    }
+
     func markSubtreeActive(under rootID: StructuralID) {
         for id in mountedNodes.keys where rootID.isPrefix(of: id) {
             if visitedIDs.insert(id).inserted {
@@ -828,7 +841,14 @@ internal struct _OpenPeachRenderContext {
         as type: V.Type,
         create: () -> V
     ) -> (view: V, reused: Bool) {
-        let (view, reused) = reconciler?.reuseOrCreateView(for: id ?? structuralID, as: type, create: create) ?? (create(), false)
+        let resolvedID = id ?? structuralID
+        let (view, reused): (V, Bool)
+        if let reconciler {
+            (view, reused) = reconciler.reuseOrCreateView(for: resolvedID, as: type, create: create)
+            stateStore.recordMountedNode(resolvedID)
+        } else {
+            (view, reused) = (create(), false)
+        }
         // A color scheme set in the environment holds for the colors and images UIKit resolves by itself too.
         view.overrideUserInterfaceStyle = environment.colorScheme == .dark ? .dark : .light
         return (view, reused)
@@ -1039,7 +1059,7 @@ private func _renderOnce<V: View>(_ view: V, context: _OpenPeachRenderContext, f
        abs(cached.proposedSize.width - context.proposedSize.width) < 1e-4,
        abs(cached.proposedSize.height - context.proposedSize.height) < 1e-4
     {
-        context.reconciler?.markSubtreeActive(under: nodeID)
+        context.reconciler?.markSubtreeActive(footprint: cached.footprint)
         context.stateStore.markSubtreeActive(footprint: cached.footprint, rootID: nodeID)
         return cached.node
     }
@@ -1096,6 +1116,7 @@ private func _renderRepresentable<R: UIViewRepresentable>(
             representable: rep,
             environment: context.environment
         )
+        context.stateStore.recordMountedRepresentable(context.structuralID)
         view = res.view
         coordinator = res.coordinator
     } else {
