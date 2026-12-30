@@ -45,12 +45,13 @@ export interface CommandRunResult {
   stdout: string;
   stderr: string;
   stdoutBytes?: Uint8Array;
+  timedOut?: boolean;
 }
 
 export type CommandRunner = (
   command: string,
   args: string[],
-  options?: { stdin?: string; binary?: boolean; timeoutMs?: number }
+  options?: { stdin?: string; binary?: boolean; timeoutMs?: number; signal?: AbortSignal }
 ) => Promise<CommandRunResult> | CommandRunResult;
 
 export interface DiscoverSimulatorsOptions {
@@ -94,6 +95,8 @@ export interface StreamSessionMetadata {
   allowInput: boolean;
   viewerCount: number;
   frameCount: number;
+  droppedFrames?: number;
+  deduplicatedFrames?: number;
   capturing: boolean;
   recording: boolean;
   recordPath?: string;
@@ -116,6 +119,8 @@ export interface StartStreamOptions {
   captureFrame?: (device: LocalNativeSimulator, format: StreamFrameFormat) => Promise<Uint8Array | null>;
 }
 
+export const DEFAULT_WS_BACKPRESSURE_LIMIT_BYTES = 2 * 1024 * 1024;
+
 export interface StreamManagerOptions {
   host?: string;
   port?: number;
@@ -123,6 +128,7 @@ export interface StreamManagerOptions {
   ffmpegPath?: string | null;
   iosInputHandler?: (device: LocalNativeSimulator, event: StreamInputEvent) => Promise<void> | void;
   stateFilePath?: string;
+  wsBackpressureLimitBytes?: number;
 }
 
 interface StreamWsData {
@@ -141,12 +147,16 @@ interface ActiveStreamRecord {
   lastFrameAt?: string;
   lastError?: string;
   frameCount: number;
+  droppedFrames: number;
+  deduplicatedFrames: number;
   lastFrameBytes: Uint8Array | null;
   viewers: Set<ServerWebSocket<StreamWsData>>;
   captureFn: (device: LocalNativeSimulator, format: StreamFrameFormat) => Promise<Uint8Array | null>;
   timer: ReturnType<typeof setTimeout> | null;
   loopActive: boolean;
   captureInFlight: boolean;
+  capturePromise: Promise<Uint8Array | null> | null;
+  abortController: AbortController;
   stopped: boolean;
   recordPath?: string;
   recordTempDir?: string;
@@ -162,25 +172,27 @@ export const STREAM_USAGE = `Usage:
 // 2. Default Safe Command Runner (Zero Shell Invocation)
 // ============================================================================
 
-export function defaultCommandRunner(
+export async function defaultCommandRunner(
   command: string,
   args: string[],
-  options: { stdin?: string; binary?: boolean; timeoutMs?: number } = {}
-): CommandRunResult {
+  options: { stdin?: string; binary?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<CommandRunResult> {
+  if (options.signal?.aborted) {
+    return {
+      exitCode: 130,
+      stdout: '',
+      stderr: 'Process aborted',
+      stdoutBytes: new Uint8Array(0),
+    };
+  }
+
+  let proc: ReturnType<typeof Bun.spawn>;
   try {
-    const proc = Bun.spawnSync([command, ...args], {
+    proc = Bun.spawn([command, ...args], {
       stdout: 'pipe',
       stderr: 'pipe',
-      stdin: options.stdin !== undefined ? new TextEncoder().encode(options.stdin) : undefined,
-      timeout: options.timeoutMs ?? 10_000,
+      stdin: options.stdin !== undefined ? new TextEncoder().encode(options.stdin) : 'ignore',
     });
-    const stdoutBytes = new Uint8Array(proc.stdout);
-    return {
-      exitCode: proc.exitCode,
-      stdout: options.binary ? '' : proc.stdout.toString('utf8'),
-      stderr: proc.stderr.toString('utf8'),
-      stdoutBytes,
-    };
   } catch (err) {
     return {
       exitCode: 127,
@@ -188,6 +200,105 @@ export function defaultCommandRunner(
       stderr: err instanceof Error ? err.message : String(err),
       stdoutBytes: new Uint8Array(0),
     };
+  }
+
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  let timedOut = false;
+  let aborted = false;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const terminateProcess = () => {
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // process may already have exited
+    }
+    if (!sigkillTimer) {
+      sigkillTimer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 250);
+      if (typeof sigkillTimer.unref === 'function') sigkillTimer.unref();
+    }
+  };
+
+  if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+    killTimer = setTimeout(() => {
+      timedOut = true;
+      terminateProcess();
+    }, timeoutMs);
+    if (typeof killTimer.unref === 'function') killTimer.unref();
+  }
+
+  const onAbort = () => {
+    aborted = true;
+    terminateProcess();
+  };
+  if (options.signal) {
+    options.signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  // Drain stdout and stderr in parallel with process exit to avoid pipe buffer stalls
+  const stdoutPromise =
+    proc.stdout && typeof proc.stdout !== 'number'
+      ? new Response(proc.stdout).arrayBuffer().catch(() => new ArrayBuffer(0))
+      : Promise.resolve(new ArrayBuffer(0));
+  const stderrPromise =
+    proc.stderr && typeof proc.stderr !== 'number'
+      ? new Response(proc.stderr).text().catch(() => '')
+      : Promise.resolve('');
+
+  try {
+    const rawExitCode = await proc.exited.catch(() => 1);
+    let stdoutBuf: ArrayBuffer;
+    let stderrText: string;
+
+    if (timedOut || aborted) {
+      const drainTimeout = new Promise<[ArrayBuffer, string]>((resolve) => {
+        const t = setTimeout(() => resolve([new ArrayBuffer(0), '']), 100);
+        if (typeof t.unref === 'function') t.unref();
+      });
+      [stdoutBuf, stderrText] = await Promise.race([
+        Promise.all([stdoutPromise, stderrPromise]),
+        drainTimeout,
+      ]);
+    } else {
+      [stdoutBuf, stderrText] = await Promise.all([stdoutPromise, stderrPromise]);
+    }
+
+    const stdoutBytes = new Uint8Array(stdoutBuf);
+    const exitCode = timedOut ? 124 : aborted ? 130 : rawExitCode;
+    const stderr = timedOut
+      ? stderrText
+        ? `${stderrText}\nProcess timed out after ${timeoutMs}ms`
+        : `Process timed out after ${timeoutMs}ms`
+      : stderrText;
+
+    return {
+      exitCode,
+      stdout: options.binary ? '' : new TextDecoder().decode(stdoutBytes),
+      stderr,
+      stdoutBytes,
+      ...(timedOut ? { timedOut: true } : {}),
+    };
+  } catch (err) {
+    return {
+      exitCode: timedOut ? 124 : 127,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+      stdoutBytes: new Uint8Array(0),
+      ...(timedOut ? { timedOut: true } : {}),
+    };
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+    if (sigkillTimer) clearTimeout(sigkillTimer);
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onAbort);
+    }
   }
 }
 
@@ -798,6 +909,11 @@ function safeDecodeURIComponent(value: string): string | null {
   }
 }
 
+function areBytesEqual(a: Uint8Array | null, b: Uint8Array): boolean {
+  if (!a || a.byteLength !== b.byteLength) return false;
+  return Buffer.compare(a, b) === 0;
+}
+
 export class LocalSimulatorStreamManager {
   private readonly host: string;
   private readonly requestedPort: number;
@@ -808,6 +924,7 @@ export class LocalSimulatorStreamManager {
     event: StreamInputEvent
   ) => Promise<void> | void;
   private readonly stateFilePath?: string;
+  private readonly wsBackpressureLimitBytes?: number;
 
   private server: Server<StreamWsData> | null = null;
   private readonly streams = new Map<string, ActiveStreamRecord>();
@@ -822,6 +939,14 @@ export class LocalSimulatorStreamManager {
     this.ffmpegPath = options.ffmpegPath;
     this.iosInputHandler = options.iosInputHandler;
     this.stateFilePath = options.stateFilePath;
+    this.wsBackpressureLimitBytes = options.wsBackpressureLimitBytes;
+  }
+
+  private getWsBackpressureLimit(frameByteLength: number): number {
+    if (this.wsBackpressureLimitBytes !== undefined) {
+      return this.wsBackpressureLimitBytes;
+    }
+    return Math.max(frameByteLength * 4, DEFAULT_WS_BACKPRESSURE_LIMIT_BYTES);
   }
 
   get serverUrl(): string | null {
@@ -876,8 +1001,10 @@ export class LocalSimulatorStreamManager {
     const fps = Math.max(1, Math.min(60, Math.round(options.fps ?? 15)));
     const format: StreamFrameFormat = options.format ?? 'png';
     const allowInput = options.allowInput !== false;
+    const abortController = new AbortController();
     const captureFn =
-      options.captureFrame ?? ((dev, fmt) => this.defaultCaptureFrame(dev, fmt));
+      options.captureFrame ??
+      ((dev, fmt) => this.defaultCaptureFrame(dev, fmt, abortController.signal));
 
     let recordPath: string | undefined;
     let recordTempDir: string | undefined;
@@ -895,12 +1022,16 @@ export class LocalSimulatorStreamManager {
       allowInput,
       startedAt: new Date().toISOString(),
       frameCount: 0,
+      droppedFrames: 0,
+      deduplicatedFrames: 0,
       lastFrameBytes: null,
       viewers: new Set(),
       captureFn,
       timer: null,
       loopActive: false,
       captureInFlight: false,
+      capturePromise: null,
+      abortController,
       stopped: false,
       recordPath,
       recordTempDir,
@@ -986,6 +1117,7 @@ export class LocalSimulatorStreamManager {
       clearTimeout(rec.timer);
       rec.timer = null;
     }
+    rec.abortController.abort();
 
     for (const ws of Array.from(rec.viewers)) {
       try {
@@ -996,6 +1128,10 @@ export class LocalSimulatorStreamManager {
     }
     rec.viewers.clear();
     this.streams.delete(id);
+
+    if (rec.capturePromise) {
+      await rec.capturePromise.catch(() => null);
+    }
 
     let recording: StreamRecordingSummary | undefined;
     if (rec.recordPath && rec.recordTempDir) {
@@ -1277,7 +1413,18 @@ export class LocalSimulatorStreamManager {
       })
     );
     if (rec.lastFrameBytes) {
-      ws.send(rec.lastFrameBytes);
+      try {
+        const highWaterMark = this.getWsBackpressureLimit(rec.lastFrameBytes.byteLength);
+        const buffered = typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0;
+        if (buffered <= highWaterMark) {
+          ws.send(rec.lastFrameBytes);
+        } else {
+          rec.droppedFrames += 1;
+        }
+      } catch {
+        rec.viewers.delete(ws);
+        return;
+      }
     }
     this.ensureCaptureLoop(rec);
   }
@@ -1365,6 +1512,7 @@ export class LocalSimulatorStreamManager {
         rec.timer = setTimeout(() => {
           void tick();
         }, delayMs);
+        if (typeof rec.timer.unref === 'function') rec.timer.unref();
       } else {
         rec.loopActive = false;
       }
@@ -1375,58 +1523,89 @@ export class LocalSimulatorStreamManager {
 
   private async captureSingleFrame(rec: ActiveStreamRecord): Promise<Uint8Array | null> {
     if (rec.captureInFlight) return rec.lastFrameBytes;
+    if (rec.stopped) return null;
     rec.captureInFlight = true;
-    try {
-      const frame = await rec.captureFn(rec.device, rec.format);
-      if (!frame || frame.byteLength === 0) {
+    const run = (async (): Promise<Uint8Array | null> => {
+      try {
+        const frame = await rec.captureFn(rec.device, rec.format);
+        if (rec.stopped || !frame || frame.byteLength === 0) {
+          return null;
+        }
+        const isDuplicate = areBytesEqual(rec.lastFrameBytes, frame);
+        rec.lastFrameBytes = frame;
+        rec.frameCount += 1;
+        rec.lastFrameAt = new Date().toISOString();
+        rec.lastError = undefined;
+        if (isDuplicate) {
+          rec.deduplicatedFrames += 1;
+        }
+
+        // Write frame asynchronously to temp recording directory when `--record` is enabled
+        if (rec.recordTempDir && !rec.stopped) {
+          rec.recordedFrames += 1;
+          const ext = rec.format === 'jpeg' ? 'jpg' : 'png';
+          const frameFile = path.join(
+            rec.recordTempDir,
+            `frame-${String(rec.recordedFrames).padStart(6, '0')}.${ext}`
+          );
+          await Bun.write(frameFile, frame);
+        }
+
+        if (rec.stopped) {
+          return null;
+        }
+
+        // Broadcast binary frame to connected viewers (skip byte-identical static frames and backpressured viewers)
+        if (!isDuplicate && rec.viewers.size > 0) {
+          const highWaterMark = this.getWsBackpressureLimit(frame.byteLength);
+          for (const ws of Array.from(rec.viewers)) {
+            try {
+              const buffered =
+                typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0;
+              if (buffered > highWaterMark) {
+                rec.droppedFrames += 1;
+                continue;
+              }
+              ws.send(frame);
+            } catch {
+              rec.viewers.delete(ws);
+            }
+          }
+        }
+        return frame;
+      } catch (err) {
+        if (!rec.stopped) {
+          rec.lastError = err instanceof Error ? err.message : String(err);
+        }
         return null;
-      }
-      rec.lastFrameBytes = frame;
-      rec.frameCount += 1;
-      rec.lastFrameAt = new Date().toISOString();
-      rec.lastError = undefined;
-
-      // Write frame to temp recording directory when `--record` is enabled
-      if (rec.recordTempDir && !rec.stopped) {
-        rec.recordedFrames += 1;
-        const ext = rec.format === 'jpeg' ? 'jpg' : 'png';
-        const frameFile = path.join(
-          rec.recordTempDir,
-          `frame-${String(rec.recordedFrames).padStart(6, '0')}.${ext}`
-        );
-        fs.writeFileSync(frameFile, frame);
-      }
-
-      // Broadcast binary frame to connected viewers
-      for (const ws of Array.from(rec.viewers)) {
-        try {
-          ws.send(frame);
-        } catch {
-          rec.viewers.delete(ws);
+      } finally {
+        rec.captureInFlight = false;
+        rec.capturePromise = null;
+        if (
+          !rec.stopped &&
+          !rec.loopActive &&
+          rec.timer === null &&
+          (rec.viewers.size > 0 || rec.recordPath)
+        ) {
+          this.ensureCaptureLoop(rec);
         }
       }
-      return frame;
-    } catch (err) {
-      rec.lastError = err instanceof Error ? err.message : String(err);
-      return null;
-    } finally {
-      rec.captureInFlight = false;
-      if (!rec.stopped && !rec.loopActive && rec.timer === null && (rec.viewers.size > 0 || rec.recordPath)) {
-        this.ensureCaptureLoop(rec);
-      }
-    }
+    })();
+    rec.capturePromise = run;
+    return run;
   }
 
   private async defaultCaptureFrame(
     device: LocalNativeSimulator,
-    format: StreamFrameFormat
+    format: StreamFrameFormat,
+    signal?: AbortSignal
   ): Promise<Uint8Array | null> {
     if (device.platform === 'ios') {
       const udid = assertSafeDeviceId(device.udid ?? device.id.replace(/^ios-/, ''), 'ios udid');
       const res = await this.runner(
         'xcrun',
         ['simctl', 'io', udid, 'screenshot', `--type=${format}`, '-'],
-        { binary: true, timeoutMs: 5000 }
+        { binary: true, timeoutMs: 5000, signal }
       );
       if (res.exitCode !== 0 || !res.stdoutBytes || res.stdoutBytes.byteLength === 0) {
         throw new Error(`simctl screenshot failed: ${res.stderr.trim()}`);
@@ -1442,6 +1621,7 @@ export class LocalSimulatorStreamManager {
       const res = await this.runner('adb', ['-s', serial, 'exec-out', 'screencap', '-p'], {
         binary: true,
         timeoutMs: 5000,
+        signal,
       });
       if (res.exitCode !== 0 || !res.stdoutBytes || res.stdoutBytes.byteLength === 0) {
         throw new Error(`adb screencap failed: ${res.stderr.trim()}`);
@@ -1519,6 +1699,8 @@ export class LocalSimulatorStreamManager {
       allowInput: rec.allowInput,
       viewerCount: rec.viewers.size,
       frameCount: rec.frameCount,
+      droppedFrames: rec.droppedFrames,
+      deduplicatedFrames: rec.deduplicatedFrames,
       capturing: rec.loopActive || rec.timer !== null || rec.captureInFlight,
       recording: Boolean(rec.recordPath),
       ...(rec.recordPath ? { recordPath: rec.recordPath } : {}),
