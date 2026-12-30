@@ -49,6 +49,21 @@ if (!rawCli.startsWith('#!/usr/bin/env bun')) {
 }
 fs.chmodSync(cliOutPath, 0o755);
 
+// Strip duplicated raw TypeScript `sourcesContent` from the linked CLI sourcemap while
+// keeping `sources`, `names`, and VLQ `mappings` intact for stack-trace symbolication.
+const cliMapPath = path.join(distDir, 'cli.js.map');
+if (fs.existsSync(cliMapPath)) {
+  try {
+    const parsedMap = JSON.parse(fs.readFileSync(cliMapPath, 'utf8')) as Record<string, unknown>;
+    if ('sourcesContent' in parsedMap) {
+      delete parsedMap.sourcesContent;
+      fs.writeFileSync(cliMapPath, JSON.stringify(parsedMap), 'utf8');
+    }
+  } catch {
+    // Keep original sourcemap if malformed
+  }
+}
+
 const runtimeTargets: Array<{ mode: 'full' | 'rn' | 'swiftui'; filename: string }> = [
   { mode: 'full', filename: 'openpeach-browser-runtime.js' },
   { mode: 'rn', filename: 'openpeach-browser-runtime-rn.js' },

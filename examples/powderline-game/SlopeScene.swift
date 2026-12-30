@@ -107,7 +107,7 @@ public enum Mountain {
 /// Tap anywhere to jump, hold in the air to backflip, tap again in the air for a 360.
 @MainActor
 public final class PowderlineEngine {
-    // Tunable gameplay constants (targeted by Quick Mods & AI chat edits)
+    // Tunable gameplay constants (targeted by Quick Mods and good first edits for a coding agent)
     public static let gravity: Double = 920.0
     public static let baseSpeed: Double = 420.0
     public static let jumpVelocity: Double = -430.0
@@ -289,7 +289,7 @@ public final class PowderlineEngine {
         }
     }
 
-    /// Until the first touch the rider plays itself, so the preview is alive while you chat.
+    /// Until the first touch the rider plays itself, so the preview is alive while you edit.
     private func autopilot() {
         let index = Mountain.segmentIndex(riderX)
         let toLip = Mountain.kickerLip(index) - riderX

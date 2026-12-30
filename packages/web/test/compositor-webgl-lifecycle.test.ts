@@ -609,4 +609,26 @@ describe('WebGL CanvasKit persistent surface, 6-invariant dirty-rect clipping, a
     expect(tracker.paintCreated).toBe(tracker.paintDeleted);
     expect(tracker.recorderCreated).toBe(tracker.recorderDeleted);
   });
+
+  test('answers every render, also one that throws, and never sends a screenshot after the graphics context is lost', async () => {
+    const { self, internals, messages } = loadWorkerSandbox();
+    const { ck } = createInstrumentedCanvasKit();
+    const canvas = createMockCanvas();
+    internals.initForTest({ ck, targetCanvas: canvas, width: 402, height: 874, devicePixelRatio: 1 });
+    const answers = () => messages.filter((m) => m.type === 'render_done').length;
+
+    await self.onmessage({ data: { type: 'render', scene: makeScene([]), damageRects: [], frameNumber: 1 } });
+    expect(answers()).toBe(1);
+    const broken = {
+      get children() {
+        throw new Error('broken scene');
+      },
+    };
+    await Promise.allSettled([self.onmessage({ data: { type: 'render', scene: broken, damageRects: [], frameNumber: 2 } })]);
+    expect(answers()).toBe(2);
+
+    canvas.dispatch('webglcontextlost', { preventDefault() {} });
+    await self.onmessage({ data: { type: 'capture_png', requestId: 9, frameNumber: 3 } });
+    expect(messages.at(-1)).toMatchObject({ type: 'capture_png_result', requestId: 9, ok: false });
+  });
 });

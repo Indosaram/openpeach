@@ -50,6 +50,9 @@ describe('Dashboard connectWebSocket stale-socket invariants', () => {
       'nativeBuildStudio',
       'setTimeout',
       'clearTimeout',
+      'studioAccess',
+      'onStreamOpened',
+      'onStreamClosed',
       `let ws = null;\n${snippet}\nreturn { connectWebSocket, getWs: () => ws };`,
     );
 
@@ -63,6 +66,9 @@ describe('Dashboard connectWebSocket stale-socket invariants', () => {
         scheduledTimers.push(fn);
         return scheduledTimers.length;
       },
+      () => {},
+      { socketPath: (socketPath: string) => socketPath },
+      () => {},
       () => {},
     ) as { connectWebSocket: () => void; getWs: () => FakeSocket | null };
 

@@ -178,6 +178,9 @@ struct CanvasCommand {
   TextData text;
   uint32_t image_id = 0;
   uint32_t rendering_mode = OP_IMAGE_RENDERING_ORIGINAL;
+  uint32_t gradient_kind = OP_GRADIENT_LINEAR;
+  std::array<double, 4> gradient_geometry = {0.0, 0.0, 0.0, 0.0};
+  std::vector<std::pair<double, Rgba>> gradient_stops;
 };
 
 struct LayerNode {
@@ -769,6 +772,24 @@ class BinaryReader {
                readF64(out.rect_w) && readF64(out.rect_h);
       case OP_VCMD_SAVE_LAYER:
         return readF64(out.opacity) && readU32(out.blend_mode);
+      case OP_VCMD_FILL_GRADIENT: {
+        if (!readU32(out.gradient_kind)) return false;
+        for (double& value : out.gradient_geometry) {
+          if (!readF64(value)) return false;
+        }
+        uint32_t stop_count = 0;
+        if (!readU32(out.fill_rule) || !readU32(stop_count)) return false;
+        for (uint32_t i = 0; i < stop_count; ++i) {
+          std::pair<double, Rgba> stop;
+          if (!readF64(stop.first) || !readColor(stop.second)) return false;
+          out.gradient_stops.push_back(stop);
+        }
+        if (!readPath(out.path)) return false;
+        out.path.setFillType(out.fill_rule == OP_FILL_RULE_EVEN_ODD
+                                 ? SkPathFillType::kEvenOdd
+                                 : SkPathFillType::kWinding);
+        return true;
+      }
       default:
         return false;
     }
@@ -3404,6 +3425,35 @@ struct op_compositor {
           fill_paint.setColor(cmd.color.toSkColor(cur.opacity));
           fill_paint.setBlendMode(cur.blend_mode);
           canvas->drawPath(cmd.path, fill_paint);
+          break;
+        }
+        case OP_VCMD_FILL_GRADIENT: {
+          if (cmd.path.isEmpty() || cur.opacity <= 0.0 || cmd.gradient_stops.empty()) break;
+          const auto& g = cmd.gradient_geometry;
+          const bool radial = cmd.gradient_kind == OP_GRADIENT_RADIAL;
+          // Skia's stops run from the center, so a start radius becomes an offset for the first stop.
+          const double inner = radial ? std::max(0.0, g[2]) : 0.0;
+          const double outer = radial ? std::max(inner + 1e-6, g[3]) : 1.0;
+          std::vector<SkColor> colors;
+          std::vector<SkScalar> positions;
+          for (const auto& [location, color] : cmd.gradient_stops) {
+            colors.push_back(color.toSkColor(cur.opacity));
+            positions.push_back(static_cast<SkScalar>((inner + (outer - inner) * location) / outer));
+          }
+          SkPaint gradient_paint;
+          gradient_paint.setAntiAlias(true);
+          gradient_paint.setBlendMode(cur.blend_mode);
+          const SkPoint pts[2] = {
+              SkPoint::Make(static_cast<SkScalar>(g[0]), static_cast<SkScalar>(g[1])),
+              SkPoint::Make(static_cast<SkScalar>(g[2]), static_cast<SkScalar>(g[3])),
+          };
+          const int count = static_cast<int>(colors.size());
+          gradient_paint.setShader(
+              radial ? SkGradientShader::MakeRadial(pts[0], static_cast<SkScalar>(outer), colors.data(),
+                                                    positions.data(), count, SkTileMode::kClamp)
+                     : SkGradientShader::MakeLinear(pts, colors.data(), positions.data(), count,
+                                                    SkTileMode::kClamp));
+          canvas->drawPath(cmd.path, gradient_paint);
           break;
         }
         case OP_VCMD_STROKE_PATH: {

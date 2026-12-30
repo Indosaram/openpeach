@@ -3395,5 +3395,7 @@ export function unstable_batchedUpdates<T>(callback: () => T): T {
   return callback();
 }
 
+export * as openpeachKit from './openpeach-kit.ts';
+
 
 

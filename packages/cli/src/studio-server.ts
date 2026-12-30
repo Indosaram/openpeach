@@ -2,14 +2,24 @@
  * OpenPeach "Develop iOS in iOS" Studio Backend
  *
  * Provides LAN discovery + terminal QR rendering, path-confined Swift file R/W,
- * atomic snapshot/undo stack, zero-API-key Quick-Mod recipes, new-game template
- * scaffolding, multi-provider AI chat-to-code with compile-error auto-repair,
- * and the `/api/studio/*` REST API handler.
+ * atomic snapshot/undo stack, Quick-Mod recipes, new-game template scaffolding, the bridge
+ * to the preview tab, and the `/api/studio/*` REST API handler that the page and external
+ * coding agents use.
  */
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createSerialQueue } from './serial-queue.ts';
+import type { StudioAccess } from './studio-access.ts';
+import {
+  StudioBuildFailure,
+  type StudioActivitySource,
+  type StudioChange,
+  type StudioEditStat,
+  type StudioLive,
+} from './studio-live.ts';
 
 // ---------------------------------------------------------------------------
 // LAN Discovery & Terminal QR Code
@@ -322,12 +332,21 @@ export function renderQrSvg(text: string): string {
 
 export class StudioPathError extends Error {
   readonly statusCode: number;
-  constructor(message: string, statusCode = 403) {
+  readonly code: string;
+  constructor(message: string, statusCode = 403, code = ERROR_CODES[statusCode] ?? 'failed') {
     super(message);
     this.name = 'StudioPathError';
     this.statusCode = statusCode;
+    this.code = code;
   }
 }
+
+const ERROR_CODES: Record<number, string> = {
+  400: 'invalid',
+  403: 'forbidden',
+  404: 'not_found',
+  413: 'too_large',
+};
 
 export interface StudioQuickMod {
   id: string;
@@ -695,16 +714,13 @@ const BLOCKED_SEGMENTS_LOWER = new Set([
   '.omo',
 ]);
 
-const DENIED_WRITE_BASENAMES_LOWER = new Set([
-  'package.swift',
-  'package.resolved',
-]);
+/** SwiftPM manifests run code on this machine, so Studio neither writes nor deletes them. */
+const PACKAGE_MANIFEST_RE = /^package(?:(?:@swift-[^/]+)?\.swift|\.resolved)$/i;
 
 const MAX_FILE_PUT_BYTES = 1024 * 1024; // 1 MB
-const MAX_CHAT_POST_BYTES = 256 * 1024; // 256 KB
+const MAX_EDIT_POST_BYTES = 4 * 1024 * 1024; // 4 MB
 const MAX_SMALL_POST_BYTES = 16 * 1024; // 16 KB
 const MAX_PREVIEW_RESULT_BYTES = 4 * 1024 * 1024; // 4 MB
-const MAX_HISTORY_CONTENT_CHARS = 16 * 1024;
 
 // ---------------------------------------------------------------------------
 // Snapshot & Undo Types
@@ -714,9 +730,13 @@ export interface FileSnapshotEntry {
   relPath: string;
   existed: boolean;
   previousContent: string | null;
+  /** Hash of what Studio left in the file, or null when it deleted it. */
+  writtenHash: string | null;
 }
 
 export interface UndoSnapshot {
+  /** The activity that made the change; set when the change is kept. */
+  activityId?: string;
   label: string;
   timestampMs: number;
   files: FileSnapshotEntry[];
@@ -727,188 +747,147 @@ export interface StudioEdit {
   content: string;
 }
 
+/** A change already on disk, with what is needed to take it back. */
+export interface AppliedChange {
+  editedPaths: string[];
+  snapshot: UndoSnapshot;
+}
+
+function hashContent(content: string | Uint8Array): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
 // ---------------------------------------------------------------------------
-// LLM Provider Types & Helpers
+// Preview bridge
 // ---------------------------------------------------------------------------
-
-export type LlmProviderKind = 'openai' | 'anthropic' | 'gemini';
-
-export interface StudioChatProviderConfig {
-  provider?: LlmProviderKind | 'auto';
-  apiKey?: string;
-  baseUrl?: string;
-  model?: string;
-}
-
-export interface ResolvedLlmProvider {
-  provider: LlmProviderKind;
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-}
-
-export interface StudioChatMessage {
-  role: 'user' | 'assistant';
-  content: string;
-}
-
-export interface StudioAgentStep {
-  step: number;
-  tool: string;
-  summary: string;
-  ok: boolean;
-  durationMs: number;
-}
 
 export type StudioControlOwner = 'user' | 'ai';
-
-export type StudioStreamEvent =
-  | {
-      type: 'control';
-      owner: StudioControlOwner;
-      label: string;
-      action?: string;
-    }
-  | {
-      type: 'step';
-      step: number;
-      tool: string;
-      summary: string;
-      ok: boolean;
-      status: 'running' | 'done';
-      durationMs?: number;
-    }
-  | {
-      type: 'preview_action';
-      requestId: string;
-      action: 'snapshot' | 'tap';
-      x?: number;
-      y?: number;
-      summary: string;
-    }
-  | {
-      type: 'done';
-      result: StudioChatResult & { canUndo?: boolean; undoDepth?: number };
-    }
-  | {
-      type: 'error';
-      error: string;
-    };
 
 export interface StudioPreviewActionRequest {
   action: 'snapshot' | 'tap';
   x?: number;
   y?: number;
-  requestId?: string;
 }
 
-export interface StudioPreviewActionResult {
-  ok: boolean;
-  canceledByUser?: boolean;
-  timedOut?: boolean;
-  note?: string;
+export type StudioPreviewErrorCode =
+  | 'no_preview'
+  | 'preview_timeout'
+  | 'app_crashed'
+  | 'reloading'
+  | 'preview_failed';
+
+export interface StudioPreviewFailure {
+  ok: false;
+  code: StudioPreviewErrorCode;
+  error: string;
+  version?: number;
+}
+
+export interface StudioPreviewCapture {
+  ok: true;
+  version?: number;
+  texts: string[];
   pngBase64?: string;
   mimeType?: 'image/png' | 'image/jpeg';
   imageDimensions?: { width: number; height: number };
   viewport?: { width: number; height: number };
-  frameNumber?: number;
-  texts?: string[];
 }
 
+export type StudioPreviewActionResult = StudioPreviewCapture | StudioPreviewFailure;
+
+/** Long enough for a tab to finish booting an app that was just rebuilt. */
+const PREVIEW_TIMEOUT_MS = 15_000;
+
+/**
+ * Runs preview actions in one open Studio tab. An action takes control from the person only while it
+ * runs, and the person can take it back at any moment.
+ */
 export class StudioPreviewBridge {
-  private _controlOwner: StudioControlOwner = 'user';
-  private nextIdSeq = 0;
-  private readonly pending = new Map<
-    string,
-    {
-      resolve: (result: StudioPreviewActionResult) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
+  private readonly timeoutMs: number;
+  private readonly onControl: (owner: StudioControlOwner, action?: string) => void;
+  /** In the order the tabs were last seen on screen, latest last. */
+  private readonly tabs = new Map<string, { visible: boolean; send: (payload: Record<string, unknown>) => void }>();
+  private owner: StudioControlOwner = 'user';
+  private pending: { requestId: string; tabId: string; settle: (result: StudioPreviewActionResult) => void } | null = null;
+  private readonly inTurn = createSerialQueue();
+
+  constructor(
+    options: { timeoutMs?: number; onControl?: (owner: StudioControlOwner, action?: string) => void } = {}
+  ) {
+    this.timeoutMs = options.timeoutMs ?? PREVIEW_TIMEOUT_MS;
+    this.onControl = options.onControl ?? (() => {});
+  }
 
   get controlOwner(): StudioControlOwner {
-    return this._controlOwner;
+    return this.owner;
   }
 
-  get pendingCount(): number {
-    return this.pending.size;
+  get tabCount(): number {
+    return this.tabs.size;
   }
 
-  createRequestId(): string {
-    this.nextIdSeq += 1;
-    return `preview_${this.nextIdSeq}_${Date.now()}`;
+  updateTab(tabId: string, visible: boolean, send: (payload: Record<string, unknown>) => void): void {
+    if (visible) this.tabs.delete(tabId);
+    this.tabs.set(tabId, { visible, send });
   }
 
-  setControlOwner(owner: StudioControlOwner): void {
-    this._controlOwner = owner;
+  removeTab(tabId: string): void {
+    this.tabs.delete(tabId);
+    if (this.pending?.tabId === tabId) {
+      this.pending.settle({ ok: false, code: 'preview_failed', error: 'The Studio tab was closed during the action' });
+    }
+  }
+
+  setControlOwner(owner: StudioControlOwner, action?: string): void {
+    this.owner = owner;
+    this.onControl(owner, action);
     if (owner === 'user') {
-      const entries = Array.from(this.pending.entries());
-      this.pending.clear();
-      for (const [, entry] of entries) {
-        clearTimeout(entry.timer);
-        entry.resolve({
-          ok: false,
-          canceledByUser: true,
-          note: 'User took over control',
-        });
-      }
+      this.pending?.settle({ ok: false, code: 'preview_failed', error: 'The person took over control of the app' });
     }
   }
 
-  requestPreviewAction(
-    params: StudioPreviewActionRequest,
-    broadcastFn: (payload: Record<string, unknown>) => void,
-    timeoutMs = 5000
-  ): Promise<StudioPreviewActionResult> {
-    if (this._controlOwner === 'user') {
-      return Promise.resolve({
-        ok: false,
-        canceledByUser: true,
-        note: 'User took over control',
+  /** The tab on screen most recently, or the latest hidden one when none is on screen. */
+  private pickTab(): string | undefined {
+    const ids = [...this.tabs.keys()];
+    return ids.findLast((id) => this.tabs.get(id)?.visible) ?? ids.at(-1);
+  }
+
+  run(request: StudioPreviewActionRequest): Promise<StudioPreviewActionResult> {
+    return this.inTurn(() => this.perform(request));
+  }
+
+  private async perform(request: StudioPreviewActionRequest): Promise<StudioPreviewActionResult> {
+    const tabId = this.pickTab();
+    const tab = tabId === undefined ? undefined : this.tabs.get(tabId);
+    if (tabId === undefined || !tab) {
+      return { ok: false, code: 'no_preview', error: 'No Studio tab is open' };
+    }
+    const requestId = crypto.randomUUID();
+    this.setControlOwner('ai', request.action);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await new Promise<StudioPreviewActionResult>((settle) => {
+        this.pending = { requestId, tabId, settle };
+        timer = setTimeout(() => {
+          settle({
+            ok: false,
+            code: 'preview_timeout',
+            error: `The Studio tab did not answer the ${request.action} within ${this.timeoutMs} ms`,
+          });
+        }, this.timeoutMs);
+        tab.send({ type: 'studio_preview_cmd', requestId, ...request });
       });
+    } finally {
+      clearTimeout(timer);
+      this.pending = null;
+      this.setControlOwner('user');
     }
-
-    const requestId = params.requestId?.trim() || this.createRequestId();
-
-    return new Promise<StudioPreviewActionResult>((resolve) => {
-      const timer = setTimeout(() => {
-        if (!this.pending.has(requestId)) return;
-        this.pending.delete(requestId);
-        resolve({
-          ok: false,
-          timedOut: true,
-          note: `Preview action "${params.action}" timed out after ${timeoutMs}ms`,
-        });
-      }, Math.max(1, timeoutMs));
-
-      this.pending.set(requestId, { resolve, timer });
-
-      const cmd: Record<string, unknown> = {
-        type: 'studio_preview_cmd',
-        requestId,
-        action: params.action,
-      };
-      if (params.x !== undefined) cmd.x = params.x;
-      if (params.y !== undefined) cmd.y = params.y;
-      broadcastFn(cmd);
-    });
   }
 
-  resolveResult(requestId: string, payload: Partial<StudioPreviewActionResult>): boolean {
-    const entry = this.pending.get(requestId);
-    if (!entry) return false;
-    this.pending.delete(requestId);
-    clearTimeout(entry.timer);
-    entry.resolve({
-      ok: payload.ok ?? true,
-      ...(payload.pngBase64 !== undefined ? { pngBase64: payload.pngBase64 } : {}),
-      ...(payload.mimeType !== undefined ? { mimeType: payload.mimeType } : {}),
-      ...(payload.imageDimensions !== undefined ? { imageDimensions: payload.imageDimensions } : {}),
-      ...(payload.viewport !== undefined ? { viewport: payload.viewport } : {}),
-      ...(payload.frameNumber !== undefined ? { frameNumber: payload.frameNumber } : {}),
-      ...(Array.isArray(payload.texts) ? { texts: payload.texts } : {}),
-      ...(payload.note !== undefined ? { note: payload.note } : {}),
-    });
+  /** Whether an action was still waiting for this answer. */
+  resolveResult(requestId: string, result: StudioPreviewActionResult): boolean {
+    if (this.pending?.requestId !== requestId) return false;
+    this.pending.settle(result);
     return true;
   }
 }
@@ -992,7 +971,11 @@ export class StudioTunnelManager {
   private provider: TunnelProviderKind | null = null;
   private publicUrl: string | null = null;
   private lastError: string | undefined = undefined;
+  /** The tunnel process, from the moment it is spawned. */
   private proc: TunnelSpawnedProcess | null = null;
+  private starting: Promise<TunnelStatus> | null = null;
+  /** Ends the wait for the public URL of a tunnel that is still starting. */
+  private abandonStart: (() => void) | null = null;
 
   constructor(options: StudioTunnelManagerOptions = {}) {
     this.spawnFn = options.spawnFn ?? defaultTunnelSpawnFn;
@@ -1029,7 +1012,15 @@ export class StudioTunnelManager {
     };
   }
 
-  async start(localPort: number, preferredProvider?: string): Promise<TunnelStatus> {
+  /** Callers that ask while a tunnel is starting share that start. */
+  start(localPort: number, preferredProvider?: string): Promise<TunnelStatus> {
+    this.starting ??= this.openTunnel(localPort, preferredProvider).finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  private async openTunnel(localPort: number, preferredProvider?: string): Promise<TunnelStatus> {
     if (this.active && this.publicUrl) {
       return this.getStatus();
     }
@@ -1103,6 +1094,7 @@ export class StudioTunnelManager {
         error: this.lastError,
       };
     }
+    this.proc = spawned;
 
     const foundUrl = await new Promise<string | null>((resolve) => {
       let settled = false;
@@ -1113,8 +1105,10 @@ export class StudioTunnelManager {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        this.abandonStart = null;
         resolve(url);
       };
+      this.abandonStart = () => finish(null);
 
       const timer = setTimeout(() => {
         finish(null);
@@ -1164,6 +1158,18 @@ export class StudioTunnelManager {
       }
     });
 
+    // stop() took the process away while the tunnel was starting.
+    if (this.proc !== spawned) {
+      return {
+        ok: false,
+        active: false,
+        provider: null,
+        publicUrl: null,
+        availableProviders,
+        error: 'The tunnel was stopped before it was ready',
+      };
+    }
+
     if (!foundUrl) {
       try {
         spawned.kill();
@@ -1188,7 +1194,6 @@ export class StudioTunnelManager {
     this.active = true;
     this.provider = chosen;
     this.publicUrl = foundUrl;
-    this.proc = spawned;
     this.lastError = undefined;
 
     if (spawned.exited) {
@@ -1221,6 +1226,7 @@ export class StudioTunnelManager {
         // ignore
       }
     }
+    this.abandonStart?.();
     this.active = false;
     this.provider = null;
     this.publicUrl = null;
@@ -1229,32 +1235,11 @@ export class StudioTunnelManager {
   }
 }
 
-export interface StudioChatOptions {
-  message: string;
-  history?: StudioChatMessage[];
-  providerConfig?: StudioChatProviderConfig;
-  rebuild?: () => Promise<void>;
-  onReloadBroadcast?: (changedFile: string) => void;
-  previewReloadSettleMs?: number;
-  fetchFn?: typeof fetch;
-  env?: Record<string, string | undefined>;
-  maxRepairAttempts?: number;
-  maxAgentSteps?: number;
-  onEvent?: (ev: StudioStreamEvent) => void;
-  previewBridge?: StudioPreviewBridge;
-  broadcastFn?: (payload: Record<string, unknown>) => void;
-}
-
-export interface StudioEditStat {
-  path: string;
-  added: number;
-  removed: number;
-}
-
 /** Line-level diff size: everything outside the longest common subsequence. */
 export function countLineChanges(before: string, after: string): { added: number; removed: number } {
-  const a = before === '' ? [] : before.split('\n');
-  const b = after === '' ? [] : after.split('\n');
+  const lines = (text: string): string[] => (text === '' ? [] : text.replace(/\n$/, '').split('\n'));
+  const a = lines(before);
+  const b = lines(after);
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let endA = a.length;
@@ -1276,609 +1261,6 @@ export function countLineChanges(before: string, after: string): { added: number
   return { added: endB - start - common, removed: endA - start - common };
 }
 
-export interface StudioChatResult {
-  ok: boolean;
-  mode: 'chat' | 'no-api-key' | 'compile-error';
-  reply: string;
-  provider?: LlmProviderKind;
-  edits: string[];
-  editStats?: StudioEditStat[];
-  repaired: boolean;
-  repairAttempts: number;
-  rolledBack?: boolean;
-  error?: string;
-  suggestedMods?: readonly StudioQuickMod[];
-  agentSteps: StudioAgentStep[];
-}
-
-export function resolveLlmProvider(
-  providerConfig?: StudioChatProviderConfig,
-  env: Record<string, string | undefined> = process.env
-): ResolvedLlmProvider | null {
-  const cfgKey = providerConfig?.apiKey?.trim();
-  if (cfgKey) {
-    let provider: LlmProviderKind;
-    if (
-      providerConfig?.provider === 'openai' ||
-      providerConfig?.provider === 'anthropic' ||
-      providerConfig?.provider === 'gemini'
-    ) {
-      provider = providerConfig.provider;
-    } else if (cfgKey.startsWith('sk-ant-')) {
-      provider = 'anthropic';
-    } else if (cfgKey.startsWith('AIza')) {
-      provider = 'gemini';
-    } else {
-      provider = 'openai';
-    }
-
-    if (provider === 'anthropic') {
-      return {
-        provider,
-        apiKey: cfgKey,
-        baseUrl: (providerConfig?.baseUrl?.trim() || 'https://api.anthropic.com').replace(/\/+$/, ''),
-        model: providerConfig?.model?.trim() || env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-latest',
-      };
-    }
-    if (provider === 'gemini') {
-      return {
-        provider,
-        apiKey: cfgKey,
-        baseUrl: (providerConfig?.baseUrl?.trim() || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
-        model: providerConfig?.model?.trim() || env.GEMINI_MODEL || 'gemini-2.5-flash',
-      };
-    }
-    return {
-      provider: 'openai',
-      apiKey: cfgKey,
-      baseUrl: (providerConfig?.baseUrl?.trim() || env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
-      model: providerConfig?.model?.trim() || env.OPENAI_MODEL || 'gpt-4o-mini',
-    };
-  }
-
-  if (env.OPENAI_API_KEY?.trim()) {
-    return {
-      provider: 'openai',
-      apiKey: env.OPENAI_API_KEY.trim(),
-      baseUrl: (env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, ''),
-      model: env.OPENAI_MODEL?.trim() || 'gpt-4o-mini',
-    };
-  }
-  if (env.ANTHROPIC_API_KEY?.trim()) {
-    return {
-      provider: 'anthropic',
-      apiKey: env.ANTHROPIC_API_KEY.trim(),
-      baseUrl: (env.ANTHROPIC_BASE_URL?.trim() || 'https://api.anthropic.com').replace(/\/+$/, ''),
-      model: env.ANTHROPIC_MODEL?.trim() || 'claude-3-5-sonnet-latest',
-    };
-  }
-  if (env.GEMINI_API_KEY?.trim()) {
-    return {
-      provider: 'gemini',
-      apiKey: env.GEMINI_API_KEY.trim(),
-      baseUrl: (env.GEMINI_BASE_URL?.trim() || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
-      model: env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
-    };
-  }
-  return null;
-}
-
-interface ParsedLlmResponse {
-  reply: string;
-  edits: StudioEdit[];
-}
-
-type StudioAgentToolName =
-  | 'list_files'
-  | 'read_file'
-  | 'search_code'
-  | 'write_file'
-  | 'delete_file'
-  | 'build_and_check'
-  | 'preview_inspect'
-  | 'preview_tap';
-
-const STUDIO_AGENT_TOOL_NAMES = new Set<string>([
-  'list_files',
-  'read_file',
-  'search_code',
-  'write_file',
-  'delete_file',
-  'build_and_check',
-  'preview_inspect',
-  'preview_tap',
-]);
-
-const MAX_AGENT_READ_BYTES = 24 * 1024;
-const MAX_AGENT_SEARCH_MATCHES = 30;
-
-interface OpenAiToolCall {
-  id: string;
-  type: 'function';
-  function: {
-    name: string;
-    arguments: string;
-  };
-}
-
-type AgentConversationMessage =
-  | { role: 'user'; content: string; imageBase64?: string; imageMimeType?: 'image/png' | 'image/jpeg' }
-  | { role: 'assistant'; content: string | null; tool_calls?: OpenAiToolCall[] }
-  | { role: 'tool'; tool_call_id: string; name: string; content: string };
-
-interface ParsedAgentToolCall {
-  id: string;
-  tool: StudioAgentToolName;
-  args: Record<string, unknown>;
-  thought?: string;
-  native: boolean;
-}
-
-interface LlmCallResult {
-  rawText: string;
-  nativeToolCalls: OpenAiToolCall[];
-}
-
-const STUDIO_OPENAI_TOOLS = [
-  {
-    type: 'function',
-    function: {
-      name: 'list_files',
-      description: 'List all confined .swift and .json files in the current Swift project.',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'read_file',
-      description: 'Read a confined file inside the project (capped at 24KB).',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative path inside the project' },
-        },
-        required: ['path'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'search_code',
-      description: 'Case-insensitive substring search across project .swift files (capped at 30 matches).',
-      parameters: {
-        type: 'object',
-        properties: {
-          query: { type: 'string', description: 'Substring to search for' },
-        },
-        required: ['query'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'write_file',
-      description: 'Write or create a confined .swift or .json file inside the project.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative .swift or .json path' },
-          content: { type: 'string', description: 'Complete file contents' },
-        },
-        required: ['path', 'content'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'delete_file',
-      description: 'Delete a confined .swift or .json file inside the project.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative .swift or .json path to delete' },
-        },
-        required: ['path'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'build_and_check',
-      description: 'Compile the SwiftWasm project and return compiler diagnostics if any.',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'preview_inspect',
-      description: 'Inspect the live connected browser preview: captures a live snapshot, visible UI texts, viewport, and frame number.',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'preview_tap',
-      description: 'Tap the live connected browser preview at normalized coordinates (x, y in 0..1) and return the updated snapshot and visible UI texts.',
-      parameters: {
-        type: 'object',
-        properties: {
-          x: { type: 'number', description: 'Normalized horizontal coordinate in 0..1' },
-          y: { type: 'number', description: 'Normalized vertical coordinate in 0..1' },
-        },
-        required: ['x', 'y'],
-        additionalProperties: false,
-      },
-    },
-  },
-] as const;
-
-function tryParseJsonObject(rawText: string): Record<string, unknown> | null {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1]!.trim() : trimmed;
-
-  const parseAttempt = (s: string): unknown => {
-    try {
-      return JSON.parse(s);
-    } catch {
-      const start = s.indexOf('{');
-      const end = s.lastIndexOf('}');
-      if (start !== -1 && end > start) {
-        try {
-          return JSON.parse(s.slice(start, end + 1));
-        } catch {
-          return null;
-        }
-      }
-      return null;
-    }
-  };
-
-  const parsed = parseAttempt(candidate);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return null;
-  }
-  return parsed as Record<string, unknown>;
-}
-
-function parseAgentJsonToolCall(rawText: string, stepIndex: number): ParsedAgentToolCall | null {
-  const obj = tryParseJsonObject(rawText);
-  if (!obj) return null;
-  if (typeof obj.tool !== 'string' || !STUDIO_AGENT_TOOL_NAMES.has(obj.tool)) {
-    return null;
-  }
-  const rawArgs = obj.args;
-  const args: Record<string, unknown> =
-    rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-      ? (rawArgs as Record<string, unknown>)
-      : {};
-  return {
-    id: `json_tool_${stepIndex}`,
-    tool: obj.tool as StudioAgentToolName,
-    args,
-    thought: typeof obj.thought === 'string' ? obj.thought : undefined,
-    native: false,
-  };
-}
-
-function parseLlmJsonResponse(rawText: string): ParsedLlmResponse {
-  const trimmed = rawText.trim();
-  const obj = tryParseJsonObject(trimmed);
-  if (!obj) {
-    return { reply: trimmed || 'No changes suggested.', edits: [] };
-  }
-
-  const reply = typeof obj.reply === 'string' && obj.reply.trim() ? obj.reply.trim() : 'Updated your Swift project.';
-  const edits: StudioEdit[] = [];
-  if (Array.isArray(obj.edits)) {
-    for (const item of obj.edits) {
-      if (
-        item &&
-        typeof item === 'object' &&
-        typeof (item as { path?: unknown }).path === 'string' &&
-        typeof (item as { content?: unknown }).content === 'string'
-      ) {
-        edits.push({
-          path: (item as { path: string }).path,
-          content: (item as { content: string }).content,
-        });
-      }
-    }
-  }
-  return { reply, edits };
-}
-
-function redactSecret(text: string, secret?: string): string {
-  let out = text.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
-  if (secret && secret.length > 0) {
-    out = out.split(secret).join('[REDACTED]');
-    const encoded = encodeURIComponent(secret);
-    if (encoded !== secret) {
-      out = out.split(encoded).join('[REDACTED]');
-    }
-  }
-  return out;
-}
-
-function validateLlmBaseUrl(rawUrl: string): void {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new StudioPathError('Invalid LLM baseUrl', 400);
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new StudioPathError(`Unsupported LLM baseUrl protocol: ${parsed.protocol}`, 400);
-  }
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    hostname === '169.254.169.254' ||
-    hostname.startsWith('169.254.') ||
-    hostname === 'metadata.google.internal'
-  ) {
-    throw new StudioPathError('Blocked LLM baseUrl host', 400);
-  }
-  const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
-  if (parsed.protocol !== 'https:' && !isLoopback) {
-    throw new StudioPathError('LLM baseUrl must use https: (http: is only permitted for localhost/127.0.0.1)', 400);
-  }
-}
-
-function stripDataUrlPrefix(base64: string): string {
-  const idx = base64.indexOf('base64,');
-  return idx !== -1 ? base64.slice(idx + 'base64,'.length).trim() : base64.trim();
-}
-
-const MAX_RETAINED_VISION_IMAGES = 2;
-
-function compactConversationImages(
-  messages: AgentConversationMessage[],
-  maxImages: number = MAX_RETAINED_VISION_IMAGES
-): AgentConversationMessage[] {
-  const imageIndices: number[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i]!;
-    if (m.role === 'user' && m.imageBase64) {
-      imageIndices.push(i);
-    }
-  }
-  if (imageIndices.length <= maxImages) {
-    return messages;
-  }
-  const keepSet = new Set(imageIndices.slice(-maxImages));
-  return messages.map((m, idx) => {
-    if (m.role === 'user' && m.imageBase64 && !keepSet.has(idx)) {
-      return {
-        role: 'user',
-        content: `${m.content}\n[earlier screenshot omitted to preserve context window]`,
-      };
-    }
-    return m;
-  });
-}
-
-async function callLlmProvider(
-  resolved: ResolvedLlmProvider,
-  systemPrompt: string,
-  rawMessages: AgentConversationMessage[],
-  fetchFn: typeof fetch,
-  options: { enableTools?: boolean } = {}
-): Promise<LlmCallResult> {
-  validateLlmBaseUrl(resolved.baseUrl);
-  const messages = compactConversationImages(rawMessages);
-  const timeoutSignal =
-    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-      ? AbortSignal.timeout(60_000)
-      : undefined;
-
-  if (resolved.provider === 'openai') {
-    const url = `${resolved.baseUrl}/chat/completions`;
-    const serializedMessages = messages.map((m) => {
-      if (m.role === 'tool') {
-        return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content };
-      }
-      if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
-        return { role: 'assistant', content: m.content, tool_calls: m.tool_calls };
-      }
-      if (m.role === 'user' && m.imageBase64) {
-        const cleanB64 = stripDataUrlPrefix(m.imageBase64);
-        const mime = m.imageMimeType ?? 'image/png';
-        return {
-          role: 'user',
-          content: [
-            { type: 'text', text: m.content },
-            { type: 'image_url', image_url: { url: `data:${mime};base64,${cleanB64}`, detail: 'high' } },
-          ],
-        };
-      }
-      return { role: m.role, content: m.content ?? '' };
-    });
-
-    const payload: Record<string, unknown> = {
-      model: resolved.model,
-      response_format: { type: 'json_object' },
-      messages: [{ role: 'system', content: systemPrompt }, ...serializedMessages],
-    };
-    if (options.enableTools) {
-      payload.tools = STUDIO_OPENAI_TOOLS;
-      payload.tool_choice = 'auto';
-    }
-
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${resolved.apiKey}`,
-      },
-      body: JSON.stringify(payload),
-      ...(timeoutSignal ? { signal: timeoutSignal } : {}),
-    });
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(redactSecret(`OpenAI API error (${res.status}): ${body.slice(0, 300)}`, resolved.apiKey));
-    }
-    const data = (await res.json()) as {
-      choices?: Array<{
-        message?: {
-          content?: string | null;
-          tool_calls?: OpenAiToolCall[];
-        };
-      }>;
-    };
-    const msg = data.choices?.[0]?.message;
-    const nativeToolCalls = Array.isArray(msg?.tool_calls)
-      ? msg.tool_calls.filter(
-          (tc) =>
-            tc &&
-            typeof tc.id === 'string' &&
-            tc.function &&
-            typeof tc.function.name === 'string'
-        )
-      : [];
-    return {
-      rawText: typeof msg?.content === 'string' ? msg.content : '',
-      nativeToolCalls,
-    };
-  }
-
-  if (resolved.provider === 'anthropic') {
-    const url = `${resolved.baseUrl}/v1/messages`;
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': resolved.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: resolved.model,
-        max_tokens: 4096,
-        system: systemPrompt,
-        messages: messages.map((m) => {
-          if (m.role === 'user' && m.imageBase64) {
-            return {
-              role: 'user',
-              content: [
-                { type: 'text', text: m.content },
-                {
-                  type: 'image',
-                  source: {
-                    type: 'base64',
-                    media_type: m.imageMimeType ?? 'image/png',
-                    data: stripDataUrlPrefix(m.imageBase64),
-                  },
-                },
-              ],
-            };
-          }
-          return {
-            role: m.role === 'assistant' ? 'assistant' : 'user',
-            content: m.content ?? '',
-          };
-        }),
-      }),
-      ...(timeoutSignal ? { signal: timeoutSignal } : {}),
-    });
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(redactSecret(`Anthropic API error (${res.status}): ${body.slice(0, 300)}`, resolved.apiKey));
-    }
-    const data = (await res.json()) as {
-      content?: Array<{ type?: string; text?: string }>;
-    };
-    const textBlock = data.content?.find((b) => b.type === 'text' && typeof b.text === 'string');
-    return { rawText: textBlock?.text ?? '', nativeToolCalls: [] };
-  }
-
-  // Google Gemini generateContent (API key sent via x-goog-api-key header, never URL query param)
-  const url = `${resolved.baseUrl}/v1beta/models/${encodeURIComponent(resolved.model)}:generateContent`;
-  const res = await fetchFn(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': resolved.apiKey,
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: messages.map((m) => {
-        if (m.role === 'user' && m.imageBase64) {
-          return {
-            role: 'user',
-            parts: [
-              { text: m.content },
-              {
-                inlineData: {
-                  mimeType: m.imageMimeType ?? 'image/png',
-                  data: stripDataUrlPrefix(m.imageBase64),
-                },
-              },
-            ],
-          };
-        }
-        return {
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content ?? '' }],
-        };
-      }),
-      generationConfig: { responseMimeType: 'application/json' },
-    }),
-    ...(timeoutSignal ? { signal: timeoutSignal } : {}),
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(redactSecret(`Gemini API error (${res.status}): ${body.slice(0, 300)}`, resolved.apiKey));
-  }
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  return {
-    rawText: data.candidates?.[0]?.content?.parts?.[0]?.text ?? '',
-    nativeToolCalls: [],
-  };
-}
-
-function buildStudioSystemPrompt(projectFiles: Array<{ path: string; content: string }>): string {
-  const fileListing = projectFiles
-    .map((f) => `--- FILE: ${f.path} ---\n${f.content}`)
-    .join('\n\n');
-
-  return [
-    'You are OpenPeach Studio AI, an autonomous multi-step iOS / SwiftUI coding agent editing a live SwiftWasm project.',
-    'Supported OpenPeachSDK APIs: SwiftUI (VStack, HStack, ZStack, Text, Button, Canvas, TimelineView(.animation), DragGesture, LinearGradient, Color, @State, @Binding, Shapes), SpriteKit, Foundation, CoreGraphics.',
-    'You may either:',
-    'A) Call a workspace tool by returning JSON: { "thought": "<brief reason>", "tool": "<list_files|read_file|search_code|write_file|delete_file|build_and_check|preview_inspect|preview_tap>", "args": { ... } } (or using native function tool_calls when available).',
-    '   - list_files: {}',
-    '   - read_file: { "path": "<relative/File.swift>" }',
-    '   - search_code: { "query": "<substring>" }',
-    '   - write_file: { "path": "<relative/File.swift>", "content": "<full file content>" }',
-    '   - delete_file: { "path": "<relative/File.swift>" }',
-    '   - build_and_check: {} (compiles the Swift project, reloads the live preview on success, and returns compiler diagnostics)',
-    '   - preview_inspect: {} (captures a live visual screenshot image + visible UI texts, viewport, and frameNumber from the connected preview)',
-    '   - preview_tap: { "x": 0.5, "y": 0.5 } (taps normalized 0..1 coordinates on the live preview and returns the updated screenshot image + texts)',
-    'B) Return your final response JSON: { "reply": "<short explanation>", "edits": [{ "path": "<relative/File.swift>", "content": "<full updated Swift file content>" }] }.',
-    'Rules:',
-    '1. Always return valid JSON.',
-    '2. Only edit relative .swift/.json paths inside the project. Never modify Package.swift or Package.resolved.',
-    '3. Ensure code compiles cleanly with Swift 6 / SwiftWasm and OpenPeachSDK.',
-    '4. Visual self-verification: after build_and_check succeeds on visual, layout, theme, or gameplay edits, call preview_inspect (and preview_tap to verify interactive controls when relevant) to inspect the rendered screenshot. Check for overlapping HUD/text, clipping, floating sprites, broken contrast, or blank canvas. If you spot a visual defect, fix it with write_file, rebuild with build_and_check, and re-verify before replying.',
-    '',
-    'Current project Swift files:',
-    fileListing || '(empty project)',
-  ].join('\n');
-}
-
 // ---------------------------------------------------------------------------
 // StudioSession
 // ---------------------------------------------------------------------------
@@ -1888,6 +1270,8 @@ export class StudioSession {
   private readonly canonicalRoot: string;
   private readonly undoStack: UndoSnapshot[] = [];
   private readonly maxUndoDepth = 50;
+  /** Hash of what Studio last wrote to each file, or null when it deleted the file. */
+  private readonly studioWrites = new Map<string, string | null>();
   private _isMutating = false;
 
   constructor(projectDir: string) {
@@ -1904,6 +1288,16 @@ export class StudioSession {
 
   get undoDepth(): number {
     return this.undoStack.length;
+  }
+
+  /** What the next undo takes back. */
+  get undoLabel(): string | null {
+    return this.undoStack.at(-1)?.label ?? null;
+  }
+
+  /** The activity the next undo takes back: labels repeat, ids do not. */
+  get undoActivityId(): string | null {
+    return this.undoStack.at(-1)?.activityId ?? null;
   }
 
   get isMutating(): boolean {
@@ -1976,7 +1370,7 @@ export class StudioSession {
 
     if (options.forWrite) {
       const baseLower = path.basename(cleanRel).toLowerCase();
-      if (DENIED_WRITE_BASENAMES_LOWER.has(baseLower)) {
+      if (PACKAGE_MANIFEST_RE.test(baseLower)) {
         throw new StudioPathError(`Writing to ${path.basename(cleanRel)} is not allowed`, 403);
       }
       if (!/\.(swift|json)$/i.test(baseLower)) {
@@ -2091,6 +1485,11 @@ export class StudioSession {
     return results.sort();
   }
 
+  /** Swift sources that make up the app, without the SwiftPM manifests. */
+  private listAppSources(): string[] {
+    return this.listFiles().filter((f) => f.endsWith('.swift') && !PACKAGE_MANIFEST_RE.test(path.basename(f)));
+  }
+
   readFile(relPath: string): string {
     const { absPath, relPath: cleanRel } = this.resolveConfinedPath(relPath, { mustExist: true });
     const stat = fs.statSync(absPath);
@@ -2100,82 +1499,64 @@ export class StudioSession {
     return fs.readFileSync(absPath, 'utf8');
   }
 
-  writeFile(
-    relPath: string,
-    content: string,
-    options: { recordUndo?: boolean; label?: string } = {}
-  ): { path: string; bytes: number } {
-    const { absPath, relPath: cleanRel } = this.resolveConfinedPath(relPath, { mustExist: false, forWrite: true });
-    const existed = fs.existsSync(absPath);
-    if (existed) {
-      const stat = fs.statSync(absPath);
-      if (!stat.isFile()) {
-        throw new StudioPathError(`Path is not a regular file: ${cleanRel}`, 400);
-      }
-    }
-    const previousContent = existed ? fs.readFileSync(absPath, 'utf8') : null;
-
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, content, 'utf8');
-
-    if (options.recordUndo !== false) {
-      this.pushSnapshot({
-        label: options.label ?? `write:${cleanRel}`,
-        timestampMs: Date.now(),
-        files: [{ relPath: cleanRel, existed, previousContent }],
-      });
-    }
-
-    return { path: cleanRel, bytes: Buffer.byteLength(content, 'utf8') };
+  /** Hash of the file on disk, or null when there is none. */
+  hashFile(relPath: string): string | null {
+    const { absPath } = this.resolveConfinedPath(relPath);
+    return fs.existsSync(absPath) ? hashContent(fs.readFileSync(absPath)) : null;
   }
 
-  deleteFile(
-    relPath: string,
-    options: { recordUndo?: boolean; label?: string } = {}
-  ): { path: string; deleted: boolean } {
-    const { absPath, relPath: cleanRel } = this.resolveConfinedPath(relPath, { mustExist: false, forWrite: true });
-    const existed = fs.existsSync(absPath);
-    if (!existed) {
-      return { path: cleanRel, deleted: false };
-    }
-    const stat = fs.statSync(absPath);
-    if (!stat.isFile()) {
-      throw new StudioPathError(`Path is not a regular file: ${cleanRel}`, 400);
-    }
-    const previousContent = fs.readFileSync(absPath, 'utf8');
-    fs.rmSync(absPath, { force: true });
-
-    if (options.recordUndo !== false) {
-      this.pushSnapshot({
-        label: options.label ?? `delete:${cleanRel}`,
-        timestampMs: Date.now(),
-        files: [{ relPath: cleanRel, existed: true, previousContent }],
-      });
-    }
-
-    return { path: cleanRel, deleted: true };
+  /** Whether the file on disk is still what Studio last left there. */
+  isStudioWrite(relPath: string): boolean {
+    return this.studioWrites.has(relPath) && this.studioWrites.get(relPath) === this.hashFile(relPath);
   }
 
-  searchCode(query: string, maxMatches = MAX_AGENT_SEARCH_MATCHES): string[] {
-    const needle = (query ?? '').trim().toLowerCase();
-    if (!needle) return [];
-    const limit = Math.max(1, Math.min(maxMatches, MAX_AGENT_SEARCH_MATCHES));
-    const matches: string[] = [];
-    const swiftFiles = this.listFiles().filter((f) => f.endsWith('.swift'));
-    for (const relPath of swiftFiles) {
-      const content = this.readFile(relPath);
-      const lines = content.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!;
-        if (line.toLowerCase().includes(needle)) {
-          matches.push(`${relPath}:${i + 1}: ${line.trim()}`);
-          if (matches.length >= limit) {
-            return matches;
-          }
-        }
-      }
+  /**
+   * Works out the final content of every edited file. Several edits to one file apply in order, and
+   * nothing is written here.
+   */
+  resolveEdits(requests: unknown): StudioEdit[] {
+    if (!Array.isArray(requests) || requests.length === 0) {
+      throw new StudioPathError('"edits" must be a non-empty array', 400);
     }
-    return matches;
+    const contents = new Map<string, string>();
+    requests.forEach((request: unknown, index) => {
+      const at = `edits[${index}]`;
+      if (typeof request !== 'object' || request === null) {
+        throw new StudioPathError(`${at} must be an object`, 400);
+      }
+      const { path: rawPath, content, oldText, newText } = request as Record<string, unknown>;
+      if (typeof rawPath !== 'string') {
+        throw new StudioPathError(`${at}.path must be a string`, 400);
+      }
+      const replacesFile = typeof content === 'string' && oldText === undefined && newText === undefined;
+      const replacesText = content === undefined && typeof oldText === 'string' && typeof newText === 'string';
+      if (!replacesFile && !replacesText) {
+        throw new StudioPathError(`${at} needs either "content", or both "oldText" and "newText", as strings`, 400);
+      }
+      const { relPath } = this.resolveConfinedPath(rawPath, { mustExist: replacesText, forWrite: true });
+      if (typeof content === 'string') {
+        contents.set(relPath, content);
+        return;
+      }
+      if (typeof oldText !== 'string' || typeof newText !== 'string') return;
+      if (oldText === '') {
+        throw new StudioPathError(`${at}.oldText must not be empty`, 400);
+      }
+      const current = contents.get(relPath) ?? this.readFile(relPath);
+      const first = current.indexOf(oldText);
+      if (first === -1) {
+        throw new StudioPathError(`${at}.oldText is not in ${relPath}`, 409, 'text_not_found');
+      }
+      if (current.indexOf(oldText, first + 1) !== -1) {
+        throw new StudioPathError(
+          `${at}.oldText is in ${relPath} more than once; include more of the lines around it`,
+          409,
+          'text_not_unique'
+        );
+      }
+      contents.set(relPath, current.slice(0, first) + newText + current.slice(first + oldText.length));
+    });
+    return Array.from(contents, ([editPath, content]) => ({ path: editPath, content }));
   }
 
   pushSnapshot(snapshot: UndoSnapshot): void {
@@ -2185,77 +1566,60 @@ export class StudioSession {
     }
   }
 
+  /** Forgets the latest snapshot, once the project without that change is known to build. */
+  popSnapshot(): void {
+    this.undoStack.pop();
+  }
+
   /**
-   * Applies a set of edits atomically (validating all paths before writing),
-   * optionally deleting specified relative paths, and pushes a single undo snapshot.
+   * Writes a set of edits (validating all paths before writing) and deletes `deletePaths`. Files that
+   * already have the wanted content are left alone and are not part of the change.
    */
-  applyAtomicEdits(
-    edits: StudioEdit[],
-    label: string,
-    options: { deletePaths?: string[]; recordUndo?: boolean } = {}
-  ): { editedPaths: string[]; snapshot: UndoSnapshot } {
-    const resolvedEdits = edits.map((e) => ({
-      ...this.resolveConfinedPath(e.path, { mustExist: false, forWrite: true }),
-      content: e.content,
-    }));
-    const resolvedDeletes = (options.deletePaths ?? []).map((p) =>
-      this.resolveConfinedPath(p, { mustExist: false, forWrite: true })
-    );
+  applyAtomicEdits(edits: StudioEdit[], label: string, deletePaths: string[] = []): AppliedChange {
+    const targets = new Map<string, { absPath: string; content: string | null }>();
+    for (const deletePath of deletePaths) {
+      const { absPath, relPath } = this.resolveConfinedPath(deletePath, { forWrite: true });
+      targets.set(relPath, { absPath, content: null });
+    }
+    for (const edit of edits) {
+      const { absPath, relPath } = this.resolveConfinedPath(edit.path, { forWrite: true });
+      targets.set(relPath, { absPath, content: edit.content });
+    }
 
-    const snapshotMap = new Map<string, FileSnapshotEntry>();
-    const capture = (absPath: string, relPath: string) => {
-      if (snapshotMap.has(relPath)) return;
+    const files: FileSnapshotEntry[] = [];
+    for (const [relPath, { absPath, content }] of targets) {
       const existed = fs.existsSync(absPath);
-      if (existed) {
-        const stat = fs.statSync(absPath);
-        if (!stat.isFile()) {
-          throw new StudioPathError(`Path is not a regular file: ${relPath}`, 400);
-        }
+      if (existed && !fs.statSync(absPath).isFile()) {
+        throw new StudioPathError(`Path is not a regular file: ${relPath}`, 400);
       }
-      snapshotMap.set(relPath, {
-        relPath,
-        existed,
-        previousContent: existed ? fs.readFileSync(absPath, 'utf8') : null,
-      });
-    };
+      const previousContent = existed ? fs.readFileSync(absPath, 'utf8') : null;
+      if (previousContent === content) continue;
+      files.push({ relPath, existed, previousContent, writtenHash: content === null ? null : hashContent(content) });
+    }
 
-    for (const del of resolvedDeletes) capture(del.absPath, del.relPath);
-    for (const ed of resolvedEdits) capture(ed.absPath, ed.relPath);
-
-    const snapshot: UndoSnapshot = {
-      label,
-      timestampMs: Date.now(),
-      files: Array.from(snapshotMap.values()),
-    };
-
-    const editedPaths: string[] = [];
-    const editSet = new Set(resolvedEdits.map((e) => e.relPath));
+    const snapshot: UndoSnapshot = { label, timestampMs: Date.now(), files };
     try {
-      for (const del of resolvedDeletes) {
-        if (!editSet.has(del.relPath) && fs.existsSync(del.absPath)) {
-          fs.rmSync(del.absPath, { force: true });
-        }
-      }
-
-      for (const ed of resolvedEdits) {
-        fs.mkdirSync(path.dirname(ed.absPath), { recursive: true });
-        fs.writeFileSync(ed.absPath, ed.content, 'utf8');
-        if (!editedPaths.includes(ed.relPath)) editedPaths.push(ed.relPath);
+      for (const { relPath } of files) {
+        this.putFile(relPath, targets.get(relPath)?.content ?? null);
       }
     } catch (err) {
-      try {
-        this.rollbackSnapshot(snapshot);
-      } catch {
-        // Best-effort rollback on partial write/delete failure
-      }
+      for (const entry of files) this.putFile(entry.relPath, entry.previousContent);
       throw err;
     }
 
-    if (options.recordUndo !== false) {
-      this.pushSnapshot(snapshot);
-    }
-
+    const editedPaths = files.filter((entry) => entry.writtenHash !== null).map((entry) => entry.relPath);
     return { editedPaths, snapshot };
+  }
+
+  private putFile(relPath: string, content: string | null): void {
+    const { absPath } = this.resolveConfinedPath(relPath, { forWrite: true });
+    this.studioWrites.set(relPath, content === null ? null : hashContent(content));
+    if (content === null) {
+      fs.rmSync(absPath, { force: true });
+      return;
+    }
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, content, 'utf8');
   }
 
   /** Lines added and removed in each file since `snapshot` was taken. */
@@ -2267,53 +1631,47 @@ export class StudioSession {
     });
   }
 
-  rollbackSnapshot(snapshot: UndoSnapshot): string[] {
-    const restoredPaths: string[] = [];
-    for (const entry of snapshot.files) {
-      const { absPath, relPath } = this.resolveConfinedPath(entry.relPath, { mustExist: false, forWrite: true });
-      if (entry.existed && entry.previousContent !== null) {
-        fs.mkdirSync(path.dirname(absPath), { recursive: true });
-        fs.writeFileSync(absPath, entry.previousContent, 'utf8');
-      } else {
-        fs.rmSync(absPath, { force: true });
-      }
-      restoredPaths.push(relPath);
+  /**
+   * Puts back what a change replaced, and returns that as a change of its own. Writes nothing when
+   * one of the files changed since, so work done outside Studio is never overwritten.
+   */
+  rollbackSnapshot(snapshot: UndoSnapshot): AppliedChange {
+    const changed = snapshot.files
+      .filter((entry) => this.hashFile(entry.relPath) !== entry.writtenHash)
+      .map((entry) => entry.relPath);
+    if (changed.length > 0) {
+      throw new StudioPathError(
+        `${changed.join(', ')} changed on disk after "${snapshot.label}", so nothing was put back`,
+        409,
+        'conflict'
+      );
     }
-    return restoredPaths;
+    const restores = snapshot.files.flatMap((entry) =>
+      entry.previousContent === null ? [] : [{ path: entry.relPath, content: entry.previousContent }]
+    );
+    const removals = snapshot.files.filter((entry) => entry.previousContent === null).map((entry) => entry.relPath);
+    return this.applyAtomicEdits(restores, `Undo ${snapshot.label}`, removals);
   }
 
-  undo(): { ok: boolean; label?: string; restoredPaths: string[]; undoDepth: number } {
-    const snapshot = this.undoStack.pop();
+  /** Takes back the latest change on disk; `popSnapshot` makes that final. */
+  revertLatest(): AppliedChange {
+    const snapshot = this.undoStack.at(-1);
     if (!snapshot) {
-      return { ok: false, restoredPaths: [], undoDepth: 0 };
+      throw new StudioPathError('Nothing to undo', 409, 'nothing_to_undo');
     }
-    const restoredPaths = this.rollbackSnapshot(snapshot);
-    return {
-      ok: true,
-      label: snapshot.label,
-      restoredPaths,
-      undoDepth: this.undoStack.length,
-    };
+    return this.rollbackSnapshot(snapshot);
   }
 
   /**
-   * Applies a built-in zero-API-key Quick-Mod recipe deterministically.
+   * Applies a built-in Quick-Mod recipe deterministically.
    */
-  applyQuickMod(
-    modId: string,
-    options: { recordUndo?: boolean } = {}
-  ): {
-    modId: string;
-    label: string;
-    editedPaths: string[];
-    snapshot: UndoSnapshot;
-  } {
+  applyQuickMod(modId: string): AppliedChange {
     const mod = STUDIO_QUICK_MODS.find((m) => m.id === modId);
     if (!mod) {
       throw new StudioPathError(`Unknown quick-mod recipe: ${modId}`, 400);
     }
 
-    const swiftFiles = this.listFiles().filter((f) => f.endsWith('.swift'));
+    const swiftFiles = this.listAppSources();
     const fileContents = swiftFiles.map((f) => ({ path: f, content: this.readFile(f) }));
     const edits: StudioEdit[] = [];
 
@@ -2444,25 +1802,14 @@ export class StudioSession {
       }
     }
 
-    const { editedPaths, snapshot } = this.applyAtomicEdits(edits, `quick-mod:${modId}`, {
-      recordUndo: options.recordUndo,
-    });
-    return { modId, label: mod.label, editedPaths, snapshot };
+    return this.applyAtomicEdits(edits, mod.label);
   }
 
   /**
    * Scaffolds a new playable SwiftUI/OpenPeachSDK game template into `projectDir`,
    * snapshotting all previous Swift files so 1-tap Undo restores the prior project.
    */
-  scaffoldGameTemplate(
-    templateId: string,
-    options: { recordUndo?: boolean } = {}
-  ): {
-    templateId: string;
-    name: string;
-    files: string[];
-    snapshot: UndoSnapshot;
-  } {
+  scaffoldGameTemplate(templateId: string): AppliedChange {
     const template = STUDIO_TEMPLATES.find((t) => t.id === templateId);
     if (!template) {
       throw new StudioPathError(
@@ -2470,678 +1817,8 @@ export class StudioSession {
         400
       );
     }
-
-    const existingSwiftFiles = this.listFiles().filter((f) => f.endsWith('.swift'));
-    const edits: StudioEdit[] = Object.entries(template.files).map(([relPath, content]) => ({
-      path: relPath,
-      content,
-    }));
-
-    const { editedPaths, snapshot } = this.applyAtomicEdits(edits, `template:${templateId}`, {
-      deletePaths: existingSwiftFiles,
-      recordUndo: options.recordUndo,
-    });
-
-    return {
-      templateId: template.id,
-      name: template.name,
-      files: editedPaths,
-      snapshot,
-    };
-  }
-
-  /**
-   * Autonomous multi-step AI Coding Agent with multi-provider support (OpenAI native
-   * `tools`/`tool_calls` + cross-provider structured JSON tool protocol), atomic edits,
-   * compile-error auto-repair loop (up to `maxRepairAttempts`, default 2),
-   * and automatic rollback if all repair retries fail or an unhandled error occurs.
-   */
-  async chat(options: StudioChatOptions): Promise<StudioChatResult> {
-    const message = (options.message ?? '').trim();
-    if (!message) {
-      throw new StudioPathError('Chat message cannot be empty', 400);
-    }
-
-    const resolved = resolveLlmProvider(options.providerConfig, options.env);
-    if (!resolved) {
-      const noKeyResult: StudioChatResult = {
-        ok: true,
-        mode: 'no-api-key',
-        reply:
-          'No AI API key is configured yet. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY (or enter a key in Studio Settings), or try one of the built-in Quick-Mods right now!',
-        edits: [],
-        repaired: false,
-        repairAttempts: 0,
-        suggestedMods: STUDIO_QUICK_MODS,
-        agentSteps: [],
-      };
-      options.onEvent?.({
-        type: 'control',
-        owner: 'ai',
-        label: 'AI has control',
-        action: 'Analyzing project...',
-      });
-      options.onEvent?.({
-        type: 'control',
-        owner: 'user',
-        label: 'You have control',
-      });
-      options.onEvent?.({
-        type: 'done',
-        result: noKeyResult,
-      });
-      return noKeyResult;
-    }
-
-    const fetchFn = options.fetchFn ?? globalThis.fetch;
-    const maxRepairAttempts = options.maxRepairAttempts ?? 2;
-    const maxAgentSteps = Math.max(1, options.maxAgentSteps ?? 6);
-    const agentSteps: StudioAgentStep[] = [];
-
-    // Gather bounded Swift project context (up to 12 files / 48 KB).
-    const readProjectContext = (): Array<{ path: string; content: string }> => {
-      const files = this.listFiles().filter((f) => f.endsWith('.swift')).slice(0, 12);
-      const out: Array<{ path: string; content: string }> = [];
-      let totalBytes = 0;
-      for (const f of files) {
-        const content = this.readFile(f);
-        if (totalBytes + content.length > 48_000) break;
-        totalBytes += content.length;
-        out.push({ path: f, content });
-      }
-      return out;
-    };
-
-    const sanitizedHistory: StudioChatMessage[] = [];
-    if (Array.isArray(options.history)) {
-      for (const item of options.history) {
-        if (
-          item &&
-          typeof item === 'object' &&
-          (item.role === 'user' || item.role === 'assistant') &&
-          typeof item.content === 'string'
-        ) {
-          sanitizedHistory.push({
-            role: item.role,
-            content: item.content.slice(0, MAX_HISTORY_CONTENT_CHARS),
-          });
-        }
-      }
-    }
-
-    const conversation: AgentConversationMessage[] = [
-      ...sanitizedHistory.slice(-10),
-      { role: 'user', content: message },
-    ];
-
-    // Track pre-edit state across the entire multi-step turn + any repair attempts as ONE unified undo snapshot.
-    const unifiedSnapshotMap = new Map<string, FileSnapshotEntry>();
-    const allEditedPaths = new Set<string>();
-    let dirtySinceLastBuild = false;
-    let sawBuildFailureInLoop = false;
-    let repairedInLoop = false;
-
-    const captureOriginalForTurn = (rawRelPath: string): { absPath: string; relPath: string } => {
-      const resolvedPath = this.resolveConfinedPath(rawRelPath, { mustExist: false, forWrite: true });
-      if (!unifiedSnapshotMap.has(resolvedPath.relPath)) {
-        const existed = fs.existsSync(resolvedPath.absPath);
-        if (existed) {
-          const stat = fs.statSync(resolvedPath.absPath);
-          if (!stat.isFile()) {
-            throw new StudioPathError(`Path is not a regular file: ${resolvedPath.relPath}`, 400);
-          }
-        }
-        unifiedSnapshotMap.set(resolvedPath.relPath, {
-          relPath: resolvedPath.relPath,
-          existed,
-          previousContent: existed ? fs.readFileSync(resolvedPath.absPath, 'utf8') : null,
-        });
-      }
-      return resolvedPath;
-    };
-
-    const applyBatchIntoTurn = (batch: StudioEdit[]) => {
-      const { editedPaths, snapshot } = this.applyAtomicEdits(batch, `chat:${message.slice(0, 40)}`, {
-        recordUndo: false,
-      });
-      for (const entry of snapshot.files) {
-        if (!unifiedSnapshotMap.has(entry.relPath)) {
-          unifiedSnapshotMap.set(entry.relPath, entry);
-        }
-      }
-      for (const p of editedPaths) allEditedPaths.add(p);
-      if (editedPaths.length > 0) {
-        dirtySinceLastBuild = true;
-      }
-    };
-
-    const makeTurnSnapshot = (): UndoSnapshot => ({
-      label: `chat:${message.slice(0, 40)}`,
-      timestampMs: Date.now(),
-      files: Array.from(unifiedSnapshotMap.values()),
-    });
-
-    const formatRunningToolSummary = (call: ParsedAgentToolCall): string => {
-      if (call.tool === 'list_files') return 'Listing project files...';
-      if (call.tool === 'read_file') {
-        const p = typeof call.args.path === 'string' ? call.args.path : '';
-        return p ? `Reading ${p}...` : 'Reading file...';
-      }
-      if (call.tool === 'search_code') {
-        const q = typeof call.args.query === 'string' ? call.args.query.slice(0, 40) : '';
-        return q ? `Searching for "${q}"...` : 'Searching code...';
-      }
-      if (call.tool === 'write_file') {
-        const p = typeof call.args.path === 'string' ? call.args.path : '';
-        return p ? `Writing ${p}...` : 'Writing file...';
-      }
-      if (call.tool === 'delete_file') {
-        const p = typeof call.args.path === 'string' ? call.args.path : '';
-        return p ? `Deleting ${p}...` : 'Deleting file...';
-      }
-      if (call.tool === 'build_and_check') return 'Building SwiftWasm project...';
-      if (call.tool === 'preview_inspect') return 'Inspecting live preview...';
-      if (call.tool === 'preview_tap') {
-        const x = typeof call.args.x === 'number' ? call.args.x.toFixed(2) : '?';
-        const y = typeof call.args.y === 'number' ? call.args.y.toFixed(2) : '?';
-        return `Tapping live preview at (${x}, ${y})...`;
-      }
-      return `Running ${call.tool}...`;
-    };
-
-    const executeAgentTool = async (
-      call: ParsedAgentToolCall
-    ): Promise<{
-      result: Record<string, unknown>;
-      ok: boolean;
-      summary: string;
-      imageBase64?: string;
-      imageMimeType?: 'image/png' | 'image/jpeg';
-    }> => {
-      const startedAt = Date.now();
-      const stepNumber = agentSteps.length + 1;
-      let ok = true;
-      let summary = '';
-      let result: Record<string, unknown>;
-      let imageBase64: string | undefined;
-      let imageMimeType: 'image/png' | 'image/jpeg' | undefined;
-
-      options.onEvent?.({
-        type: 'step',
-        step: stepNumber,
-        tool: call.tool,
-        summary: formatRunningToolSummary(call),
-        ok: true,
-        status: 'running',
-      });
-
-      try {
-        if (call.tool === 'list_files') {
-          const files = this.listFiles();
-          summary = `Listed ${files.length} files`;
-          result = { ok: true, files };
-        } else if (call.tool === 'read_file') {
-          const reqPath = typeof call.args.path === 'string' ? call.args.path : '';
-          const { relPath } = this.resolveConfinedPath(reqPath, { mustExist: true });
-          const fullContent = this.readFile(relPath);
-          const buf = Buffer.from(fullContent, 'utf8');
-          const truncated = buf.byteLength > MAX_AGENT_READ_BYTES;
-          const content = truncated ? buf.subarray(0, MAX_AGENT_READ_BYTES).toString('utf8') : fullContent;
-          summary = `Read ${relPath}${truncated ? ' (truncated to 24KB)' : ''}`;
-          result = { ok: true, path: relPath, content, truncated };
-        } else if (call.tool === 'search_code') {
-          const query = typeof call.args.query === 'string' ? call.args.query : '';
-          const matches = this.searchCode(query, MAX_AGENT_SEARCH_MATCHES);
-          summary = `Found ${matches.length} matches for "${query.slice(0, 40)}"`;
-          result = { ok: true, query, matches, count: matches.length };
-        } else if (call.tool === 'write_file') {
-          const reqPath = typeof call.args.path === 'string' ? call.args.path : '';
-          if (typeof call.args.content !== 'string') {
-            throw new StudioPathError('write_file requires string "content"', 400);
-          }
-          captureOriginalForTurn(reqPath);
-          const written = this.writeFile(reqPath, call.args.content, { recordUndo: false });
-          allEditedPaths.add(written.path);
-          dirtySinceLastBuild = true;
-          summary = `Wrote ${written.path} (${written.bytes} bytes)`;
-          result = { ok: true, path: written.path, bytes: written.bytes };
-        } else if (call.tool === 'delete_file') {
-          const reqPath = typeof call.args.path === 'string' ? call.args.path : '';
-          captureOriginalForTurn(reqPath);
-          const deleted = this.deleteFile(reqPath, { recordUndo: false });
-          if (deleted.deleted) {
-            allEditedPaths.add(deleted.path);
-            dirtySinceLastBuild = true;
-          }
-          summary = deleted.deleted ? `Deleted ${deleted.path}` : `File not found: ${deleted.path}`;
-          result = { ok: true, path: deleted.path, deleted: deleted.deleted };
-        } else if (call.tool === 'build_and_check') {
-          if (!options.rebuild) {
-            dirtySinceLastBuild = false;
-            summary = 'Build check skipped (no rebuild hook)';
-            result = { ok: true, skipped: true };
-          } else {
-            try {
-              await options.rebuild();
-              dirtySinceLastBuild = false;
-              if (sawBuildFailureInLoop) {
-                repairedInLoop = true;
-              }
-              let previewReloaded = false;
-              if (allEditedPaths.size > 0 && options.onReloadBroadcast) {
-                const editedList = Array.from(allEditedPaths);
-                options.onReloadBroadcast(editedList[editedList.length - 1] ?? 'App.swift');
-                previewReloaded = true;
-                const settleMs =
-                  typeof options.previewReloadSettleMs === 'number'
-                    ? Math.max(0, options.previewReloadSettleMs)
-                    : options.previewBridge
-                      ? 350
-                      : 0;
-                if (settleMs > 0) {
-                  await new Promise((r) => setTimeout(r, settleMs));
-                }
-              }
-              summary = previewReloaded ? 'Build succeeded (preview reloaded)' : 'Build succeeded';
-              result = { ok: true, previewReloaded };
-            } catch (buildErr) {
-              const errMsg = buildErr instanceof Error ? buildErr.message : String(buildErr);
-              ok = false;
-              dirtySinceLastBuild = true;
-              sawBuildFailureInLoop = true;
-              summary = `Build failed: ${errMsg.slice(0, 120)}`;
-              result = { ok: false, error: errMsg };
-            }
-          }
-        } else if (call.tool === 'preview_inspect') {
-          if (!options.previewBridge || !options.broadcastFn) {
-            ok = false;
-            summary = 'Preview inspect unavailable (no live preview bridge connected)';
-            result = { ok: false, error: summary };
-          } else {
-            const requestId = options.previewBridge.createRequestId();
-            options.onEvent?.({
-              type: 'preview_action',
-              requestId,
-              action: 'snapshot',
-              summary: 'Capturing live preview snapshot',
-            });
-            const snap = await options.previewBridge.requestPreviewAction(
-              { action: 'snapshot', requestId },
-              options.broadcastFn
-            );
-            if (!snap.ok) {
-              ok = false;
-              summary = snap.canceledByUser
-                ? 'Preview inspect canceled: user took over control'
-                : (snap.note ?? 'Preview inspect failed');
-              result = {
-                ok: false,
-                canceledByUser: Boolean(snap.canceledByUser),
-                timedOut: Boolean(snap.timedOut),
-                note: snap.note ?? summary,
-              };
-            } else {
-              const texts = Array.isArray(snap.texts) ? snap.texts : [];
-              const hasScreenshot = typeof snap.pngBase64 === 'string' && snap.pngBase64.length > 0;
-              if (hasScreenshot) {
-                imageBase64 = snap.pngBase64;
-                imageMimeType = snap.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png';
-              }
-              const dimLabel = snap.imageDimensions
-                ? `${snap.imageDimensions.width}x${snap.imageDimensions.height}`
-                : snap.viewport
-                  ? `${snap.viewport.width}x${snap.viewport.height}`
-                  : '';
-              summary = `Inspected preview (frame ${snap.frameNumber ?? '?'}, ${texts.length} texts${hasScreenshot ? `, ${dimLabel || 'vision'} screenshot` : ''})`;
-              result = {
-                ok: true,
-                action: 'snapshot',
-                frameNumber: snap.frameNumber ?? null,
-                viewport: snap.viewport ?? null,
-                imageDimensions: snap.imageDimensions ?? null,
-                mimeType: hasScreenshot ? imageMimeType : null,
-                texts,
-                hasScreenshot,
-                observation: `Frame ${snap.frameNumber ?? '?'} visible texts: ${texts.slice(0, 20).join(' | ') || '(none)'}`,
-              };
-            }
-          }
-        } else if (call.tool === 'preview_tap') {
-          if (!options.previewBridge || !options.broadcastFn) {
-            ok = false;
-            summary = 'Preview tap unavailable (no live preview bridge connected)';
-            result = { ok: false, error: summary };
-          } else {
-            const rawX = call.args.x;
-            const rawY = call.args.y;
-            if (typeof rawX !== 'number' || typeof rawY !== 'number' || !Number.isFinite(rawX) || !Number.isFinite(rawY)) {
-              throw new StudioPathError('preview_tap requires finite numeric "x" and "y" in 0..1', 400);
-            }
-            const x = Math.min(1, Math.max(0, rawX));
-            const y = Math.min(1, Math.max(0, rawY));
-            const requestId = options.previewBridge.createRequestId();
-            options.onEvent?.({
-              type: 'preview_action',
-              requestId,
-              action: 'tap',
-              x,
-              y,
-              summary: `Tapping live preview at (${x.toFixed(2)}, ${y.toFixed(2)})`,
-            });
-            const snap = await options.previewBridge.requestPreviewAction(
-              { action: 'tap', x, y, requestId },
-              options.broadcastFn
-            );
-            if (!snap.ok) {
-              ok = false;
-              summary = snap.canceledByUser
-                ? 'Preview tap canceled: user took over control'
-                : (snap.note ?? 'Preview tap failed');
-              result = {
-                ok: false,
-                canceledByUser: Boolean(snap.canceledByUser),
-                timedOut: Boolean(snap.timedOut),
-                note: snap.note ?? summary,
-              };
-            } else {
-              const texts = Array.isArray(snap.texts) ? snap.texts : [];
-              const hasScreenshot = typeof snap.pngBase64 === 'string' && snap.pngBase64.length > 0;
-              if (hasScreenshot) {
-                imageBase64 = snap.pngBase64;
-                imageMimeType = snap.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png';
-              }
-              summary = `Tapped (${x.toFixed(2)}, ${y.toFixed(2)}) -> frame ${snap.frameNumber ?? '?'}, ${texts.length} texts${hasScreenshot ? ', vision screenshot' : ''}`;
-              result = {
-                ok: true,
-                action: 'tap',
-                x,
-                y,
-                frameNumber: snap.frameNumber ?? null,
-                viewport: snap.viewport ?? null,
-                imageDimensions: snap.imageDimensions ?? null,
-                mimeType: hasScreenshot ? imageMimeType : null,
-                texts,
-                hasScreenshot,
-                observation: `After tap (${x.toFixed(2)}, ${y.toFixed(2)}), frame ${snap.frameNumber ?? '?'} visible texts: ${texts.slice(0, 20).join(' | ') || '(none)'}`,
-              };
-            }
-          }
-        } else {
-          ok = false;
-          summary = `Unknown tool: ${String(call.tool)}`;
-          result = { ok: false, error: summary };
-        }
-      } catch (err) {
-        ok = false;
-        const errMsg = err instanceof Error ? err.message : String(err);
-        summary = `${call.tool} error: ${errMsg.slice(0, 120)}`;
-        result = { ok: false, error: errMsg };
-      }
-
-      const durationMs = Math.max(0, Date.now() - startedAt);
-      agentSteps.push({
-        step: stepNumber,
-        tool: call.tool,
-        summary,
-        ok,
-        durationMs,
-      });
-
-      options.onEvent?.({
-        type: 'step',
-        step: stepNumber,
-        tool: call.tool,
-        summary,
-        ok,
-        status: 'done',
-        durationMs,
-      });
-
-      return { result, ok, summary, imageBase64, imageMimeType };
-    };
-
-    let finalResult: StudioChatResult | null = null;
-    let caughtError: unknown = null;
-    let hasError = false;
-
-    options.previewBridge?.setControlOwner('ai');
-    options.broadcastFn?.({ type: 'studio_control', owner: 'ai' });
-    options.onEvent?.({
-      type: 'control',
-      owner: 'ai',
-      label: 'AI has control',
-      action: 'Analyzing project...',
-    });
-
-    try {
-      let parsed: ParsedLlmResponse = { reply: 'Updated your Swift project.', edits: [] };
-      let lastRaw = '';
-      let toolStepsUsed = 0;
-
-      // Multi-step autonomous agent loop (up to `maxAgentSteps` tool calls, plus final synthesis turn).
-      for (let turn = 0; turn <= maxAgentSteps; turn++) {
-        const allowTools = toolStepsUsed < maxAgentSteps;
-        const systemPrompt = buildStudioSystemPrompt(readProjectContext());
-        const llmRes = await callLlmProvider(resolved, systemPrompt, conversation, fetchFn, {
-          enableTools: allowTools,
-        });
-        lastRaw = llmRes.rawText;
-
-        const pendingToolCalls: ParsedAgentToolCall[] = [];
-        if (allowTools && llmRes.nativeToolCalls.length > 0) {
-          for (const tc of llmRes.nativeToolCalls) {
-            if (!STUDIO_AGENT_TOOL_NAMES.has(tc.function.name)) continue;
-            let parsedArgs: Record<string, unknown> = {};
-            try {
-              const rawParsed = JSON.parse(tc.function.arguments || '{}');
-              if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
-                parsedArgs = rawParsed as Record<string, unknown>;
-              }
-            } catch {
-              parsedArgs = {};
-            }
-            pendingToolCalls.push({
-              id: tc.id,
-              tool: tc.function.name as StudioAgentToolName,
-              args: parsedArgs,
-              native: true,
-            });
-          }
-        } else if (allowTools) {
-          const jsonTool = parseAgentJsonToolCall(llmRes.rawText, toolStepsUsed + 1);
-          if (jsonTool) {
-            pendingToolCalls.push(jsonTool);
-          }
-        }
-
-        if (pendingToolCalls.length > 0) {
-          if (pendingToolCalls[0]!.native) {
-            conversation.push({
-              role: 'assistant',
-              content: llmRes.rawText || null,
-              tool_calls: llmRes.nativeToolCalls,
-            });
-          } else {
-            conversation.push({
-              role: 'assistant',
-              content: llmRes.rawText,
-            });
-          }
-
-          let lastNativeImage: {
-            tool: string;
-            imageBase64: string;
-            imageMimeType?: 'image/png' | 'image/jpeg';
-          } | null = null;
-          for (const tc of pendingToolCalls) {
-            toolStepsUsed += 1;
-            const { result, imageBase64, imageMimeType } = await executeAgentTool(tc);
-            if (tc.native) {
-              conversation.push({
-                role: 'tool',
-                tool_call_id: tc.id,
-                name: tc.tool,
-                content: JSON.stringify(result),
-              });
-              if (imageBase64) {
-                lastNativeImage = { tool: tc.tool, imageBase64, imageMimeType };
-              }
-            } else {
-              conversation.push({
-                role: 'user',
-                content: `Tool result (${tc.tool}):\n${JSON.stringify(result)}`,
-                ...(imageBase64 ? { imageBase64, imageMimeType } : {}),
-              });
-            }
-            if (toolStepsUsed >= maxAgentSteps) {
-              break;
-            }
-          }
-
-          if (lastNativeImage) {
-            conversation.push({
-              role: 'user',
-              content: `Live preview screenshot captured by ${lastNativeImage.tool}. Inspect it visually for layout, contrast, clipping, sprite alignment, or gameplay bugs before deciding whether to edit or finish.`,
-              imageBase64: lastNativeImage.imageBase64,
-              imageMimeType: lastNativeImage.imageMimeType,
-            });
-          }
-
-          if (toolStepsUsed >= maxAgentSteps && !pendingToolCalls[0]!.native) {
-            conversation.push({
-              role: 'user',
-              content:
-                'You have reached the tool step limit. Return your final JSON response now: { "reply": "<short explanation>", "edits": [] }.',
-            });
-          }
-          continue;
-        }
-
-        parsed = parseLlmJsonResponse(llmRes.rawText);
-        break;
-      }
-
-      if (parsed.edits.length > 0) {
-        applyBatchIntoTurn(parsed.edits);
-      }
-
-      if (allEditedPaths.size === 0) {
-        finalResult = {
-          ok: true,
-          mode: 'chat',
-          provider: resolved.provider,
-          reply: parsed.reply,
-          edits: [],
-          repaired: false,
-          repairAttempts: 0,
-          agentSteps,
-        };
-      } else if (!options.rebuild || !dirtySinceLastBuild) {
-        this.pushSnapshot(makeTurnSnapshot());
-        finalResult = {
-          ok: true,
-          mode: 'chat',
-          provider: resolved.provider,
-          reply: parsed.reply,
-          edits: Array.from(allEditedPaths),
-          editStats: this.editStats(makeTurnSnapshot()),
-          repaired: repairedInLoop,
-          repairAttempts: 0,
-          agentSteps,
-        };
-      } else {
-        let attempt = 0;
-        let lastError = '';
-
-        while (true) {
-          try {
-            await options.rebuild();
-            this.pushSnapshot(makeTurnSnapshot());
-            finalResult = {
-              ok: true,
-              mode: 'chat',
-              provider: resolved.provider,
-              reply: parsed.reply,
-              edits: Array.from(allEditedPaths),
-              editStats: this.editStats(makeTurnSnapshot()),
-              repaired: attempt > 0 || repairedInLoop,
-              repairAttempts: attempt,
-              agentSteps,
-            };
-            break;
-          } catch (err) {
-            lastError = err instanceof Error ? err.message : String(err);
-            if (attempt >= maxRepairAttempts) {
-              this.rollbackSnapshot(makeTurnSnapshot());
-              finalResult = {
-                ok: false,
-                mode: 'compile-error',
-                provider: resolved.provider,
-                reply: `Compile failed after ${attempt} auto-repair ${attempt === 1 ? 'attempt' : 'attempts'}. Rolled back to your last working version.`,
-                edits: [],
-                repaired: false,
-                repairAttempts: attempt,
-                rolledBack: true,
-                error: lastError,
-                agentSteps,
-              };
-              break;
-            }
-
-            attempt += 1;
-            conversation.push({ role: 'assistant', content: lastRaw });
-            conversation.push({
-              role: 'user',
-              content: [
-                `The SwiftWasm compiler reported an error after your edit (repair attempt ${attempt}/${maxRepairAttempts}):`,
-                lastError,
-                '',
-                'Please fix the Swift compile error and return the corrected JSON { "reply": "...", "edits": [...] }.',
-              ].join('\n'),
-            });
-
-            const repairSystemPrompt = buildStudioSystemPrompt(readProjectContext());
-            const repairRes = await callLlmProvider(resolved, repairSystemPrompt, conversation, fetchFn, {
-              enableTools: false,
-            });
-            lastRaw = repairRes.rawText;
-            parsed = parseLlmJsonResponse(lastRaw);
-            if (parsed.edits.length > 0) {
-              applyBatchIntoTurn(parsed.edits);
-            }
-          }
-        }
-      }
-    } catch (err) {
-      hasError = true;
-      caughtError = err;
-      if (unifiedSnapshotMap.size > 0) {
-        this.rollbackSnapshot(makeTurnSnapshot());
-      }
-    } finally {
-      options.previewBridge?.setControlOwner('user');
-      options.broadcastFn?.({ type: 'studio_control', owner: 'user' });
-      options.onEvent?.({
-        type: 'control',
-        owner: 'user',
-        label: 'You have control',
-      });
-    }
-
-    if (hasError) {
-      options.onEvent?.({
-        type: 'error',
-        error: caughtError instanceof Error ? caughtError.message : String(caughtError),
-      });
-      throw caughtError;
-    }
-
-    options.onEvent?.({
-      type: 'done',
-      result: finalResult!,
-    });
-    return finalResult!;
+    const edits = Object.entries(template.files).map(([relPath, content]) => ({ path: relPath, content }));
+    return this.applyAtomicEdits(edits, `Load ${template.name}`, this.listAppSources());
   }
 }
 
@@ -3150,94 +1827,72 @@ export class StudioSession {
 // ---------------------------------------------------------------------------
 
 export interface StudioApiHooks {
-  lanUrl?: string | null;
-  getLanUrl?: () => string | null;
-  port?: number;
-  getPort?: () => number;
-  appName?: string;
-  device?: string;
-  rebuild?: (changedFile?: string) => Promise<void>;
-  onReloadBroadcast?: (changedFile?: string) => void;
-  previewBridge?: StudioPreviewBridge;
-  broadcastStudioEvent?: (payload: Record<string, unknown>) => void;
-  tunnelManager?: StudioTunnelManager;
-  fetchFn?: typeof fetch;
-  env?: Record<string, string | undefined>;
+  /** What the caller may do; decided by the server from the connection, never by this handler. */
+  access: StudioAccess;
+  live: StudioLive;
+  previewBridge: StudioPreviewBridge;
+  tunnelManager: StudioTunnelManager;
+  port: number;
+  appName: string;
+  device: string;
+  /** Where a browser on this machine opens Studio. */
+  url: string;
+  /** The words that start this same OpenPeach from a shell. */
+  cliCommand: string[];
+  lanUrl: string | null;
+  lanUrlWithKey: string | null;
 }
 
-function errorResponse(err: unknown, fallbackStatus = 500): Response {
+const ACTIVITY_SOURCES: readonly StudioActivitySource[] = ['mcp', 'cli', 'studio'];
+
+function failure(status: number, code: string, error: string, extra: Record<string, unknown> = {}): Response {
+  return Response.json({ ok: false, code, error, ...extra }, { status });
+}
+
+function errorResponse(err: unknown): Response {
   if (err instanceof StudioPathError) {
-    return Response.json({ ok: false, error: err.message }, { status: err.statusCode });
+    return failure(err.statusCode, err.code, err.message);
   }
-  return Response.json(
-    { ok: false, error: err instanceof Error ? err.message : String(err) },
-    { status: fallbackStatus }
-  );
+  return failure(500, 'failed', err instanceof Error ? err.message : String(err));
 }
 
-async function readBoundedJson<T>(req: Request, maxBytes: number): Promise<T> {
-  const contentLengthHeader = req.headers.get('content-length');
-  if (contentLengthHeader) {
-    const declaredLen = Number(contentLengthHeader);
-    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-      throw new StudioPathError(`Payload too large (limit ${maxBytes} bytes)`, 413);
-    }
-  }
+/** The body as an object; an empty body counts as `{}` so actions without options need none. */
+async function readBoundedJson(req: Request, maxBytes: number): Promise<Record<string, unknown>> {
+  const declaredLen = Number(req.headers.get('content-length'));
+  const tooLarge = () => new StudioPathError(`Payload too large (limit ${maxBytes} bytes)`, 413);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) throw tooLarge();
 
-  let rawText: string;
-  if (req.body && typeof req.body.getReader === 'function') {
-    const reader = req.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          if (totalBytes > maxBytes) {
-            try {
-              await reader.cancel();
-            } catch {
-              // Ignore cancel errors
-            }
-            throw new StudioPathError(`Payload too large (limit ${maxBytes} bytes)`, 413);
-          }
-          chunks.push(value);
-        }
-      }
-    } finally {
-      reader.releaseLock();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  const reader = req.body?.getReader();
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalBytes += value.byteLength;
+    if (totalBytes > maxBytes) {
+      await reader.cancel();
+      throw tooLarge();
     }
-    const merged = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    rawText = new TextDecoder().decode(merged);
-  } else {
-    const buf = new Uint8Array(await req.arrayBuffer());
-    if (buf.byteLength > maxBytes) {
-      throw new StudioPathError(`Payload too large (limit ${maxBytes} bytes)`, 413);
-    }
-    rawText = new TextDecoder().decode(buf);
+    chunks.push(value);
   }
-
+  const rawText = Buffer.concat(chunks).toString('utf8');
+  if (rawText.trim() === '') return {};
+  let parsed: unknown;
   try {
-    return JSON.parse(rawText) as T;
+    parsed = JSON.parse(rawText);
   } catch {
     throw new StudioPathError('Invalid JSON body', 400);
   }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new StudioPathError('The JSON body must be an object', 400);
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function checkSameOriginForMutation(req: Request, url: URL): Response | null {
   const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
   if (secFetchSite === 'cross-site') {
-    return Response.json(
-      { ok: false, error: 'Cross-site mutating requests are not allowed' },
-      { status: 403 }
-    );
+    return failure(403, 'forbidden', 'Cross-site mutating requests are not allowed');
   }
   const origin = req.headers.get('origin')?.trim();
   if (origin) {
@@ -3245,598 +1900,426 @@ function checkSameOriginForMutation(req: Request, url: URL): Response | null {
     try {
       originHost = new URL(origin).host.toLowerCase();
     } catch {
-      return Response.json({ ok: false, error: 'Invalid Origin header' }, { status: 403 });
+      return failure(403, 'forbidden', 'Invalid Origin header');
     }
     const expectedHost = (req.headers.get('host')?.trim() || url.host).toLowerCase();
     if (originHost !== expectedHost) {
-      return Response.json(
-        { ok: false, error: 'Origin mismatch: cross-origin mutating requests are not allowed' },
-        { status: 403 }
-      );
+      return failure(403, 'forbidden', 'Origin mismatch: cross-origin mutating requests are not allowed');
     }
   }
   return null;
+}
+
+function parseActivitySource(value: unknown): StudioActivitySource {
+  if (value === undefined) return 'studio';
+  const source = ACTIVITY_SOURCES.find((known) => known === value);
+  if (!source) {
+    throw new StudioPathError(`"source" must be one of: ${ACTIVITY_SOURCES.join(', ')}`, 400);
+  }
+  return source;
+}
+
+function parseWaitMs(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new StudioPathError('"waitMs" must be a number of milliseconds, 0 or more', 400);
+  }
+  return Math.min(value, MAX_TIMER_MS);
+}
+
+/** The longest delay setTimeout takes; anything longer fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+function busy(): Response {
+  return failure(409, 'busy', 'Another change is still being built; try again when it is done');
+}
+
+/** A source checkout can be newer than the published package, so agents must start the checkout. */
+export function studioCliCommand(entryPath: string): string[] {
+  return entryPath.split(path.sep).includes('node_modules') ? ['bunx', '@openpeach/cli'] : ['bun', entryPath];
+}
+
+export function undoState(session: StudioSession) {
+  return {
+    canUndo: session.canUndo,
+    undoDepth: session.undoDepth,
+    undoLabel: session.undoLabel,
+    undoActivityId: session.undoActivityId,
+  };
+}
+
+/**
+ * Changes the project: writes the change once earlier builds are finished, builds it, and either
+ * keeps it or puts the source back. Answers early with 202 when `waitMs` passes first.
+ */
+async function changeProject(
+  session: StudioSession,
+  live: StudioLive,
+  options: {
+    source: StudioActivitySource;
+    waitMs?: number;
+    label: string;
+    apply: () => AppliedChange;
+    commit?: (snapshot: UndoSnapshot) => void;
+    /** Fields that name this change in the answer, whether it worked or not. */
+    describe?: (change: AppliedChange) => Record<string, unknown>;
+  }
+): Promise<Response> {
+  if (!session.acquireMutationLock()) return busy();
+  const activity: StudioChange = {
+    id: crypto.randomUUID(),
+    source: options.source,
+    label: options.label,
+    files: [],
+  };
+  let answered = false;
+
+  const work = live
+    .exclusive(async () => {
+      let change: AppliedChange;
+      try {
+        change = options.apply();
+      } catch (err) {
+        if (answered) live.recordWithoutBuild(activity, err instanceof Error ? err.message : String(err));
+        return errorResponse(err);
+      }
+      const { snapshot, editedPaths } = change;
+      const editStats = session.editStats(snapshot);
+      const summary = () => ({
+        ...options.describe?.(change),
+        activityId: activity.id,
+        editedPaths,
+        editStats,
+        build: live.build,
+        ...undoState(session),
+      });
+      const isChange = snapshot.files.length > 0;
+      const commit = () => {
+        if (options.commit) options.commit(snapshot);
+        else if (isChange) session.pushSnapshot({ ...snapshot, activityId: activity.id });
+      };
+      if (!isChange && live.isCurrent()) {
+        commit();
+        if (answered) live.recordWithoutBuild(activity);
+        return Response.json({ ok: true, ...summary() });
+      }
+      try {
+        await live.buildChange(
+          { ...activity, files: snapshot.files.map((entry) => entry.relPath), editStats },
+          { commit, rollback: () => session.rollbackSnapshot(snapshot) }
+        );
+      } catch (err) {
+        if (!(err instanceof StudioBuildFailure)) throw err;
+        const { rollbackError, diagnostics, message } = err;
+        if (rollbackError !== undefined) {
+          const reason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          return failure(409, 'conflict', `${message}\n${reason}`, { ...summary(), diagnostics, rolledBack: false });
+        }
+        return failure(422, 'build_failed', message, { ...summary(), diagnostics, rolledBack: true });
+      }
+      return Response.json({ ok: true, ...summary() });
+    })
+    .finally(() => session.releaseMutationLock());
+
+  if (options.waitMs === undefined) return work;
+  const { waitMs } = options;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const early = new Promise<Response>((resolve) => {
+    timer = setTimeout(() => {
+      answered = true;
+      live.announce(activity);
+      resolve(Response.json({ ok: true, activityId: activity.id, building: true }, { status: 202 }));
+    }, waitMs);
+  });
+  return Promise.race([work, early]).finally(() => clearTimeout(timer));
+}
+
+const PREVIEW_FAILURE_STATUS: Record<StudioPreviewErrorCode, number> = {
+  no_preview: 503,
+  preview_timeout: 504,
+  app_crashed: 409,
+  reloading: 409,
+  preview_failed: 502,
+};
+
+function parseSize(value: unknown): { width: number; height: number } | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { width, height } = value as Record<string, unknown>;
+  return typeof width === 'number' && typeof height === 'number' ? { width, height } : undefined;
+}
+
+/** What a Studio tab reported about the action it was asked to run. */
+function parsePreviewResult(body: Record<string, unknown>): StudioPreviewActionResult {
+  const version = typeof body.version === 'number' ? { version: body.version } : {};
+  if (body.ok === false) {
+    const code = body.code === 'app_crashed' || body.code === 'reloading' ? body.code : 'preview_failed';
+    const error = typeof body.error === 'string' && body.error ? body.error : 'The Studio tab could not run the action';
+    return { ok: false, code, error, ...version };
+  }
+  const imageDimensions = parseSize(body.imageDimensions);
+  const viewport = parseSize(body.viewport);
+  return {
+    ok: true,
+    ...version,
+    texts: Array.isArray(body.texts) ? body.texts.filter((text): text is string => typeof text === 'string') : [],
+    ...(typeof body.pngBase64 === 'string' ? { pngBase64: body.pngBase64 } : {}),
+    ...(body.mimeType === 'image/png' || body.mimeType === 'image/jpeg' ? { mimeType: body.mimeType } : {}),
+    ...(imageDimensions ? { imageDimensions } : {}),
+    ...(viewport ? { viewport } : {}),
+  };
+}
+
+function parsePreviewRequest(body: Record<string, unknown>): StudioPreviewActionRequest {
+  if (body.action === 'snapshot') return { action: 'snapshot' };
+  if (body.action !== 'tap') {
+    throw new StudioPathError('"action" must be "snapshot" or "tap"', 400);
+  }
+  const { x, y } = body;
+  const isFraction = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+  if (!isFraction(x) || !isFraction(y)) {
+    throw new StudioPathError('A tap needs "x" and "y" from 0 to 1, as fractions of the app screen', 400);
+  }
+  return { action: 'tap', x, y };
 }
 
 export async function handleStudioApiRequest(
   req: Request,
   pathname: string,
   session: StudioSession,
-  hooks: StudioApiHooks = {}
+  hooks: StudioApiHooks
 ): Promise<Response | null> {
   if (!pathname.startsWith('/api/studio/')) {
     return null;
   }
+  try {
+    return await routeStudioRequest(req, pathname, session, hooks);
+  } catch (err) {
+    return errorResponse(err);
+  }
+}
 
+async function routeStudioRequest(
+  req: Request,
+  pathname: string,
+  session: StudioSession,
+  hooks: StudioApiHooks
+): Promise<Response> {
+  const { live, previewBridge, tunnelManager, lanUrl, lanUrlWithKey } = hooks;
   const url = new URL(req.url, 'http://localhost');
+  const route = `${req.method} ${pathname.slice('/api/studio/'.length)}`;
+
+  if (hooks.access !== 'full') {
+    if (route === 'GET status') {
+      const { appName, device } = hooks;
+      return Response.json({ ok: true, studioMode: true, access: 'play', appName, device });
+    }
+    return failure(
+      403,
+      'forbidden',
+      'This address can only play the app. Open the Studio URL with its ?key=... to read or change the project.'
+    );
+  }
 
   if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
     const csrfError = checkSameOriginForMutation(req, url);
     if (csrfError) return csrfError;
   }
 
-  if (pathname === '/api/studio/status' && req.method === 'GET') {
-    const resolvedLanUrl = hooks.getLanUrl ? hooks.getLanUrl() : (hooks.lanUrl ?? null);
-    const tunnelStatus: TunnelStatus = hooks.tunnelManager
-      ? hooks.tunnelManager.getStatus()
-      : {
-          ok: true,
-          active: false,
-          provider: null,
-          publicUrl: null,
-          availableProviders: [],
-        };
-    return Response.json({
-      ok: true,
-      studioMode: true,
-      projectDir: session.projectDir,
-      appName: hooks.appName ?? path.basename(session.projectDir),
-      device: hooks.device ?? 'iphone-17-pro',
-      lanUrl: resolvedLanUrl,
-      tunnel: tunnelStatus,
-      controlOwner: hooks.previewBridge?.controlOwner ?? 'user',
-      files: session.listFiles(),
-      canUndo: session.canUndo,
-      undoDepth: session.undoDepth,
-      quickMods: STUDIO_QUICK_MODS,
-      templates: STUDIO_TEMPLATES.map(({ id, name, tagline }) => ({ id, name, tagline })),
-      llmConfigured: resolveLlmProvider(undefined, hooks.env) !== null,
-    });
-  }
-
-  if (pathname === '/api/studio/qr.svg' && req.method === 'GET') {
-    const resolvedLanUrl = hooks.getLanUrl ? hooks.getLanUrl() : (hooks.lanUrl ?? null);
-    const tunnelStatus = hooks.tunnelManager?.getStatus();
-    const activeTunnelUrl = tunnelStatus?.active && tunnelStatus.publicUrl ? tunnelStatus.publicUrl : null;
-    const targetParam = url.searchParams.get('target')?.trim().toLowerCase();
-
-    let defaultTarget: string | null;
-    if (targetParam === 'tunnel') {
-      if (!activeTunnelUrl) {
-        return Response.json({ ok: false, error: 'Tunnel is not active' }, { status: 400 });
-      }
-      defaultTarget = activeTunnelUrl;
-    } else if (targetParam === 'lan') {
-      defaultTarget = resolvedLanUrl ?? url.origin;
-    } else {
-      defaultTarget = activeTunnelUrl ?? resolvedLanUrl ?? url.origin;
-    }
-
-    const requestedText = url.searchParams.get('text');
-    let targetText = defaultTarget;
-    if (requestedText !== null) {
-      const allowed = new Set<string>([url.origin]);
-      if (resolvedLanUrl) allowed.add(resolvedLanUrl);
-      if (activeTunnelUrl) allowed.add(activeTunnelUrl);
-      if (!allowed.has(requestedText)) {
-        return Response.json(
-          { ok: false, error: 'QR text parameter must match the active tunnel URL, LAN URL, or server origin' },
-          { status: 400 }
-        );
-      }
-      targetText = requestedText;
-    }
-    if (!targetText) {
-      return Response.json({ ok: false, error: 'No URL available for QR code' }, { status: 400 });
-    }
-    const svg = renderQrSvg(targetText);
-    if (!svg) {
-      return Response.json({ ok: false, error: 'URL exceeds QR code capacity' }, { status: 400 });
-    }
-    return new Response(svg, {
-      status: 200,
-      headers: {
-        'Content-Type': 'image/svg+xml; charset=utf-8',
-        'Cache-Control': 'no-store',
-      },
-    });
-  }
-
-  if (pathname === '/api/studio/tunnel/status' && req.method === 'GET') {
-    const status: TunnelStatus = hooks.tunnelManager
-      ? hooks.tunnelManager.getStatus()
-      : {
-          ok: true,
-          active: false,
-          provider: null,
-          publicUrl: null,
-          availableProviders: [],
-        };
-    return Response.json(status);
-  }
-
-  if (pathname === '/api/studio/tunnel/start' && req.method === 'POST') {
-    if (!hooks.tunnelManager) {
-      return Response.json(
-        {
-          ok: false,
-          active: false,
-          provider: null,
-          publicUrl: null,
-          availableProviders: [],
-          error: 'Tunnel manager is not configured',
-        },
-        { status: 503 }
-      );
-    }
-    let body: { provider?: string } = {};
-    const contentLen = req.headers.get('content-length');
-    if (contentLen !== '0') {
-      try {
-        const raw = await req.text();
-        if (raw.trim().length > 0) {
-          if (Buffer.byteLength(raw, 'utf8') > MAX_SMALL_POST_BYTES) {
-            return Response.json({ ok: false, error: `Payload too large (limit ${MAX_SMALL_POST_BYTES} bytes)` }, { status: 413 });
-          }
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            body = parsed as { provider?: string };
-          }
-        }
-      } catch {
-        return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
-      }
-    }
-    const resolvedPort = hooks.getPort ? hooks.getPort() : (hooks.port ?? (Number(url.port) || 4173));
-    const status = await hooks.tunnelManager.start(resolvedPort, body.provider);
-    return Response.json(status);
-  }
-
-  if (pathname === '/api/studio/tunnel/stop' && req.method === 'POST') {
-    if (!hooks.tunnelManager) {
+  switch (route) {
+    case 'GET status':
       return Response.json({
         ok: true,
-        active: false,
-        provider: null,
-        publicUrl: null,
-        availableProviders: [],
+        studioMode: true,
+        access: 'full',
+        projectDir: session.projectDir,
+        appName: hooks.appName,
+        device: hooks.device,
+        url: hooks.url,
+        cliCommand: hooks.cliCommand,
+        lanUrl,
+        lanUrlWithKey,
+        tunnel: tunnelManager.getStatus(),
+        files: session.listFiles(),
+        ...undoState(session),
+        quickMods: STUDIO_QUICK_MODS,
+        templates: STUDIO_TEMPLATES.map(({ id, name, tagline }) => ({ id, name, tagline })),
+        previewTabs: previewBridge.tabCount,
+        build: live.build,
+        activities: live.activities,
+      });
+
+    case 'GET qr.svg': {
+      const tunnel = tunnelManager.getStatus();
+      const tunnelUrl = tunnel.active ? tunnel.publicUrl : null;
+      const lanTarget = lanUrlWithKey ?? lanUrl ?? url.origin;
+      const target = url.searchParams.get('target')?.trim().toLowerCase();
+      if (target === 'tunnel' && !tunnelUrl) {
+        return failure(400, 'invalid', 'Tunnel is not active');
+      }
+      const requestedText = url.searchParams.get('text');
+      const allowed = [url.origin, lanUrl, lanUrlWithKey, tunnelUrl];
+      if (requestedText !== null && !allowed.includes(requestedText)) {
+        return failure(400, 'invalid', 'QR text parameter must match the active tunnel URL, LAN URL, or server origin');
+      }
+      const svg = renderQrSvg(requestedText ?? (target === 'lan' ? lanTarget : (tunnelUrl ?? lanTarget)));
+      if (!svg) {
+        return failure(400, 'invalid', 'URL exceeds QR code capacity');
+      }
+      return new Response(svg, {
+        headers: { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'no-store' },
       });
     }
-    return Response.json(hooks.tunnelManager.stop());
-  }
 
-  if (pathname === '/api/studio/preview/result' && req.method === 'POST') {
-    if (!hooks.previewBridge) {
-      return Response.json({ ok: false, error: 'Preview bridge is not configured' }, { status: 503 });
-    }
-    let body: {
-      requestId?: string;
-      ok?: boolean;
-      pngBase64?: string;
-      mimeType?: string;
-      imageDimensions?: { width: number; height: number };
-      viewport?: { width: number; height: number };
-      frameNumber?: number;
-      texts?: string[];
-      note?: string;
-    };
-    try {
-      body = await readBoundedJson(req, MAX_PREVIEW_RESULT_BYTES);
-    } catch (err) {
-      return errorResponse(err, 400);
-    }
-    if (typeof body.requestId !== 'string' || body.requestId.trim().length === 0) {
-      return Response.json({ ok: false, error: 'Missing required "requestId" string' }, { status: 400 });
-    }
-    const resolved = hooks.previewBridge.resolveResult(body.requestId.trim(), {
-      ok: body.ok ?? true,
-      pngBase64: typeof body.pngBase64 === 'string' ? body.pngBase64 : undefined,
-      mimeType: body.mimeType === 'image/jpeg' ? 'image/jpeg' : body.mimeType === 'image/png' ? 'image/png' : undefined,
-      imageDimensions:
-        body.imageDimensions &&
-        typeof body.imageDimensions.width === 'number' &&
-        typeof body.imageDimensions.height === 'number'
-          ? { width: body.imageDimensions.width, height: body.imageDimensions.height }
-          : undefined,
-      viewport:
-        body.viewport &&
-        typeof body.viewport.width === 'number' &&
-        typeof body.viewport.height === 'number'
-          ? { width: body.viewport.width, height: body.viewport.height }
-          : undefined,
-      frameNumber: typeof body.frameNumber === 'number' ? body.frameNumber : undefined,
-      texts: Array.isArray(body.texts) ? body.texts.filter((t): t is string => typeof t === 'string') : undefined,
-      note: typeof body.note === 'string' ? body.note : undefined,
-    });
-    return Response.json({ ok: true, resolved });
-  }
+    case 'GET tunnel/status':
+      return Response.json(tunnelManager.getStatus());
 
-  if (pathname === '/api/studio/control' && req.method === 'POST') {
-    let body: { owner?: string; action?: string };
-    try {
-      body = await readBoundedJson<{ owner?: string; action?: string }>(req, MAX_SMALL_POST_BYTES);
-    } catch (err) {
-      return errorResponse(err, 400);
+    case 'POST tunnel/start': {
+      const { provider } = await readBoundedJson(req, MAX_SMALL_POST_BYTES);
+      const status = await tunnelManager.start(hooks.port, typeof provider === 'string' ? provider : undefined);
+      return Response.json(status.ok ? status : { ...status, code: 'tunnel_failed' });
     }
-    if (body.owner !== 'user' && body.owner !== 'ai') {
-      return Response.json({ ok: false, error: 'Field "owner" must be "user" or "ai"' }, { status: 400 });
+
+    case 'POST tunnel/stop':
+      return Response.json(tunnelManager.stop());
+
+    case 'POST preview': {
+      const request = parsePreviewRequest(await readBoundedJson(req, MAX_SMALL_POST_BYTES));
+      const result = await previewBridge.run(request);
+      if (result.ok) return Response.json(result);
+      const { code, error, version } = result;
+      const extra = version === undefined ? {} : { version };
+      if (code === 'no_preview') {
+        return failure(503, code, `${error}. Open ${hooks.url} in a browser to see the app.`, { url: hooks.url });
+      }
+      return failure(PREVIEW_FAILURE_STATUS[code], code, error, extra);
     }
-    const owner: StudioControlOwner = body.owner;
-    const action = typeof body.action === 'string' && body.action.trim() ? body.action.trim() : undefined;
-    hooks.previewBridge?.setControlOwner(owner);
-    hooks.broadcastStudioEvent?.({ type: 'studio_control', owner, ...(action ? { action } : {}) });
-    return Response.json({ ok: true, owner, ...(action ? { action } : {}) });
-  }
 
-  if (pathname === '/api/studio/files' && req.method === 'GET') {
-    return Response.json({
-      ok: true,
-      files: session.listFiles(),
-      canUndo: session.canUndo,
-      undoDepth: session.undoDepth,
-    });
-  }
+    case 'POST preview/result': {
+      const body = await readBoundedJson(req, MAX_PREVIEW_RESULT_BYTES);
+      if (typeof body.requestId !== 'string' || body.requestId.trim().length === 0) {
+        return failure(400, 'invalid', 'Missing required "requestId" string');
+      }
+      const resolved = previewBridge.resolveResult(body.requestId.trim(), parsePreviewResult(body));
+      return Response.json({ ok: true, resolved });
+    }
 
-  if (pathname === '/api/studio/templates' && req.method === 'GET') {
-    return Response.json({
-      ok: true,
-      templates: STUDIO_TEMPLATES.map(({ id, name, tagline, files }) => ({
-        id,
-        name,
-        tagline,
-        files: Object.keys(files),
-      })),
-    });
-  }
+    case 'POST control': {
+      const { owner, action } = await readBoundedJson(req, MAX_SMALL_POST_BYTES);
+      if (owner !== 'user' && owner !== 'ai') {
+        return failure(400, 'invalid', 'Field "owner" must be "user" or "ai"');
+      }
+      const label = typeof action === 'string' && action.trim() ? action.trim() : undefined;
+      previewBridge.setControlOwner(owner, label);
+      return Response.json({ ok: true, owner, ...(label ? { action: label } : {}) });
+    }
 
-  if (pathname === '/api/studio/file' && req.method === 'GET') {
-    const filePath = url.searchParams.get('path') ?? '';
-    try {
+    case 'GET files':
+      return Response.json({ ok: true, files: session.listFiles(), ...undoState(session) });
+
+    case 'GET templates':
+      return Response.json({
+        ok: true,
+        templates: STUDIO_TEMPLATES.map(({ id, name, tagline, files }) => ({
+          id,
+          name,
+          tagline,
+          files: Object.keys(files),
+        })),
+      });
+
+    case 'GET file': {
+      const filePath = url.searchParams.get('path') ?? '';
       const content = session.readFile(filePath);
       const { relPath } = session.resolveConfinedPath(filePath, { mustExist: true });
-      return Response.json({ ok: true, path: relPath, content });
-    } catch (err) {
-      return errorResponse(err);
+      return Response.json({ ok: true, path: relPath, content, hash: session.hashFile(relPath) });
     }
-  }
 
-  if (pathname === '/api/studio/file' && req.method === 'PUT') {
-    let body: { path?: string; content?: string };
-    try {
-      body = await readBoundedJson<{ path?: string; content?: string }>(req, MAX_FILE_PUT_BYTES);
-    } catch (err) {
-      return errorResponse(err, 400);
-    }
-    if (typeof body.path !== 'string' || typeof body.content !== 'string') {
-      return Response.json({ ok: false, error: 'Missing required "path" and "content" strings' }, { status: 400 });
-    }
-    if (!session.acquireMutationLock()) {
-      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
-    }
-    try {
-      const written = session.writeFile(body.path, body.content);
-      if (hooks.rebuild) {
-        try {
-          await hooks.rebuild(written.path);
-        } catch (buildErr) {
-          return Response.json(
-            {
-              ok: false,
-              path: written.path,
-              error: buildErr instanceof Error ? buildErr.message : String(buildErr),
-              canUndo: session.canUndo,
-              undoDepth: session.undoDepth,
-            },
-            { status: 422 }
-          );
-        }
+    case 'PUT file': {
+      const { path: rawPath, content, baseHash } = await readBoundedJson(req, MAX_FILE_PUT_BYTES);
+      if (typeof rawPath !== 'string' || typeof content !== 'string') {
+        return failure(400, 'invalid', 'Missing required "path" and "content" strings');
       }
-      hooks.onReloadBroadcast?.(written.path);
-      return Response.json({
-        ok: true,
-        path: written.path,
-        bytes: written.bytes,
-        canUndo: session.canUndo,
-        undoDepth: session.undoDepth,
-      });
-    } catch (err) {
-      return errorResponse(err);
-    } finally {
-      session.releaseMutationLock();
-    }
-  }
-
-  if (pathname === '/api/studio/chat' && req.method === 'POST') {
-    let body: {
-      message?: string;
-      history?: StudioChatMessage[];
-      providerConfig?: StudioChatProviderConfig;
-    };
-    try {
-      body = await readBoundedJson<{
-        message?: string;
-        history?: StudioChatMessage[];
-        providerConfig?: StudioChatProviderConfig;
-      }>(req, MAX_CHAT_POST_BYTES);
-    } catch (err) {
-      return errorResponse(err, 400);
-    }
-    if (!session.acquireMutationLock()) {
-      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
-    }
-    try {
-      const result = await session.chat({
-        message: body.message ?? '',
-        history: body.history,
-        providerConfig: body.providerConfig,
-        rebuild: hooks.rebuild ? () => hooks.rebuild!('ai-chat') : undefined,
-        onReloadBroadcast: hooks.onReloadBroadcast,
-        fetchFn: hooks.fetchFn,
-        env: hooks.env,
-        previewBridge: hooks.previewBridge,
-        broadcastFn: hooks.broadcastStudioEvent,
-      });
-      if (result.ok && result.edits.length > 0) {
-        hooks.onReloadBroadcast?.(result.edits[0]);
+      if (baseHash !== undefined && typeof baseHash !== 'string') {
+        return failure(400, 'invalid', '"baseHash" must be a string');
       }
-      return Response.json(
-        {
-          ...result,
-          canUndo: session.canUndo,
-          undoDepth: session.undoDepth,
+      const { relPath } = session.resolveConfinedPath(rawPath, { forWrite: true });
+      return changeProject(session, live, {
+        source: 'studio',
+        label: `Edit ${relPath}`,
+        apply: () => {
+          if (baseHash !== undefined && session.hashFile(relPath) !== baseHash) {
+            throw new StudioPathError(`${relPath} changed on disk since it was opened`, 409, 'stale');
+          }
+          return session.applyAtomicEdits([{ path: relPath, content }], `Edit ${relPath}`);
         },
-        { status: result.ok ? 200 : 422 }
-      );
-    } catch (err) {
-      return errorResponse(err);
-    } finally {
-      session.releaseMutationLock();
-    }
-  }
-
-  if (pathname === '/api/studio/chat/stream' && req.method === 'POST') {
-    let body: {
-      message?: string;
-      history?: StudioChatMessage[];
-      providerConfig?: StudioChatProviderConfig;
-    };
-    try {
-      body = await readBoundedJson<{
-        message?: string;
-        history?: StudioChatMessage[];
-        providerConfig?: StudioChatProviderConfig;
-      }>(req, MAX_CHAT_POST_BYTES);
-    } catch (err) {
-      return errorResponse(err, 400);
-    }
-    if (!session.acquireMutationLock()) {
-      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
-    }
-
-    const encoder = new TextEncoder();
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        let closed = false;
-        let terminalEmitted = false;
-        const sendEvent = (ev: StudioStreamEvent) => {
-          if (closed) return;
-          try {
-            controller.enqueue(encoder.encode(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`));
-          } catch {
-            closed = true;
-          }
-        };
-
-        void (async () => {
-          try {
-            await session.chat({
-              message: body.message ?? '',
-              history: body.history,
-              providerConfig: body.providerConfig,
-              rebuild: hooks.rebuild ? () => hooks.rebuild!('ai-chat') : undefined,
-              onReloadBroadcast: hooks.onReloadBroadcast,
-              fetchFn: hooks.fetchFn,
-              env: hooks.env,
-              previewBridge: hooks.previewBridge,
-              broadcastFn: hooks.broadcastStudioEvent,
-              onEvent: (ev) => {
-                if (ev.type === 'done') {
-                  terminalEmitted = true;
-                  if (ev.result.ok && ev.result.edits.length > 0) {
-                    hooks.onReloadBroadcast?.(ev.result.edits[0]);
-                  }
-                  sendEvent({
-                    type: 'done',
-                    result: {
-                      ...ev.result,
-                      canUndo: session.canUndo,
-                      undoDepth: session.undoDepth,
-                    },
-                  });
-                  return;
-                }
-                if (ev.type === 'error') {
-                  terminalEmitted = true;
-                }
-                sendEvent(ev);
-              },
-            });
-          } catch (err) {
-            if (!terminalEmitted) {
-              sendEvent({
-                type: 'error',
-                error: err instanceof Error ? err.message : String(err),
-              });
-            }
-          } finally {
-            session.releaseMutationLock();
-            if (!closed) {
-              closed = true;
-              try {
-                controller.close();
-              } catch {
-                // ignore already-closed stream
-              }
-            }
-          }
-        })();
-      },
-    });
-
-    return new Response(stream, {
-      status: 200,
-      headers: {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-      },
-    });
-  }
-
-  if (pathname === '/api/studio/quick-mod' && req.method === 'POST') {
-    let body: { modId?: string };
-    try {
-      body = await readBoundedJson<{ modId?: string }>(req, MAX_SMALL_POST_BYTES);
-    } catch (err) {
-      return errorResponse(err, 400);
-    }
-    if (!session.acquireMutationLock()) {
-      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
-    }
-    try {
-      const applied = session.applyQuickMod(body.modId ?? '', { recordUndo: false });
-      if (hooks.rebuild) {
-        try {
-          await hooks.rebuild(applied.editedPaths[0]);
-        } catch (buildErr) {
-          session.rollbackSnapshot(applied.snapshot);
-          return Response.json(
-            {
-              ok: false,
-              modId: applied.modId,
-              rolledBack: true,
-              error: buildErr instanceof Error ? buildErr.message : String(buildErr),
-              canUndo: session.canUndo,
-              undoDepth: session.undoDepth,
-            },
-            { status: 422 }
-          );
-        }
-      }
-      session.pushSnapshot(applied.snapshot);
-      hooks.onReloadBroadcast?.(applied.editedPaths[0]);
-      return Response.json({
-        ok: true,
-        modId: applied.modId,
-        label: applied.label,
-        editedPaths: applied.editedPaths,
-        editStats: session.editStats(applied.snapshot),
-        canUndo: session.canUndo,
-        undoDepth: session.undoDepth,
+        describe: () => ({ path: relPath, bytes: Buffer.byteLength(content), hash: session.hashFile(relPath) }),
       });
-    } catch (err) {
-      return errorResponse(err);
-    } finally {
-      session.releaseMutationLock();
     }
-  }
 
-  if (pathname === '/api/studio/undo' && req.method === 'POST') {
-    if (!session.acquireMutationLock()) {
-      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
-    }
-    try {
-      const undone = session.undo();
-      if (!undone.ok) {
-        return Response.json({ ok: false, error: 'Nothing to undo', restoredPaths: [], canUndo: false, undoDepth: 0 });
-      }
-      if (hooks.rebuild) {
-        try {
-          await hooks.rebuild(undone.restoredPaths[0]);
-        } catch (buildErr) {
-          return Response.json(
-            {
-              ok: false,
-              restoredPaths: undone.restoredPaths,
-              error: buildErr instanceof Error ? buildErr.message : String(buildErr),
-              canUndo: session.canUndo,
-              undoDepth: session.undoDepth,
-            },
-            { status: 422 }
-          );
-        }
-      }
-      hooks.onReloadBroadcast?.(undone.restoredPaths[0]);
-      return Response.json({
-        ok: true,
-        label: undone.label,
-        restoredPaths: undone.restoredPaths,
-        canUndo: session.canUndo,
-        undoDepth: session.undoDepth,
+    case 'POST edit': {
+      const body = await readBoundedJson(req, MAX_EDIT_POST_BYTES);
+      const source = parseActivitySource(body.source);
+      const waitMs = parseWaitMs(body.waitMs);
+      // A change that is still building may be rolled back, so its text is nothing to match against.
+      if (session.isMutating) return busy();
+      const planned = session.resolveEdits(body.edits).map((edit) => edit.path);
+      const label =
+        typeof body.label === 'string' && body.label.trim()
+          ? body.label.trim()
+          : `Edit ${planned.length === 1 ? planned[0] : `${planned.length} files`}`;
+      return changeProject(session, live, {
+        source,
+        waitMs,
+        label,
+        // The files may have changed while an earlier build was running.
+        apply: () => session.applyAtomicEdits(session.resolveEdits(body.edits), label),
       });
-    } catch (err) {
-      return errorResponse(err);
-    } finally {
-      session.releaseMutationLock();
     }
-  }
 
-  if (pathname === '/api/studio/new-game' && req.method === 'POST') {
-    let body: { templateId?: string };
-    try {
-      body = await readBoundedJson<{ templateId?: string }>(req, MAX_SMALL_POST_BYTES);
-    } catch (err) {
-      return errorResponse(err, 400);
-    }
-    if (!session.acquireMutationLock()) {
-      return Response.json({ ok: false, error: 'Another Studio mutation is already in progress' }, { status: 409 });
-    }
-    try {
-      const scaffolded = session.scaffoldGameTemplate(body.templateId ?? '', { recordUndo: false });
-      if (hooks.rebuild) {
-        try {
-          await hooks.rebuild(scaffolded.files[0]);
-        } catch (buildErr) {
-          session.rollbackSnapshot(scaffolded.snapshot);
-          return Response.json(
-            {
-              ok: false,
-              templateId: scaffolded.templateId,
-              rolledBack: true,
-              error: buildErr instanceof Error ? buildErr.message : String(buildErr),
-              canUndo: session.canUndo,
-              undoDepth: session.undoDepth,
-            },
-            { status: 422 }
-          );
-        }
+    case 'POST quick-mod': {
+      const { modId } = await readBoundedJson(req, MAX_SMALL_POST_BYTES);
+      const mod = STUDIO_QUICK_MODS.find((known) => known.id === modId);
+      if (!mod) {
+        return failure(400, 'invalid', `Unknown quick-mod recipe: ${String(modId)}`);
       }
-      session.pushSnapshot(scaffolded.snapshot);
-      hooks.onReloadBroadcast?.(scaffolded.files[0]);
-      return Response.json({
-        ok: true,
-        templateId: scaffolded.templateId,
-        name: scaffolded.name,
-        files: scaffolded.files,
-        canUndo: session.canUndo,
-        undoDepth: session.undoDepth,
+      return changeProject(session, live, {
+        source: 'studio',
+        label: mod.label,
+        apply: () => session.applyQuickMod(mod.id),
+        describe: () => ({ modId: mod.id, label: mod.label }),
       });
-    } catch (err) {
-      return errorResponse(err);
-    } finally {
-      session.releaseMutationLock();
     }
-  }
 
-  return Response.json({ ok: false, error: `Unknown studio endpoint: ${req.method} ${pathname}` }, { status: 404 });
+    case 'POST new-game': {
+      const { templateId } = await readBoundedJson(req, MAX_SMALL_POST_BYTES);
+      const template = STUDIO_TEMPLATES.find((known) => known.id === templateId);
+      if (!template) {
+        const available = STUDIO_TEMPLATES.map((known) => known.id).join(', ');
+        return failure(400, 'invalid', `Unknown game template "${String(templateId)}". Available: ${available}`);
+      }
+      return changeProject(session, live, {
+        source: 'studio',
+        label: `Load ${template.name}`,
+        apply: () => session.scaffoldGameTemplate(template.id),
+        describe: () => ({ templateId: template.id, name: template.name, files: Object.keys(template.files) }),
+      });
+    }
+
+    case 'POST undo': {
+      const body = await readBoundedJson(req, MAX_SMALL_POST_BYTES);
+      const label = session.undoLabel;
+      return changeProject(session, live, {
+        source: parseActivitySource(body.source),
+        waitMs: parseWaitMs(body.waitMs),
+        label: `Undo ${label ?? ''}`.trim(),
+        apply: () => session.revertLatest(),
+        commit: () => session.popSnapshot(),
+        describe: ({ snapshot }) => ({ label, restoredPaths: snapshot.files.map((entry) => entry.relPath) }),
+      });
+    }
+
+    default:
+      return failure(404, 'not_found', `Unknown studio endpoint: ${req.method} ${pathname}`);
+  }
 }

@@ -94,7 +94,20 @@ import {
   buildLanUrl,
   handleStudioApiRequest,
   renderTerminalQr,
+  studioCliCommand,
+  undoState,
 } from './studio-server.ts';
+import {
+  createStudioKey,
+  isLoopbackHost,
+  resolveStudioAccess,
+  withStudioKey,
+  STUDIO_KEY_PARAM,
+  type StudioAccess,
+} from './studio-access.ts';
+import { StudioLive } from './studio-live.ts';
+import { DEFAULT_STUDIO_PORT, writeStudioRecord } from './studio-client.ts';
+import { STUDIO_COMMAND_USAGE, isStudioCommand, runStudioCommand } from './commands/studio.ts';
 
 const REPO_ROOT = resolvePackageRoot();
 const WEB_PUBLIC_DIR = resolveWebPublicDir();
@@ -104,6 +117,8 @@ const BRAND_ASSET_ROUTE = /^\/(favicon\.ico|favicon\.svg|apple-touch-icon\.png|s
 const SCENE_TOPIC = 'scene';
 const SCENE_TEXT_TOPIC = 'scene-text';
 const SCENE_BINARY_TOPIC = 'scene-binary';
+/** Everything about the project itself; only sockets with full Studio access are subscribed. */
+const STUDIO_TOPIC = 'studio';
 const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
 const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
 
@@ -154,29 +169,45 @@ const RUNTIME_ENGINE = detectRuntimeEngine();
 const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIME_ENGINE.mode})
 
 Usage:
-  openpeach open <file.ipa|dir.app> [--port 4173] [--device <preset>] [--headless] [--screenshot <file.png>] [--json] Open an unencrypted .ipa or .app bundle directly (live Simulator via ARM64 repack, or Browser Studio for RN/WebView)
-  openpeach run <dir|file.ipa> [--port 4173] [--host 127.0.0.1] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
-  openpeach studio [dir] [--port 4173] [--host 0.0.0.0] [--device iphone-17-pro] [--embedded off|auto|force] Launch "Develop iOS in iOS" Studio over LAN with live SwiftWasm rebuild, Quick-Mods, Undo, and AI chat-to-code
+  openpeach open <port|url|bundle|file.ipa|dir> [--device <preset>] [--profile <name>] [--json] Open a Metro/Expo/One dev server, .jsbundle, .ipa/.app, or project
+  openpeach ios [target] [--device <preset>] [--stream]                                 Start/open an iOS simulator target
+  openpeach android [target] [--device <preset>] [--stream]                             Start/open an Android simulator target
+  openpeach run <dir|file.ipa> [--port 4173] [--host 127.0.0.1] [--no-hmr] [--device <preset>] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
+  openpeach studio [dir] [--port 4173] [--host 127.0.0.1] [--device iphone-17-pro] [--embedded off|auto|force] Launch Studio for a SwiftUI project: live preview that rebuilds on every change, with Undo and Quick-Mods (--host 0.0.0.0 opens it to your phone)
+  openpeach studio status|read|edit|screenshot|tap|undo [--studio <url>] [--json]     Read and change the app in a running Studio (openpeach studio edit --help)
   openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] [--update-manifest] Serve static preview under /previews/<id>/ and optionally update previews.json
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--update-manifest] [--dry-run] Upload static preview via pure-Bun AWS SigV4
-  openpeach serve [--port 4173] [--host 127.0.0.1] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9]
+  openpeach serve [--port 4173] [--bridge] [--host 127.0.0.1] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device <preset>]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force] [--embedded off|auto|force] Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
-  openpeach test [<file.ipa>] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|device|audit] [--json] Run deterministic headless QA replay or test an arbitrary .ipa archive
+  openpeach test [<flow.yaml|.maestro|e2e/|file.ipa>] [--detox] [--report-card[=minimal]] [--ios-results <dir>] [--format junit] [--list-compat] [init|validate|start|keep|end|compare] Run Maestro YAML, Detox Jest, Report Card, headless QA, or .ipa tests
+  openpeach stream <start|list|stop> [ios|android|--all|--list] [--fps <n>] [--record <out.mp4>] [--no-input] Stream booted Xcode iOS Simulator or Android Emulator locally
   openpeach daemon <start|stop|status|install|uninstall> [--port 4791] [--foreground]   Manage localhost Browser Studio multi-project bridge daemon
   openpeach init-ci [--provider xenoci|byo|github-macos] [--out <path>] [--publish-preview] [--release-ipa] Generate 2-tier GitHub Actions CI workflow (Zero-VM + Native iOS)
   openpeach verify [dir] --native [--backend auto|local|remote|xenoci] [--remote <url>] Run on-demand native simulator verification (Local Mac, XenoCI, or BYO Remote Mac)
   openpeach worker --token <secret> [--port 4789] [--host 127.0.0.1] [--allow-origin <origin>] Start BYO Remote Mac native verification worker daemon
-  openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
+  openpeach record [render <file.oprec>] [--out <path>] [--format mp4|webm|gif|frames] [--frames <n>] [--device <preset>] Record .oprec JSONL or render MP4/WebM/GIF/PNG frames
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
-  openpeach inspect [<file.ipa>] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9] [--json]
-  openpeach describe [--ipa <file.ipa>] [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>] [--json] Print compact accessibility + layout tree
-  openpeach do <tap|type|scroll> <target> [--value <text>] [--ipa <file.ipa>] [--target ...] [--project <dir>] [--device <preset>] [--json] Execute semantic action on live SceneTree
-  openpeach screenshot [--ipa <file.ipa>] [--out <file.png>] [--target ...] [--project <dir>] [--device <preset>] [--base64] Render PNG frame via Skia/CanvasKit or WebView
-  openpeach mcp [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>]   Start MCP JSON-RPC 2.0 stdio server for AI agents
+  openpeach inspect [<file.ipa>] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device <preset>] [--json]
+  openpeach describe [filter] [--subtree <id>] [--only <glob>] [--compact] [--no-xy] [--ipa <file.ipa>] [--target ...] [--project <dir>] [--device <preset>] [--json] Print accessibility + layout tree
+  openpeach find [<text>|--testid <id>|--role <role>|--type <type>|--pressable|--visible|--interactive-targets] [--json] Locate UI elements and tap commands
+  openpeach assert <verb> <args...> [--count <n>|--exists|--contains <str>|--within <ms>|--negate] Assert read output with bisect-friendly exit codes
+  openpeach wait <ready|idle|selector|event> [target] [--max-ms <ms>] [--gone]          Wait deterministically for runtime state
+  openpeach get <tree|a11y|layout|node|count|diagnosis|errors|warnings|requests|state|animations|globals|keyboard|screens|url> [--redact] [--json]
+  openpeach do <action> <target> [--then <action> ...] [--value <text>] [--ipa <file.ipa>] [--json] Drive live UI (tap, tap-text, type, swipe, drag, pinch, scan, ...)
+  openpeach screenshot [appstore --plan <yaml>|layers --ids <a,b>] [--area <x,y,w,h>] [--id <id>] [--no-shell] [--out <file.png>] [--base64] Capture PNG, isolated layers, or App Store marketing canvases
+  openpeach list | use <id> | claim <id> [--force] | close [id|--all|--others]          Manage persistent multi-simulator sessions and exclusive leases
+  openpeach what-happened | timeline | logs | network | perf | debug | state | reset    Inspect semantic events, logs, requests, FPS/hitches, snapshots, and state
+  openpeach permissions | location | push | defaults | camera | storage | device | settings | shell | mode | agent Control simulated device state & agent inbox
+  openpeach mcp [--studio <url>] [--target demo|rn|swift|kotlin] [--project <rn-dir>] [--device <preset>]   Start MCP JSON-RPC 2.0 stdio server for AI agents
+  openpeach skill <install|show> [claude|codex|all] [name] [--target <dir>]             Install or inspect bundled agent skills
+  openpeach setup [--app <dir>] [--yes] [--dry-run] [--json]                            Guided 2-stage project setup & readiness check
   openpeach doctor [--json]                                                             Check local environment readiness (Bun, CanvasKit, Skia, optional toolchains)
-  openpeach compat <project-dir> [--json]                                               Scan a mobile project and estimate Zero-VM readiness
-  openpeach --version                                                                   Print CLI version
+  openpeach compat [package|<project-dir>] [--app <dir>] [--verbose] [--json]           Deep native API compatibility scan & openpeach.config.ts stub generator
+  openpeach project-report [--app <dir>] [--json]                                       Read-only workspace dependency & toolchain metadata report
+  openpeach cleanup [--apply] [--aggressive] [--json]                                   Inspect and reclaim local OpenPeach cache disk usage
+  openpeach runtime | compiler | sdk | upgrade | version                                Manage local runtimes, compilers, SDKs, and inspect detailed versions
+  openpeach --version                                                                   Print terse CLI version
   openpeach --help                                                                      Show this help message`;
 
 export type TargetPlatform = 'demo' | 'rn' | 'swift' | 'kotlin' | 'landmarks' | 'rn-external';
@@ -210,6 +241,9 @@ function isLiveAdapterRunContext(
   return ctx !== undefined && isLiveAdapterKind(ctx.kind);
 }
 
+const STUDIO_USAGE =
+  'Usage: openpeach studio [dir] [--port 4173] [--host 127.0.0.1] [--device iphone-17-pro] [--embedded off|auto|force] [--no-hmr]';
+
 const RUN_USAGE =
   'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force]';
 
@@ -227,6 +261,13 @@ type WsSceneEncoding = 'json' | 'binary';
 interface WsClientData {
   clientId: string;
   encoding: WsSceneEncoding;
+  studioAccess: StudioAccess;
+}
+
+/** Sent by a Studio page when it opens, when it is shown or hidden, and after each app boot. */
+interface StudioTabMessage {
+  type: 'studio_tab';
+  visible?: boolean;
 }
 
 function parseWsSceneEncoding(searchParams: URLSearchParams): WsSceneEncoding {
@@ -628,9 +669,60 @@ async function createTargetSession(
 
 const [cmd = 'help', ...args] = process.argv.slice(2);
 
-if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
+function extractPositionals(
+  argv: readonly string[],
+  valueFlags: ReadonlySet<string>
+): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (valueFlags.has(a)) {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    out.push(a);
+  }
+  return out;
+}
+
+const SIM_BRIDGE_COMMANDS = new Set([
+  'list',
+  'use',
+  'claim',
+  'close',
+  'find',
+  'assert',
+  'wait',
+  'get',
+  'what-happened',
+  'timeline',
+  'logs',
+  'network',
+  'permissions',
+  'location',
+  'push',
+  'defaults',
+  'camera',
+  'storage',
+  'device',
+  'settings',
+  'set',
+  'shell',
+  'mode',
+  'reset',
+  'state',
+  'perf',
+  'debug',
+  'agent',
+]);
+
+if (cmd === '--version' || cmd === '-v') {
   console.log(`openpeach v${CLI_VERSION}`);
   process.exit(0);
+} else if (cmd === 'version') {
+  const { runVersionCommand } = await import('./commands/toolchain.ts');
+  process.exit(await runVersionCommand(args));
 } else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
   console.log(CLI_USAGE);
   process.exit(0);
@@ -640,6 +732,11 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const devicePreset = parseDeviceArg(args);
   if (ipaPath) {
     const exitCode = await runIpaTestCommand(ipaPath, args, devicePreset);
+    process.exit(exitCode);
+  }
+  const { isExtendedTestInvocation, runExtendedTestCommand } = await import('./commands/test-runner.ts');
+  if (isExtendedTestInvocation(args)) {
+    const exitCode = await runExtendedTestCommand(args, devicePreset);
     process.exit(exitCode);
   }
   await installSkiaTextMeasurer();
@@ -662,6 +759,38 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
     const exitCode = await runIpaDescribeCommand(ipaPath, args, devicePreset);
     process.exit(exitCode);
   }
+  const hasLegacyTargetOrProject = args.some(
+    (a) =>
+      a === '--target' ||
+      a.startsWith('--target=') ||
+      a === '--project' ||
+      a.startsWith('--project=')
+  );
+  const usesSimBridgeDescribe = args.some(
+    (a) =>
+      a === '--sim' ||
+      a.startsWith('--sim=') ||
+      a === '--subtree' ||
+      a.startsWith('--subtree=') ||
+      a === '--only' ||
+      a.startsWith('--only=') ||
+      a === '--testid-like' ||
+      a.startsWith('--testid-like=') ||
+      a === '--compact' ||
+      a === '--no-xy' ||
+      a === '--verbose' ||
+      a === '-v' ||
+      a === '--redact'
+  );
+  let routeToBridge = usesSimBridgeDescribe;
+  if (!routeToBridge && !hasLegacyTargetOrProject) {
+    const { connectRunningBridge } = await import('./sim-bridge.ts');
+    routeToBridge = (await connectRunningBridge()) !== null;
+  }
+  if (routeToBridge) {
+    const { runSimCommand } = await import('./commands/sim-commands.ts');
+    process.exit(await runSimCommand('describe', args));
+  }
   const { runDescribeCommand } = await import('./commands/agent.ts');
   const exitCode = await runDescribeCommand(args);
   process.exit(exitCode);
@@ -672,6 +801,61 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
     const devicePreset = parseDeviceArg(args);
     const exitCode = await runIpaDoCommand(ipaPath, args, devicePreset);
     process.exit(exitCode);
+  }
+  const doPositionals = extractPositionals(
+    args,
+    new Set([
+      '--sim',
+      '--value',
+      '--duration',
+      '--steps',
+      '--scale',
+      '--format',
+      '--to',
+      '--budget',
+      '--target',
+      '--project',
+      '--device',
+    ])
+  );
+  const firstAction = doPositionals[0]?.toLowerCase();
+  const hasLegacyTargetOrProject = args.some(
+    (a) =>
+      a === '--target' ||
+      a.startsWith('--target=') ||
+      a === '--project' ||
+      a.startsWith('--project=')
+  );
+  const hasBridgeDoFlag = args.some(
+    (a) =>
+      a === '--then' ||
+      a === '--sim' ||
+      a.startsWith('--sim=') ||
+      a === '--no-wait' ||
+      a === '--budget' ||
+      a.startsWith('--budget=') ||
+      a === '--duration' ||
+      a.startsWith('--duration=') ||
+      a === '--steps' ||
+      a.startsWith('--steps=') ||
+      a === '--scale' ||
+      a.startsWith('--scale=') ||
+      a === '--format' ||
+      a.startsWith('--format=') ||
+      a === '--to' ||
+      a.startsWith('--to=')
+  );
+  const isLegacyAgentAction =
+    (firstAction === 'tap' || firstAction === 'type' || firstAction === 'scroll') &&
+    !hasBridgeDoFlag;
+  let routeToBridge = !isLegacyAgentAction;
+  if (!routeToBridge && !hasLegacyTargetOrProject) {
+    const { connectRunningBridge } = await import('./sim-bridge.ts');
+    routeToBridge = (await connectRunningBridge()) !== null;
+  }
+  if (routeToBridge) {
+    const { runSimCommand } = await import('./commands/sim-commands.ts');
+    process.exit(await runSimCommand('do', args));
   }
   const { runDoCommand } = await import('./commands/agent.ts');
   const exitCode = await runDoCommand(args);
@@ -684,9 +868,71 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
     const exitCode = await runIpaScreenshotCommand(ipaPath, args, devicePreset);
     process.exit(exitCode);
   }
+  const isAdvancedShot =
+    args[0] === 'appstore' ||
+    args[0] === 'layers' ||
+    args.some(
+      (a) =>
+        a === '--area' ||
+        a.startsWith('--area=') ||
+        a === '--rect' ||
+        a.startsWith('--rect=') ||
+        a === '--crop' ||
+        a.startsWith('--crop=') ||
+        a === '--id' ||
+        a.startsWith('--id=') ||
+        a === '--testid' ||
+        a.startsWith('--testid=') ||
+        a === '--text' ||
+        a.startsWith('--text=') ||
+        a === '--no-shell' ||
+        a === '--shell-only'
+    );
+  if (isAdvancedShot) {
+    const { runAdvancedScreenshotCommand } = await import('./commands/test-runner.ts');
+    const devicePreset = parseDeviceArg(args);
+    process.exit(await runAdvancedScreenshotCommand(args, devicePreset));
+  }
   const { runScreenshotCommand } = await import('./commands/agent.ts');
   const exitCode = await runScreenshotCommand(args);
   process.exit(exitCode);
+} else if (SIM_BRIDGE_COMMANDS.has(cmd)) {
+  const { runSimCommand } = await import('./commands/sim-commands.ts');
+  const normalizedCmd = cmd === 'set' ? 'settings' : cmd;
+  const settingsSubcmds = new Set(['get', 'set', 'reset', 'list', 'patch']);
+  const normalizedArgs =
+    cmd === 'set' && !settingsSubcmds.has((args[0] ?? '').toLowerCase())
+      ? ['set', ...args]
+      : args;
+  process.exit(await runSimCommand(normalizedCmd, normalizedArgs));
+} else if (cmd === 'stream') {
+  const { runStreamCommand } = await import('./commands/stream.ts');
+  process.exit(await runStreamCommand(args));
+} else if (cmd === 'skill') {
+  const { runSkillCommand } = await import('./commands/skill.ts');
+  process.exit(await runSkillCommand(args));
+} else if (cmd === 'cleanup') {
+  const { runCleanupCommand } = await import('./commands/cleanup.ts');
+  process.exit(await runCleanupCommand(args));
+} else if (cmd === 'project-report') {
+  const { runProjectReportCommand } = await import('./commands/project-report.ts');
+  process.exit(await runProjectReportCommand(args));
+} else if (cmd === 'setup') {
+  const { runSetupCommand } = await import('./commands/setup.ts');
+  process.exit(await runSetupCommand(args));
+} else if (cmd === 'runtime') {
+  const { runRuntimeCommand } = await import('./commands/toolchain.ts');
+  process.exit(await runRuntimeCommand(args));
+} else if (cmd === 'compiler') {
+  const { runCompilerCommand } = await import('./commands/toolchain.ts');
+  process.exit(await runCompilerCommand(args));
+} else if (cmd === 'sdk') {
+  const { runSdkCommand } = await import('./commands/toolchain.ts');
+  process.exit(await runSdkCommand(args));
+} else if (cmd === 'upgrade') {
+  const { runVersionCommand } = await import('./commands/toolchain.ts');
+  console.log('To upgrade @openpeach/cli: bun add -g @openpeach/cli@latest');
+  process.exit(await runVersionCommand(args));
 } else if (cmd === 'mcp') {
   const { runMcpCommand } = await import('./commands/mcp.ts');
   const exitCode = await runMcpCommand(args);
@@ -700,8 +946,22 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const exitCode = await runCompatCommand(args);
   process.exit(exitCode);
 } else if (cmd === 'record') {
-  const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
+  const isMediaExport =
+    args[0] === 'render' ||
+    args.some(
+      (a) =>
+        a === '--format' ||
+        a.startsWith('--format=') ||
+        a === '--frames' ||
+        a.startsWith('--frames=') ||
+        /\.(mp4|webm|gif)$/i.test(a)
+    );
   const devicePreset = parseDeviceArg(args);
+  if (isMediaExport) {
+    const { runMediaRecordCommand } = await import('./commands/test-runner.ts');
+    process.exit(await runMediaRecordCommand(args, devicePreset));
+  }
+  const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
   await installSkiaTextMeasurer();
   runRecord(outPath, devicePreset);
 } else if (cmd === 'replay') {
@@ -712,18 +972,84 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   }
   await installSkiaTextMeasurer();
   runReplay(filePath);
-} else if (cmd === 'open') {
-  const { findIpaArg, runIpaOpenCommand } = await import('./commands/ipa.ts');
-  const ipaPath = findIpaArg(args) ?? args.find((a) => !a.startsWith('-'));
-  if (!ipaPath) {
-    console.error('Usage: openpeach open <file.ipa|dir.app> [--port 4173] [--device <preset>] [--headless] [--screenshot <file.png>] [--json]');
+} else if (cmd === 'ios' || cmd === 'android') {
+  const defaultDev = cmd === 'android' ? 'pixel-9' : 'iphone-17-pro';
+  const hasExplicitDevice = args.some((a) => a === '--device' || a.startsWith('--device='));
+  const devicePreset = hasExplicitDevice ? parseDeviceArg(args) : resolveDevicePreset(defaultDev);
+  if (cmd === 'ios' && devicePreset.os === 'android') {
+    console.error(`Error: Device "${devicePreset.id}" is an Android profile and cannot be used with \`openpeach ios\`.`);
     process.exit(2);
   }
+  if (cmd === 'android' && (devicePreset.os === 'ios' || devicePreset.os === 'ipados')) {
+    console.error(`Error: Device "${devicePreset.id}" is an iOS profile and cannot be used with \`openpeach android\`.`);
+    process.exit(2);
+  }
+  if (args.includes('--stream')) {
+    const { runStreamCommand } = await import('./commands/stream.ts');
+    process.exit(await runStreamCommand(['start', cmd, ...args.filter((a) => a !== '--stream')]));
+  }
+  const { runSimCommand } = await import('./commands/sim-commands.ts');
+  const openArgs = hasExplicitDevice ? args : ['--device', devicePreset.id, ...args];
+  process.exit(await runSimCommand('open', openArgs));
+} else if (cmd === 'open') {
+  const { findIpaArg, runIpaOpenCommand } = await import('./commands/ipa.ts');
+  const openPositionals = extractPositionals(
+    args,
+    new Set(['--target', '--profile', '--sim', '--device', '--port', '--host', '--project-root'])
+  );
+  const firstPositional = openPositionals[0];
+  const ipaPath = findIpaArg(args);
   const devicePreset = parseDeviceArg(args);
-  const rawPort = parseFlagValue(args, '--port');
-  const port = rawPort ? Number(rawPort) : 4173;
-  const exitCode = await runIpaOpenCommand(ipaPath, args, devicePreset, Number.isFinite(port) ? port : 4173);
-  process.exit(exitCode);
+  if (ipaPath) {
+    const rawPort = parseFlagValue(args, '--port');
+    const port = rawPort ? Number(rawPort) : 4173;
+    const exitCode = await runIpaOpenCommand(ipaPath, args, devicePreset, Number.isFinite(port) ? port : 4173);
+    process.exit(exitCode);
+  }
+  const hasExplicitBridgeFlag = args.some(
+    (a) =>
+      a === '--target' ||
+      a.startsWith('--target=') ||
+      a === '--profile' ||
+      a.startsWith('--profile=') ||
+      a === '--ephemeral' ||
+      a === '--claim' ||
+      a === '--sim' ||
+      a.startsWith('--sim=')
+  );
+  const hasDeviceFlag = args.some((a) => a === '--device' || a.startsWith('--device='));
+  const isExplicitMetroOrBundle = Boolean(
+    firstPositional &&
+      (/^\d{2,5}$/.test(firstPositional) ||
+        /^https?:\/\//i.test(firstPositional) ||
+        /\.(jsbundle|bundle|js)$/i.test(firstPositional))
+  );
+  const isExistingDir = Boolean(
+    firstPositional && fs.existsSync(firstPositional) && fs.statSync(firstPositional).isDirectory()
+  );
+  if (hasExplicitBridgeFlag || (hasDeviceFlag && !isExplicitMetroOrBundle && !isExistingDir)) {
+    const { runSimCommand } = await import('./commands/sim-commands.ts');
+    process.exit(await runSimCommand('open', args));
+  }
+  if (!firstPositional || isExplicitMetroOrBundle) {
+    const { runMetroOpenCommand } = await import('./commands/test-runner.ts');
+    process.exit(await runMetroOpenCommand(firstPositional, args, devicePreset));
+  }
+  if (isExistingDir) {
+    const rawPort = parseFlagValue(args, '--port');
+    const port = rawPort ? Number(rawPort) : 4173;
+    await runProject(firstPositional, {
+      port: Number.isFinite(port) ? port : 4173,
+      host: parseFlagValue(args, '--host') ?? '127.0.0.1',
+      hmr: !args.includes('--no-hmr'),
+      devicePreset,
+      deviceExplicit: hasDeviceFlag,
+    });
+    process.exit(0);
+  }
+  // Fallback to sim bridge open (or actionable IPA error)
+  const { runSimCommand } = await import('./commands/sim-commands.ts');
+  process.exit(await runSimCommand('open', args));
 } else if (cmd === 'run') {
   const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(args);
   if (dirArg.toLowerCase().endsWith('.ipa') || dirArg.toLowerCase().endsWith('.app')) {
@@ -732,6 +1058,11 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   } else {
     await runProject(dirArg, { port, host, hmr, devicePreset, deviceExplicit, embeddedMode });
   }
+} else if (cmd === 'studio' && isStudioCommand(args[0])) {
+  process.exit(await runStudioCommand(args[0], args.slice(1)));
+} else if (cmd === 'studio' && (args.includes('--help') || args.includes('-h'))) {
+  console.log(`${STUDIO_USAGE}\n\n${STUDIO_COMMAND_USAGE}`);
+  process.exit(0);
 } else if (cmd === 'studio') {
   const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseStudioArgs(args);
   await runProject(dirArg, {
@@ -778,13 +1109,31 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const { runWorkerCommand } = await import('./commands/worker.ts');
   await runWorkerCommand(args);
 } else if (cmd === 'serve') {
+  if (args.includes('--bridge')) {
+    const { startSimBridgeServer, resolveBridgePort } = await import('./sim-bridge.ts');
+    const rawPort = parseFlagValue(args, '--port');
+    const port = rawPort ? Number(rawPort) : resolveBridgePort();
+    const bridge = await startSimBridgeServer({ port });
+    console.log(`OpenPeach Sim Bridge listening on ${bridge.url}`);
+    await new Promise<void>((resolve) => {
+      const stop = () => {
+        bridge.stop();
+        resolve();
+      };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    });
+    process.exit(0);
+  }
   const rawPort = parseFlagValue(args, '--port');
   const port = rawPort ? Number(rawPort) : 4173;
   const host = parseFlagValue(args, '--host') ?? '127.0.0.1';
   const target = parseTargetArg(args);
   const devicePreset = parseDeviceArg(args);
   const watchDir = parseFlagValue(args, '--watch');
-  await runServe(Number.isFinite(port) ? port : 4173, target, devicePreset, watchDir, undefined, { host });
+  const servePort = Number.isFinite(port) ? port : 4173;
+  await requireFreePort(servePort, host);
+  await runServe(servePort, target, devicePreset, watchDir, undefined, { host });
 } else if (cmd === 'build-swiftwasm') {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
   const projectDir =
@@ -854,9 +1203,6 @@ function parseRunArgs(cliArgs: string[]): {
   return { dirArg, port: parsedPort, host, hmr, devicePreset, deviceExplicit, embeddedMode };
 }
 
-const STUDIO_USAGE =
-  'Usage: openpeach studio [dir] [--port 4173] [--host 0.0.0.0] [--device iphone-17-pro] [--embedded off|auto|force] [--no-hmr]';
-
 function parseStudioArgs(cliArgs: string[]): {
   dirArg: string;
   port: number;
@@ -893,18 +1239,19 @@ function parseStudioArgs(cliArgs: string[]): {
   }
 
   if (!dirArg) {
+    // The example ships with the repository but not with the npm package.
     const defaultPowderline = path.join(REPO_ROOT, 'examples/powderline-game');
     dirArg = fs.existsSync(defaultPowderline) ? defaultPowderline : process.cwd();
   }
 
   const rawPort = parseFlagValue(remainingArgs, '--port');
-  const parsedPort = rawPort !== undefined ? Number(rawPort) : 4173;
+  const parsedPort = rawPort !== undefined ? Number(rawPort) : DEFAULT_STUDIO_PORT;
   if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
     console.error(`Error: Invalid --port "${rawPort}". Expected an integer between 0 and 65535.\n${STUDIO_USAGE}`);
     process.exit(1);
   }
 
-  const host = parseFlagValue(remainingArgs, '--host') ?? '0.0.0.0';
+  const host = parseFlagValue(remainingArgs, '--host') ?? '127.0.0.1';
   const hmr = !remainingArgs.includes('--no-hmr');
   const deviceExplicit = remainingArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
   const devicePreset = parseDeviceArg(remainingArgs);
@@ -963,6 +1310,70 @@ function serveWasmResponse(req: Request, absPath: string): Response {
   });
 }
 
+/** Address a browser on this machine reaches a server bound to `host` at. */
+function localServerUrl(host: string, port: number): string {
+  if (host === '0.0.0.0' || host === '::' || host === '*' || host === 'localhost') return `http://127.0.0.1:${port}`;
+  return `http://${host.includes(':') ? `[${host}]` : host}:${port}`;
+}
+
+/** Studio changes and rebuilds Swift sources, so it takes nothing else. */
+function requireSwiftUIProject(projectDir: string): void {
+  const refuse = (reason: string): never => {
+    console.error(
+      `Error: ${reason} Studio works with SwiftUI projects only; to run another kind of app use: openpeach run ${projectDir}\n${STUDIO_USAGE}`
+    );
+    process.exit(1);
+  };
+  const isReactNative = () => {
+    try {
+      resolveReactNativeProject(projectDir);
+      return true;
+    } catch (err) {
+      if (err instanceof ProjectResolutionError) return false;
+      throw err;
+    }
+  };
+  if (detectTauriProject(projectDir)) refuse(`"${projectDir}" is a Tauri project.`);
+  if (detectCapacitorProject(projectDir)) refuse(`"${projectDir}" is a Capacitor project.`);
+  if (detectFlutterProject(projectDir)) refuse(`"${projectDir}" is a Flutter project.`);
+  if (isReactNative()) refuse(`"${projectDir}" is a React Native / Expo project.`);
+  try {
+    scanSwiftUIProject(projectDir);
+  } catch (err) {
+    if (!(err instanceof SwiftProjectNotFoundError)) throw err;
+    refuse(`No SwiftUI app was found in "${projectDir}".`);
+  }
+}
+
+/** Whether something accepts connections at this address. */
+async function answersAt(hostname: string, port: number): Promise<boolean> {
+  try {
+    const socket = await Bun.connect({ hostname, port, socket: { data() {} } });
+    socket.end();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Stops with a readable message before a build that may take minutes, not after it. */
+async function requireFreePort(port: number, host: string): Promise<void> {
+  if (port === 0) return;
+  const refuse = (reason: string): never => {
+    console.error(`Error: ${reason}`);
+    process.exit(1);
+  };
+  const inUse = `Port ${port} is already in use. Stop the other server or pass another port with --port <n>.`;
+  // macOS lets a loopback server and a wildcard one share a port, so a free bind is not enough.
+  if (await answersAt(new URL(localServerUrl(host, port)).hostname.replace(/^\[|\]$/g, ''), port)) refuse(inUse);
+  try {
+    Bun.listen({ hostname: host, port, socket: { data() {} } }).stop(true);
+  } catch (err) {
+    const taken = err instanceof Error && 'code' in err && err.code === 'EADDRINUSE';
+    refuse(taken ? inUse : `Cannot listen on ${host}:${port}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 async function runProject(
   dirArg: string,
   options: {
@@ -976,9 +1387,10 @@ async function runProject(
   }
 ) {
   const serveOpts = { host: options.host, studioMode: options.studioMode };
+  const usage = options.studioMode ? STUDIO_USAGE : RUN_USAGE;
   const resolvedDir = path.resolve(dirArg);
   if (!fs.existsSync(resolvedDir)) {
-    console.error(`Error: Project directory does not exist: ${resolvedDir}\n${RUN_USAGE}`);
+    console.error(`Error: Project directory does not exist: ${resolvedDir}\n${usage}`);
     process.exit(1);
   }
   let stat: fs.Stats;
@@ -986,14 +1398,16 @@ async function runProject(
     stat = fs.statSync(resolvedDir);
   } catch (err) {
     console.error(
-      `Error: Unable to inspect project directory "${resolvedDir}": ${err instanceof Error ? err.message : String(err)}\n${RUN_USAGE}`
+      `Error: Unable to inspect project directory "${resolvedDir}": ${err instanceof Error ? err.message : String(err)}\n${usage}`
     );
     process.exit(1);
   }
   if (!stat.isDirectory()) {
-    console.error(`Error: Path is not a directory: ${resolvedDir}\n${RUN_USAGE}`);
+    console.error(`Error: Path is not a directory: ${resolvedDir}\n${usage}`);
     process.exit(1);
   }
+  if (options.studioMode) requireSwiftUIProject(resolvedDir);
+  await requireFreePort(options.port, options.host ?? '127.0.0.1');
 
   // 1. Tauri (checked before RN/Expo since Tauri frontends typically have package.json)
   const tauriDetected = detectTauriProject(resolvedDir);
@@ -1412,9 +1826,7 @@ async function runServe(
 ) {
   const bindHost = serverOptions?.host ?? '127.0.0.1';
   const studioMode = Boolean(serverOptions?.studioMode);
-  const studioSession = studioMode && runContext ? new StudioSession(runContext.projectDir) : null;
-  const studioPreviewBridge = studioSession ? new StudioPreviewBridge() : null;
-  const studioTunnelManager = studioSession ? new StudioTunnelManager() : null;
+  const studio = studioMode && runContext?.kind === 'swiftui' ? createStudio(runContext) : null;
   const splitSdkPack = buildSplitSdkPack({ repoRoot: REPO_ROOT });
   let activeDevice: DevicePreset = initialDevice;
   let session = await createTargetSession(initialTarget, activeDevice);
@@ -1435,8 +1847,106 @@ async function runServe(
   let swiftWatcher: fs.FSWatcher | null = null;
   let swiftDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let swiftReloadVersion = 0;
-  let studioMutationActive = false;
-  let studioMutationDepth = 0;
+
+  type SwiftRunContext = Extract<RunProjectContext, { kind: 'swiftui' }>;
+
+  function buildSwiftProject(context: SwiftRunContext): Promise<SwiftWasmBuildResult> {
+    return buildSwiftWasmProjectAsync(context.projectDir, {
+      workspaceRoot: REPO_ROOT,
+      embeddedMode: context.embeddedMode,
+    });
+  }
+
+  /** Serves a finished build and tells every open page to load it; returns its version. */
+  function serveSwiftBuild(context: SwiftRunContext, rebuilt: SwiftWasmBuildResult, changedFile: string): number {
+    context.swiftBuild = rebuilt;
+    context.swiftScan = rebuilt.scan;
+    refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
+    const version = ++swiftReloadVersion;
+    server.publish(
+      SCENE_TOPIC,
+      JSON.stringify({
+        type: 'swiftwasm_reload',
+        version,
+        wasmUrl: `/assets/swiftwasm/app.wasm?v=${version}`,
+        changedFile,
+      })
+    );
+    return version;
+  }
+
+  function publishSwiftBuildError(topic: string, error: string, changedFile: string): void {
+    server.publish(
+      topic,
+      JSON.stringify({
+        type: 'hmr_error',
+        version: ++swiftReloadVersion,
+        changedFile,
+        phase: 'bundle',
+        error,
+        rebuildMs: 0,
+        timestampMs: Date.now(),
+      })
+    );
+  }
+
+  function createStudio(context: SwiftRunContext) {
+    const session = new StudioSession(context.projectDir);
+    const publish = (payload: Record<string, unknown>) => {
+      server.publish(STUDIO_TOPIC, JSON.stringify(payload));
+    };
+    const live: StudioLive = new StudioLive({
+      builtSourceHash: context.swiftBuild.sourceSha256,
+      readSourceHash() {
+        try {
+          return scanSwiftUIProject(context.projectDir).sourceSha256;
+        } catch (err) {
+          // The project has no Swift source left, or a file went away during the scan.
+          console.warn(`[openpeach] Cannot read the project: ${err instanceof Error ? err.message : String(err)}`);
+          return null;
+        }
+      },
+      async build(changedFile) {
+        const rebuilt = await buildSwiftProject(context);
+        return { version: serveSwiftBuild(context, rebuilt, changedFile), sourceHash: rebuilt.sourceSha256 };
+      },
+      onActivity(activity) {
+        publish({ type: 'studio_activity', ...activity });
+        if (activity.status !== 'failed') return;
+        const error = activity.error ?? 'unknown error';
+        console.error(`[openpeach] ${activity.label}: ${error}`);
+        if (activity.source === 'external') {
+          publishSwiftBuildError(STUDIO_TOPIC, error, activity.files[0] ?? '');
+        }
+      },
+      onStateChange: () => publish(state()),
+    });
+    // Build numbers start again with each run, so a page needs this to notice a restart.
+    const runId = crypto.randomUUID();
+    const state = () => ({
+      type: 'studio_state',
+      runId,
+      build: live.build,
+      appName: context.swiftBuild.appStructName || path.basename(context.projectDir),
+      ...undoState(session),
+    });
+    return {
+      session,
+      live,
+      state,
+      key: createStudioKey(),
+      tunnelManager: new StudioTunnelManager(),
+      previewBridge: new StudioPreviewBridge({
+        onControl: (owner, action) => publish({ type: 'studio_control', owner, ...(action ? { action } : {}) }),
+      }),
+    };
+  }
+
+  /** Where a browser on this machine gets full access: the key is only needed off loopback. */
+  function studioPageUrl(boundPort: number, key: string): string {
+    const local = localServerUrl(bindHost, boundPort);
+    return isLoopbackHost(new URL(local).hostname) ? local : withStudioKey(local, key);
+  }
 
   function refreshSwiftAssetMaps(scan: ScannedSwiftUIProject, build: SwiftWasmBuildResult) {
     activeSwiftWasmPath = build.wasmPath;
@@ -1617,15 +2127,25 @@ async function runServe(
   }
 
   const server = Bun.serve<WsClientData>({
+    // The development error page shows source and folders to whoever sent the bad request.
+    development: false,
     hostname: bindHost,
     port,
     async fetch(req, srv) {
       const { pathname, searchParams } = parsePathnameAndSearch(req.url);
+      const studioAccess: StudioAccess = studio
+        ? resolveStudioAccess({
+            headers: req.headers,
+            peerAddress: srv.requestIP(req)?.address ?? null,
+            key: studio.key,
+            queryKey: pathname === '/ws' ? searchParams.get(STUDIO_KEY_PARAM) : null,
+          })
+        : 'play';
 
       if (pathname === '/ws') {
         const clientId = `client-${nextClientNum++}`;
         const encoding = parseWsSceneEncoding(searchParams);
-        const upgraded = srv.upgrade(req, { data: { clientId, encoding } });
+        const upgraded = srv.upgrade(req, { data: { clientId, encoding, studioAccess } });
         if (upgraded) return undefined;
         return new Response('WebSocket upgrade failed', { status: 400 });
       }
@@ -1642,82 +2162,37 @@ async function runServe(
         return createDeferredPackResponse(splitSdkPack, req.headers.get('range'));
       }
 
-      if (studioSession && pathname.startsWith('/api/studio/')) {
-        const isFileMutatingStudioReq =
-          req.method !== 'GET' &&
-          req.method !== 'HEAD' &&
-          req.method !== 'OPTIONS' &&
-          pathname !== '/api/studio/preview/result' &&
-          pathname !== '/api/studio/control' &&
-          !pathname.startsWith('/api/studio/tunnel/');
-        if (isFileMutatingStudioReq) {
-          studioMutationDepth += 1;
-          studioMutationActive = true;
-          if (swiftDebounceTimer) {
-            clearTimeout(swiftDebounceTimer);
-            swiftDebounceTimer = null;
-          }
-        }
-        try {
-          const studioResp = await handleStudioApiRequest(req, pathname, studioSession, {
-            lanUrl: buildLanUrl(srv.port ?? port, bindHost),
-            getLanUrl: () => buildLanUrl(srv.port ?? port, bindHost),
-            port: srv.port ?? port,
-            getPort: () => srv.port ?? port,
-            appName:
-              runContext?.kind === 'swiftui'
-                ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
-                : runContext?.kind === 'rn'
-                  ? runContext.rnProject.name
-                  : isLiveAdapterRunContext(runContext)
-                    ? runContext.appName
-                    : path.basename(studioSession.projectDir),
-            device: activeDevice.id,
-            previewBridge: studioPreviewBridge ?? undefined,
-            tunnelManager: studioTunnelManager ?? undefined,
-            broadcastStudioEvent: (payload) => {
-              srv.publish(SCENE_TOPIC, JSON.stringify(payload));
-            },
-            rebuild:
-              runContext?.kind === 'swiftui'
-                ? async () => {
-                    const rebuilt = await buildSwiftWasmProjectAsync(runContext.projectDir, {
-                      workspaceRoot: REPO_ROOT,
-                      embeddedMode: runContext.embeddedMode,
-                    });
-                    refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
-                  }
-                : undefined,
-            onReloadBroadcast: (changedFile) => {
-              swiftReloadVersion += 1;
-              srv.publish(
-                SCENE_TOPIC,
-                JSON.stringify({
-                  type: 'swiftwasm_reload',
-                  version: swiftReloadVersion,
-                  wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
-                  changedFile,
-                })
-              );
-            },
-          });
-          if (studioResp) return studioResp;
-        } finally {
-          if (isFileMutatingStudioReq) {
-            if (swiftDebounceTimer) {
-              clearTimeout(swiftDebounceTimer);
-              swiftDebounceTimer = null;
-            }
-            studioMutationDepth = Math.max(0, studioMutationDepth - 1);
-            studioMutationActive = studioMutationDepth > 0;
-          }
-        }
+      if (studio && pathname.startsWith('/api/studio/')) {
+        // A build can take minutes, far longer than the server's idle limit for a quiet request.
+        srv.timeout(req, 0);
+        const boundPort = srv.port ?? port;
+        const lanUrl = buildLanUrl(boundPort, bindHost);
+        const studioResp = await handleStudioApiRequest(req, pathname, studio.session, {
+          access: studioAccess,
+          live: studio.live,
+          previewBridge: studio.previewBridge,
+          tunnelManager: studio.tunnelManager,
+          port: boundPort,
+          appName: studio.state().appName,
+          device: activeDevice.id,
+          url: studioPageUrl(boundPort, studio.key),
+          cliCommand: studioCliCommand(import.meta.path),
+          lanUrl,
+          lanUrlWithKey: lanUrl ? withStudioKey(lanUrl, studio.key) : null,
+        });
+        if (studioResp) return studioResp;
       }
 
       if (pathname === '/api/run-config' && req.method === 'GET') {
         const currentLanUrl = buildLanUrl(srv.port ?? port, bindHost);
+        const hidesProject = studioMode && studioAccess !== 'full';
         const studioExtras = studioMode
-          ? { studioMode: true, lanUrl: currentLanUrl, quickMods: STUDIO_QUICK_MODS }
+          ? {
+              studioMode: true,
+              access: studioAccess,
+              quickMods: STUDIO_QUICK_MODS,
+              ...(hidesProject ? {} : { lanUrl: currentLanUrl }),
+            }
           : currentLanUrl
             ? { studioMode: false, lanUrl: currentLanUrl }
             : {};
@@ -1737,7 +2212,7 @@ async function runServe(
           return Response.json({
             mode: 'run',
             projectType: 'swiftui',
-            projectDir: runContext.projectDir,
+            ...(hidesProject ? {} : { projectDir: runContext.projectDir }),
             appName: runContext.swiftBuild.appStructName || path.basename(runContext.projectDir),
             device: activeDevice.id,
             hmr: runContext.hmr,
@@ -1867,6 +2342,9 @@ async function runServe(
       }
 
       if (pathname === '/api/device' && req.method === 'POST') {
+        if (studio && studioAccess !== 'full') {
+          return Response.json({ ok: false, code: 'forbidden', error: 'This address can only play the app.' }, { status: 403 });
+        }
         let body: { device?: string };
         try {
           body = (await req.json()) as { device?: string };
@@ -2082,7 +2560,8 @@ async function runServe(
               return new Response(Bun.file(found), {
                 headers: {
                   'Content-Type': getMimeTypeForAsset(found),
-                  'Cache-Control': 'public, max-age=86400',
+                  // An image can be replaced while the app runs.
+                  'Cache-Control': 'no-cache',
                 },
               });
             }
@@ -2130,7 +2609,7 @@ async function runServe(
           return new Response(Bun.file(dynamicImage), {
             headers: {
               'Content-Type': getMimeTypeForAsset(dynamicImage),
-              'Cache-Control': 'public, max-age=86400',
+              'Cache-Control': 'no-cache',
             },
           });
         }
@@ -2320,6 +2799,14 @@ async function runServe(
         sockets.set(clientId, ws);
         ws.subscribe(SCENE_TOPIC);
         ws.subscribe(encoding === 'binary' ? SCENE_BINARY_TOPIC : SCENE_TEXT_TOPIC);
+        if (studio && ws.data.studioAccess === 'full') {
+          ws.subscribe(STUDIO_TOPIC);
+          ws.send(JSON.stringify(studio.state()));
+        } else if (studio) {
+          // Lets a play-only page notice a build it missed, without telling it about the project.
+          const { type, runId, build } = studio.state();
+          ws.send(JSON.stringify({ type, runId, build: { status: 'ok', version: build.version } }));
+        }
 
         const roleMsg = roles.connect(clientId);
         ws.send(JSON.stringify(roleMsg));
@@ -2387,11 +2874,20 @@ async function runServe(
       },
       async message(ws, raw) {
         const { clientId } = ws.data;
-        let msg: ClientStreamMessage & { target?: string };
+        let msg: (ClientStreamMessage & { target?: string }) | StudioTabMessage;
         try {
           msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
         } catch {
           ws.send(JSON.stringify({ type: 'error', message: 'Invalid JSON message' }));
+          return;
+        }
+
+        if (msg.type === 'studio_tab') {
+          if (studio && ws.data.studioAccess === 'full') {
+            studio.previewBridge.updateTab(clientId, msg.visible === true, (payload) => {
+              ws.send(JSON.stringify(payload));
+            });
+          }
           return;
         }
 
@@ -2511,6 +3007,8 @@ async function runServe(
         ws.unsubscribe(SCENE_TOPIC);
         ws.unsubscribe(SCENE_TEXT_TOPIC);
         ws.unsubscribe(SCENE_BINARY_TOPIC);
+        ws.unsubscribe(STUDIO_TOPIC);
+        studio?.previewBridge.removeTab(clientId);
         const res = roles.disconnect(clientId);
 
         if (res.promotedClientId) {
@@ -2547,9 +3045,7 @@ async function runServe(
   }
 
   const shutdownServer = async () => {
-    if (studioTunnelManager) {
-      studioTunnelManager.stop();
-    }
+    studio?.tunnelManager.stop();
     if (swiftDebounceTimer) {
       clearTimeout(swiftDebounceTimer);
       swiftDebounceTimer = null;
@@ -2613,52 +3109,31 @@ async function runServe(
 
   if (runContext?.kind === 'swiftui' && runContext.hmr) {
     const swiftRebuilds = createRebuildScheduler({
-      build: () =>
-        buildSwiftWasmProjectAsync(runContext.projectDir, {
-          workspaceRoot: REPO_ROOT,
-          embeddedMode: runContext.embeddedMode,
-        }),
-      onBuilt(rebuilt, changedFile) {
-        refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
-        swiftReloadVersion += 1;
-        server.publish(
-          SCENE_TOPIC,
-          JSON.stringify({
-            type: 'swiftwasm_reload',
-            version: swiftReloadVersion,
-            wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
-            changedFile,
-          })
-        );
-      },
-      onError(err, changedFile) {
-        server.publish(
-          SCENE_TOPIC,
-          JSON.stringify({
-            type: 'hmr_error',
-            version: ++swiftReloadVersion,
-            changedFile,
-            phase: 'bundle',
-            error: err instanceof Error ? err.message : String(err),
-            rebuildMs: 0,
-            timestampMs: Date.now(),
-          })
-        );
-      },
+      build: () => buildSwiftProject(runContext),
+      onBuilt: (rebuilt, changedFile) => serveSwiftBuild(runContext, rebuilt, changedFile),
+      onError: (err, changedFile) =>
+        publishSwiftBuildError(SCENE_TOPIC, err instanceof Error ? err.message : String(err), changedFile),
     });
     const ignoredSwiftSegments = new Set(['.git', '.build', '.swiftpm', 'DerivedData', 'build']);
+    const savedFiles = new Set<string>();
     swiftWatcher = fs.watch(runContext.projectDir, { recursive: true }, (_evt, rawFilename) => {
-      if (studioMutationActive || studioSession?.isMutating) return;
       if (!rawFilename) return;
       const rel = String(rawFilename).split(path.sep).join('/');
       const segments = rel.split('/');
       if (segments.some((s) => ignoredSwiftSegments.has(s))) return;
-      if (!/\.(swift|json)$/i.test(rel)) return;
+      const isAsset = segments.some((s) => s.endsWith('.xcassets'));
+      if (!isAsset && !/\.(swift|json)$/i.test(rel)) return;
+      savedFiles.add(rel);
       if (swiftDebounceTimer) clearTimeout(swiftDebounceTimer);
       swiftDebounceTimer = setTimeout(() => {
         swiftDebounceTimer = null;
-        if (studioMutationActive || studioSession?.isMutating) return;
-        void swiftRebuilds.request(rel);
+        const files = [...savedFiles];
+        savedFiles.clear();
+        if (studio) {
+          void studio.live.externalChange(files, (file) => studio.session.isStudioWrite(file));
+        } else {
+          void swiftRebuilds.request(rel);
+        }
       }, 250);
     });
   }
@@ -2673,16 +3148,28 @@ async function runServe(
         : runContext.kind === 'swiftui'
           ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
           : runContext.appName;
-    if (studioMode) {
+    if (studio) {
+      const pageUrl = studioPageUrl(activePort, studio.key);
+      const forgetStudio = writeStudioRecord({
+        pid: process.pid,
+        url: localServerUrl(bindHost, activePort),
+        key: studio.key,
+        projectDir: studio.session.projectDir,
+      });
+      process.once('exit', forgetStudio);
       console.log(
-        `OpenPeach Studio listening on http://127.0.0.1:${activePort} (host=${bindHost}, project=${runContext.kind}, app=${appLabel}, device=${activeDevice.id}, hmr=${runContext.hmr ? 'on' : 'off'}, dir=${runContext.projectDir})`
+        `OpenPeach Studio listening on ${pageUrl} (host=${bindHost}, project=${runContext.kind}, app=${appLabel}, device=${activeDevice.id}, hmr=${runContext.hmr ? 'on' : 'off'}, dir=${runContext.projectDir})`
       );
       if (lanUrl) {
-        console.log(`  iPhone / LAN URL: ${lanUrl}`);
-        const qr = renderTerminalQr(lanUrl);
+        const lanUrlWithKey = withStudioKey(lanUrl, studio.key);
+        console.log(`  iPhone / LAN URL: ${lanUrlWithKey}`);
+        console.log('  Anyone with this link can change the project; without its key they can only play.');
+        const qr = renderTerminalQr(lanUrlWithKey);
         if (qr) {
           console.log(qr);
         }
+      } else {
+        console.log('  To open it on your phone, start Studio with --host 0.0.0.0');
       }
     } else {
       console.log(

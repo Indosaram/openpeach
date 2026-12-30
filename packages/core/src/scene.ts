@@ -134,9 +134,13 @@ export interface VectorTransform {
   matrix?: [number, number, number, number, number, number];
 }
 
+/** Skia's path verbs (CanvasKit `MOVE_VERB`..`CLOSE_VERB`), used in a path op's command list. */
+export const VECTOR_PATH_VERB = { MOVE: 0, LINE: 1, QUAD: 2, CUBIC: 4, CLOSE: 5 } as const;
+
 export interface VectorPathOp {
   type: 'path';
-  d: string;
+  /** SVG path data, or a flat list of `VECTOR_PATH_VERB`s each followed by its coordinates. */
+  d: string | number[];
   fillRule?: VectorFillRule;
   trimStart?: number;
   trimEnd?: number;
@@ -1004,7 +1008,7 @@ export function normalizeVectorDrawOp(op: VectorDrawOp): VectorDrawOp {
         trimStart != null && rawTrimEnd != null ? Math.max(trimStart, rawTrimEnd) : rawTrimEnd;
       return {
         type: 'path',
-        d: typeof op.d === 'string' ? op.d : '',
+        d: typeof op.d === 'string' || Array.isArray(op.d) ? op.d : '',
         ...(op.fillRule != null ? { fillRule: normalizeFillRule(op.fillRule) } : {}),
         ...(trimStart != null ? { trimStart } : {}),
         ...(trimEnd != null ? { trimEnd } : {}),

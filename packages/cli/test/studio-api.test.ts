@@ -9,14 +9,17 @@ import {
   StudioPathError,
   StudioPreviewBridge,
   StudioSession,
+  studioCliCommand,
   StudioTunnelManager,
   buildLanUrl,
   detectLanIpv4,
   handleStudioApiRequest,
   renderQrSvg,
   renderTerminalQr,
-  resolveLlmProvider,
+  type AppliedChange,
+  type StudioApiHooks,
 } from '../src/studio-server.ts';
+import { StudioLive, type StudioActivity } from '../src/studio-live.ts';
 
 const tmpDirs: string[] = [];
 
@@ -29,6 +32,82 @@ function makeTempProject(initialFiles: Record<string, string> = {}): string {
     fs.writeFileSync(abs, content, 'utf8');
   }
   return dir;
+}
+
+/** Applies a change the way the server does once it has built. */
+function record(session: StudioSession, change: AppliedChange): AppliedChange {
+  session.pushSnapshot(change.snapshot);
+  return change;
+}
+
+function writeFile(session: StudioSession, relPath: string, content: string): AppliedChange {
+  return record(session, session.applyAtomicEdits([{ path: relPath, content }], `Edit ${relPath}`));
+}
+
+function undo(session: StudioSession): string[] {
+  const { snapshot } = session.revertLatest();
+  session.popSnapshot();
+  return snapshot.files.map((entry) => entry.relPath);
+}
+
+/** A compiler failure as the SwiftWasm builder reports it. */
+function compileError(file: string, line: number, message: string): Error {
+  return Object.assign(new Error(`${file}:${line}:1: error: ${message}`), {
+    diagnostics: [{ file, line, column: 1, message, severity: 'error' }],
+  });
+}
+
+interface HarnessOptions extends Partial<StudioApiHooks> {
+  /** Stands in for the compiler; throws to fail the build. */
+  compile?: (changedFile: string) => Promise<void>;
+}
+
+/** The REST API around `session` with a build that only runs `compile`. */
+function createHarness(session: StudioSession, { compile, ...overrides }: HarnessOptions = {}) {
+  const reloads: string[] = [];
+  const activities: StudioActivity[] = [];
+  const readSourceHash = () => JSON.stringify(session.listFiles().map((file) => [file, session.hashFile(file)]));
+  const live: StudioLive = new StudioLive({
+    builtSourceHash: readSourceHash(),
+    readSourceHash,
+    async build(changedFile) {
+      const sourceHash = readSourceHash();
+      await compile?.(changedFile);
+      reloads.push(changedFile);
+      return { version: reloads.length, sourceHash };
+    },
+    onActivity: (activity) => activities.push(activity),
+  });
+  const hooks: StudioApiHooks = {
+    access: 'full',
+    live,
+    previewBridge: new StudioPreviewBridge(),
+    tunnelManager: new StudioTunnelManager({ env: {}, whichFn: () => null }),
+    port: 4173,
+    appName: 'TestApp',
+    device: 'iphone-17-pro',
+    url: 'http://127.0.0.1:4173',
+    cliCommand: ['bunx', '@openpeach/cli'],
+    lanUrl: null,
+    lanUrlWithKey: null,
+    ...overrides,
+  };
+  const call = async (method: string, route: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const pathname = `/api/studio/${route.split('?')[0]}`;
+    const response = await handleStudioApiRequest(
+      new Request(`http://localhost:4173/api/studio/${route}`, {
+        method,
+        headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+      pathname,
+      session,
+      hooks
+    );
+    if (!response) throw new Error(`${pathname} was not handled`);
+    return response;
+  };
+  return { hooks, live, reloads, activities, call };
 }
 
 afterEach(() => {
@@ -99,10 +178,10 @@ describe('StudioSession path confinement & file operations', () => {
     expect(() => session.readFile('sub/../../secret.swift')).toThrow(StudioPathError);
     expect(() => session.readFile('escape.swift')).toThrow(StudioPathError);
     expect(() => session.readFile('linked_out/secret.swift')).toThrow(StudioPathError);
-    expect(() => session.writeFile('../pwn.swift', 'bad')).toThrow(StudioPathError);
-    expect(() => session.writeFile('/tmp/pwn.swift', 'bad')).toThrow(StudioPathError);
-    expect(() => session.writeFile('linked_out/new.swift', 'bad')).toThrow(StudioPathError);
-    expect(() => session.writeFile('.git/config', 'bad')).toThrow(StudioPathError);
+    expect(() => writeFile(session, '../pwn.swift', 'bad')).toThrow(StudioPathError);
+    expect(() => writeFile(session, '/tmp/pwn.swift', 'bad')).toThrow(StudioPathError);
+    expect(() => writeFile(session, 'linked_out/new.swift', 'bad')).toThrow(StudioPathError);
+    expect(() => writeFile(session, '.git/config', 'bad')).toThrow(StudioPathError);
 
     // listFiles must not include escaping symlinks
     expect(session.listFiles()).toEqual(['ContentView.swift']);
@@ -131,22 +210,18 @@ describe('StudioSession path confinement & file operations', () => {
     const session = new StudioSession(projectDir);
 
     expect(session.canUndo).toBe(false);
-    session.writeFile('ContentView.swift', 'let version = 2\n');
+    writeFile(session, 'ContentView.swift', 'let version = 2\n');
     expect(session.readFile('ContentView.swift')).toBe('let version = 2\n');
     expect(session.undoDepth).toBe(1);
 
-    session.writeFile('NewHelper.swift', 'let helper = true\n');
+    writeFile(session, 'NewHelper.swift', 'let helper = true\n');
     expect(session.listFiles()).toEqual(['ContentView.swift', 'NewHelper.swift']);
     expect(session.undoDepth).toBe(2);
 
-    const undo1 = session.undo();
-    expect(undo1.ok).toBe(true);
-    expect(undo1.restoredPaths).toEqual(['NewHelper.swift']);
+    expect(undo(session)).toEqual(['NewHelper.swift']);
     expect(session.listFiles()).toEqual(['ContentView.swift']);
 
-    const undo2 = session.undo();
-    expect(undo2.ok).toBe(true);
-    expect(undo2.restoredPaths).toEqual(['ContentView.swift']);
+    expect(undo(session)).toEqual(['ContentView.swift']);
     expect(session.readFile('ContentView.swift')).toBe('let version = 1\n');
     expect(session.canUndo).toBe(false);
   });
@@ -156,33 +231,32 @@ describe('StudioSession Quick-Mods & Game Templates', () => {
   test('applies all 5 built-in Quick-Mods deterministically and supports 1-tap Undo', () => {
     const projectDir = makeTempProject();
     const session = new StudioSession(projectDir);
-    session.scaffoldGameTemplate('powderline');
+    record(session, session.scaffoldGameTemplate('powderline'));
 
-    const backflip = session.applyQuickMod('backflip-1000');
+    const backflip = record(session, session.applyQuickMod('backflip-1000'));
     expect(backflip.editedPaths).toContain('Tricks.swift');
     const tricksAfterBackflip = session.readFile('Tricks.swift');
     expect(tricksAfterBackflip).toContain('case .backflip: return 1000');
     expect(tricksAfterBackflip).toContain('"SUPER BACKFLIP!"');
 
-    const moon = session.applyQuickMod('moon-gravity');
+    const moon = record(session, session.applyQuickMod('moon-gravity'));
     expect(moon.editedPaths).toContain('ContentView.swift');
     expect(session.readFile('ContentView.swift')).toContain('let gravity: Double = 0.38');
 
-    const night = session.applyQuickMod('aurora-night');
+    const night = record(session, session.applyQuickMod('aurora-night'));
     expect(night.editedPaths).toContain('ContentView.swift');
     expect(session.readFile('ContentView.swift')).toContain('isNightMode: Bool = true');
 
-    const turbo = session.applyQuickMod('turbo-speed');
+    const turbo = record(session, session.applyQuickMod('turbo-speed'));
     expect(turbo.editedPaths).toContain('ContentView.swift');
     expect(session.readFile('ContentView.swift')).toContain('let baseSpeed: Double = 384');
 
-    const spin = session.applyQuickMod('spin-360');
+    const spin = record(session, session.applyQuickMod('spin-360'));
     expect(spin.editedPaths).toContain('Tricks.swift');
     expect(session.readFile('Tricks.swift')).toContain('case .spin360: return 750');
 
     // Undo spin-360
-    const undone = session.undo();
-    expect(undone.ok).toBe(true);
+    expect(undo(session)).toEqual(['Tricks.swift']);
     expect(session.readFile('Tricks.swift')).toContain('case .spin360: return 350');
   });
 
@@ -191,7 +265,7 @@ describe('StudioSession Quick-Mods & Game Templates', () => {
       'MyCustomApp.swift': 'import SwiftUI\nstruct MyCustomApp: View { var body: some View { Text("Hello") } }\n',
     });
     const session = new StudioSession(projectDir);
-    const res = session.applyQuickMod('backflip-1000');
+    const res = record(session, session.applyQuickMod('backflip-1000'));
     expect(res.editedPaths).toEqual(['MyCustomApp.swift']);
     expect(session.readFile('MyCustomApp.swift')).toContain('SUPER BACKFLIP!');
     expect(session.readFile('MyCustomApp.swift')).toContain('1000');
@@ -203,210 +277,23 @@ describe('StudioSession Quick-Mods & Game Templates', () => {
     });
     const session = new StudioSession(projectDir);
 
-    const neon = session.scaffoldGameTemplate('neon-dodge');
-    expect(neon.templateId).toBe('neon-dodge');
+    record(session, session.scaffoldGameTemplate('neon-dodge'));
     expect(session.listFiles()).toEqual(['ContentView.swift', 'NeonDodgeApp.swift']);
     expect(session.readFile('ContentView.swift')).toContain('TimelineView(.animation)');
     expect(session.readFile('ContentView.swift')).toContain('DragGesture');
 
-    const flappy = session.scaffoldGameTemplate('flappy-peach');
-    expect(flappy.templateId).toBe('flappy-peach');
+    record(session, session.scaffoldGameTemplate('flappy-peach'));
     expect(session.listFiles()).toEqual(['ContentView.swift', 'FlappyPeachApp.swift']);
     expect(session.readFile('ContentView.swift')).toContain('FLAPPY PEACH');
 
     // Undo back to neon-dodge
-    session.undo();
+    undo(session);
     expect(session.listFiles()).toEqual(['ContentView.swift', 'NeonDodgeApp.swift']);
 
     // Undo back to OriginalApp.swift
-    session.undo();
+    undo(session);
     expect(session.listFiles()).toEqual(['OriginalApp.swift']);
     expect(session.readFile('OriginalApp.swift')).toContain('// original');
-  });
-});
-
-describe('StudioSession AI Chat-to-Code Engine', () => {
-  test('returns graceful no-api-key fallback with suggested quick mods when unconfigured', async () => {
-    const projectDir = makeTempProject({ 'ContentView.swift': 'let x = 1\n' });
-    const session = new StudioSession(projectDir);
-
-    const result = await session.chat({
-      message: 'Make backflips worth 1000 points',
-      env: {},
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.mode).toBe('no-api-key');
-    expect(result.edits).toEqual([]);
-    expect(result.suggestedMods?.length).toBe(STUDIO_QUICK_MODS.length);
-  });
-
-  test('applies AI edit on happy path and supports undo', async () => {
-    const projectDir = makeTempProject({
-      'Tricks.swift': 'let backflipPoints = 500\n',
-    });
-    const session = new StudioSession(projectDir);
-
-    const mockFetch: typeof fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  reply: 'Boosted backflip points to 2000!',
-                  edits: [{ path: 'Tricks.swift', content: 'let backflipPoints = 2000\n' }],
-                }),
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      )) as unknown as typeof fetch;
-
-    let rebuildCount = 0;
-    const result = await session.chat({
-      message: 'Set backflip points to 2000',
-      providerConfig: { provider: 'openai', apiKey: 'sk-test-123' },
-      fetchFn: mockFetch,
-      rebuild: async () => {
-        rebuildCount += 1;
-      },
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.mode).toBe('chat');
-    expect(result.provider).toBe('openai');
-    expect(result.edits).toEqual(['Tricks.swift']);
-    expect(result.repaired).toBe(false);
-    expect(rebuildCount).toBe(1);
-    expect(session.readFile('Tricks.swift')).toBe('let backflipPoints = 2000\n');
-
-    session.undo();
-    expect(session.readFile('Tricks.swift')).toBe('let backflipPoints = 500\n');
-  });
-
-  test('auto-repairs compile error on retry attempt and succeeds', async () => {
-    const projectDir = makeTempProject({
-      'Tricks.swift': 'let backflipPoints: Int = 500\n',
-    });
-    const session = new StudioSession(projectDir);
-
-    const seenPrompts: string[] = [];
-    let callIdx = 0;
-    const mockFetch: typeof fetch = (async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-      callIdx += 1;
-      seenPrompts.push(String(init?.body ?? ''));
-      if (callIdx === 1) {
-        // First response has a Swift type error
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    reply: 'Updated points.',
-                    edits: [{ path: 'Tricks.swift', content: 'let backflipPoints: Int = "broken"\n' }],
-                  }),
-                },
-              },
-            ],
-          }),
-          { status: 200 }
-        );
-      }
-      // Second response fixes the type error
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  reply: 'Fixed type mismatch and set backflip points to 1500.',
-                  edits: [{ path: 'Tricks.swift', content: 'let backflipPoints: Int = 1500\n' }],
-                }),
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }) as unknown as typeof fetch;
-
-    let buildCalls = 0;
-    const result = await session.chat({
-      message: 'Make backflip 1500 points',
-      providerConfig: { provider: 'openai', apiKey: 'sk-test-repair' },
-      fetchFn: mockFetch,
-      rebuild: async () => {
-        buildCalls += 1;
-        const src = session.readFile('Tricks.swift');
-        if (src.includes('"broken"')) {
-          throw new Error('Tricks.swift:1:27: error: cannot convert value of type String to specified type Int');
-        }
-      },
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.repaired).toBe(true);
-    expect(result.repairAttempts).toBe(1);
-    expect(buildCalls).toBe(2);
-    expect(seenPrompts.length).toBe(2);
-    expect(seenPrompts[1]).toContain('cannot convert value of type String to specified type Int');
-    expect(session.readFile('Tricks.swift')).toBe('let backflipPoints: Int = 1500\n');
-  });
-
-  test('rolls back to pre-edit snapshot when compile errors persist past max retries', async () => {
-    const projectDir = makeTempProject({
-      'Tricks.swift': 'let backflipPoints: Int = 500\n',
-    });
-    const session = new StudioSession(projectDir);
-
-    let llmCalls = 0;
-    const mockFetch: typeof fetch = (async () => {
-      llmCalls += 1;
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  reply: `Attempt ${llmCalls}`,
-                  edits: [{ path: 'Tricks.swift', content: `let broken_${llmCalls} = ???\n` }],
-                }),
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }) as unknown as typeof fetch;
-
-    const result = await session.chat({
-      message: 'Break the build',
-      providerConfig: { provider: 'openai', apiKey: 'sk-test-fail' },
-      fetchFn: mockFetch,
-      maxRepairAttempts: 2,
-      rebuild: async () => {
-        throw new Error('Tricks.swift:1:1: error: expected expression');
-      },
-    });
-
-    expect(result.ok).toBe(false);
-    expect(result.mode).toBe('compile-error');
-    expect(result.rolledBack).toBe(true);
-    expect(result.repairAttempts).toBe(2);
-    expect(llmCalls).toBe(3); // initial + 2 repair retries
-    // Original playable file must remain intact!
-    expect(session.readFile('Tricks.swift')).toBe('let backflipPoints: Int = 500\n');
-    expect(session.canUndo).toBe(false);
-  });
-
-  test('resolves Anthropic and Gemini providers from env vars', () => {
-    const anthropic = resolveLlmProvider(undefined, { ANTHROPIC_API_KEY: 'sk-ant-123' });
-    expect(anthropic?.provider).toBe('anthropic');
-    const gemini = resolveLlmProvider(undefined, { GEMINI_API_KEY: 'AIza-test' });
-    expect(gemini?.provider).toBe('gemini');
   });
 });
 
@@ -414,17 +301,12 @@ describe('handleStudioApiRequest REST API integration', () => {
   test('serves status, files, file R/W, quick-mod, undo, templates, and new-game endpoints', async () => {
     const projectDir = makeTempProject();
     const session = new StudioSession(projectDir);
-    session.scaffoldGameTemplate('powderline');
+    record(session, session.scaffoldGameTemplate('powderline'));
 
-    const broadcasts: Array<string | undefined> = [];
-    const hooks = {
+    const { hooks, reloads } = createHarness(session, {
       lanUrl: 'http://192.168.1.42:4173',
       appName: 'PowderlineApp',
-      device: 'iphone-17-pro',
-      rebuild: async () => {},
-      onReloadBroadcast: (changed?: string) => broadcasts.push(changed),
-      env: {},
-    };
+    });
 
     // GET /api/studio/status
     const statusRes = await handleStudioApiRequest(
@@ -460,7 +342,7 @@ describe('handleStudioApiRequest REST API integration', () => {
       hooks
     );
     expect(putRes!.status).toBe(200);
-    expect(broadcasts.length).toBe(1);
+    expect(reloads.length).toBe(1);
 
     // GET /api/studio/file?path=Notes.json
     const getRes = await handleStudioApiRequest(
@@ -519,6 +401,7 @@ describe('handleStudioApiRequest REST API integration', () => {
       hooks
     );
     expect(newGameRes!.status).toBe(200);
+    expect(((await newGameRes!.json()) as { templateId: string }).templateId).toBe('neon-dodge');
     expect(session.listFiles()).toContain('NeonDodgeApp.swift');
 
     // Non-studio path returns null
@@ -536,21 +419,22 @@ describe('handleStudioApiRequest REST API integration', () => {
       'ContentView.swift': 'import SwiftUI\n',
     });
     const session = new StudioSession(projectDir);
+    const { hooks } = createHarness(session);
 
-    expect(() => session.writeFile('Package.swift', '// rce')).toThrow(StudioPathError);
-    expect(() => session.writeFile('package.swift', '// rce')).toThrow(StudioPathError);
-    expect(() => session.writeFile('Package.resolved', '{}')).toThrow(StudioPathError);
-    expect(() => session.writeFile('run.sh', '#!/bin/sh\n')).toThrow(StudioPathError);
-    expect(() => session.writeFile('.GIT/config.json', '{}')).toThrow(StudioPathError);
-    expect(() => session.writeFile('.Git/hooks/post.swift', '// bad')).toThrow(StudioPathError);
-    expect(() => session.writeFile('.env.json', '{}')).toThrow(StudioPathError);
-    expect(() => session.writeFile('DerivedData/gen.swift', '// bad')).toThrow(StudioPathError);
-    expect(() => session.writeFile('.omo/state.json', '{}')).toThrow(StudioPathError);
+    expect(() => writeFile(session, 'Package.swift', '// rce')).toThrow(StudioPathError);
+    expect(() => writeFile(session, 'package.swift', '// rce')).toThrow(StudioPathError);
+    expect(() => writeFile(session, 'Package.resolved', '{}')).toThrow(StudioPathError);
+    expect(() => writeFile(session, 'run.sh', '#!/bin/sh\n')).toThrow(StudioPathError);
+    expect(() => writeFile(session, '.GIT/config.json', '{}')).toThrow(StudioPathError);
+    expect(() => writeFile(session, '.Git/hooks/post.swift', '// bad')).toThrow(StudioPathError);
+    expect(() => writeFile(session, '.env.json', '{}')).toThrow(StudioPathError);
+    expect(() => writeFile(session, 'DerivedData/gen.swift', '// bad')).toThrow(StudioPathError);
+    expect(() => writeFile(session, '.omo/state.json', '{}')).toThrow(StudioPathError);
 
     // Dangling directory symlink is rejected
     const danglingDirLink = path.join(projectDir, 'dangling_dir');
     fs.symlinkSync('/nonexistent-openpeach-outside-dir', danglingDirLink);
-    expect(() => session.writeFile('dangling_dir/New.swift', 'let a = 1')).toThrow(StudioPathError);
+    expect(() => writeFile(session, 'dangling_dir/New.swift', 'let a = 1')).toThrow(StudioPathError);
 
     // Symlink cycle in listFiles does not stack-overflow
     fs.symlinkSync('.', path.join(projectDir, 'loop'));
@@ -558,7 +442,7 @@ describe('handleStudioApiRequest REST API integration', () => {
 
     // Writing over a directory throws 400 StudioPathError instead of EISDIR
     fs.mkdirSync(path.join(projectDir, 'Sub.swift'));
-    expect(() => session.writeFile('Sub.swift', 'let x = 1')).toThrow(StudioPathError);
+    expect(() => writeFile(session, 'Sub.swift', 'let x = 1')).toThrow(StudioPathError);
 
     // REST API returns 403 for Package.swift and cross-site mutations
     const pkgPut = await handleStudioApiRequest(
@@ -568,7 +452,8 @@ describe('handleStudioApiRequest REST API integration', () => {
         body: JSON.stringify({ path: 'Package.swift', content: '// rce' }),
       }),
       '/api/studio/file',
-      session
+      session,
+      hooks
     );
     expect(pkgPut!.status).toBe(403);
 
@@ -582,7 +467,8 @@ describe('handleStudioApiRequest REST API integration', () => {
         body: JSON.stringify({ path: 'ContentView.swift', content: 'import SwiftUI\n' }),
       }),
       '/api/studio/file',
-      session
+      session,
+      hooks
     );
     expect(crossSitePut!.status).toBe(403);
 
@@ -597,7 +483,8 @@ describe('handleStudioApiRequest REST API integration', () => {
         body: JSON.stringify({ path: 'ContentView.swift', content: 'import SwiftUI\n' }),
       }),
       '/api/studio/file',
-      session
+      session,
+      hooks
     );
     expect(badOriginPut!.status).toBe(403);
 
@@ -609,7 +496,8 @@ describe('handleStudioApiRequest REST API integration', () => {
         body: JSON.stringify({ modId: 'x'.repeat(20_000) }),
       }),
       '/api/studio/quick-mod',
-      session
+      session,
+      hooks
     );
     expect(hugeRes!.status).toBe(413);
   });
@@ -629,6 +517,13 @@ describe('handleStudioApiRequest REST API integration', () => {
       resolveGate = resolve;
     });
 
+    const { hooks } = createHarness(session, {
+      compile: async () => {
+        releaseRebuild();
+        await rebuildGate;
+      },
+    });
+
     const firstPromise = handleStudioApiRequest(
       new Request('http://localhost:4173/api/studio/file', {
         method: 'PUT',
@@ -637,12 +532,7 @@ describe('handleStudioApiRequest REST API integration', () => {
       }),
       '/api/studio/file',
       session,
-      {
-        rebuild: async () => {
-          releaseRebuild();
-          await rebuildGate;
-        },
-      }
+      hooks
     );
 
     await rebuildStarted;
@@ -654,7 +544,8 @@ describe('handleStudioApiRequest REST API integration', () => {
         body: JSON.stringify({ modId: 'aurora-night' }),
       }),
       '/api/studio/quick-mod',
-      session
+      session,
+      hooks
     );
     expect(secondRes!.status).toBe(409);
 
@@ -664,256 +555,12 @@ describe('handleStudioApiRequest REST API integration', () => {
     expect(session.isMutating).toBe(false);
   });
 
-  test('rolls back disk edits when LLM provider throws mid-repair and redacts API key', async () => {
-    const projectDir = makeTempProject({
-      'Tricks.swift': 'let backflipPoints: Int = 500\n',
-    });
-    const session = new StudioSession(projectDir);
-
-    const secretKey = 'AIzaSyTestSecretKey987654321';
-    let callCount = 0;
-    let seenGeminiHeader = null as string | null;
-    let seenGeminiUrl = '';
-
-    const mockFetch: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-      callCount += 1;
-      seenGeminiUrl = String(input);
-      const headers = new Headers(init?.headers);
-      seenGeminiHeader = headers.get('x-goog-api-key');
-      if (callCount === 1) {
-        return new Response(
-          JSON.stringify({
-            candidates: [
-              {
-                content: {
-                  parts: [
-                    {
-                      text: JSON.stringify({
-                        reply: 'Broken edit',
-                        edits: [{ path: 'Tricks.swift', content: 'let backflipPoints: Int = "broken"\n' }],
-                      }),
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200 }
-        );
-      }
-      // Mid-repair provider error echoing the secret key
-      return new Response(`Upstream error for key=${secretKey} and raw ${secretKey}`, { status: 502 });
-    }) as unknown as typeof fetch;
-
-    let thrownMessage = '';
-    try {
-      await session.chat({
-        message: 'Change backflip points',
-        providerConfig: { provider: 'gemini', apiKey: secretKey },
-        fetchFn: mockFetch,
-        maxRepairAttempts: 2,
-        rebuild: async () => {
-          throw new Error('Tricks.swift:1: error: cannot convert String to Int');
-        },
-      });
-    } catch (err) {
-      thrownMessage = err instanceof Error ? err.message : String(err);
-    }
-
-    expect(callCount).toBe(2);
-    expect(seenGeminiUrl).not.toContain(secretKey);
-    expect(seenGeminiHeader).toBe(secretKey);
-    expect(thrownMessage).toContain('Gemini API error (502)');
-    expect(thrownMessage).not.toContain(secretKey);
-    // Original file must be rolled back on disk and undo stack untouched
-    expect(session.readFile('Tricks.swift')).toBe('let backflipPoints: Int = 500\n');
-    expect(session.canUndo).toBe(false);
-  });
-
-  test('executes multi-step autonomous coding agent loop (search_code -> read_file -> write_file -> build_and_check fail -> write_file fix -> build_and_check ok -> reply) and supports 1-tap undo', async () => {
-    const originalTricks = 'import Foundation\nlet backflipPoints: Int = 500\n';
-    const projectDir = makeTempProject({
-      'Tricks.swift': originalTricks,
-      'ContentView.swift': 'import SwiftUI\nstruct ContentView: View { var body: some View { Text("Ski") } }\n',
-    });
-    const session = new StudioSession(projectDir);
-
-    const seenBodies: string[] = [];
-    let stepCall = 0;
-    const mockFetch: typeof fetch = (async (_url: unknown, init?: RequestInit) => {
-      stepCall += 1;
-      const bodyStr = String(init?.body ?? '');
-      seenBodies.push(bodyStr);
-
-      let content: string;
-      if (stepCall === 1) {
-        content = JSON.stringify({
-          thought: 'Find where backflipPoints is defined.',
-          tool: 'search_code',
-          args: { query: 'backflipPoints' },
-        });
-      } else if (stepCall === 2) {
-        content = JSON.stringify({
-          thought: 'Read Tricks.swift to inspect exact types.',
-          tool: 'read_file',
-          args: { path: 'Tricks.swift' },
-        });
-      } else if (stepCall === 3) {
-        content = JSON.stringify({
-          thought: 'Write initial edit (intentionally introduces type error).',
-          tool: 'write_file',
-          args: { path: 'Tricks.swift', content: 'import Foundation\nlet backflipPoints: Int = "oops"\n' },
-        });
-      } else if (stepCall === 4) {
-        content = JSON.stringify({
-          thought: 'Verify build with SwiftWasm compiler.',
-          tool: 'build_and_check',
-          args: {},
-        });
-      } else if (stepCall === 5) {
-        content = JSON.stringify({
-          thought: 'Fix type mismatch reported by build_and_check.',
-          tool: 'write_file',
-          args: { path: 'Tricks.swift', content: 'import Foundation\nlet backflipPoints: Int = 2500\n' },
-        });
-      } else if (stepCall === 6) {
-        content = JSON.stringify({
-          thought: 'Re-run build_and_check to confirm clean compile.',
-          tool: 'build_and_check',
-          args: {},
-        });
-      } else {
-        content = JSON.stringify({
-          reply: 'Updated backflipPoints to 2500 and verified a clean build.',
-          edits: [],
-        });
-      }
-
-      return new Response(
-        JSON.stringify({
-          content: [{ type: 'text', text: content }],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }) as unknown as typeof fetch;
-
-    let rebuildCalls = 0;
-    const result = await session.chat({
-      message: 'Boost backflipPoints to 2500 and verify the build',
-      providerConfig: { provider: 'anthropic', apiKey: 'sk-ant-agent-test' },
-      fetchFn: mockFetch,
-      rebuild: async () => {
-        rebuildCalls += 1;
-        const src = session.readFile('Tricks.swift');
-        if (src.includes('"oops"')) {
-          throw new Error('Tricks.swift:2:27: error: cannot convert value of type String to specified type Int');
-        }
-      },
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.mode).toBe('chat');
-    expect(result.provider).toBe('anthropic');
-    expect(result.edits).toEqual(['Tricks.swift']);
-    expect(result.repaired).toBe(true);
-    expect(result.agentSteps.length).toBe(6);
-    expect(result.agentSteps.length).toBeGreaterThanOrEqual(4);
-    expect(result.agentSteps.map((s) => s.tool)).toEqual([
-      'search_code',
-      'read_file',
-      'write_file',
-      'build_and_check',
-      'write_file',
-      'build_and_check',
-    ]);
-    expect(result.agentSteps[3]!.ok).toBe(false);
-    expect(result.agentSteps[5]!.ok).toBe(true);
-    expect(rebuildCalls).toBe(2);
-    expect(seenBodies[4]).toContain('cannot convert value of type String to specified type Int');
-    expect(session.readFile('Tricks.swift')).toBe('import Foundation\nlet backflipPoints: Int = 2500\n');
-
-    // 1-tap undo restores original file from before the multi-step agent turn
-    const undone = session.undo();
-    expect(undone.ok).toBe(true);
-    expect(session.readFile('Tricks.swift')).toBe(originalTricks);
-  });
-
-  test('supports native OpenAI tool_calls, enforces confinement on write_file/delete_file, and rolls back on mid-loop failure', async () => {
-    const projectDir = makeTempProject({
-      'ContentView.swift': 'let v = 1\n',
-      'Legacy.swift': 'let old = true\n',
-    });
-    const session = new StudioSession(projectDir);
-
-    let callIdx = 0;
-    const mockFetch: typeof fetch = (async () => {
-      callIdx += 1;
-      if (callIdx === 1) {
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: null,
-                  tool_calls: [
-                    { id: 'tc_1', type: 'function', function: { name: 'list_files', arguments: '{}' } },
-                    {
-                      id: 'tc_2',
-                      type: 'function',
-                      function: { name: 'write_file', arguments: JSON.stringify({ path: 'Package.swift', content: '// blocked' }) },
-                    },
-                    {
-                      id: 'tc_3',
-                      type: 'function',
-                      function: { name: 'delete_file', arguments: JSON.stringify({ path: 'Legacy.swift' }) },
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200 }
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  reply: 'Removed Legacy.swift.',
-                  edits: [],
-                }),
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }) as unknown as typeof fetch;
-
-    const result = await session.chat({
-      message: 'Clean up Legacy.swift',
-      providerConfig: { provider: 'openai', apiKey: 'sk-openai-tools-test' },
-      fetchFn: mockFetch,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.agentSteps.map((s) => s.tool)).toEqual(['list_files', 'write_file', 'delete_file']);
-    expect(result.agentSteps[1]!.ok).toBe(false); // Package.swift blocked
-    expect(result.agentSteps[2]!.ok).toBe(true);
-    expect(session.listFiles()).toEqual(['ContentView.swift']);
-
-    // Undo restores deleted Legacy.swift
-    session.undo();
-    expect(session.listFiles()).toEqual(['ContentView.swift', 'Legacy.swift']);
-    expect(session.readFile('Legacy.swift')).toBe('let old = true\n');
-  });
-
   test('serves scannable SVG QR code at GET /api/studio/qr.svg and rejects arbitrary open QR relay text', async () => {
     const projectDir = makeTempProject({ 'ContentView.swift': 'let x = 1\n' });
     const session = new StudioSession(projectDir);
     const lanUrl = 'http://192.168.1.42:4173';
+
+    const { hooks } = createHarness(session, { lanUrl });
 
     const directSvg = renderQrSvg(lanUrl);
     expect(directSvg.startsWith('<svg ')).toBe(true);
@@ -923,7 +570,7 @@ describe('handleStudioApiRequest REST API integration', () => {
       new Request('http://localhost:4173/api/studio/qr.svg'),
       '/api/studio/qr.svg',
       session,
-      { getLanUrl: () => lanUrl }
+      hooks
     );
     expect(qrRes!.status).toBe(200);
     expect(qrRes!.headers.get('content-type')).toContain('image/svg+xml');
@@ -937,7 +584,7 @@ describe('handleStudioApiRequest REST API integration', () => {
       new Request(`http://localhost:4173/api/studio/qr.svg?text=${encodeURIComponent(lanUrl)}`),
       '/api/studio/qr.svg',
       session,
-      { getLanUrl: () => lanUrl }
+      hooks
     );
     expect(allowedTextRes!.status).toBe(200);
 
@@ -946,327 +593,474 @@ describe('handleStudioApiRequest REST API integration', () => {
       new Request('http://localhost:4173/api/studio/qr.svg?text=https%3A%2F%2Fevil.example'),
       '/api/studio/qr.svg',
       session,
-      { getLanUrl: () => lanUrl }
+      hooks
     );
     expect(blockedTextRes!.status).toBe(400);
   });
 });
 
-function parseSseFrames(raw: string): Array<{ event: string; data: any }> {
-  const frames: Array<{ event: string; data: any }> = [];
-  for (const block of raw.split('\n\n')) {
-    const trimmed = block.trim();
-    if (!trimmed) continue;
-    let event = 'message';
-    const dataLines: string[] = [];
-    for (const line of trimmed.split('\n')) {
-      if (line.startsWith('event:')) {
-        event = line.slice('event:'.length).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice('data:'.length).trim());
-      }
+describe('Access without the key', () => {
+  test('a play-only caller gets the public status and nothing else', async () => {
+    const session = new StudioSession(makeTempProject({ 'App.swift': 'let secret = 1\n' }));
+    const { call } = createHarness(session, { access: 'play', lanUrl: 'http://192.168.1.42:4173' });
+
+    const status = await call('GET', 'status');
+    expect(status.status).toBe(200);
+    expect(await status.json()).toEqual({
+      ok: true,
+      studioMode: true,
+      access: 'play',
+      appName: 'TestApp',
+      device: 'iphone-17-pro',
+    });
+
+    const attempts: Array<[string, string, unknown?]> = [
+      ['GET', 'file?path=App.swift'],
+      ['GET', 'files'],
+      ['GET', 'qr.svg'],
+      ['GET', 'tunnel/status'],
+      ['PUT', 'file', { path: 'App.swift', content: 'x' }],
+      ['POST', 'edit', { edits: [{ path: 'App.swift', content: 'x' }] }],
+      ['POST', 'undo'],
+      ['POST', 'preview', { action: 'snapshot' }],
+      ['POST', 'tunnel/start'],
+    ];
+    for (const [method, route, body] of attempts) {
+      const response = await call(method, route, body);
+      expect([route, response.status]).toEqual([route, 403]);
+      expect(await response.json()).toMatchObject({ ok: false, code: 'forbidden' });
     }
-    if (dataLines.length > 0) {
-      frames.push({ event, data: JSON.parse(dataLines.join('\n')) });
-    }
-  }
-  return frames;
-}
-
-describe('Real-Time SSE Streaming & Preview Visual Self-Verification Bridge', () => {
-  test('POST /api/studio/chat/stream emits control, step (running/done), and done SSE frames in real time', async () => {
-    const projectDir = makeTempProject({
-      'Tricks.swift': 'let backflipPoints: Int = 500\n',
-    });
-    const session = new StudioSession(projectDir);
-
-    let callIdx = 0;
-    const mockFetch: typeof fetch = (async () => {
-      callIdx += 1;
-      if (callIdx === 1) {
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    thought: 'Check existing file',
-                    tool: 'read_file',
-                    args: { path: 'Tricks.swift' },
-                  }),
-                },
-              },
-            ],
-          }),
-          { status: 200 }
-        );
-      }
-      if (callIdx === 2) {
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    thought: 'Update backflipPoints to 1200',
-                    tool: 'write_file',
-                    args: { path: 'Tricks.swift', content: 'let backflipPoints: Int = 1200\n' },
-                  }),
-                },
-              },
-            ],
-          }),
-          { status: 200 }
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  reply: 'Updated backflipPoints to 1200!',
-                  edits: [],
-                }),
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }) as unknown as typeof fetch;
-
-    const reloaded: Array<string | undefined> = [];
-    const res = await handleStudioApiRequest(
-      new Request('http://localhost:4173/api/studio/chat/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: 'Set backflipPoints to 1200',
-          providerConfig: { provider: 'openai', apiKey: 'sk-stream-test' },
-        }),
-      }),
-      '/api/studio/chat/stream',
-      session,
-      {
-        fetchFn: mockFetch,
-        rebuild: async () => {},
-        onReloadBroadcast: (f) => reloaded.push(f),
-      }
-    );
-
-    expect(res!.status).toBe(200);
-    expect(res!.headers.get('content-type')).toContain('text/event-stream');
-    expect(res!.headers.get('cache-control')).toBe('no-cache');
-
-    const bodyText = await res!.text();
-    const frames = parseSseFrames(bodyText);
-
-    const controlFrames = frames.filter((f) => f.event === 'control');
-    expect(controlFrames.length).toBe(2);
-    expect(controlFrames[0]!.data).toMatchObject({
-      type: 'control',
-      owner: 'ai',
-      label: 'AI has control',
-    });
-    expect(controlFrames[1]!.data).toMatchObject({
-      type: 'control',
-      owner: 'user',
-      label: 'You have control',
-    });
-
-    const stepFrames = frames.filter((f) => f.event === 'step');
-    expect(stepFrames.map((f) => `${f.data.tool}:${f.data.status}`)).toEqual([
-      'read_file:running',
-      'read_file:done',
-      'write_file:running',
-      'write_file:done',
-    ]);
-
-    const doneFrames = frames.filter((f) => f.event === 'done');
-    expect(doneFrames.length).toBe(1);
-    expect(doneFrames[0]!.data.result.ok).toBe(true);
-    expect(doneFrames[0]!.data.result.edits).toEqual(['Tricks.swift']);
-    expect(doneFrames[0]!.data.result.canUndo).toBe(true);
-    expect(reloaded).toEqual(['Tricks.swift']);
-    expect(session.isMutating).toBe(false);
-    expect(session.readFile('Tricks.swift')).toBe('let backflipPoints: Int = 1200\n');
+    expect(session.readFile('App.swift')).toBe('let secret = 1\n');
   });
 
-  test('preview_inspect and preview_tap round-trip through StudioPreviewBridge + POST /api/studio/preview/result, and POST /api/studio/control cancels pending commands', async () => {
-    const projectDir = makeTempProject({
-      'ContentView.swift': 'import SwiftUI\nstruct ContentView: View { var body: some View { Button("Backflip") {} } }\n',
-    });
-    const session = new StudioSession(projectDir);
-    const previewBridge = new StudioPreviewBridge();
-    const broadcasted: Array<Record<string, unknown>> = [];
+  test('the LAN QR code carries the key and the tunnel QR code does not', async () => {
+    const session = new StudioSession(makeTempProject());
+    const lanUrlWithKey = 'http://192.168.1.42:4173/?key=abc';
+    const { call } = createHarness(session, { lanUrl: 'http://192.168.1.42:4173', lanUrlWithKey });
+    expect(await (await call('GET', 'qr.svg?target=lan')).text()).toBe(renderQrSvg(lanUrlWithKey));
+    expect(await (await call('GET', 'status')).json()).toMatchObject({ access: 'full', lanUrlWithKey });
+  });
+});
 
-    const hooks = {
-      previewBridge,
-      broadcastStudioEvent: (payload: Record<string, unknown>) => {
-        broadcasted.push(payload);
-        // Simulate connected browser preview responding via POST /api/studio/preview/result
-        if (payload.type === 'studio_preview_cmd' && typeof payload.requestId === 'string') {
-          const reqId = payload.requestId;
-          const isTap = payload.action === 'tap';
-          queueMicrotask(() => {
-            void handleStudioApiRequest(
-              new Request('http://localhost:4173/api/studio/preview/result', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  requestId: reqId,
-                  ok: true,
-                  frameNumber: isTap ? 42 : 41,
-                  viewport: { width: 393, height: 852 },
-                  texts: isTap ? ['POWDERLINE', '1000 pts', 'SUPER BACKFLIP!'] : ['POWDERLINE', '0 pts', 'Backflip'],
-                  pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
-                }),
-              }),
-              '/api/studio/preview/result',
-              session,
-              hooks
-            );
-          });
+describe('POST /api/studio/edit', () => {
+  const tricks = 'let flip = 500\nlet spin = 350\n';
+
+  test('applies several edits to one file in order, keeps $ literal, and reports what changed', async () => {
+    const session = new StudioSession(makeTempProject({ 'Tricks.swift': tricks }));
+    const { call, reloads, activities } = createHarness(session);
+    const response = await call('POST', 'edit', {
+      source: 'mcp',
+      label: 'More points',
+      edits: [
+        { path: 'Tricks.swift', oldText: 'flip = 500', newText: 'flip = 900' },
+        { path: 'Tricks.swift', oldText: 'flip = 900', newText: "flip = 1000 // $& $1 $'" },
+        { path: 'Extra.swift', content: 'let extra = true\n' },
+      ],
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { activityId: string };
+    expect(body).toMatchObject({
+      ok: true,
+      editedPaths: ['Tricks.swift', 'Extra.swift'],
+      editStats: [
+        { path: 'Tricks.swift', added: 1, removed: 1 },
+        { path: 'Extra.swift', added: 1, removed: 0 },
+      ],
+      build: { status: 'ok', version: 1 },
+      undoDepth: 1,
+      undoLabel: 'More points',
+    });
+    expect(session.readFile('Tricks.swift')).toBe("let flip = 1000 // $& $1 $'\nlet spin = 350\n");
+    expect(reloads).toEqual(['Tricks.swift']);
+    expect(activities.map(({ id, source, label, status }) => ({ id, source, label, status }))).toEqual([
+      { id: body.activityId, source: 'mcp', label: 'More points', status: 'building' },
+      { id: body.activityId, source: 'mcp', label: 'More points', status: 'done' },
+    ]);
+  });
+
+  test('refuses edits it cannot place, without touching any file', async () => {
+    const session = new StudioSession(makeTempProject({ 'Tricks.swift': 'aa\naa\nbbb\n' }));
+    const { call, reloads } = createHarness(session);
+    const good = { path: 'New.swift', content: 'let ok = 1' };
+    const cases: Array<[unknown, number, string]> = [
+      [[good, { path: 'Tricks.swift', oldText: 'zz', newText: '' }], 409, 'text_not_found'],
+      [[good, { path: 'Tricks.swift', oldText: 'aa', newText: '' }], 409, 'text_not_unique'],
+      // Overlapping matches are more than one place too.
+      [[good, { path: 'Tricks.swift', oldText: 'bb', newText: '' }], 409, 'text_not_unique'],
+      [[good, { path: 'Tricks.swift', oldText: '', newText: 'x' }], 400, 'invalid'],
+      [[good, { path: 'Tricks.swift', oldText: 'aa' }], 400, 'invalid'],
+      [[], 400, 'invalid'],
+      [undefined, 400, 'invalid'],
+      [[good, { path: 'Missing.swift', oldText: 'a', newText: 'b' }], 404, 'not_found'],
+      [[good, { path: '../out.swift', content: 'x' }], 403, 'forbidden'],
+      [[good, { path: 'Package.swift', content: 'x' }], 403, 'forbidden'],
+    ];
+    for (const [edits, status, code] of cases) {
+      const response = await call('POST', 'edit', { edits });
+      expect([JSON.stringify(edits), response.status]).toEqual([JSON.stringify(edits), status]);
+      expect(await response.json()).toMatchObject({ ok: false, code });
+    }
+    expect(session.listFiles()).toEqual(['Tricks.swift']);
+    expect(session.undoDepth).toBe(0);
+    expect(reloads).toEqual([]);
+  });
+
+  test('a change that does not build is taken back and leaves the app, undo and build state alone', async () => {
+    const session = new StudioSession(makeTempProject({ 'Tricks.swift': tricks }));
+    const { call, live, reloads, activities } = createHarness(session, {
+      compile: async () => {
+        if (session.readFile('Tricks.swift').includes('oops')) {
+          throw compileError('Tricks.swift', 1, "cannot find 'oops' in scope");
         }
       },
+    });
+    const response = await call('POST', 'edit', {
+      edits: [
+        { path: 'Tricks.swift', oldText: '500', newText: 'oops' },
+        { path: 'New.swift', content: 'let new = 1' },
+      ],
+    });
+    expect(response.status).toBe(422);
+    const diagnostics = [{ file: 'Tricks.swift', line: 1, column: 1, message: "cannot find 'oops' in scope" }];
+    expect(await response.json()).toMatchObject({ ok: false, code: 'build_failed', rolledBack: true, diagnostics });
+    expect(session.readFile('Tricks.swift')).toBe(tricks);
+    expect(session.listFiles()).toEqual(['Tricks.swift']);
+    expect(session.undoDepth).toBe(0);
+    expect(reloads).toEqual([]);
+    expect(live.build).toEqual({ status: 'ok', version: 0 });
+    expect(activities.at(-1)).toMatchObject({ status: 'failed', diagnostics });
+    expect(session.isMutating).toBe(false);
+  });
+
+  test('a rollback never overwrites a save made during the build', async () => {
+    const projectDir = makeTempProject({ 'Tricks.swift': tricks });
+    const session = new StudioSession(projectDir);
+    const { call, live } = createHarness(session, {
+      compile: async () => {
+        fs.writeFileSync(path.join(projectDir, 'Tricks.swift'), '// saved in an editor\n');
+        throw compileError('Tricks.swift', 1, 'broken');
+      },
+    });
+    const response = await call('POST', 'edit', { edits: [{ path: 'Tricks.swift', content: 'broken' }] });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'conflict', rolledBack: false });
+    expect(session.readFile('Tricks.swift')).toBe('// saved in an editor\n');
+    expect(live.build.status).toBe('failed');
+  });
+
+  test('answers 202 after waitMs and holds the project until the build is done', async () => {
+    const session = new StudioSession(makeTempProject({ 'Tricks.swift': tricks }));
+    const gate = Promise.withResolvers<void>();
+    const { call, live } = createHarness(session, { compile: () => gate.promise });
+    const edit = { edits: [{ path: 'Tricks.swift', oldText: '500', newText: '900' }], waitMs: 0 };
+    const response = await call('POST', 'edit', edit);
+    expect(response.status).toBe(202);
+    const { activityId, building } = (await response.json()) as { activityId: string; building: boolean };
+    expect(building).toBe(true);
+
+    const second = await call('POST', 'edit', { edits: [{ path: 'Tricks.swift', content: 'x' }] });
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ code: 'busy' });
+
+    gate.resolve();
+    await live.exclusive(async () => {});
+    const status = (await (await call('GET', 'status')).json()) as { activities: StudioActivity[] };
+    expect(status.activities).toMatchObject([{ id: activityId, status: 'done' }]);
+    expect(session.isMutating).toBe(false);
+  });
+});
+
+describe('A change answered with 202', () => {
+  test('is in the status while it waits for an earlier build, and stays there until it is done', async () => {
+    const projectDir = makeTempProject({ 'App.swift': 'let a = 1\n', 'B.swift': 'let b = 1\n' });
+    const session = new StudioSession(projectDir);
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const { call, live, reloads } = createHarness(session, {
+      compile: () => {
+        started.resolve();
+        return gate.promise;
+      },
+    });
+    fs.writeFileSync(path.join(projectDir, 'B.swift'), 'let b = 2\n');
+    const external = live.externalChange(['B.swift']);
+    await started.promise;
+
+    const response = await call('POST', 'edit', { edits: [{ path: 'App.swift', content: 'let a = 2\n' }], waitMs: 0 });
+    expect(response.status).toBe(202);
+    const { activityId } = (await response.json()) as { activityId: string };
+    const find = async () => {
+      const { activities } = (await (await call('GET', 'status')).json()) as { activities: StudioActivity[] };
+      return activities.filter((activity) => activity.id === activityId);
     };
+    // Still queued: nothing of it is on disk yet.
+    expect(session.readFile('App.swift')).toBe('let a = 1\n');
+    expect(await find()).toMatchObject([{ status: 'building' }]);
 
-    const seenLlmBodies: string[] = [];
-    let callIdx = 0;
-    const mockFetch: typeof fetch = (async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-      callIdx += 1;
-      seenLlmBodies.push(String(init?.body ?? ''));
-      if (callIdx === 1) {
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    thought: 'Inspect the initial preview state.',
-                    tool: 'preview_inspect',
-                    args: {},
-                  }),
-                },
-              },
-            ],
-          }),
-          { status: 200 }
-        );
-      }
-      if (callIdx === 2) {
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    thought: 'Tap the Backflip button at center-bottom.',
-                    tool: 'preview_tap',
-                    args: { x: 0.5, y: 0.85 },
-                  }),
-                },
-              },
-            ],
-          }),
-          { status: 200 }
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  reply: 'Verified live preview: tapping Backflip triggered SUPER BACKFLIP! and 1000 pts.',
-                  edits: [],
-                }),
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }) as unknown as typeof fetch;
+    // More finished changes than the log holds must not push it out.
+    for (let i = 0; i < 60; i++) live.recordWithoutBuild({ id: `other-${i}`, source: 'cli', label: 'Other', files: [] });
+    expect(await find()).toMatchObject([{ status: 'building' }]);
 
-    const res = await handleStudioApiRequest(
-      new Request('http://localhost:4173/api/studio/chat/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: 'Inspect the preview and test tapping Backflip',
-          providerConfig: { provider: 'openai', apiKey: 'sk-preview-test' },
-        }),
-      }),
-      '/api/studio/chat/stream',
-      session,
-      {
-        ...hooks,
-        fetchFn: mockFetch,
-      }
-    );
+    gate.resolve();
+    await external;
+    await live.exclusive(async () => {});
+    expect(await find()).toMatchObject([{ status: 'done', files: ['App.swift'] }]);
+    expect(reloads).toEqual(['B.swift', 'App.swift']);
+  });
+});
 
-    const frames = parseSseFrames(await res!.text());
-    const previewActions = frames.filter((f) => f.event === 'preview_action');
-    expect(previewActions.length).toBe(2);
-    expect(previewActions[0]!.data.action).toBe('snapshot');
-    expect(previewActions[1]!.data.action).toBe('tap');
-    expect(previewActions[1]!.data.x).toBe(0.5);
-    expect(previewActions[1]!.data.y).toBe(0.85);
+describe('PUT /api/studio/file', () => {
+  test('refuses to save over a file that changed since it was opened', async () => {
+    const projectDir = makeTempProject({ 'App.swift': 'let a = 1\n' });
+    const session = new StudioSession(projectDir);
+    const { call } = createHarness(session);
+    const { hash } = (await (await call('GET', 'file?path=App.swift')).json()) as { hash: string };
+    fs.writeFileSync(path.join(projectDir, 'App.swift'), 'let a = 2\n');
 
-    const doneFrame = frames.find((f) => f.event === 'done');
-    expect(doneFrame!.data.result.ok).toBe(true);
-    expect(doneFrame!.data.result.agentSteps.map((s: { tool: string }) => s.tool)).toEqual([
-      'preview_inspect',
-      'preview_tap',
-    ]);
-    expect(doneFrame!.data.result.agentSteps[0].ok).toBe(true);
-    expect(doneFrame!.data.result.agentSteps[1].ok).toBe(true);
-    // Multimodal image_url should be passed to OpenAI after preview snapshot
-    expect(seenLlmBodies[1]).toContain('data:image/png;base64,');
-    expect(seenLlmBodies[2]).toContain('SUPER BACKFLIP!');
-    // Control returns to user after run
-    expect(previewBridge.controlOwner).toBe('user');
+    const stale = await call('PUT', 'file', { path: 'App.swift', content: 'let a = 3\n', baseHash: hash });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ ok: false, code: 'stale' });
+    expect(session.readFile('App.swift')).toBe('let a = 2\n');
 
-    // Now verify POST /api/studio/control { owner: 'user' } cancels an in-flight preview command immediately
-    const cancelBroadcasts: Array<Record<string, unknown>> = [];
-    previewBridge.setControlOwner('ai');
-    const pendingPromise = previewBridge.requestPreviewAction(
-      { action: 'snapshot' },
-      (p) => cancelBroadcasts.push(p),
-      5000
-    );
-    expect(previewBridge.pendingCount).toBe(1);
+    const fresh = (await (await call('GET', 'file?path=App.swift')).json()) as { hash: string };
+    const saved = await call('PUT', 'file', { path: 'App.swift', content: 'let a = 3\n', baseHash: fresh.hash });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, path: 'App.swift', hash: session.hashFile('App.swift') });
+  });
 
-    const controlRes = await handleStudioApiRequest(
-      new Request('http://localhost:4173/api/studio/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ owner: 'user' }),
-      }),
-      '/api/studio/control',
-      session,
-      {
-        previewBridge,
-        broadcastStudioEvent: (p) => cancelBroadcasts.push(p),
-      }
-    );
-    expect(controlRes!.status).toBe(200);
-    const canceledResult = await pendingPromise;
-    expect(canceledResult.ok).toBe(false);
-    expect(canceledResult.canceledByUser).toBe(true);
-    expect(canceledResult.note).toBe('User took over control');
-    expect(previewBridge.pendingCount).toBe(0);
-    expect(cancelBroadcasts.some((m) => m.type === 'studio_control' && m.owner === 'user')).toBe(true);
+  test('a save that does not build is taken back with its diagnostics', async () => {
+    const session = new StudioSession(makeTempProject({ 'App.swift': 'let a = 1\n' }));
+    const { call } = createHarness(session, {
+      compile: async () => {
+        throw compileError('App.swift', 1, 'expected expression');
+      },
+    });
+    const response = await call('PUT', 'file', { path: 'App.swift', content: 'let a = \n' });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ code: 'build_failed', diagnostics: [{ line: 1 }] });
+    expect(session.readFile('App.swift')).toBe('let a = 1\n');
+  });
+});
 
-    // Further preview requests while owner === 'user' immediately return canceledByUser
-    const immediateCancel = await previewBridge.requestPreviewAction(
-      { action: 'tap', x: 0.5, y: 0.5 },
-      () => {}
-    );
-    expect(immediateCancel.ok).toBe(false);
-    expect(immediateCancel.canceledByUser).toBe(true);
+describe('POST /api/studio/undo', () => {
+  test('reports an empty stack as nothing_to_undo', async () => {
+    const { call } = createHarness(new StudioSession(makeTempProject({ 'App.swift': 'let a = 1\n' })));
+    const response = await call('POST', 'undo');
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, code: 'nothing_to_undo' });
+  });
+
+  test('keeps the change when the earlier source no longer builds', async () => {
+    const session = new StudioSession(makeTempProject({ 'App.swift': 'let a = 1\n' }));
+    let broken = false;
+    const { call } = createHarness(session, {
+      compile: async () => {
+        if (broken) throw new Error('the toolchain is gone');
+      },
+    });
+    await call('POST', 'edit', { label: 'Two', edits: [{ path: 'App.swift', content: 'let a = 2\n' }] });
+    broken = true;
+    const failed = await call('POST', 'undo');
+    expect(failed.status).toBe(422);
+    expect(session.readFile('App.swift')).toBe('let a = 2\n');
+    expect(session.undoLabel).toBe('Two');
+
+    broken = false;
+    const undone = await call('POST', 'undo');
+    expect(undone.status).toBe(200);
+    expect(await undone.json()).toMatchObject({ ok: true, label: 'Two', restoredPaths: ['App.swift'], canUndo: false });
+    expect(session.readFile('App.swift')).toBe('let a = 1\n');
+  });
+
+  test('does not overwrite a save made after the change', async () => {
+    const projectDir = makeTempProject({ 'App.swift': 'let a = 1\n', 'B.swift': 'let b = 1\n' });
+    const session = new StudioSession(projectDir);
+    const { call } = createHarness(session);
+    await call('POST', 'edit', {
+      edits: [
+        { path: 'B.swift', content: 'let b = 2\n' },
+        { path: 'App.swift', content: 'let a = 2\n' },
+      ],
+    });
+    fs.writeFileSync(path.join(projectDir, 'App.swift'), 'let a = 99\n');
+    const response = await call('POST', 'undo');
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'conflict' });
+    expect(session.readFile('App.swift')).toBe('let a = 99\n');
+    expect(session.readFile('B.swift')).toBe('let b = 2\n');
+    expect(session.undoDepth).toBe(1);
+  });
+});
+
+describe('Projects with a Package.swift', () => {
+  test('templates and quick mods leave the manifest alone', () => {
+    const manifest = '// swift-tools-version: 6.0\n// let gravity: Double = 920\n';
+    const session = new StudioSession(makeTempProject({ 'Package.swift': manifest, 'App.swift': 'let a = 1\n' }));
+    record(session, session.scaffoldGameTemplate('powderline'));
+    record(session, session.applyQuickMod('moon-gravity'));
+    expect(session.readFile('Package.swift')).toBe(manifest);
+    expect(session.listFiles()).not.toContain('App.swift');
+  });
+});
+
+describe('Files saved outside Studio', () => {
+  test('are built once, and a file event for a finished Studio change builds nothing', async () => {
+    const projectDir = makeTempProject({ 'App.swift': 'let a = 1\n' });
+    const session = new StudioSession(projectDir);
+    const { call, live, reloads, activities } = createHarness(session);
+    await call('POST', 'edit', { edits: [{ path: 'App.swift', content: 'let a = 2\n' }] });
+    await live.externalChange(['App.swift'], (file) => session.isStudioWrite(file));
+    expect(reloads.length).toBe(1);
+
+    fs.writeFileSync(path.join(projectDir, 'App.swift'), 'let a = 3\n');
+    await Promise.all([live.externalChange(['App.swift']), live.externalChange(['App.swift'])]);
+    expect(reloads.length).toBe(2);
+    expect(activities.at(-1)).toMatchObject({ source: 'external', status: 'done', files: ['App.swift'] });
+  });
+
+  test('saved during a build are built after it', async () => {
+    const projectDir = makeTempProject({ 'App.swift': 'let a = 1\n', 'B.swift': 'let b = 1\n' });
+    const session = new StudioSession(projectDir);
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const { call, live, reloads } = createHarness(session, {
+      compile: () => {
+        started.resolve();
+        return gate.promise;
+      },
+    });
+    const edit = call('POST', 'edit', { edits: [{ path: 'App.swift', content: 'let a = 2\n' }] });
+    await started.promise;
+    fs.writeFileSync(path.join(projectDir, 'B.swift'), 'let b = 2\n');
+    const external = live.externalChange(['App.swift', 'B.swift'], (file) => session.isStudioWrite(file));
+    gate.resolve();
+    expect((await edit).status).toBe(200);
+    await external;
+    expect(reloads).toEqual(['App.swift', 'B.swift']);
+  });
+
+  test('that do not build leave the state failed until they are fixed', async () => {
+    const projectDir = makeTempProject({ 'App.swift': 'let a = 1\n' });
+    const session = new StudioSession(projectDir);
+    const { live } = createHarness(session, {
+      compile: async () => {
+        if (session.readFile('App.swift').includes('oops')) throw compileError('App.swift', 1, 'oops');
+      },
+    });
+    fs.writeFileSync(path.join(projectDir, 'App.swift'), 'oops\n');
+    await live.externalChange(['App.swift']);
+    expect(live.build).toMatchObject({ status: 'failed', version: 0, diagnostics: [{ file: 'App.swift' }] });
+    expect(session.readFile('App.swift')).toBe('oops\n');
+
+    fs.writeFileSync(path.join(projectDir, 'App.swift'), 'let a = 2\n');
+    await live.externalChange(['App.swift']);
+    expect(live.build).toEqual({ status: 'ok', version: 1 });
+  });
+});
+
+describe('Preview bridge', () => {
+  /** Opens a tab whose answers come from `answer` through POST preview/result. */
+  function openTab(
+    harness: ReturnType<typeof createHarness>,
+    tabId: string,
+    visible: boolean,
+    answer: (command: Record<string, unknown>) => Record<string, unknown> | null
+  ) {
+    const commands: Array<Record<string, unknown>> = [];
+    harness.hooks.previewBridge.updateTab(tabId, visible, (command) => {
+      commands.push(command);
+      const body = answer(command);
+      if (body) void harness.call('POST', 'preview/result', { requestId: command.requestId, ...body });
+    });
+    return commands;
+  }
+
+  test('sends an action to the visible tab only and returns its answer', async () => {
+    const control: string[] = [];
+    const harness = createHarness(new StudioSession(makeTempProject()), {
+      previewBridge: new StudioPreviewBridge({ onControl: (owner, action) => control.push(`${owner}:${action ?? ''}`) }),
+    });
+    const visible = openTab(harness, 'visible', true, () => ({
+      ok: true,
+      version: 3,
+      texts: ['POWDERLINE', '1000 pts'],
+      pngBase64: 'iVBORw0KGgo=',
+    }));
+    const hidden = openTab(harness, 'hidden', false, () => ({ ok: true, texts: [] }));
+
+    const response = await harness.call('POST', 'preview', { action: 'tap', x: 0.5, y: 0.85 });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      version: 3,
+      texts: ['POWDERLINE', '1000 pts'],
+      pngBase64: 'iVBORw0KGgo=',
+    });
+    expect(visible).toMatchObject([{ type: 'studio_preview_cmd', action: 'tap', x: 0.5, y: 0.85 }]);
+    expect(hidden).toEqual([]);
+    expect(control).toEqual(['ai:tap', 'user:']);
+    expect(await (await harness.call('GET', 'status')).json()).toMatchObject({ previewTabs: 2 });
+  });
+
+  test('says which URL to open when there is no tab', async () => {
+    const { call } = createHarness(new StudioSession(makeTempProject()));
+    const response = await call('POST', 'preview', { action: 'snapshot' });
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { code: string; error: string };
+    expect(body.code).toBe('no_preview');
+    expect(body.error).toContain('http://127.0.0.1:4173');
+  });
+
+  test('passes on why the tab could not run the action', async () => {
+    const harness = createHarness(new StudioSession(makeTempProject()));
+    let answer: Record<string, unknown> = {};
+    openTab(harness, 'tab', true, () => answer);
+    const cases: Array<[Record<string, unknown>, number, string]> = [
+      [{ ok: false, code: 'app_crashed', error: 'index out of range', version: 4 }, 409, 'app_crashed'],
+      [{ ok: false, code: 'reloading', error: 'still loading' }, 409, 'reloading'],
+      [{ ok: false, error: 'no canvas' }, 502, 'preview_failed'],
+    ];
+    for (const [result, status, code] of cases) {
+      answer = result;
+      const response = await harness.call('POST', 'preview', { action: 'snapshot' });
+      expect(response.status).toBe(status);
+      expect(await response.json()).toMatchObject({ ok: false, code, error: result.error });
+    }
+  });
+
+  test('times out, and ends at once when the tab closes or the person takes over', async () => {
+    const session = new StudioSession(makeTempProject());
+    const slow = createHarness(session, { previewBridge: new StudioPreviewBridge({ timeoutMs: 1 }) });
+    openTab(slow, 'tab', true, () => null);
+    const timedOut = await slow.call('POST', 'preview', { action: 'snapshot' });
+    expect(timedOut.status).toBe(504);
+    expect(await timedOut.json()).toMatchObject({ code: 'preview_timeout' });
+
+    for (const interrupt of ['close', 'control'] as const) {
+      const harness = createHarness(session);
+      const sent = Promise.withResolvers<void>();
+      openTab(harness, 'tab', true, () => {
+        sent.resolve();
+        return null;
+      });
+      const pending = harness.call('POST', 'preview', { action: 'snapshot' });
+      await sent.promise;
+      if (interrupt === 'close') harness.hooks.previewBridge.removeTab('tab');
+      else expect((await harness.call('POST', 'control', { owner: 'user' })).status).toBe(200);
+      const response = await pending;
+      expect(response.status).toBe(502);
+      expect(harness.hooks.previewBridge.controlOwner).toBe('user');
+    }
+  });
+
+  test('refuses taps outside the screen', async () => {
+    const harness = createHarness(new StudioSession(makeTempProject()));
+    const commands = openTab(harness, 'tab', true, () => ({ ok: true }));
+    for (const point of [{ x: 1.2, y: 0.5 }, { x: 0.5, y: -0.1 }, { x: '0.5', y: 0.5 }, { x: 0.5 }]) {
+      const response = await harness.call('POST', 'preview', { action: 'tap', ...point });
+      expect(response.status).toBe(400);
+    }
+    expect(commands).toEqual([]);
   });
 });
 
@@ -1308,11 +1102,7 @@ describe('StudioTunnelManager & Public Share QR', () => {
       },
     });
 
-    const hooks = {
-      lanUrl,
-      port: 4173,
-      tunnelManager,
-    };
+    const { hooks } = createHarness(session, { lanUrl, tunnelManager });
 
     // Initial GET /api/studio/tunnel/status
     const initStatusRes = await handleStudioApiRequest(
@@ -1429,6 +1219,37 @@ describe('StudioTunnelManager & Public Share QR', () => {
     expect(inactiveTunnelQr!.status).toBe(400);
   });
 
+  test('shares one tunnel between two starts, and stopping during the start kills it for good', async () => {
+    let spawned = 0;
+    let killed = 0;
+    let output: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const spawnedOnce = Promise.withResolvers<void>();
+    const manager = new StudioTunnelManager({
+      env: {},
+      whichFn: (bin) => (bin === 'cloudflared' ? '/bin/cloudflared' : null),
+      spawnFn: () => {
+        spawned += 1;
+        spawnedOnce.resolve();
+        const stderr = new ReadableStream<Uint8Array>({
+          start(controller) {
+            output = controller;
+          },
+        });
+        return { stdout: null, stderr, kill: () => (killed += 1) };
+      },
+    });
+    const starts = [manager.start(4173), manager.start(4173)];
+    await spawnedOnce.promise;
+    expect(manager.stop().active).toBe(false);
+    expect(killed).toBe(1);
+    output?.enqueue(new TextEncoder().encode('https://late.trycloudflare.com\n'));
+    for (const status of await Promise.all(starts)) {
+      expect(status).toMatchObject({ ok: false, active: false, publicUrl: null });
+    }
+    expect(spawned).toBe(1);
+    expect(manager.getStatus().active).toBe(false);
+  });
+
   test('returns graceful missing-provider response with installHint when no tunnel provider is installed, and supports OPENPEACH_PUBLIC_URL override', async () => {
     const noProviderManager = new StudioTunnelManager({
       env: {},
@@ -1460,354 +1281,18 @@ describe('StudioTunnelManager & Public Share QR', () => {
   });
 });
 
-describe('Multimodal Vision Self-Verification (OpenAI, Anthropic, Gemini)', () => {
-  const TINY_PNG =
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-
-  test('delivers Vision image payloads with mimeType across OpenAI (detail: high), Anthropic (image.source), and Gemini (inlineData)', async () => {
-    const providers: Array<{
-      name: 'openai' | 'anthropic' | 'gemini';
-      mimeType: 'image/png' | 'image/jpeg';
-      makeToolResp: () => Response;
-      makeFinalResp: () => Response;
-      assertVisionBody: (body: Record<string, unknown>) => void;
-    }> = [
-      {
-        name: 'openai',
-        mimeType: 'image/jpeg',
-        makeToolResp: () =>
-          new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({ thought: 'Inspect visually', tool: 'preview_inspect', args: {} }),
-                  },
-                },
-              ],
-            }),
-            { status: 200 }
-          ),
-        makeFinalResp: () =>
-          new Response(
-            JSON.stringify({
-              choices: [{ message: { content: JSON.stringify({ reply: 'OpenAI Vision verified.', edits: [] }) } }],
-            }),
-            { status: 200 }
-          ),
-        assertVisionBody: (body) => {
-          const msgs = body.messages as Array<{ role: string; content: unknown }>;
-          const imgMsg = msgs.find((m) => Array.isArray(m.content));
-          expect(imgMsg).toBeDefined();
-          const parts = imgMsg!.content as Array<Record<string, unknown>>;
-          const imgPart = parts.find((p) => p.type === 'image_url') as
-            | { image_url: { url: string; detail: string } }
-            | undefined;
-          expect(imgPart).toBeDefined();
-          expect(imgPart!.image_url.url).toBe(`data:image/jpeg;base64,${TINY_PNG}`);
-          expect(imgPart!.image_url.detail).toBe('high');
-        },
-      },
-      {
-        name: 'anthropic',
-        mimeType: 'image/png',
-        makeToolResp: () =>
-          new Response(
-            JSON.stringify({
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({ thought: 'Inspect visually', tool: 'preview_inspect', args: {} }),
-                },
-              ],
-            }),
-            { status: 200 }
-          ),
-        makeFinalResp: () =>
-          new Response(
-            JSON.stringify({
-              content: [{ type: 'text', text: JSON.stringify({ reply: 'Anthropic Vision verified.', edits: [] }) }],
-            }),
-            { status: 200 }
-          ),
-        assertVisionBody: (body) => {
-          const msgs = body.messages as Array<{ role: string; content: unknown }>;
-          const imgMsg = msgs.find((m) => Array.isArray(m.content));
-          expect(imgMsg).toBeDefined();
-          const parts = imgMsg!.content as Array<Record<string, unknown>>;
-          const imgPart = parts.find((p) => p.type === 'image') as
-            | { source: { type: string; media_type: string; data: string } }
-            | undefined;
-          expect(imgPart).toBeDefined();
-          expect(imgPart!.source).toEqual({
-            type: 'base64',
-            media_type: 'image/png',
-            data: TINY_PNG,
-          });
-        },
-      },
-      {
-        name: 'gemini',
-        mimeType: 'image/jpeg',
-        makeToolResp: () =>
-          new Response(
-            JSON.stringify({
-              candidates: [
-                {
-                  content: {
-                    parts: [
-                      {
-                        text: JSON.stringify({ thought: 'Inspect visually', tool: 'preview_inspect', args: {} }),
-                      },
-                    ],
-                  },
-                },
-              ],
-            }),
-            { status: 200 }
-          ),
-        makeFinalResp: () =>
-          new Response(
-            JSON.stringify({
-              candidates: [
-                {
-                  content: {
-                    parts: [{ text: JSON.stringify({ reply: 'Gemini Vision verified.', edits: [] }) }],
-                  },
-                },
-              ],
-            }),
-            { status: 200 }
-          ),
-        assertVisionBody: (body) => {
-          const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
-          const imgContent = contents.find((c) => c.parts.some((p) => 'inlineData' in p));
-          expect(imgContent).toBeDefined();
-          const inlinePart = imgContent!.parts.find((p) => 'inlineData' in p) as {
-            inlineData: { mimeType: string; data: string };
-          };
-          expect(inlinePart.inlineData).toEqual({
-            mimeType: 'image/jpeg',
-            data: TINY_PNG,
-          });
-        },
-      },
-    ];
-
-    for (const p of providers) {
-      const projectDir = makeTempProject({
-        'App.swift': 'import SwiftUI\nstruct AppView: View { var body: some View { Text("Hello") } }\n',
-      });
-      const session = new StudioSession(projectDir);
-      const previewBridge = new StudioPreviewBridge();
-      const capturedBodies: Array<Record<string, unknown>> = [];
-      let callCount = 0;
-
-      const result = await session.chat({
-        message: 'Check the preview visually',
-        providerConfig: { provider: p.name, apiKey: `key-${p.name}` },
-        previewBridge,
-        broadcastFn: (payload) => {
-          if (payload.type === 'studio_preview_cmd' && typeof payload.requestId === 'string') {
-            queueMicrotask(() => {
-              previewBridge.resolveResult(payload.requestId as string, {
-                ok: true,
-                pngBase64: TINY_PNG,
-                mimeType: p.mimeType,
-                imageDimensions: { width: 250, height: 540 },
-                viewport: { width: 393, height: 852 },
-                frameNumber: 12,
-                texts: ['Hello'],
-              });
-            });
-          }
-        },
-        fetchFn: (async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-          callCount += 1;
-          capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
-          return callCount === 1 ? p.makeToolResp() : p.makeFinalResp();
-        }) as unknown as typeof fetch,
-      });
-
-      expect(result.ok).toBe(true);
-      expect(capturedBodies.length).toBe(2);
-      p.assertVisionBody(capturedBodies[1]!);
-    }
-  });
-
-  test('triggers live preview reload on build_and_check before preview_inspect and compacts older screenshots beyond latest 2', async () => {
-    const projectDir = makeTempProject({
-      'SlopeScene.swift': 'let riderOffset: Double = 150.0\n',
-    });
-    const session = new StudioSession(projectDir);
-    const previewBridge = new StudioPreviewBridge();
-    const eventsOrder: string[] = [];
-    let snapIdx = 0;
-    const seenRequests: Array<Record<string, unknown>> = [];
-    let llmTurn = 0;
-
-    const result = await session.chat({
-      message: 'Fix rider offset and visually verify',
-      providerConfig: { provider: 'openai', apiKey: 'sk-vision-loop' },
-      previewBridge,
-      previewReloadSettleMs: 0,
-      rebuild: async () => {
-        eventsOrder.push('rebuild');
-      },
-      onReloadBroadcast: (changedFile) => {
-        eventsOrder.push(`reload:${changedFile}`);
-      },
-      broadcastFn: (payload) => {
-        if (payload.type === 'studio_preview_cmd' && typeof payload.requestId === 'string') {
-          snapIdx += 1;
-          const idx = snapIdx;
-          eventsOrder.push(`inspect:${idx}`);
-          queueMicrotask(() => {
-            previewBridge.resolveResult(payload.requestId as string, {
-              ok: true,
-              pngBase64: `${TINY_PNG}`,
-              mimeType: 'image/png',
-              imageDimensions: { width: 248, height: 540 },
-              viewport: { width: 393, height: 852 },
-              frameNumber: idx * 10,
-              texts: [`frame-${idx}`],
-            });
-          });
-        }
-      },
-      fetchFn: (async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        llmTurn += 1;
-        seenRequests.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
-        if (llmTurn === 1) {
-          return new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      thought: 'Inspect initial broken frame',
-                      tool: 'preview_inspect',
-                      args: {},
-                    }),
-                  },
-                },
-              ],
-            }),
-            { status: 200 }
-          );
-        }
-        if (llmTurn === 2) {
-          return new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      thought: 'Fix riderOffset to 0.0',
-                      tool: 'write_file',
-                      args: { path: 'SlopeScene.swift', content: 'let riderOffset: Double = 0.0\n' },
-                    }),
-                  },
-                },
-              ],
-            }),
-            { status: 200 }
-          );
-        }
-        if (llmTurn === 3) {
-          return new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      thought: 'Build and reload preview before visual check',
-                      tool: 'build_and_check',
-                      args: {},
-                    }),
-                  },
-                },
-              ],
-            }),
-            { status: 200 }
-          );
-        }
-        if (llmTurn === 4) {
-          return new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      thought: 'Inspect reloaded preview',
-                      tool: 'preview_inspect',
-                      args: {},
-                    }),
-                  },
-                },
-              ],
-            }),
-            { status: 200 }
-          );
-        }
-        if (llmTurn === 5) {
-          return new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      thought: 'Tap to verify jump animation',
-                      tool: 'preview_tap',
-                      args: { x: 0.2, y: 0.85 },
-                    }),
-                  },
-                },
-              ],
-            }),
-            { status: 200 }
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    reply: 'Fixed riderOffset and verified visually across 3 screenshots.',
-                    edits: [],
-                  }),
-                },
-              },
-            ],
-          }),
-          { status: 200 }
-        );
-      }) as unknown as typeof fetch,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(session.readFile('SlopeScene.swift')).toBe('let riderOffset: Double = 0.0\n');
-    // Verify build_and_check reloaded the browser preview BEFORE the 2nd preview_inspect!
-    expect(eventsOrder).toEqual(['inspect:1', 'rebuild', 'reload:SlopeScene.swift', 'inspect:2', 'inspect:3']);
-
-    // On turn 6 (after 3 screenshots), only the latest 2 screenshots should remain as image_url blocks
-    const lastReq = seenRequests[seenRequests.length - 1]!;
-    const lastMsgs = lastReq.messages as Array<{ role: string; content: unknown }>;
-    const imageMsgs = lastMsgs.filter((m) => Array.isArray(m.content));
-    expect(imageMsgs.length).toBe(2);
-    const omittedMsg = lastMsgs.find(
-      (m) => typeof m.content === 'string' && m.content.includes('[earlier screenshot omitted')
-    );
-    expect(omittedMsg).toBeDefined();
-  });
-});
-
 describe('Edit stats', () => {
   test('countLineChanges counts changed, added and removed lines apart from the common ones', () => {
     expect(countLineChanges('a\nb\nc', 'a\nB\nc')).toEqual({ added: 1, removed: 1 });
     expect(countLineChanges('a\nb\nc\nd', 'x\na\nc\nd\ne')).toEqual({ added: 2, removed: 1 });
     expect(countLineChanges('', 'a\nb')).toEqual({ added: 2, removed: 0 });
     expect(countLineChanges('a\nb', 'a\nb')).toEqual({ added: 0, removed: 0 });
+  });
+});
+
+describe('studioCliCommand', () => {
+  test('names the published package only when Studio runs from it', () => {
+    expect(studioCliCommand('/home/me/.bun/install/cache/node_modules/@openpeach/cli/dist/cli.js')).toEqual(['bunx', '@openpeach/cli']);
+    expect(studioCliCommand('/home/me/openpeach/packages/cli/src/cli.ts')).toEqual(['bun', '/home/me/openpeach/packages/cli/src/cli.ts']);
   });
 });

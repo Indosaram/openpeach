@@ -1,0 +1,21 @@
+# Keep the build context to the sources that Dockerfile.studio copies.
+.git
+.github
+.gestalt
+.omo
+.senpi
+.wrangler
+**/.DS_Store
+**/node_modules
+**/.build
+**/.cache
+**/.openpeach-cache
+**/*.log
+benchmarks
+dist
+external-apps
+kotlin
+native
+packages/react-native/native/build
+specs
+video

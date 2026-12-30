@@ -288,6 +288,96 @@ struct BrokenApp: App {
     COMPILE_TIMEOUT_MS
   );
 
+  test('files the artifact under the sources it was built from when they change after planning', async () => {
+    const projectDir = makeTempDir('openpeach-revision-swiftui-');
+    const cacheRoot = makeTempDir('openpeach-revision-cache-');
+    const appFile = path.join(projectDir, 'App.swift');
+    const revision = (text: string) => `import SwiftUI
+
+@main
+struct RevisionApp: App {
+    var body: some Scene { WindowGroup { Text("${text}") } }
+}
+`;
+    const options = {
+      workspaceRoot: WORKTREE_ROOT,
+      cacheRoot,
+      sharedCacheDir: path.join(cacheRoot, 'shared'),
+      embeddedMode: 'off' as const,
+    };
+
+    // The second revision is already in the shared cache, so nothing has to compile.
+    fs.writeFileSync(appFile, revision('second'));
+    const { contentHash: secondHash } = computeProjectSwiftWasmContentHash(projectDir, options);
+    fs.mkdirSync(options.sharedCacheDir, { recursive: true });
+    const wasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    fs.writeFileSync(path.join(options.sharedCacheDir, `${secondHash}.wasm`), wasm);
+    // So is the SDK.
+    const { sdkHash } = computeOpenPeachSdkHash({ workspaceRoot: WORKTREE_ROOT });
+    const sdkDir = path.join(options.sharedCacheDir, `sdk-${sdkHash.slice(0, 16)}`);
+    fs.mkdirSync(path.join(sdkDir, '.build'), { recursive: true });
+    fs.writeFileSync(path.join(sdkDir, 'sdk-meta.json'), JSON.stringify({ sdkHash }));
+
+    fs.writeFileSync(appFile, revision('first'));
+    const build = buildSwiftWasmProjectAsync(projectDir, options);
+    // The build has planned the first revision and is waiting for the SDK and the build lock.
+    fs.writeFileSync(appFile, revision('second'));
+
+    const result = await build;
+    expect(result.contentHash).toBe(secondHash);
+    expect(result.cacheHit).toBe(true);
+  }, COMPILE_TIMEOUT_MS);
+
+  test(
+    'names the project file and line of every compile error, also when staging rewrote the source',
+    async () => {
+      const projectDir = makeTempDir('openpeach-diagnostics-swiftui-');
+      fs.mkdirSync(path.join(projectDir, 'Views'));
+      fs.writeFileSync(
+        path.join(projectDir, 'BrokenApp.swift'),
+        `import SwiftUI
+
+@main
+struct BrokenApp: App {
+    var body: some Scene {
+        WindowGroup { FirstView() }
+    }
+}
+
+let fromApp: Int = "one"
+`
+      );
+      fs.writeFileSync(
+        path.join(projectDir, 'Views/FirstView.swift'),
+        `import SwiftUI
+
+struct FirstView: View {
+    var body: some View { Text("Hi") }
+}
+
+#Preview {
+    FirstView()
+}
+
+let fromView: Int = "two"
+`
+      );
+
+      const error = await buildSwiftWasmProjectAsync(projectDir, { embeddedMode: 'off' }).then(
+        () => null,
+        (err: unknown) => err
+      );
+      if (!(error instanceof SwiftWasmBuildError)) throw error;
+      tempCacheDirs.push(error.cacheDir);
+      const errors = error.diagnostics
+        .filter((diagnostic) => diagnostic.severity === 'error')
+        .map(({ file, line }) => `${file}:${line}`)
+        .sort();
+      expect(errors).toEqual(['BrokenApp.swift:10', 'Views/FirstView.swift:11']);
+    },
+    COMPILE_TIMEOUT_MS
+  );
+
   test('computes deterministic OpenPeachSDK prebuilt hash and prepares framework Package.swift for UIKit apps', () => {
     const hash1 = computeOpenPeachSdkHash({ workspaceRoot: WORKTREE_ROOT });
     const hash2 = computeOpenPeachSdkHash({ workspaceRoot: WORKTREE_ROOT });

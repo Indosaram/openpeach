@@ -1022,7 +1022,7 @@ describe('Wave 2 Task 6 — DESIGN.md §8 Preserved DOM IDs & Visual Hygiene', (
     expect(emojiRe.test(drawerMatch![0])).toBe(false);
     expect(emojiRe.test(previewDrawerMatch![0])).toBe(false);
 
-    const popoverMatch = html.match(/id="daemon-pairing-popover"[\s\S]*?<\/div>\s*<button\s+id="btn-toggle-native-build"/);
+    const popoverMatch = html.match(/id="daemon-pairing-popover"[\s\S]*?<\/div>\s*<button\s+id="btn-take-over"/);
     expect(popoverMatch).not.toBeNull();
     expect(emojiRe.test(popoverMatch![0])).toBe(false);
   });

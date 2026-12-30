@@ -104,9 +104,89 @@ export type DevicePresetId =
   | 'pixel-9'
   | 'galaxy-note20'
   | 'macos-desktop'
-  | 'windows-desktop';
+  | 'windows-desktop'
+  | 'iphone-se'
+  | 'iphone-14'
+  | 'iphone-15'
+  | 'iphone-15-plus'
+  | 'iphone-15-pro'
+  | 'iphone-15-pro-max'
+  | 'iphone-16'
+  | 'iphone-16-plus'
+  | 'iphone-16-pro'
+  | 'iphone-16-pro-max'
+  | 'iphone-17'
+  | 'iphone-17-air'
+  | 'iphone-17-pro-max'
+  | 'iphone-duo'
+  | 'ipad-mini'
+  | 'ipad-pro-13'
+  | 'dynamic'
+  | 'pixel-8'
+  | 'pixel-8-three-button'
+  | 'pixel-9-pro-xl'
+  | 'pixel-10'
+  | 'galaxy-s24'
+  | 'galaxy-s24-ultra'
+  | 'galaxy-s26-ultra';
 export type DeviceOS = 'ios' | 'ipados' | 'android' | 'macos' | 'windows';
 export type DeviceFormFactor = 'phone' | 'tablet' | 'desktop';
+export type FoldablePosture = 'closed' | 'book' | 'open' | 'laptop' | 'tent';
+
+export const VALID_FOLDABLE_POSTURES: readonly FoldablePosture[] = [
+  'closed',
+  'book',
+  'open',
+  'laptop',
+  'tent',
+] as const;
+
+export interface DeviceFoldableSpec {
+  supported: boolean;
+  defaultPosture: FoldablePosture;
+  supportedPostures: readonly FoldablePosture[];
+  closedWidth: number;
+  closedHeight: number;
+  openWidth: number;
+  openHeight: number;
+  hingeAxis: 'vertical' | 'horizontal';
+  hingeWidth: number;
+}
+
+export interface FoldPaneBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FoldBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  orientation: 'vertical' | 'horizontal';
+  separating: boolean;
+  hingeAngleDeg: number;
+  panes: readonly [FoldPaneBounds, FoldPaneBounds];
+}
+
+export interface DeviceResolutionOptions {
+  orientation?: 'portrait' | 'landscape';
+  landscapeSide?: 'left' | 'right';
+  posture?: FoldablePosture;
+  dynamicWidth?: number;
+  dynamicHeight?: number;
+  osVersionOverride?: string;
+}
+
+export interface ResolvedDevicePreset extends DevicePreset {
+  orientation: 'portrait' | 'landscape';
+  landscapeSide: 'left' | 'right';
+  posture: FoldablePosture | null;
+  foldBounds: FoldBounds | null;
+  isDynamic: boolean;
+}
 
 export interface SafeAreaInsets {
   top: number;
@@ -208,6 +288,9 @@ export interface DevicePreset {
   cutout: DeviceCutoutSpec;
   homeIndicator: DeviceHomeIndicatorSpec;
   splitView: DeviceSplitViewSpec;
+  foldable?: DeviceFoldableSpec;
+  resizable?: boolean;
+  navigationMode?: 'gesture' | 'three-button' | 'home-button' | 'none';
 }
 
 export const DEFAULT_DEVICE_PRESET_ID: DevicePresetId = 'iphone-17-pro';
@@ -220,6 +303,30 @@ export const VALID_DEVICE_PRESET_IDS: readonly DevicePresetId[] = [
   'galaxy-note20',
   'macos-desktop',
   'windows-desktop',
+  'iphone-se',
+  'iphone-14',
+  'iphone-15',
+  'iphone-15-plus',
+  'iphone-15-pro',
+  'iphone-15-pro-max',
+  'iphone-16',
+  'iphone-16-plus',
+  'iphone-16-pro',
+  'iphone-16-pro-max',
+  'iphone-17',
+  'iphone-17-air',
+  'iphone-17-pro-max',
+  'iphone-duo',
+  'ipad-mini',
+  'ipad-pro-13',
+  'dynamic',
+  'pixel-8',
+  'pixel-8-three-button',
+  'pixel-9-pro-xl',
+  'pixel-10',
+  'galaxy-s24',
+  'galaxy-s24-ultra',
+  'galaxy-s26-ultra',
 ] as const;
 
 /** Pixel 9 (tokay) display density: 420 dpi / 160. */
@@ -670,6 +777,197 @@ const PIXEL_9_WIDTH_DP = PIXEL_9_WIDTH_PX / PIXEL_9_DENSITY;
 const PIXEL_9_HEIGHT_DP = PIXEL_9_HEIGHT_PX / PIXEL_9_DENSITY;
 const PIXEL_9_CUTOUT_BOUND_DP = PIXEL_9_CUTOUT_BOUND_PX / PIXEL_9_DENSITY;
 
+const NO_CUTOUT: DeviceCutoutSpec = {
+  kind: 'none',
+  left: 0,
+  width: 0,
+  height: 0,
+  top: 0,
+  borderRadius: 0,
+};
+
+const NO_HOME_INDICATOR: NoHomeIndicatorSpec = {
+  kind: 'none',
+  width: 0,
+  height: 0,
+  bottom: 0,
+  borderRadius: 0,
+};
+
+function centeredDynamicIslandCutout(screenWidthPt: number, topPt: number): DeviceCutoutSpec {
+  const islandWidth = 376 / 3;
+  const islandHeight = 110 / 3;
+  return {
+    kind: 'dynamic-island',
+    left: (screenWidthPt - islandWidth) / 2,
+    width: islandWidth,
+    height: islandHeight,
+    top: topPt,
+    borderRadius: 55 / 3,
+  };
+}
+
+function centeredAndroidPunchHoleCutout(
+  screenWidthDp: number,
+  diameterDp: number,
+  topDp: number
+): DeviceCutoutSpec {
+  return {
+    kind: 'punch-hole',
+    left: (screenWidthDp - diameterDp) / 2,
+    width: diameterDp,
+    height: diameterDp,
+    top: topDp,
+    borderRadius: diameterDp / 2,
+  };
+}
+
+function defaultAndroidGestureBar(): AndroidGestureBarSpec {
+  return {
+    kind: 'android-gesture-bar',
+    width: 108,
+    height: 2 * PIXEL_9_NAV_HANDLE_RADIUS_DP,
+    bottom: 10,
+    borderRadius: PIXEL_9_NAV_HANDLE_RADIUS_DP,
+    onLightContent: { color: '#000000', opacity: 0x99 / 0xff },
+    onDarkContent: { color: '#ffffff', opacity: 0xeb / 0xff },
+  };
+}
+
+function createDynamicIslandIPhonePreset(opts: {
+  id: DevicePresetId;
+  name: string;
+  osVersion: string;
+  width: number;
+  height: number;
+  fps: number;
+  cornerRadius: number;
+  safeTop: number;
+  safeBottomLandscape: number;
+  islandTop: number;
+}): DevicePreset {
+  const scale = 3;
+  return {
+    id: opts.id,
+    name: opts.name,
+    shortLabel: `${opts.name} (${opts.width}×${opts.height} @3x)`,
+    os: 'ios',
+    osVersion: opts.osVersion,
+    formFactor: 'phone',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: opts.name,
+    width: opts.width,
+    height: opts.height,
+    scale,
+    physicalWidth: opts.width * scale,
+    physicalHeight: opts.height * scale,
+    fps: opts.fps,
+    cornerRadius: opts.cornerRadius,
+    statusBarHeight: 54,
+    homeIndicatorHeight: 34,
+    safeArea: {
+      top: opts.safeTop,
+      bottom: 34,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 0,
+      bottom: opts.safeBottomLandscape,
+      left: opts.safeTop,
+      right: opts.safeTop,
+    },
+    cutout: centeredDynamicIslandCutout(opts.width, opts.islandTop),
+    homeIndicator: iosHomeIndicator(IPHONE_17_PRO),
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth: opts.width,
+    },
+    navigationMode: 'gesture',
+  };
+}
+
+function createAndroidPhonePreset(opts: {
+  id: DevicePresetId;
+  name: string;
+  shortLabel?: string;
+  osVersion: string;
+  brand: string;
+  manufacturer: string;
+  modelName: string;
+  width: number;
+  height: number;
+  scale: number;
+  physicalWidth: number;
+  physicalHeight: number;
+  fps: number;
+  cornerRadius: number;
+  statusBarHeight: number;
+  navigationMode: 'gesture' | 'three-button';
+  punchHoleDiameterDp?: number;
+  punchHoleTopDp?: number;
+}): DevicePreset {
+  const isThreeButton = opts.navigationMode === 'three-button';
+  const navBarHeight = isThreeButton ? 48 : ANDROID_GESTURE_NAV_HEIGHT_DP;
+  return {
+    id: opts.id,
+    name: opts.name,
+    shortLabel:
+      opts.shortLabel ??
+      `${opts.name} (${opts.width}×${opts.height} @${opts.scale}x)`,
+    os: 'android',
+    osVersion: opts.osVersion,
+    formFactor: 'phone',
+    brand: opts.brand,
+    manufacturer: opts.manufacturer,
+    modelName: opts.modelName,
+    width: opts.width,
+    height: opts.height,
+    scale: opts.scale,
+    physicalWidth: opts.physicalWidth,
+    physicalHeight: opts.physicalHeight,
+    fps: opts.fps,
+    cornerRadius: opts.cornerRadius,
+    statusBarHeight: opts.statusBarHeight,
+    homeIndicatorHeight: navBarHeight,
+    safeArea: {
+      top: opts.statusBarHeight,
+      bottom: navBarHeight,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: isThreeButton
+      ? {
+          top: ANDROID_STATUS_BAR_DEFAULT_DP,
+          bottom: 0,
+          left: opts.statusBarHeight,
+          right: navBarHeight,
+        }
+      : {
+          top: ANDROID_STATUS_BAR_DEFAULT_DP,
+          bottom: ANDROID_GESTURE_NAV_HEIGHT_DP,
+          left: opts.statusBarHeight,
+          right: 0,
+        },
+    cutout: centeredAndroidPunchHoleCutout(
+      opts.width,
+      opts.punchHoleDiameterDp ?? 24,
+      opts.punchHoleTopDp ?? 12
+    ),
+    homeIndicator: isThreeButton ? { ...NO_HOME_INDICATOR } : defaultAndroidGestureBar(),
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth: opts.width,
+    },
+    navigationMode: opts.navigationMode,
+  };
+}
+
 export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
   'iphone-17-pro': {
     id: 'iphone-17-pro',
@@ -1035,6 +1333,539 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
       detailWidth: 1280,
     },
   },
+  // ---- Expanded iOS / iPadOS / Foldable / Dynamic Presets ----
+  'iphone-se': {
+    id: 'iphone-se',
+    name: 'iPhone SE',
+    shortLabel: 'iPhone SE (375×667 @2x)',
+    os: 'ios',
+    osVersion: '27.0',
+    formFactor: 'phone',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: 'iPhone SE (3rd generation)',
+    width: 375,
+    height: 667,
+    scale: 2,
+    physicalWidth: 750,
+    physicalHeight: 1334,
+    fps: 60,
+    cornerRadius: 0,
+    statusBarHeight: 20,
+    homeIndicatorHeight: 0,
+    safeArea: {
+      top: 20,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 0,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    },
+    cutout: { ...NO_CUTOUT },
+    homeIndicator: { ...NO_HOME_INDICATOR },
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth: 375,
+    },
+    navigationMode: 'home-button',
+  },
+  'iphone-14': {
+    id: 'iphone-14',
+    name: 'iPhone 14',
+    shortLabel: 'iPhone 14 (390×844 @3x)',
+    os: 'ios',
+    osVersion: '27.0',
+    formFactor: 'phone',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: 'iPhone 14',
+    width: 390,
+    height: 844,
+    scale: 3,
+    physicalWidth: 1170,
+    physicalHeight: 2532,
+    fps: 60,
+    cornerRadius: 47,
+    statusBarHeight: 47,
+    homeIndicatorHeight: 34,
+    safeArea: {
+      top: 47,
+      bottom: 34,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 0,
+      bottom: 21,
+      left: 47,
+      right: 47,
+    },
+    cutout: {
+      kind: 'notch',
+      left: 114,
+      width: 162,
+      height: 32,
+      top: 0,
+      borderRadius: 13.62,
+    },
+    homeIndicator: iosHomeIndicator(IPHONE_17_PRO),
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth: 390,
+    },
+    navigationMode: 'gesture',
+  },
+  'iphone-15': createDynamicIslandIPhonePreset({
+    id: 'iphone-15',
+    name: 'iPhone 15',
+    osVersion: '27.0',
+    width: 393,
+    height: 852,
+    fps: 60,
+    cornerRadius: 55,
+    safeTop: 59,
+    safeBottomLandscape: 21,
+    islandTop: 11.333,
+  }),
+  'iphone-15-plus': createDynamicIslandIPhonePreset({
+    id: 'iphone-15-plus',
+    name: 'iPhone 15 Plus',
+    osVersion: '27.0',
+    width: 430,
+    height: 932,
+    fps: 60,
+    cornerRadius: 55,
+    safeTop: 59,
+    safeBottomLandscape: 21,
+    islandTop: 11.333,
+  }),
+  'iphone-15-pro': createDynamicIslandIPhonePreset({
+    id: 'iphone-15-pro',
+    name: 'iPhone 15 Pro',
+    osVersion: '27.0',
+    width: 393,
+    height: 852,
+    fps: 120,
+    cornerRadius: 55,
+    safeTop: 59,
+    safeBottomLandscape: 21,
+    islandTop: 11.333,
+  }),
+  'iphone-15-pro-max': createDynamicIslandIPhonePreset({
+    id: 'iphone-15-pro-max',
+    name: 'iPhone 15 Pro Max',
+    osVersion: '27.0',
+    width: 430,
+    height: 932,
+    fps: 120,
+    cornerRadius: 55,
+    safeTop: 59,
+    safeBottomLandscape: 21,
+    islandTop: 11.333,
+  }),
+  'iphone-16': createDynamicIslandIPhonePreset({
+    id: 'iphone-16',
+    name: 'iPhone 16',
+    osVersion: '27.0',
+    width: 393,
+    height: 852,
+    fps: 60,
+    cornerRadius: 55,
+    safeTop: 59,
+    safeBottomLandscape: 21,
+    islandTop: 11.333,
+  }),
+  'iphone-16-plus': createDynamicIslandIPhonePreset({
+    id: 'iphone-16-plus',
+    name: 'iPhone 16 Plus',
+    osVersion: '27.0',
+    width: 430,
+    height: 932,
+    fps: 60,
+    cornerRadius: 55,
+    safeTop: 59,
+    safeBottomLandscape: 21,
+    islandTop: 11.333,
+  }),
+  'iphone-16-pro': createDynamicIslandIPhonePreset({
+    id: 'iphone-16-pro',
+    name: 'iPhone 16 Pro',
+    osVersion: '27.0',
+    width: 402,
+    height: 874,
+    fps: 120,
+    cornerRadius: 62,
+    safeTop: 62,
+    safeBottomLandscape: 20,
+    islandTop: 14,
+  }),
+  'iphone-16-pro-max': createDynamicIslandIPhonePreset({
+    id: 'iphone-16-pro-max',
+    name: 'iPhone 16 Pro Max',
+    osVersion: '27.0',
+    width: 440,
+    height: 956,
+    fps: 120,
+    cornerRadius: 62,
+    safeTop: 62,
+    safeBottomLandscape: 20,
+    islandTop: 14,
+  }),
+  'iphone-17': createDynamicIslandIPhonePreset({
+    id: 'iphone-17',
+    name: 'iPhone 17',
+    osVersion: '27.0',
+    width: 402,
+    height: 874,
+    fps: 120,
+    cornerRadius: 62,
+    safeTop: 62,
+    safeBottomLandscape: 20,
+    islandTop: 14,
+  }),
+  'iphone-17-air': createDynamicIslandIPhonePreset({
+    id: 'iphone-17-air',
+    name: 'iPhone 17 Air',
+    osVersion: '27.0',
+    width: 420,
+    height: 912,
+    fps: 120,
+    cornerRadius: 62,
+    safeTop: 62,
+    safeBottomLandscape: 20,
+    islandTop: 14,
+  }),
+  'iphone-17-pro-max': createDynamicIslandIPhonePreset({
+    id: 'iphone-17-pro-max',
+    name: 'iPhone 17 Pro Max',
+    osVersion: '27.2',
+    width: 440,
+    height: 956,
+    fps: 120,
+    cornerRadius: 62,
+    safeTop: 62,
+    safeBottomLandscape: 20,
+    islandTop: 14,
+  }),
+  'iphone-duo': {
+    id: 'iphone-duo',
+    name: 'iPhone Duo',
+    shortLabel: 'iPhone Duo (466×678 / 932×678 @3x)',
+    os: 'ios',
+    osVersion: '27.1',
+    formFactor: 'phone',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: 'iPhone Duo',
+    width: 466,
+    height: 678,
+    scale: 3,
+    physicalWidth: 1398,
+    physicalHeight: 2034,
+    fps: 120,
+    cornerRadius: 44,
+    statusBarHeight: 54,
+    homeIndicatorHeight: 34,
+    safeArea: {
+      top: 59,
+      bottom: 34,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 0,
+      bottom: 20,
+      left: 59,
+      right: 59,
+    },
+    cutout: centeredDynamicIslandCutout(466, 12),
+    homeIndicator: iosHomeIndicator(IPHONE_17_PRO),
+    splitView: {
+      supported: true,
+      defaultMode: 'single',
+      sidebarWidth: 466,
+      detailWidth: 466,
+    },
+    foldable: {
+      supported: true,
+      defaultPosture: 'closed',
+      supportedPostures: VALID_FOLDABLE_POSTURES,
+      closedWidth: 466,
+      closedHeight: 678,
+      openWidth: 932,
+      openHeight: 678,
+      hingeAxis: 'vertical',
+      hingeWidth: 0,
+    },
+    navigationMode: 'gesture',
+  },
+  'ipad-mini': {
+    id: 'ipad-mini',
+    name: 'iPad mini',
+    shortLabel: 'iPad mini (756×1158 @2x)',
+    os: 'ipados',
+    osVersion: '27.0',
+    formFactor: 'tablet',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: 'iPad mini',
+    width: 756,
+    height: 1158,
+    scale: 2,
+    physicalWidth: 1512,
+    physicalHeight: 2316,
+    fps: 60,
+    cornerRadius: 21.5,
+    statusBarHeight: 32,
+    homeIndicatorHeight: 20,
+    safeArea: {
+      top: 32,
+      bottom: 20,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 32,
+      bottom: 20,
+      left: 0,
+      right: 0,
+    },
+    cutout: { ...NO_CUTOUT },
+    homeIndicator: iosHomeIndicator(IPAD_PRO_11),
+    splitView: {
+      supported: true,
+      defaultMode: 'split',
+      sidebarWidth: 300,
+      detailWidth: 456,
+    },
+    navigationMode: 'gesture',
+  },
+  'ipad-pro-13': {
+    id: 'ipad-pro-13',
+    name: 'iPad Pro 13"',
+    shortLabel: 'iPad Pro 13" (1032×1376 @2x)',
+    os: 'ipados',
+    osVersion: '27.2',
+    formFactor: 'tablet',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: 'iPad Pro 13-inch (M5)',
+    width: 1032,
+    height: 1376,
+    scale: 2,
+    physicalWidth: 2064,
+    physicalHeight: 2752,
+    fps: 120,
+    cornerRadius: 30,
+    statusBarHeight: 32,
+    homeIndicatorHeight: 20,
+    safeArea: {
+      top: 32,
+      bottom: 20,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 32,
+      bottom: 20,
+      left: 0,
+      right: 0,
+    },
+    cutout: { ...NO_CUTOUT },
+    homeIndicator: iosHomeIndicator(IPAD_PRO_11),
+    splitView: {
+      supported: true,
+      defaultMode: 'split',
+      sidebarWidth: 320,
+      detailWidth: 712,
+    },
+    navigationMode: 'gesture',
+  },
+  dynamic: {
+    id: 'dynamic',
+    name: 'Dynamic Window',
+    shortLabel: 'Dynamic Window (375×753 @2x)',
+    os: 'ios',
+    osVersion: '27.2',
+    formFactor: 'phone',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: 'Dynamic Window',
+    width: 375,
+    height: 753,
+    scale: 2,
+    physicalWidth: 750,
+    physicalHeight: 1506,
+    fps: 120,
+    cornerRadius: 16,
+    statusBarHeight: 20,
+    homeIndicatorHeight: 0,
+    safeArea: {
+      top: 20,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 0,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    },
+    cutout: { ...NO_CUTOUT },
+    homeIndicator: { ...NO_HOME_INDICATOR },
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth: 375,
+    },
+    resizable: true,
+    navigationMode: 'none',
+  },
+  // ---- Expanded Android Presets ----
+  'pixel-8': createAndroidPhonePreset({
+    id: 'pixel-8',
+    name: 'Android Pixel 8',
+    osVersion: '15',
+    brand: 'google',
+    manufacturer: 'Google',
+    modelName: 'Pixel 8',
+    width: 411,
+    height: 914,
+    scale: 2.625,
+    physicalWidth: 1080,
+    physicalHeight: 2400,
+    fps: 120,
+    cornerRadius: 48,
+    statusBarHeight: 49,
+    navigationMode: 'gesture',
+    punchHoleDiameterDp: 26,
+    punchHoleTopDp: 12,
+  }),
+  'pixel-8-three-button': createAndroidPhonePreset({
+    id: 'pixel-8-three-button',
+    name: 'Android Pixel 8 (3-Button)',
+    shortLabel: 'Pixel 8 3-Button (411×914 @2.625x)',
+    osVersion: '15',
+    brand: 'google',
+    manufacturer: 'Google',
+    modelName: 'Pixel 8',
+    width: 411,
+    height: 914,
+    scale: 2.625,
+    physicalWidth: 1080,
+    physicalHeight: 2400,
+    fps: 120,
+    cornerRadius: 48,
+    statusBarHeight: 49,
+    navigationMode: 'three-button',
+    punchHoleDiameterDp: 26,
+    punchHoleTopDp: 12,
+  }),
+  'pixel-9-pro-xl': createAndroidPhonePreset({
+    id: 'pixel-9-pro-xl',
+    name: 'Android Pixel 9 Pro XL',
+    osVersion: '15',
+    brand: 'google',
+    manufacturer: 'Google',
+    modelName: 'Pixel 9 Pro XL',
+    width: 448,
+    height: 997,
+    scale: 3,
+    physicalWidth: 1344,
+    physicalHeight: 2991,
+    fps: 120,
+    cornerRadius: 50,
+    statusBarHeight: 54,
+    navigationMode: 'gesture',
+    punchHoleDiameterDp: 28,
+    punchHoleTopDp: 14,
+  }),
+  'pixel-10': createAndroidPhonePreset({
+    id: 'pixel-10',
+    name: 'Android Pixel 10',
+    osVersion: '16',
+    brand: 'google',
+    manufacturer: 'Google',
+    modelName: 'Pixel 10',
+    width: 360,
+    height: 808,
+    scale: 3,
+    physicalWidth: 1080,
+    physicalHeight: 2424,
+    fps: 120,
+    cornerRadius: 46,
+    statusBarHeight: 52,
+    navigationMode: 'gesture',
+    punchHoleDiameterDp: 24,
+    punchHoleTopDp: 14,
+  }),
+  'galaxy-s24': createAndroidPhonePreset({
+    id: 'galaxy-s24',
+    name: 'Samsung Galaxy S24',
+    osVersion: '15',
+    brand: 'samsung',
+    manufacturer: 'samsung',
+    modelName: 'SM-S921U',
+    width: 360,
+    height: 780,
+    scale: 3,
+    physicalWidth: 1080,
+    physicalHeight: 2340,
+    fps: 120,
+    cornerRadius: 38,
+    statusBarHeight: 34,
+    navigationMode: 'gesture',
+    punchHoleDiameterDp: 20,
+    punchHoleTopDp: 8,
+  }),
+  'galaxy-s24-ultra': createAndroidPhonePreset({
+    id: 'galaxy-s24-ultra',
+    name: 'Samsung Galaxy S24 Ultra',
+    osVersion: '15',
+    brand: 'samsung',
+    manufacturer: 'samsung',
+    modelName: 'SM-S928U',
+    width: 384,
+    height: 832,
+    scale: 3.75,
+    physicalWidth: 1440,
+    physicalHeight: 3120,
+    fps: 120,
+    cornerRadius: 8,
+    statusBarHeight: 34,
+    navigationMode: 'gesture',
+    punchHoleDiameterDp: 20,
+    punchHoleTopDp: 8,
+  }),
+  'galaxy-s26-ultra': createAndroidPhonePreset({
+    id: 'galaxy-s26-ultra',
+    name: 'Samsung Galaxy S26 Ultra',
+    osVersion: '16',
+    brand: 'samsung',
+    manufacturer: 'samsung',
+    modelName: 'SM-S948U',
+    width: 384,
+    height: 832,
+    scale: 3.75,
+    physicalWidth: 1440,
+    physicalHeight: 3120,
+    fps: 120,
+    cornerRadius: 24,
+    statusBarHeight: 34,
+    navigationMode: 'gesture',
+    punchHoleDiameterDp: 20,
+    punchHoleTopDp: 8,
+  }),
 };
 
 /** Metrics of a device that is offered in the web toolbar but has no runtime preset of its own. */
@@ -1122,4 +1953,269 @@ export function resolveDevicePreset(id?: string | DevicePreset): DevicePreset {
 
 export function listDevicePresets(): DevicePreset[] {
   return VALID_DEVICE_PRESET_IDS.map((id) => DEVICE_PRESETS[id]);
+}
+
+const DYNAMIC_DIMENSION_MIN = 160;
+const DYNAMIC_DIMENSION_MAX = 4096;
+
+function clampDynamicDimension(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return fallback;
+  }
+  return Math.round(Math.min(DYNAMIC_DIMENSION_MAX, Math.max(DYNAMIC_DIMENSION_MIN, value)));
+}
+
+function orientLandscapeSafeArea(
+  landscapeInsets: SafeAreaInsets,
+  landscapeSide: 'left' | 'right'
+): SafeAreaInsets {
+  if (landscapeSide === 'right') {
+    return {
+      top: landscapeInsets.top,
+      bottom: landscapeInsets.bottom,
+      left: landscapeInsets.right,
+      right: landscapeInsets.left,
+    };
+  }
+  return { ...landscapeInsets };
+}
+
+/**
+ * Resolves a device preset with runtime viewport options (orientation, landscapeSide,
+ * foldable posture, dynamic window size, and OS version override), returning effective
+ * viewport dimensions, physical framebuffer size, safe area insets, splitView geometry,
+ * and foldable hinge bounds.
+ */
+export function resolveDevicePresetWithOptions(
+  id?: string | DevicePreset,
+  opts: DeviceResolutionOptions = {}
+): ResolvedDevicePreset {
+  const base = resolveDevicePreset(id);
+  const landscapeSide: 'left' | 'right' = opts.landscapeSide === 'right' ? 'right' : 'left';
+  const osVersion =
+    typeof opts.osVersionOverride === 'string' && opts.osVersionOverride.trim().length > 0
+      ? opts.osVersionOverride.trim()
+      : base.osVersion;
+
+  // 1. Foldable device posture handling (e.g. iphone-duo)
+  if (base.foldable?.supported) {
+    const f = base.foldable;
+    const requestedPosture = opts.posture ?? f.defaultPosture;
+    const posture: FoldablePosture = f.supportedPostures.includes(requestedPosture)
+      ? requestedPosture
+      : f.defaultPosture;
+
+    if (posture === 'closed' || posture === 'tent') {
+      const orientation: 'portrait' | 'landscape' = opts.orientation ?? 'portrait';
+      const isLandscape = orientation === 'landscape';
+      const width = isLandscape ? f.closedHeight : f.closedWidth;
+      const height = isLandscape ? f.closedWidth : f.closedHeight;
+      const safeArea = isLandscape
+        ? orientLandscapeSafeArea(base.safeAreaLandscape, landscapeSide)
+        : { ...base.safeArea };
+      return {
+        ...base,
+        osVersion,
+        width,
+        height,
+        physicalWidth: Math.round(width * base.scale),
+        physicalHeight: Math.round(height * base.scale),
+        statusBarHeight: isLandscape ? safeArea.top : base.statusBarHeight,
+        safeArea,
+        safeAreaLandscape: { ...base.safeAreaLandscape },
+        cutout: { ...base.cutout },
+        homeIndicator: { ...base.homeIndicator },
+        splitView: {
+          supported: false,
+          defaultMode: 'single',
+          sidebarWidth: 0,
+          detailWidth: width,
+        },
+        orientation,
+        landscapeSide,
+        posture,
+        foldBounds: null,
+        isDynamic: false,
+      };
+    }
+
+    if (posture === 'laptop') {
+      // Tabletop / laptop posture: inner display rotated so the hinge runs horizontally.
+      const width = f.openHeight;
+      const height = f.openWidth;
+      const halfHeight = (height - f.hingeWidth) / 2;
+      const safeArea: SafeAreaInsets = { top: 32, bottom: 20, left: 0, right: 0 };
+      const foldBounds: FoldBounds = {
+        x: 0,
+        y: halfHeight,
+        width,
+        height: f.hingeWidth,
+        orientation: 'horizontal',
+        separating: true,
+        hingeAngleDeg: 110,
+        panes: [
+          { x: 0, y: 0, width, height: halfHeight },
+          { x: 0, y: halfHeight + f.hingeWidth, width, height: halfHeight },
+        ],
+      };
+      return {
+        ...base,
+        osVersion,
+        width,
+        height,
+        physicalWidth: Math.round(width * base.scale),
+        physicalHeight: Math.round(height * base.scale),
+        statusBarHeight: 32,
+        homeIndicatorHeight: 20,
+        safeArea,
+        safeAreaLandscape: { ...safeArea },
+        cutout: { ...NO_CUTOUT },
+        homeIndicator: iosHomeIndicator(IPAD_PRO_11),
+        splitView: {
+          supported: true,
+          defaultMode: 'split',
+          sidebarWidth: width,
+          detailWidth: width,
+        },
+        orientation: 'portrait',
+        landscapeSide,
+        posture,
+        foldBounds,
+        isDynamic: false,
+      };
+    }
+
+    // 'open' (flat 180deg) or 'book' (half-open ~110deg vertical hinge)
+    const width = f.openWidth;
+    const height = f.openHeight;
+    const halfWidth = (width - f.hingeWidth) / 2;
+    const safeArea: SafeAreaInsets = { top: 32, bottom: 20, left: 0, right: 0 };
+    const foldBounds: FoldBounds = {
+      x: halfWidth,
+      y: 0,
+      width: f.hingeWidth,
+      height,
+      orientation: 'vertical',
+      separating: posture === 'book',
+      hingeAngleDeg: posture === 'book' ? 110 : 180,
+      panes: [
+        { x: 0, y: 0, width: halfWidth, height },
+        { x: halfWidth + f.hingeWidth, y: 0, width: halfWidth, height },
+      ],
+    };
+    return {
+      ...base,
+      osVersion,
+      width,
+      height,
+      physicalWidth: Math.round(width * base.scale),
+      physicalHeight: Math.round(height * base.scale),
+      statusBarHeight: 32,
+      homeIndicatorHeight: 20,
+      safeArea,
+      safeAreaLandscape: { ...safeArea },
+      cutout: { ...NO_CUTOUT },
+      homeIndicator: iosHomeIndicator(IPAD_PRO_11),
+      splitView: {
+        supported: true,
+        defaultMode: 'split',
+        sidebarWidth: halfWidth,
+        detailWidth: halfWidth,
+      },
+      orientation: opts.orientation ?? 'landscape',
+      landscapeSide,
+      posture,
+      foldBounds,
+      isDynamic: false,
+    };
+  }
+
+  // 2. Resizable dynamic window preset
+  if (base.resizable) {
+    let width = clampDynamicDimension(opts.dynamicWidth, base.width);
+    let height = clampDynamicDimension(opts.dynamicHeight, base.height);
+    if (opts.orientation === 'landscape' && width < height) {
+      [width, height] = [height, width];
+    } else if (opts.orientation === 'portrait' && width > height) {
+      [width, height] = [height, width];
+    }
+    const orientation: 'portrait' | 'landscape' =
+      opts.orientation ?? (width > height ? 'landscape' : 'portrait');
+    const safeArea =
+      orientation === 'landscape'
+        ? orientLandscapeSafeArea(base.safeAreaLandscape, landscapeSide)
+        : { ...base.safeArea };
+    return {
+      ...base,
+      osVersion,
+      width,
+      height,
+      physicalWidth: Math.round(width * base.scale),
+      physicalHeight: Math.round(height * base.scale),
+      statusBarHeight: safeArea.top,
+      safeArea,
+      safeAreaLandscape: { ...base.safeAreaLandscape },
+      cutout: { ...base.cutout },
+      homeIndicator: { ...base.homeIndicator },
+      splitView: {
+        supported: width >= 700,
+        defaultMode: width >= 700 ? 'split' : 'single',
+        sidebarWidth: width >= 700 ? Math.min(320, Math.round(width * 0.35)) : 0,
+        detailWidth:
+          width >= 700 ? width - Math.min(320, Math.round(width * 0.35)) : width,
+      },
+      orientation,
+      landscapeSide,
+      posture: null,
+      foldBounds: null,
+      isDynamic: true,
+    };
+  }
+
+  // 3. Standard phone / tablet / desktop presets
+  const isNaturallyLandscape = base.width > base.height;
+  const orientation: 'portrait' | 'landscape' =
+    opts.orientation ?? (isNaturallyLandscape ? 'landscape' : 'portrait');
+  const shouldSwap =
+    (orientation === 'landscape' && !isNaturallyLandscape) ||
+    (orientation === 'portrait' && isNaturallyLandscape);
+
+  const width = shouldSwap ? base.height : base.width;
+  const height = shouldSwap ? base.width : base.height;
+  const physicalWidth = shouldSwap ? base.physicalHeight : base.physicalWidth;
+  const physicalHeight = shouldSwap ? base.physicalWidth : base.physicalHeight;
+  const safeArea =
+    orientation === 'landscape' && !isNaturallyLandscape
+      ? orientLandscapeSafeArea(base.safeAreaLandscape, landscapeSide)
+      : { ...base.safeArea };
+
+  const sidebarWidth = base.splitView.supported ? base.splitView.sidebarWidth : 0;
+  const detailWidth = base.splitView.supported ? Math.max(0, width - sidebarWidth) : width;
+
+  return {
+    ...base,
+    osVersion,
+    width,
+    height,
+    physicalWidth,
+    physicalHeight,
+    statusBarHeight:
+      orientation === 'landscape' && !isNaturallyLandscape
+        ? safeArea.top
+        : base.statusBarHeight,
+    safeArea,
+    safeAreaLandscape: { ...base.safeAreaLandscape },
+    cutout: { ...base.cutout },
+    homeIndicator: { ...base.homeIndicator },
+    splitView: {
+      ...base.splitView,
+      sidebarWidth,
+      detailWidth,
+    },
+    orientation,
+    landscapeSide,
+    posture: null,
+    foldBounds: null,
+    isDynamic: false,
+  };
 }

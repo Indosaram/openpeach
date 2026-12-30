@@ -1,7 +1,7 @@
 import Foundation
 
 /// Trick scoring and timing for Powderline.
-/// Edit this file (or ask OpenPeach Studio AI) to tweak trick points or rotation speed.
+/// Edit this file (or ask your coding agent to, through OpenPeach Studio) to tweak trick points or rotation speed.
 public struct TrickConfig: Sendable {
     /// Hold anywhere in the air: every full rotation scores one backflip.
     public static let backflipPoints: Int = 500

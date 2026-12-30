@@ -69,6 +69,7 @@ function mirrorDefines(): Map<string, number | string> {
     OP_CONTENT_: format.OP_CONTENT,
     OP_VCMD_: format.OP_VCMD,
     OP_CLIP_FLAG_: format.OP_CLIP_FLAG,
+    OP_GRADIENT_: format.OP_GRADIENT,
     OP_IMAGE_RENDERING_: format.OP_IMAGE_RENDERING,
     OP_PATH_: format.OP_PATH,
     OP_FILL_RULE_: format.OP_FILL_RULE,
@@ -348,7 +349,7 @@ describe('reference codec', () => {
     const encoded = encodeCommit(commit);
     const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
     expect(view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MAJOR, true)).toBe(2);
-    expect(view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MINOR, true)).toBe(0);
+    expect(view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MINOR, true)).toBe(1);
     expect(decodeCommit(encoded)).toEqual(commit);
     expect(OP_IMAGE_RENDERING).toEqual({
       ORIGINAL: 0,

@@ -7,6 +7,16 @@ import {
   resolveEngineWasmPath,
 } from '../../../core/src/index.ts';
 import {
+  computeEssentialsCoveragePct,
+  lookupLibraryCompat,
+  scanNativeApiReach,
+  type CompatLibraryEntry,
+  type DiscoveredStubPackage,
+  type LibraryLookupResult,
+  type NativeApiReachCall,
+  type ReactVersionCompatibilityWarning,
+} from '../../../qa/src/compat-registry.ts';
+import {
   detectAndroidProject,
   detectCapacitorProject,
   detectFlutterProject,
@@ -55,6 +65,13 @@ export interface CompatModuleEntry {
   tier: ModuleSupportTier;
   source: 'package.json' | 'pubspec.yaml' | 'import';
   note?: string;
+  implementationPct?: number;
+  supportedVersions?: string;
+  visualProof?: boolean;
+  category?: string;
+  replacement?: string;
+  answeredByStub?: boolean;
+  thirdParty?: boolean;
 }
 
 export interface CompatReport {
@@ -72,6 +89,20 @@ export interface CompatReport {
   recommendedCommand: string;
   buildCommand: string;
   nativeVerifyHint?: string;
+  reactVersionWarning?: ReactVersionCompatibilityWarning;
+  registryMatches?: CompatLibraryEntry[];
+  discoveredNativeCalls?: NativeApiReachCall[];
+  stubPackages?: DiscoveredStubPackage[];
+  suggestedConfigSnippet?: string;
+  essentialsCoveragePct?: number;
+}
+
+export interface ScanProjectCompatOptions {
+  sourcePath?: string;
+}
+
+export interface FormatCompatReportOptions {
+  verbose?: boolean;
 }
 
 const SKIP_DIRS = new Set([
@@ -463,7 +494,11 @@ const NATIVE_REQUIRED_PREFIXES = [
   'com.google.ar.core',
 ];
 
-function classifyModule(name: string): { tier: ModuleSupportTier; note?: string } | null {
+function classifyModule(name: string): {
+  tier: ModuleSupportTier;
+  note?: string;
+  registryEntry?: CompatLibraryEntry;
+} | null {
   const normalized = name.trim();
   if (!normalized || normalized.startsWith('.') || normalized.startsWith('/')) {
     return null;
@@ -480,6 +515,36 @@ function classifyModule(name: string): { tier: ModuleSupportTier; note?: string 
     return { tier: 'supported', note: 'OpenPeach Core' };
   }
 
+  // Ignore standard node/bun builtins
+  if (normalized.startsWith('node:') || normalized === 'bun' || normalized.startsWith('bun:')) {
+    return null;
+  }
+
+  // Check curated 140+ library compatibility registry first
+  const lookup = lookupLibraryCompat(normalized);
+  if (lookup.found && lookup.entry) {
+    const entry = lookup.entry;
+    if (entry.status === 'supported') {
+      return {
+        tier: 'supported',
+        ...(entry.missingNote ? { note: entry.missingNote } : {}),
+        registryEntry: entry,
+      };
+    }
+    if (entry.status === 'partial' || entry.status === 'light') {
+      return {
+        tier: 'shimmed',
+        note: entry.missingNote ?? 'Runs in Zero-VM via OpenPeach browser/mock bridge',
+        registryEntry: entry,
+      };
+    }
+    return {
+      tier: 'native-required',
+      note: entry.missingNote ?? 'Requires native device/simulator hardware or remote Mac verification',
+      registryEntry: entry,
+    };
+  }
+
   if (NATIVE_REQUIRED_EXACT.has(normalized) || NATIVE_REQUIRED_PREFIXES.some((p) => normalized.startsWith(p))) {
     return {
       tier: 'native-required',
@@ -494,10 +559,6 @@ function classifyModule(name: string): { tier: ModuleSupportTier; note?: string 
   }
   if (SUPPORTED_EXACT.has(normalized) || SUPPORTED_PREFIXES.some((p) => normalized.startsWith(p))) {
     return { tier: 'supported' };
-  }
-  // Ignore standard node/bun builtins
-  if (normalized.startsWith('node:') || normalized === 'bun' || normalized.startsWith('bun:')) {
-    return null;
   }
   return null;
 }
@@ -653,7 +714,10 @@ function normalizePackageName(spec: string): string {
   return spec.split('/')[0] ?? spec;
 }
 
-export function scanProjectCompat(projectDirInput: string): CompatReport {
+export function scanProjectCompat(
+  projectDirInput: string,
+  options: ScanProjectCompatOptions = {}
+): CompatReport {
   const started = performance.now();
   const projectDir = path.resolve(projectDirInput);
   if (!fs.existsSync(projectDir) || !fs.statSync(projectDir).isDirectory()) {
@@ -663,12 +727,29 @@ export function scanProjectCompat(projectDirInput: string): CompatReport {
   const pkg = readPackageJson(projectDir);
   const pkgDeps = getAllPkgDeps(pkg);
   const pubspecDeps = parsePubspecDeps(projectDir);
-  const sourceFiles = collectSourceFiles(projectDir);
+  const sourceFiles = options.sourcePath
+    ? (() => {
+        const resolvedSource = path.isAbsolute(options.sourcePath)
+          ? options.sourcePath
+          : path.resolve(projectDir, options.sourcePath);
+        if (!fs.existsSync(resolvedSource)) {
+          throw new Error(`Source path not found: ${resolvedSource}`);
+        }
+        return fs.statSync(resolvedSource).isFile()
+          ? [resolvedSource]
+          : collectSourceFiles(resolvedSource);
+      })()
+    : collectSourceFiles(projectDir);
 
   const importSpecs: string[] = [];
   for (const file of sourceFiles) {
     importSpecs.push(...extractImportsFromSource(file));
   }
+
+  // Deep Native API Reach scan (TurboModules, NativeModules, Expo views, Swift, stubs, React 18/19)
+  const reachReport = scanNativeApiReach(projectDir, {
+    sourcePath: options.sourcePath,
+  });
 
   // Detect framework
   let framework: CompatFramework = 'unknown';
@@ -726,6 +807,11 @@ export function scanProjectCompat(projectDirInput: string): CompatReport {
 
   // Classify modules (deduplicated by name)
   const seen = new Map<string, CompatModuleEntry>();
+  const matchedRegistryMap = new Map<string, CompatLibraryEntry>();
+  const stubTargets = new Map<string, DiscoveredStubPackage>();
+  for (const stub of reachReport.stubPackages) {
+    stubTargets.set(stub.targetModule.toLowerCase().replace(/[^a-z0-9]/g, ''), stub);
+  }
 
   const record = (rawName: string, source: CompatModuleEntry['source']) => {
     if (isRelativeOrInternalOnly(rawName)) return;
@@ -733,12 +819,39 @@ export function scanProjectCompat(projectDirInput: string): CompatReport {
     if (seen.has(normalized)) return;
     const result = classifyModule(normalized);
     if (!result) return;
-    seen.set(normalized, {
+    if (result.registryEntry) {
+      matchedRegistryMap.set(result.registryEntry.name, result.registryEntry);
+    }
+    const normKey = normalized.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const matchedStub = Array.from(stubTargets.entries()).find(
+      ([targetKey]) => targetKey.length > 0 && (normKey === targetKey || normKey.includes(targetKey))
+    )?.[1];
+
+    const entry: CompatModuleEntry = {
       name: normalized,
-      tier: result.tier,
+      tier: matchedStub && result.tier === 'native-required' ? 'shimmed' : result.tier,
       source,
       ...(result.note ? { note: result.note } : {}),
-    });
+      ...(result.registryEntry
+        ? {
+            implementationPct: result.registryEntry.implementationPct,
+            ...(result.registryEntry.supportedVersions
+              ? { supportedVersions: result.registryEntry.supportedVersions }
+              : {}),
+            visualProof: result.registryEntry.visualProof,
+            category: result.registryEntry.category,
+            ...(result.registryEntry.replacement ? { replacement: result.registryEntry.replacement } : {}),
+          }
+        : {}),
+      ...(matchedStub
+        ? {
+            answeredByStub: true,
+            thirdParty: true,
+            note: `Answered by third-party stub package ${matchedStub.packageName}`,
+          }
+        : {}),
+    };
+    seen.set(normalized, entry);
   };
 
   for (const dep of pkgDeps) record(dep, 'package.json');
@@ -765,6 +878,11 @@ export function scanProjectCompat(projectDirInput: string): CompatReport {
           0,
           Math.min(100, Math.round(((supported.length + shimmed.length * 0.85) / total) * 100))
         );
+
+  const installedNames = new Set<string>([...pkgDeps, ...seen.keys()]);
+  const essentialsCoveragePct = computeEssentialsCoveragePct(
+    installedNames.size > 0 ? installedNames : undefined
+  );
 
   // Format clean display path for recommended commands
   const relDir = path.relative(process.cwd(), projectDir) || '.';
@@ -810,33 +928,156 @@ export function scanProjectCompat(projectDirInput: string): CompatReport {
     recommendedCommand,
     buildCommand,
     ...(nativeVerifyHint ? { nativeVerifyHint } : {}),
+    ...(reachReport.reactVersionWarning ? { reactVersionWarning: reachReport.reactVersionWarning } : {}),
+    registryMatches: Array.from(matchedRegistryMap.values()),
+    discoveredNativeCalls: reachReport.calls,
+    stubPackages: reachReport.stubPackages,
+    ...(reachReport.suggestedConfigSnippet
+      ? { suggestedConfigSnippet: reachReport.suggestedConfigSnippet }
+      : {}),
+    essentialsCoveragePct,
   };
 }
 
-export function formatCompatReport(report: CompatReport): string {
+export function formatLibraryCompatLookup(
+  result: LibraryLookupResult,
+  options: FormatCompatReportOptions = {}
+): string {
+  const verbose = options.verbose === true;
+  const lines: string[] = [];
+  if (!result.found || !result.entry) {
+    lines.push(`OpenPeach Compat Lookup: ${result.query}`);
+    lines.push(`  Status: Not found in OpenPeach compatibility registry.`);
+    if (result.related.length > 0) {
+      lines.push(`  Related libraries:`);
+      for (const rel of result.related) {
+        lines.push(`    - ${rel.name} [${rel.status}, ${rel.implementationPct}%] (${rel.platform})`);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  const entry = result.entry;
+  lines.push(`OpenPeach Compat Lookup: ${entry.name}`);
+  lines.push(`  Platform:       ${entry.platform}`);
+  lines.push(`  Status:         ${entry.status.toUpperCase()} (${entry.implementationPct}% implemented)`);
+  lines.push(`  Category:       ${entry.category}`);
+  lines.push(`  Visual Proof:   ${entry.visualProof ? 'yes' : 'no'}`);
+  if (entry.supportedVersions) {
+    lines.push(`  Versions:       ${entry.supportedVersions}`);
+  }
+  if (entry.essential) {
+    lines.push(`  RN Essential:   yes`);
+  }
+  if (entry.missingNote) {
+    lines.push(`  Notes:          ${entry.missingNote}`);
+  }
+  if (entry.replacement) {
+    lines.push(`  Replacement:    ${entry.replacement}`);
+  }
+  if (verbose && result.related.length > 0) {
+    lines.push('');
+    lines.push(`  Related (${entry.category}):`);
+    for (const rel of result.related) {
+      lines.push(`    - ${rel.name} [${rel.status}, ${rel.implementationPct}%]`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function formatCompatReport(
+  report: CompatReport,
+  options: FormatCompatReportOptions = {}
+): string {
+  const verbose = options.verbose === true;
   const lines: string[] = [];
   lines.push(`OpenPeach Compat Report`);
   lines.push(`  Project:    ${report.projectDir}`);
   lines.push(`  Framework:  ${report.framework} (via ${report.detectedBy})`);
   lines.push(`  Readiness:  ${report.zeroVmReadinessPct}% Zero-VM (${report.filesScanned} files scanned in ${report.scanDurationMs}ms)`);
+  if (typeof report.essentialsCoveragePct === 'number') {
+    lines.push(`  Essentials: ${report.essentialsCoveragePct}% RN Essentials coverage`);
+  }
   lines.push('');
+
+  const formatEntryMeta = (m: CompatModuleEntry): string => {
+    const parts: string[] = [];
+    if (verbose && typeof m.implementationPct === 'number') {
+      parts.push(`${m.implementationPct}%`);
+    }
+    if (verbose && m.supportedVersions) {
+      parts.push(`versions: ${m.supportedVersions}`);
+    }
+    if (verbose && m.visualProof) {
+      parts.push('visual-proof');
+    }
+    if (m.answeredByStub) {
+      parts.push('third-party stub');
+    }
+    if (m.note) {
+      parts.push(m.note);
+    }
+    if (verbose && m.replacement) {
+      parts.push(`replacement: ${m.replacement}`);
+    }
+    return parts.length > 0 ? ` (${parts.join('; ')})` : '';
+  };
 
   if (report.modules.supported.length > 0) {
     lines.push(`  [SUPPORTED] (${report.modules.supported.length})`);
     for (const m of report.modules.supported) {
-      lines.push(`    - ${m.name}`);
+      lines.push(`    - ${m.name}${verbose ? formatEntryMeta(m) : ''}`);
     }
   }
   if (report.modules.shimmed.length > 0) {
     lines.push(`  [SHIMMED] (${report.modules.shimmed.length})`);
     for (const m of report.modules.shimmed) {
-      lines.push(`    - ${m.name}${m.note ? ` (${m.note})` : ''}`);
+      lines.push(`    - ${m.name}${formatEntryMeta(m)}`);
     }
   }
   if (report.modules.nativeRequired.length > 0) {
     lines.push(`  [NATIVE REQUIRED] (${report.modules.nativeRequired.length})`);
     for (const m of report.modules.nativeRequired) {
-      lines.push(`    - ${m.name}${m.note ? ` (${m.note})` : ''}`);
+      lines.push(`    - ${m.name}${formatEntryMeta(m)}`);
+    }
+  }
+
+  if (report.stubPackages && report.stubPackages.length > 0) {
+    lines.push('');
+    lines.push(`  [STUB PACKAGES] (${report.stubPackages.length})`);
+    for (const stub of report.stubPackages) {
+      lines.push(`    - ${stub.packageName} -> ${stub.targetModule} (answeredByStub, thirdParty)`);
+    }
+  }
+
+  if (report.reactVersionWarning) {
+    lines.push('');
+    lines.push(`  [REACT COMPAT WARNING] ${report.reactVersionWarning.summary}`);
+    if (verbose) {
+      for (const issue of report.reactVersionWarning.issues) {
+        const loc = issue.file ? `${issue.file}${issue.line ? `:${issue.line}` : ''}: ` : '';
+        lines.push(`    - [${issue.kind}] ${loc}${issue.message}`);
+      }
+    }
+  }
+
+  if (verbose && report.discoveredNativeCalls && report.discoveredNativeCalls.length > 0) {
+    lines.push('');
+    lines.push(`  [NATIVE API REACH] (${report.discoveredNativeCalls.length} call sites)`);
+    for (const call of report.discoveredNativeCalls.slice(0, 30)) {
+      const target = call.viewName && call.viewName !== call.moduleName
+        ? `${call.moduleName}:${call.viewName}`
+        : call.moduleName;
+      const stubNote = call.answeredByStub && call.stubPackage ? ` via ${call.stubPackage}` : '';
+      lines.push(`    - [${call.status}] ${call.kind} ${target} (${call.file}:${call.line})${stubNote}`);
+    }
+  }
+
+  if (report.suggestedConfigSnippet) {
+    lines.push('');
+    lines.push(`  [SUGGESTED openpeach.config.ts STUBS]`);
+    for (const snippetLine of report.suggestedConfigSnippet.split('\n')) {
+      lines.push(`    ${snippetLine}`);
     }
   }
 
@@ -860,19 +1101,96 @@ export async function runDoctorCommand(args: string[]): Promise<number> {
   return report.ok ? 0 : 1;
 }
 
-export async function runCompatCommand(args: string[]): Promise<number> {
-  const json = args.includes('--json');
-  const dirArg = args.find((a) => !a.startsWith('-'));
-  if (!dirArg) {
-    console.error('Usage: openpeach compat <project-dir> [--json]');
-    return 1;
+const COMPAT_USAGE =
+  'Usage: openpeach compat [package-name | project-dir] [--app <dir>] [--source <path>] [--verbose] [--json]';
+
+function looksLikeFilesystemPath(arg: string): boolean {
+  if (arg === '.' || arg === '..') return true;
+  if (arg.startsWith('/') || arg.startsWith('./') || arg.startsWith('../') || arg.startsWith('~')) {
+    return true;
   }
+  if (/^[A-Za-z]:[\\/]/.test(arg)) return true;
+  if (arg.includes('\\')) return true;
+  // Scoped npm package names (`@scope/pkg`) have exactly one `/` and start with `@`
+  if (arg.startsWith('@')) {
+    return arg.split('/').length > 2;
+  }
+  return arg.includes('/');
+}
+
+export async function runCompatCommand(args: string[]): Promise<number> {
+  let json = false;
+  let verbose = false;
+  let help = false;
+  let appDir: string | undefined;
+  let sourcePath: string | undefined;
+  const positional: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? '';
+    if (arg === '--json') {
+      json = true;
+    } else if (arg === '--verbose' || arg === '-v') {
+      verbose = true;
+    } else if (arg === '--help' || arg === '-h') {
+      help = true;
+    } else if (arg === '--app') {
+      appDir = args[++i];
+    } else if (arg.startsWith('--app=')) {
+      appDir = arg.slice('--app='.length);
+    } else if (arg === '--source') {
+      sourcePath = args[++i];
+    } else if (arg.startsWith('--source=')) {
+      sourcePath = arg.slice('--source='.length);
+    } else if (!arg.startsWith('-')) {
+      positional.push(arg);
+    }
+  }
+
+  if (help) {
+    console.log(COMPAT_USAGE);
+    return 0;
+  }
+
+  const targetArg = positional[0];
+
+  // Single-package lookup mode when positional arg is a library name (and --app/--source not forcing project scan)
+  if (targetArg && !appDir && !sourcePath) {
+    const existsAsDir = fs.existsSync(targetArg) && fs.statSync(targetArg).isDirectory();
+    if (!existsAsDir) {
+      const lookup = lookupLibraryCompat(targetArg);
+      if (lookup.found || !looksLikeFilesystemPath(targetArg)) {
+        if (json) {
+          console.log(JSON.stringify({ ok: lookup.found, mode: 'library', ...lookup }, null, 2));
+        } else {
+          console.log(formatLibraryCompatLookup(lookup, { verbose }));
+        }
+        return lookup.found ? 0 : 1;
+      }
+    }
+  }
+
+  // Project scan mode
+  let resolvedDir = appDir ?? targetArg;
+  if (!resolvedDir && sourcePath) {
+    const absSource = path.resolve(sourcePath);
+    resolvedDir =
+      fs.existsSync(absSource) && fs.statSync(absSource).isDirectory()
+        ? absSource
+        : path.dirname(absSource);
+  }
+  if (!resolvedDir) {
+    resolvedDir = process.cwd();
+  }
+
   try {
-    const report = scanProjectCompat(dirArg);
+    const report = scanProjectCompat(resolvedDir, {
+      ...(sourcePath ? { sourcePath } : {}),
+    });
     if (json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(formatCompatReport(report));
+      console.log(formatCompatReport(report, { verbose }));
     }
     return 0;
   } catch (err) {

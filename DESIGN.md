@@ -46,6 +46,16 @@ Extracted directly from `peachsim.com/why` runtime computed styles: `#0E0E10` (`
 | `--status-warn` | `#FBBF24` | `#BB4D00` | Spectator mode, warm warning, throttling |
 | `--status-error` | `#F87171` | `#C10007` | HMR compile error, denied permission, diff FAIL |
 
+### Dashboard Accent (`packages/web/public/index.html`)
+The dashboard is monochrome and opens in the light theme; dark stays available from the theme button. Peach appears only in the brand mark. The `--accent-peach` rows above apply to the landing page only.
+
+| Dashboard Token | Dark | Light | Usage |
+| :--- | :--- | :--- | :--- |
+| `--accent` | `#FFFFFF` | `#0E0E10` | Primary button fill, focus ring, active switch |
+| `--accent-hover` | `#E4E4E7` | `#2C2C31` | Primary button hover |
+| `--accent-soft` | `rgba(255, 255, 255, 0.11)` | `rgba(14, 14, 16, 0.08)` | Quiet tonal fill |
+| `--overlay-ink` | `#2563C9` | `#2563C9` | Safe-area guides and inspector highlight drawn over the running app |
+
 ### Strict State & Selection Rule
 > **Zero coloured accent borders (`border-left: 2px solid ...`) for selected, active, or hovered states.**  
 > Selection and active state are communicated exclusively through **tonal surface layering** (`--wash-active` / `--surface-elevated`), **crisp ink weight/contrast**, and **check/dot glyphs**. The **only** coloured outer edge permitted is the keyboard `:focus-visible` ring (`2px solid var(--accent-peach)`, `outline-offset: 2px`).
@@ -95,10 +105,24 @@ All live telemetry counters (`FPS`, `ms`, coordinates, frame counters, pixel dif
 - **Vertical Rhythm**: `padding-block: clamp(64px, 8vw, 112px)` between major sections separated by `1px solid var(--border-subtle)`.
 
 ### Layout 2 — Simulator Dashboard (`packages/web/public/index.html`)
-A **3-zone full-viewport studio shell** (`height: 100dvh; overflow: hidden;` on desktop `>= 1024px`, graceful vertical stack on `< 1024px`):
-1. **Top Studio Command Bar (`height: 52px`)**: Full-width sticky `--surface-glass` header with hairline bottom border (`--border-subtle`). Left: OpenPeach geometric mark + active target segmented switcher (`#target-switcher`). Center: device selector (`#device-selector`), rotation, Safe Area, Light/Dark scheme, and collaboration tools (`#collab-toolbar`). Right: live status pills (`#pill-ws`, `#pill-role`) + drawer toggles (`#btn-toggle-inspector`, `#btn-toggle-mock-panel`).
-2. **Centered Hardware Stage (`flex: 1; min-width: 0; min-block-size: 0;`)**: Subtle architectural dot-grid canvas (`--surface-canvas`) centering the physical device bezel (`#device-bezel` + `#sim-canvas`) with floating translucent HUDs (`#perf-hud`, `#hmr-hud`) and non-overlapping status strip.
-3. **Collapsible Right-Rail Studio Drawer (`width: 360px` when open, `0px` collapsed)**: Houses the **Runtime Controls & `.oprec` Timeline**, **SceneTree Layout Inspector (`#inspector-drawer`)**, and **Mock Control Panel (`#mock-control-panel`)** with strict `min-block-size: 0; overflow-y: auto;` scroll containment so the hardware stage never shifts or clips vertically.
+A full-viewport studio shell (`height: 100dvh; overflow: hidden;` at `>= 1024px`, vertical stack below that).
+
+Layout: topbar 52px / app rail 208px | stage (flexible) over timeline bar 64px | panel 340px; the rail and the panel body own their scroll.
+
+1. **Top bar (`52px`)**: brand, device toolbar (`#collab-toolbar`), connection status, theme, daemon, Full screen, Studio.
+2. **App rail (`#target-switcher`)**: every target, grouped as Apps and Frameworks. Wraps into a row on the stacked layout.
+3. **Stage**: a flat `--surface-canvas` holding only the device, its HUDs and target errors.
+4. **Timeline bar (`.timeline-bar`)**: Run QA Replay (the one filled button), scrubber, Sync, Go Live, Export.
+5. **Panel (`.panel`)**: one tab row (App, Inspect, Mocks, Build, Previews) over one visible body. Renderer, font, target and device status live under Diagnostics.
+
+### Layout 3 — Studio (`body.studio-mode-active`)
+`openpeach studio` shows only the running app and the Studio panel, in the theme the person chose.
+
+- **`>= 1024px`**: panel on the left (`clamp(360px, 34vw, 480px)`), device centred in the rest.
+- **`< 1024px`**: the panel is a sheet at the bottom (rest heights 22 / 46 / 88dvh) and the device shrinks to fit above it. On the dashboard the same sheet opens over the page.
+- **Under the device (`#studio-control-bar`)**: Switch to iPad / iPhone and Full screen. While an agent drives the app, a line above them says so and offers Take control; its text wraps and it is absent otherwise.
+- **Full screen (`body.take-over-mode`)**: the app on black, with Exit full screen, Undo and Restart app in a `56px` bar of their own below it. Nothing may cover the app's controls.
+- **Play only** (public link): the app and the bar under the device, no panel.
 
 ---
 
@@ -118,6 +142,10 @@ All interactive controls enforce `min-height: 32px` (desktop studio) / `40px` (l
 | **Editorial Feature Card** | `--surface-elevated`, `1px solid var(--border-default)`, `radius: 14px`, `padding: 24px`, `18px` inline SVG icon + H3 + 2–3 line body + mono metric footer | Hover: `--border-strong` border transition (`150ms`) — no bouncy lift or neon shadow |
 | **Architecture Comparison Diagram** | `max-width: 820px`, `--surface-panel` container, `radius: 16px`, `1px solid var(--border-default)`, clean SVG pipeline comparing OS VM vs. Framework-Boundary SceneTree IR | Crisp high-contrast strokes in both themes; zero text clipping at `390px` mobile |
 | **CLI Copy Command Bar** | `--surface-elevated`, `1px solid var(--border-default)`, `radius: 10px`, `padding: 10px 14px`, `$ bunx openpeach ...` mono command + copy icon button | Copy click swaps icon to inline SVG check + `--status-ok` feedback for `1.8s` |
+| **Studio Panel** | `#ios-studio-panel`: header (app name, one status text with a `6px` dot, Undo with the name of the change, share, More), Segmented Control with Activity / Code / Games, one visible pane | Status: Live, Building with the elapsed time, Build failed, App stopped, Offline. Without a Studio server the tabs give way to one message with a command to copy. Tabs move with the arrow keys; Escape closes More, a confirmation, sharing, then full screen |
+| **Studio Activity List** | One row per change, newest first, separated by `1px solid var(--border-subtle)`: `16px` state icon, label, age; below it source, files with `+` / `−` line counts, duration | Building: turning ring in `--status-warn`; done: check in `--status-ok`; failed: `--status-error` with every compiler error as a button that opens the file at that line. Undo appears on the latest change only |
+| **Agent Setup** | Copyable snippets (Claude Code, Codex, MCP JSON, a prompt, the shell) with this Studio's address and project | Shown open until the first agent request, then folded. The page says "Waiting for an agent" or when the last request came; it never claims a connection |
+| **Preview Note** | `#preview-note` on the device screen: `--surface-elevated`, `radius: 14px`, title, error in mono, Restart app | Covers the screen only while the first build starts; after a crash or a failed build the last frame stays visible |
 | **QR Share Popover** | Floating `--surface-elevated` card (`radius: 14px`, `padding: 16px`, `border: 1px solid var(--border-default)`), crisp white QR quiet-zone + URL input + Copy button | Dismisses cleanly on Escape or outside click; stays inside viewport bounds |
 
 ---

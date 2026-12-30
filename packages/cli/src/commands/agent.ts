@@ -219,27 +219,31 @@ function extractSceneJson(rawStdout: string, label: string): any {
   }
 }
 
-function loadSwiftSceneIR(): any {
+async function runTool(command: string[], cwd: string): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(command, { cwd, stdout: 'pipe', stderr: 'pipe' });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+async function loadSwiftSceneIR(): Promise<any> {
   const repoRoot = resolvePackageRoot();
-  const proc = Bun.spawnSync(
+  const { exitCode, stdout, stderr } = await runTool(
     ['swift', 'run', '--package-path', path.join(repoRoot, 'swift/OpenPeachSDK'), 'OpenPeachSDKDemo'],
-    {
-      cwd: repoRoot,
-      stdout: 'pipe',
-      stderr: 'pipe',
-    }
+    repoRoot
   );
-  const stdout = proc.stdout ? Buffer.from(proc.stdout).toString('utf8') : '';
-  const stderr = proc.stderr ? Buffer.from(proc.stderr).toString('utf8') : '';
-  if (proc.exitCode !== 0 || stdout.trim().length === 0) {
+  if (exitCode !== 0 || stdout.trim().length === 0) {
     throw new Error(
-      `Swift target failed (exit ${proc.exitCode}): ${(stderr || stdout || 'no output').trim().slice(0, 300)}`
+      `Swift target failed (exit ${exitCode}): ${(stderr || stdout || 'no output').trim().slice(0, 300)}`
     );
   }
   return extractSceneJson(stdout, 'Swift (OpenPeachSDK)');
 }
 
-function loadKotlinSceneIR(): any {
+async function loadKotlinSceneIR(): Promise<any> {
   const repoRoot = resolvePackageRoot();
   const srcPath = path.join(repoRoot, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
   const jarPath = path.join(os.tmpdir(), 'openpeach-compose-live.jar');
@@ -249,29 +253,33 @@ function loadKotlinSceneIR(): any {
   const needsCompile =
     !fs.existsSync(jarPath) || fs.statSync(jarPath).mtimeMs < fs.statSync(srcPath).mtimeMs;
   if (needsCompile) {
-    const compile = Bun.spawnSync(['kotlinc', srcPath, '-include-runtime', '-d', jarPath], {
-      cwd: repoRoot,
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
+    const compile = await runTool(['kotlinc', srcPath, '-include-runtime', '-d', jarPath], repoRoot);
     if (compile.exitCode !== 0) {
-      const stderr = compile.stderr ? Buffer.from(compile.stderr).toString('utf8') : '';
-      throw new Error(`Kotlin compile failed (exit ${compile.exitCode}): ${stderr.trim().slice(0, 300)}`);
+      throw new Error(
+        `Kotlin compile failed (exit ${compile.exitCode}): ${compile.stderr.trim().slice(0, 300)}`
+      );
     }
   }
-  const run = Bun.spawnSync(['java', '-jar', jarPath], {
-    cwd: repoRoot,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  const stdout = run.stdout ? Buffer.from(run.stdout).toString('utf8') : '';
-  const stderr = run.stderr ? Buffer.from(run.stderr).toString('utf8') : '';
-  if (run.exitCode !== 0 || stdout.trim().length === 0) {
+  const { exitCode, stdout, stderr } = await runTool(['java', '-jar', jarPath], repoRoot);
+  if (exitCode !== 0 || stdout.trim().length === 0) {
     throw new Error(
-      `Kotlin target failed (exit ${run.exitCode}): ${(stderr || stdout || 'no output').trim().slice(0, 300)}`
+      `Kotlin target failed (exit ${exitCode}): ${(stderr || stdout || 'no output').trim().slice(0, 300)}`
     );
   }
   return extractSceneJson(stdout, 'Kotlin (OpenPeachCompose)');
+}
+
+/** Only the rn target runs a project of the caller; the others are fixed demos. */
+function requireSupportedProject(target: AgentTarget, projectDir: string | null): void {
+  if (!projectDir) return;
+  if (target !== 'rn') {
+    throw new Error(
+      `--project works with --target rn only, not "${target}". For a SwiftUI project run "openpeach studio ${projectDir}" and use the openpeach_studio_* tools.`
+    );
+  }
+  if (!fs.existsSync(projectDir)) {
+    throw new Error(`Project directory does not exist: ${projectDir}`);
+  }
 }
 
 async function createAgentApp(
@@ -321,7 +329,7 @@ async function createAgentApp(
   }
 
   if (target === 'swift') {
-    const scene = loadSwiftSceneIR();
+    const scene = await loadSwiftSceneIR();
     return {
       target: 'swift',
       appName: 'swift-openpeach',
@@ -329,7 +337,7 @@ async function createAgentApp(
     };
   }
 
-  const scene = loadKotlinSceneIR();
+  const scene = await loadKotlinSceneIR();
   return {
     target: 'kotlin',
     appName: 'kotlin-compose',
@@ -340,6 +348,7 @@ async function createAgentApp(
 export async function createAgentSession(options: AgentSessionOptions = {}): Promise<AgentSession> {
   const projectDir = options.projectDir ? path.resolve(options.projectDir) : null;
   const target = normalizeTarget(options.target, projectDir ?? undefined);
+  requireSupportedProject(target, projectDir);
   const device = resolveDevice(options.device);
 
   let app = await createAgentApp(target, device, projectDir);

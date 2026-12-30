@@ -2492,8 +2492,9 @@ function buildSkPathForVectorOp(ck: CanvasKit, op: VectorDrawOp): SkPath | null 
   try {
     switch (op.type) {
       case 'path': {
-        if (!op.d || typeof op.d !== 'string') return null;
-        let skPath: SkPath | null = ck.Path.MakeFromSVGString(op.d);
+        if (!op.d || op.d.length === 0) return null;
+        let skPath: SkPath | null =
+          typeof op.d === 'string' ? ck.Path.MakeFromSVGString(op.d) : ck.Path.MakeFromCmds(op.d);
         if (!skPath) {
           console.warn(`[OpenPeach VectorDrawList] Skipping malformed SVG path: "${op.d.slice(0, 80)}"`);
           return null;

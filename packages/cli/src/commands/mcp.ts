@@ -5,14 +5,10 @@
  * and Skia PNG renderer over JSON-RPC 2.0 stdio (supporting both newline-delimited
  * JSON-RPC and Content-Length LSP-style framing).
  *
- *   openpeach mcp [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>]
+ *   openpeach mcp [--studio <url>] [--target demo|rn|swift|kotlin] [--project <rn-dir>] [--device <preset>]
  *
- * Tools:
- *   - openpeach_list_targets
- *   - openpeach_describe
- *   - openpeach_do
- *   - openpeach_screenshot
- *   - openpeach_reset
+ * The openpeach_studio_* tools change the app in a running Studio; the others drive a headless app
+ * that lives in this process.
  */
 
 import fs from 'node:fs';
@@ -34,15 +30,43 @@ import {
   type AgentSession,
   type AgentSessionOptions,
 } from './agent.ts';
+import { createSerialQueue } from '../serial-queue.ts';
+import {
+  findStudio,
+  formatStudioCapture,
+  formatStudioChange,
+  formatStudioError,
+  formatStudioStatus,
+  type StudioClient,
+  type StudioEditRequest,
+} from '../studio-client.ts';
+import { SimBridgeManager, connectRunningBridge } from '../sim-bridge.ts';
+import { runSimCommand } from './sim-commands.ts';
+import { scanProjectCompat, formatCompatReport } from './doctor.ts';
+import {
+  MaestroRunner,
+  createLocalMaestroDriver,
+} from '../../../qa/src/maestro-runner.ts';
+import type { QARunnerLike } from '../../../detox/src/index.ts';
 
-export const MCP_PROTOCOL_VERSION = '2024-11-05';
+/** Protocol versions this server speaks, newest first. */
+export const MCP_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'] as const;
+
+/** How long a change waits for its build before answering: clients often give up after a minute. */
+const STUDIO_CHANGE_WAIT_MS = 45_000;
 
 export const MCP_USAGE = `Usage:
-  openpeach mcp [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>]`;
+  openpeach mcp [--studio <url>] [--target demo|rn|swift|kotlin] [--project <rn-dir>] [--device <preset>]
+
+  --studio <url>    Studio the openpeach_studio_* tools talk to (default: the one that is running)
+  --project <dir>   React Native / Expo project for the headless tools (target rn)`;
+
+export interface McpServerOptions extends AgentSessionOptions {
+  studioUrl?: string;
+}
 
 interface JsonRpcRequest {
-  jsonrpc: '2.0';
-  id?: string | number | null;
+  id?: string | number;
   method: string;
   params?: Record<string, unknown>;
 }
@@ -58,10 +82,71 @@ interface JsonRpcResponse {
   };
 }
 
+interface JsonSchema {
+  type: 'object' | 'array' | 'string' | 'number' | 'boolean';
+  description?: string;
+  enum?: string[];
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  items?: JsonSchema;
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  additionalProperties?: boolean;
+}
+
 interface McpToolDefinition {
   name: string;
   description: string;
-  inputSchema: Record<string, unknown>;
+  inputSchema: JsonSchema;
+}
+
+interface McpToolResult {
+  content: Array<Record<string, unknown>>;
+  isError?: boolean;
+}
+
+function textResult(text: string): McpToolResult {
+  return { content: [{ type: 'text', text }] };
+}
+
+function errorResult(text: string): McpToolResult {
+  return { isError: true, content: [{ type: 'text', text }] };
+}
+
+/** The first way `value` breaks `schema`, or null when it fits. */
+function findSchemaError(value: unknown, schema: JsonSchema, at: string): string | null {
+  if (schema.type === 'object') {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return `${at} must be an object`;
+    const properties = schema.properties ?? {};
+    const missing = (schema.required ?? []).find((name) => !Object.hasOwn(value, name));
+    if (missing !== undefined) return `${at} is missing "${missing}"`;
+    for (const [name, entry] of Object.entries(value)) {
+      const property = Object.hasOwn(properties, name) ? properties[name] : undefined;
+      if (!property) return `${at} has no "${name}"; it takes: ${Object.keys(properties).join(', ') || 'nothing'}`;
+      const error = findSchemaError(entry, property, `${at}.${name}`);
+      if (error) return error;
+    }
+    return null;
+  }
+  if (schema.type === 'array') {
+    if (!Array.isArray(value)) return `${at} must be an array`;
+    if (value.length < (schema.minItems ?? 0)) return `${at} must not be empty`;
+    for (const [index, entry] of value.entries()) {
+      const error = schema.items ? findSchemaError(entry, schema.items, `${at}[${index}]`) : null;
+      if (error) return error;
+    }
+    return null;
+  }
+  if (typeof value !== schema.type) return `${at} must be a ${schema.type}`;
+  if (schema.enum && !schema.enum.some((allowed) => allowed === value)) {
+    return `${at} must be one of: ${schema.enum.join(', ')}`;
+  }
+  if (typeof value === 'number') {
+    if (schema.minimum !== undefined && value < schema.minimum) return `${at} must be at least ${schema.minimum}`;
+    if (schema.maximum !== undefined && value > schema.maximum) return `${at} must be at most ${schema.maximum}`;
+  }
+  return null;
 }
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
@@ -159,7 +244,180 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
-] as const;
+  {
+    name: 'openpeach_studio_status',
+    description:
+      'Show the running OpenPeach Studio: project, source files, build state with compiler errors, open preview tabs, and recent changes with their outcome. Start here to work on a SwiftUI app live.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'openpeach_studio_read',
+    description: 'Read a source file of the project open in Studio.',
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: 'File path relative to the project, as listed by the status.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'openpeach_studio_edit',
+    description:
+      'Change source files of the project open in Studio, build, and reload the running app. The edits apply together. If they do not build, all of them are taken back and the compiler errors are returned.',
+    inputSchema: {
+      type: 'object',
+      required: ['edits'],
+      properties: {
+        edits: {
+          type: 'array',
+          minItems: 1,
+          description:
+            'Each edit either replaces the one place where oldText occurs with newText, or writes the whole file as content.',
+          items: {
+            type: 'object',
+            required: ['path'],
+            properties: {
+              path: { type: 'string', description: 'File path relative to the project.' },
+              oldText: { type: 'string', description: 'Exact text to replace; must occur exactly once in the file.' },
+              newText: { type: 'string', description: 'Text to put in its place.' },
+              content: { type: 'string', description: 'Full new content; creates the file if needed.' },
+            },
+            additionalProperties: false,
+          },
+        },
+        label: { type: 'string', description: 'Short description of the change, shown in Studio and used by undo.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'openpeach_studio_screenshot',
+    description:
+      'Take a picture of the app running in Studio, with the texts it shows. Needs a browser tab with Studio open.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'openpeach_studio_tap',
+    description:
+      'Tap the app running in Studio and return what it shows afterwards. Needs a browser tab with Studio open.',
+    inputSchema: {
+      type: 'object',
+      required: ['x', 'y'],
+      properties: {
+        x: { type: 'number', minimum: 0, maximum: 1, description: 'Fraction of the screen width, from the left.' },
+        y: { type: 'number', minimum: 0, maximum: 1, description: 'Fraction of the screen height, from the top.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'openpeach_studio_undo',
+    description: 'Take back the latest change made through Studio, build, and reload the running app.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'openpeach_sim_command',
+    description:
+      'Run any OpenPeach persistent simulator bridge CLI command (find, assert, wait, get, do with --then, what-happened, timeline, logs, network, permissions, location, push, defaults, camera, storage, device, settings, shell, mode, perf, debug, list, use, claim, close, reset, state, agent).',
+    inputSchema: {
+      type: 'object',
+      required: ['command'],
+      properties: {
+        command: {
+          type: 'string',
+          enum: [
+            'open',
+            'list',
+            'use',
+            'claim',
+            'close',
+            'describe',
+            'find',
+            'assert',
+            'wait',
+            'get',
+            'do',
+            'what-happened',
+            'timeline',
+            'logs',
+            'network',
+            'permissions',
+            'location',
+            'push',
+            'defaults',
+            'camera',
+            'storage',
+            'device',
+            'settings',
+            'shell',
+            'mode',
+            'reset',
+            'state',
+            'perf',
+            'debug',
+            'agent',
+          ],
+          description: 'Simulator bridge command name.',
+        },
+        args: {
+          type: 'array',
+          description: 'Command-line arguments passed to the command (e.g. ["--interactive-targets"]).',
+          items: { type: 'string' },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'openpeach_test_maestro',
+    description:
+      'Run a Maestro YAML flow file or .maestro/ workspace directory against the active OpenPeach session and return per-flow/per-step pass/fail results.',
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Path to a Maestro YAML flow file or workspace directory.',
+        },
+        includeTags: {
+          type: 'array',
+          description: 'Optional tags to include.',
+          items: { type: 'string' },
+        },
+        excludeTags: {
+          type: 'array',
+          description: 'Optional tags to exclude.',
+          items: { type: 'string' },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'openpeach_compat',
+    description:
+      'Scan a mobile project directory for native module/API compatibility and generate openpeach.config.ts stub recommendations.',
+    inputSchema: {
+      type: 'object',
+      required: ['projectDir'],
+      properties: {
+        projectDir: {
+          type: 'string',
+          description: 'Path to the mobile app project directory.',
+        },
+        format: {
+          type: 'string',
+          enum: ['text', 'json'],
+          description: 'Output format (default: text).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+];
 
 function readServerVersion(): string {
   try {
@@ -175,29 +433,174 @@ function readServerVersion(): string {
 }
 
 export interface McpServerController {
-  handleMessage(message: JsonRpcRequest): Promise<JsonRpcResponse | null>;
+  /** Answers one parsed JSON-RPC message or batch; null when there is nothing to answer. */
+  handleMessage(message: unknown): Promise<JsonRpcResponse | JsonRpcResponse[] | null>;
 }
 
-export function createMcpServerController(
-  initialOptions: AgentSessionOptions = {}
-): McpServerController {
-  let sessionOptions: AgentSessionOptions = { ...initialOptions };
-  let sessionPromise: Promise<AgentSession> | null = null;
-  const serverVersion = readServerVersion();
+function invalidRequest(message: string): JsonRpcResponse {
+  return { jsonrpc: '2.0', id: null, error: { code: -32600, message: `Invalid Request: ${message}` } };
+}
 
-  async function getSession(): Promise<AgentSession> {
-    if (!sessionPromise) {
-      sessionPromise = createAgentSession(sessionOptions);
+function parseRequest(message: unknown): JsonRpcRequest | null {
+  if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
+  const { jsonrpc, id, method, params } = message as Record<string, unknown>;
+  if (jsonrpc !== '2.0' || typeof method !== 'string') return null;
+  if (id !== undefined && typeof id !== 'string' && typeof id !== 'number') return null;
+  if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) return null;
+  return { id, method, params: params as Record<string, unknown> | undefined };
+}
+
+function createSessionQaProxy(session: AgentSession): QARunnerLike {
+  return {
+    get loop() {
+      return session.loop as unknown as QARunnerLike['loop'];
+    },
+    get trace() {
+      return session.qa.trace;
+    },
+    tap(testIDOrPoint) {
+      return session.qa.tap(testIDOrPoint);
+    },
+    typeText(testID, value) {
+      return session.qa.typeText(testID, value);
+    },
+    scroll(testID, deltaY) {
+      return session.qa.scroll(testID, deltaY);
+    },
+    advanceFrames(count) {
+      return session.qa.advanceFrames(count);
+    },
+  };
+}
+
+function firstPositionalArg(args: string[], valueFlags: ReadonlySet<string>): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (valueFlags.has(a)) {
+      i += 1;
+      continue;
     }
-    return sessionPromise;
+    if (a.startsWith('-')) continue;
+    return a;
+  }
+  return undefined;
+}
+
+export function createMcpServerController(initialOptions: McpServerOptions = {}): McpServerController {
+  const { studioUrl, ...initialSession } = initialOptions;
+  let sessionOptions: AgentSessionOptions = initialSession;
+  let activeSession: AgentSession | null = null;
+  const serverVersion = readServerVersion();
+  // Calls on the same app keep their order; pings, lists and Studio reads never wait for them.
+  const sessionQueue = createSerialQueue();
+  const studioQueue = createSerialQueue();
+  const bridgeQueue = createSerialQueue();
+  let bridgeManager: SimBridgeManager | null = null;
+
+  function getBridgeManager(): SimBridgeManager {
+    bridgeManager ??= new SimBridgeManager();
+    return bridgeManager;
   }
 
-  async function handleToolCall(
-    name: string,
-    rawArgs: Record<string, unknown> | undefined
-  ): Promise<{ content: Array<Record<string, unknown>>; isError?: boolean }> {
-    const args = rawArgs ?? {};
+  async function getSession(): Promise<AgentSession> {
+    activeSession ??= await createAgentSession(sessionOptions);
+    return activeSession;
+  }
 
+  async function handleStudioTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
+    const connect = (): Promise<StudioClient> => findStudio({ studioUrl });
+    const change = { source: 'mcp', waitMs: STUDIO_CHANGE_WAIT_MS } as const;
+    switch (name) {
+      case 'openpeach_studio_status':
+        return textResult(formatStudioStatus(await (await connect()).status()));
+      case 'openpeach_studio_read':
+        return textResult((await (await connect()).read(String(args.path))).content);
+      case 'openpeach_studio_edit':
+        return studioQueue(async () => {
+          const label = typeof args.label === 'string' ? { label: args.label } : {};
+          // The server checks that each edit is one of the two forms.
+          const edits = args.edits as StudioEditRequest[];
+          return textResult(formatStudioChange('Changed', await (await connect()).edit(edits, { ...change, ...label })));
+        });
+      case 'openpeach_studio_undo':
+        return studioQueue(async () => textResult(formatStudioChange('Undone', await (await connect()).undo(change))));
+      default:
+        return studioQueue(async () => {
+          const capture = await (await connect()).preview(
+            name === 'openpeach_studio_tap'
+              ? { action: 'tap', x: Number(args.x), y: Number(args.y) }
+              : { action: 'snapshot' }
+          );
+          const image = capture.pngBase64
+            ? [{ type: 'image', data: capture.pngBase64, mimeType: capture.mimeType ?? 'image/png' }]
+            : [];
+          return { content: [...image, { type: 'text', text: formatStudioCapture(capture) }] };
+        });
+    }
+  }
+
+  function callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
+    if (name.startsWith('openpeach_studio_')) return handleStudioTool(name, args);
+    if (name === 'openpeach_sim_command') {
+      const command = String(args.command);
+      const cmdArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+      const run = async (): Promise<McpToolResult> => {
+        const stdoutLines: string[] = [];
+        const stderrLines: string[] = [];
+        const remoteClient = await connectRunningBridge(undefined, {
+          identity: 'mcp-agent',
+          isAgent: true,
+        });
+        const exitCode = await runSimCommand(command, cmdArgs, {
+          ...(remoteClient ? { client: remoteClient } : { manager: getBridgeManager() }),
+          identity: 'mcp-agent',
+          isAgent: true,
+          stdout: (line) => stdoutLines.push(line),
+          stderr: (line) => stderrLines.push(line),
+        });
+        const output = [...stdoutLines, ...stderrLines].join('\n').trim();
+        if (exitCode !== 0) {
+          return errorResult(output || `${command} exited with code ${exitCode}`);
+        }
+        return textResult(output || 'OK');
+      };
+      const isAgentListen =
+        command === 'agent' &&
+        firstPositionalArg(cmdArgs, new Set(['--sim', '--timeout', '--author']))?.toLowerCase() ===
+          'listen';
+      return isAgentListen ? run() : bridgeQueue(run);
+    }
+    if (name === 'openpeach_compat') {
+      return Promise.resolve().then(() => {
+        const report = scanProjectCompat(String(args.projectDir));
+        const fmt = args.format === 'json' ? 'json' : 'text';
+        return textResult(fmt === 'json' ? JSON.stringify(report, null, 2) : formatCompatReport(report));
+      });
+    }
+    if (name === 'openpeach_test_maestro') {
+      return sessionQueue(async () => {
+        const session = await getSession();
+        const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
+          platform: session.device.os === 'android' ? 'android' : 'ios',
+          onLaunchApp: async () => {
+            await session.reset();
+          },
+        });
+        const runner = new MaestroRunner({ driver });
+        const includeTags = Array.isArray(args.includeTags) ? args.includeTags.map(String) : undefined;
+        const excludeTags = Array.isArray(args.excludeTags) ? args.excludeTags.map(String) : undefined;
+        const suite = await runner.runWorkspace(path.resolve(String(args.path)), {
+          includeTags,
+          excludeTags,
+        });
+        const text = JSON.stringify(suite, null, 2);
+        return suite.passed ? textResult(text) : errorResult(text);
+      });
+    }
+    return sessionQueue(() => handleSessionTool(name, args));
+  }
+
+  async function handleSessionTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
     if (name === 'openpeach_list_targets') {
       const payload = {
         targets: AGENT_TARGET_CATALOG,
@@ -228,25 +631,11 @@ export function createMcpServerController(
     }
 
     if (name === 'openpeach_do') {
-      const action = typeof args.action === 'string' ? args.action.toLowerCase() : '';
-      const target = typeof args.target === 'string' ? args.target : '';
-      if (
-        (action !== 'tap' && action !== 'type' && action !== 'scroll') ||
-        target.length === 0
-      ) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: 'openpeach_do requires action ("tap" | "type" | "scroll") and non-empty string target.',
-            },
-          ],
-        };
-      }
+      const target = String(args.target);
+      if (target.length === 0) return errorResult('openpeach_do needs a non-empty target.');
       const session = await getSession();
       const result = await executeAgentAction(session, {
-        action: action as AgentActionKind,
+        action: args.action as AgentActionKind,
         target,
         value: typeof args.value === 'string' ? args.value : undefined,
         deltaY: typeof args.deltaY === 'number' ? args.deltaY : undefined,
@@ -279,145 +668,95 @@ export function createMcpServerController(
       };
     }
 
-    if (name === 'openpeach_reset') {
-      const hasOverrides =
-        typeof args.target === 'string' ||
-        typeof args.project === 'string' ||
-        typeof args.device === 'string';
-      if (hasOverrides) {
-        sessionOptions = {
-          target: typeof args.target === 'string' ? args.target : sessionOptions.target,
-          projectDir: typeof args.project === 'string' ? args.project : sessionOptions.projectDir,
-          device: typeof args.device === 'string' ? args.device : sessionOptions.device,
-        };
-        sessionPromise = createAgentSession(sessionOptions);
-      } else if (sessionPromise) {
-        const session = await sessionPromise;
-        await session.reset();
-      } else {
-        sessionPromise = createAgentSession(sessionOptions);
-      }
-      const session = await getSession();
-      const desc = describeScene(session);
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Session reset.\n${formatDescribeCompact(desc)}`,
-          },
-        ],
-      };
-    }
-
-    return {
-      isError: true,
-      content: [{ type: 'text', text: `Unknown tool: ${name}` }],
+    // openpeach_reset. The current session stays in place until the new one is up.
+    const nextOptions: AgentSessionOptions = {
+      target: typeof args.target === 'string' ? args.target : sessionOptions.target,
+      projectDir: typeof args.project === 'string' ? args.project : sessionOptions.projectDir,
+      device: typeof args.device === 'string' ? args.device : sessionOptions.device,
     };
+    const session = await createAgentSession(nextOptions);
+    sessionOptions = nextOptions;
+    activeSession = session;
+    return textResult(`Session reset.\n${formatDescribeCompact(describeScene(session))}`);
+  }
+
+  async function handleRequest(message: unknown): Promise<JsonRpcResponse | null> {
+    const request = parseRequest(message);
+    if (!request) return invalidRequest('expected {"jsonrpc":"2.0","id":...,"method":"..."}');
+    const { id, method, params } = request;
+    // Notifications get no answer, and none of them needs an action here.
+    if (id === undefined) return null;
+    const reply = (result: unknown): JsonRpcResponse => ({ jsonrpc: '2.0', id, result });
+    const fail = (code: number, text: string): JsonRpcResponse => ({
+      jsonrpc: '2.0',
+      id,
+      error: { code, message: text },
+    });
+
+    switch (method) {
+      case 'initialize': {
+        const requested = MCP_PROTOCOL_VERSIONS.find((version) => version === params?.protocolVersion);
+        return reply({
+          protocolVersion: requested ?? MCP_PROTOCOL_VERSIONS[0],
+          capabilities: { tools: {} },
+          serverInfo: { name: 'openpeach-mcp', version: serverVersion },
+        });
+      }
+      case 'ping':
+        return reply({});
+      case 'tools/list':
+        return reply({ tools: MCP_TOOLS });
+      case 'tools/call': {
+        const tool = MCP_TOOLS.find((known) => known.name === params?.name);
+        if (!tool) return fail(-32602, `Unknown tool: ${String(params?.name)}`);
+        const args = params?.arguments ?? {};
+        const invalid = findSchemaError(args, tool.inputSchema, 'arguments');
+        // As a tool result, so that the model sees it and can correct the call.
+        if (invalid) return reply(errorResult(`${tool.name}: ${invalid}`));
+        try {
+          return reply(await callTool(tool.name, args as Record<string, unknown>));
+        } catch (err) {
+          return reply(errorResult(formatStudioError(err)));
+        }
+      }
+      default:
+        return fail(-32601, `Method not found: ${method}`);
+    }
   }
 
   return {
-    async handleMessage(msg: JsonRpcRequest): Promise<JsonRpcResponse | null> {
-      const isNotification = msg.id === undefined || msg.id === null;
-
-      if (msg.method === 'notifications/initialized' || msg.method === 'initialized') {
-        return null;
-      }
-
-      if (msg.method === 'initialize') {
-        const requestedVersion =
-          typeof msg.params?.protocolVersion === 'string'
-            ? msg.params.protocolVersion
-            : MCP_PROTOCOL_VERSION;
-        return {
-          jsonrpc: '2.0',
-          id: msg.id ?? null,
-          result: {
-            protocolVersion: requestedVersion,
-            capabilities: {
-              tools: {},
-            },
-            serverInfo: {
-              name: 'openpeach-mcp',
-              version: serverVersion,
-            },
-          },
-        };
-      }
-
-      if (msg.method === 'ping') {
-        if (isNotification) return null;
-        return {
-          jsonrpc: '2.0',
-          id: msg.id ?? null,
-          result: {},
-        };
-      }
-
-      if (msg.method === 'tools/list') {
-        if (isNotification) return null;
-        return {
-          jsonrpc: '2.0',
-          id: msg.id ?? null,
-          result: {
-            tools: MCP_TOOLS,
-          },
-        };
-      }
-
-      if (msg.method === 'tools/call') {
-        if (isNotification) return null;
-        const toolName = typeof msg.params?.name === 'string' ? msg.params.name : '';
-        const toolArgs =
-          msg.params?.arguments && typeof msg.params.arguments === 'object'
-            ? (msg.params.arguments as Record<string, unknown>)
-            : undefined;
-        try {
-          const result = await handleToolCall(toolName, toolArgs);
-          return {
-            jsonrpc: '2.0',
-            id: msg.id ?? null,
-            result,
-          };
-        } catch (err) {
-          return {
-            jsonrpc: '2.0',
-            id: msg.id ?? null,
-            result: {
-              isError: true,
-              content: [
-                {
-                  type: 'text',
-                  text: err instanceof Error ? err.message : String(err),
-                },
-              ],
-            },
-          };
-        }
-      }
-
-      if (isNotification) return null;
-      return {
-        jsonrpc: '2.0',
-        id: msg.id ?? null,
-        error: {
-          code: -32601,
-          message: `Method not found: ${msg.method}`,
-        },
-      };
+    async handleMessage(message) {
+      if (!Array.isArray(message)) return handleRequest(message);
+      if (message.length === 0) return invalidRequest('empty batch');
+      const responses = await Promise.all(message.map(handleRequest));
+      const answered = responses.filter((response) => response !== null);
+      return answered.length > 0 ? answered : null;
     },
   };
 }
 
 type FramingMode = 'newline' | 'content-length';
 
-function writeFramedMessage(response: JsonRpcResponse, framing: FramingMode): void {
+function frameMessage(response: JsonRpcResponse | JsonRpcResponse[], framing: FramingMode): string {
   const json = JSON.stringify(response);
-  if (framing === 'content-length') {
-    const byteLength = Buffer.byteLength(json, 'utf8');
-    process.stdout.write(`Content-Length: ${byteLength}\r\n\r\n${json}`);
-  } else {
-    process.stdout.write(`${json}\n`);
-  }
+  if (framing === 'newline') return `${json}\n`;
+  return `Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n${json}`;
+}
+
+/**
+ * Keeps stdout for JSON-RPC: whatever a running app or a library prints goes to stderr. Returns the
+ * real writer, which resolves once the text is out.
+ */
+function reserveStdout(): (text: string) => Promise<void> {
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = process.stderr.write.bind(process.stderr);
+  console.log = console.error;
+  console.info = console.error;
+  console.debug = console.error;
+  return (text) =>
+    new Promise((resolve, reject) => {
+      write(text, (err) => (err ? reject(err) : resolve()));
+    });
 }
 
 function getFlagValue(args: string[], flag: string): string | undefined {
@@ -439,36 +778,37 @@ export async function runMcpCommand(args: string[]): Promise<number> {
     target: getFlagValue(args, '--target'),
     projectDir: getFlagValue(args, '--project'),
     device: getFlagValue(args, '--device'),
+    studioUrl: getFlagValue(args, '--studio'),
   });
+  const writeOut = reserveStdout();
 
   let buffer = Buffer.alloc(0);
   let framing: FramingMode = 'newline';
-  let chain: Promise<void> = Promise.resolve();
+  const pending = new Set<Promise<void>>();
+
+  const answer = async (rawJson: string, mode: FramingMode) => {
+    let message: unknown;
+    try {
+      message = JSON.parse(rawJson);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      await writeOut(
+        frameMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${reason}` } }, mode)
+      );
+      return;
+    }
+    const response = await controller.handleMessage(message);
+    if (response) await writeOut(frameMessage(response, mode));
+  };
 
   const enqueueDispatch = (rawJson: string, mode: FramingMode) => {
-    chain = chain.then(async () => {
-      let parsed: JsonRpcRequest;
-      try {
-        parsed = JSON.parse(rawJson) as JsonRpcRequest;
-      } catch (err) {
-        writeFramedMessage(
-          {
-            jsonrpc: '2.0',
-            id: null,
-            error: {
-              code: -32700,
-              message: `Parse error: ${err instanceof Error ? err.message : String(err)}`,
-            },
-          },
-          mode
-        );
-        return;
-      }
-      const response = await controller.handleMessage(parsed);
-      if (response) {
-        writeFramedMessage(response, mode);
-      }
-    });
+    const job = answer(rawJson, mode)
+      .catch((err: unknown) => {
+        // The client closed its end; there is nobody left to answer.
+        console.error(`[openpeach mcp] ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => pending.delete(job));
+    pending.add(job);
   };
 
   const drainBuffer = () => {
@@ -523,10 +863,10 @@ export async function runMcpCommand(args: string[]): Promise<number> {
       if (remaining.length > 0 && !/^Content-Length:/i.test(remaining)) {
         enqueueDispatch(remaining, framing);
       }
-      chain.then(() => resolve());
+      void Promise.all(pending).then(() => resolve());
     });
     process.stdin.on('error', () => {
-      chain.then(() => resolve());
+      void Promise.all(pending).then(() => resolve());
     });
     process.stdin.resume();
   });

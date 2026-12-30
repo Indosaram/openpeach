@@ -1,0 +1,759 @@
+/**
+ * @openpeach/cli — Unified Test, Media Record, Advanced Screenshot & Metro Open Handlers
+ *
+ * Bridges `openpeach test` (Maestro YAML, Detox Jest remap, Report Card, live drafting),
+ * `openpeach record` (MP4/WebM/GIF/frames export), `openpeach screenshot` (crop, layers,
+ * App Store batch YAML composer), and `openpeach open` (Metro/Expo/One dev server & bundle).
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  installSkiaTextMeasurer,
+  renderSceneWithSkia,
+  type DevicePreset,
+} from '../../../core/src/index.ts';
+import {
+  MaestroDraftSession,
+  MaestroRunner,
+  createLocalMaestroDriver,
+  formatMaestroCompatMatrix,
+  formatMaestroJUnitXml,
+  scaffoldMaestroStarter,
+  validateMaestroFlow,
+  type MaestroSuiteResult,
+} from '../../../qa/src/maestro-runner.ts';
+import {
+  generateReportCard,
+  loadSavedIosResults,
+  type ReportCardSideInput,
+} from '../../../qa/src/report-card.ts';
+import {
+  captureCroppedScreenshot,
+  captureIsolatedLayers,
+  exportOprecToMedia,
+  parseCropArea,
+  runAppStoreScreenshotPlan,
+  type MediaExportFormat,
+} from '../../../qa/src/media-export.ts';
+import {
+  discoverDetoxSuite,
+  runDetoxJestSuite,
+  scaffoldDetoxStarter,
+} from '../../../detox/src/jest-remap.ts';
+import type { QARunnerLike } from '../../../detox/src/index.ts';
+import {
+  discoverRunningDevServers,
+  fetchMetroBundle,
+  parseMetroTarget,
+} from '../../../react-native/src/metro-connector.ts';
+import { loadOpenPeachConfig } from '../../../core/src/openpeach-config.ts';
+import { createAgentSession, describeScene, type AgentSession } from './agent.ts';
+
+function createSessionQaProxy(session: AgentSession): QARunnerLike {
+  return {
+    get loop() {
+      return session.loop as unknown as QARunnerLike['loop'];
+    },
+    get trace() {
+      return session.qa.trace;
+    },
+    tap(testIDOrPoint) {
+      return session.qa.tap(testIDOrPoint);
+    },
+    typeText(testID, value) {
+      return session.qa.typeText(testID, value);
+    },
+    scroll(testID, deltaY) {
+      return session.qa.scroll(testID, deltaY);
+    },
+    advanceFrames(count) {
+      return session.qa.advanceFrames(count);
+    },
+  };
+}
+
+function getFlag(args: readonly string[], ...names: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    for (const name of names) {
+      if (a === name && args[i + 1] !== undefined) return args[i + 1];
+      if (a.startsWith(`${name}=`)) return a.slice(name.length + 1);
+    }
+  }
+  return undefined;
+}
+
+function getRepeatableFlags(args: readonly string[], name: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === name && args[i + 1] !== undefined) {
+      out.push(args[i + 1]!);
+      i += 1;
+    } else if (a.startsWith(`${name}=`)) {
+      out.push(a.slice(name.length + 1));
+    }
+  }
+  return out;
+}
+
+function collectPositionals(args: readonly string[], valueFlags: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (valueFlags.has(a)) {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    out.push(a);
+  }
+  return out;
+}
+
+export function isExtendedTestInvocation(args: readonly string[]): boolean {
+  const first = args[0];
+  if (
+    first === 'init' ||
+    first === 'validate' ||
+    first === 'start' ||
+    first === 'keep' ||
+    first === 'end' ||
+    first === 'compare'
+  ) {
+    return true;
+  }
+  const extendedFlags = [
+    '--report-card',
+    '--config',
+    '--format',
+    '--env',
+    '--include-tags',
+    '--exclude-tags',
+    '--ios-results',
+  ];
+  if (
+    args.includes('--list-compat') ||
+    args.includes('--detox') ||
+    args.some((a) => extendedFlags.some((f) => a === f || a.startsWith(`${f}=`)))
+  ) {
+    return true;
+  }
+  const valueFlags = new Set([
+    '--device',
+    '--out',
+    '--test-output-dir',
+    '--state-file',
+    '--grep',
+    '--screenshot',
+    '--mode',
+    '--app',
+    '--target',
+    '--project',
+    '--port',
+    '--config',
+    '--format',
+    '--output',
+    '-o',
+    '--env',
+    '--include-tags',
+    '--exclude-tags',
+    '--ios-results',
+    '--threshold',
+    '-t',
+  ]);
+  const pos = collectPositionals(args, valueFlags);
+  if (pos.length > 0) {
+    const target = pos[0]!;
+    if (/\.(ya?ml|test\.[jt]sx?|spec\.[jt]sx?)$/i.test(target)) return true;
+    if (fs.existsSync(target)) {
+      const stat = fs.statSync(target);
+      if (stat.isDirectory()) {
+        const base = path.basename(target).toLowerCase();
+        if (base === '.maestro' || base === 'maestro' || base === 'e2e' || base === 'detox') {
+          return true;
+        }
+        try {
+          const entries = fs.readdirSync(target);
+          if (entries.some((e) => /\.ya?ml$/i.test(e) || /\.test\.[jt]sx?$/i.test(e))) {
+            return true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export async function runExtendedTestCommand(
+  args: string[],
+  devicePreset: DevicePreset,
+  cwd: string = process.cwd()
+): Promise<number> {
+  if (args.includes('--list-compat')) {
+    console.log(formatMaestroCompatMatrix());
+    return 0;
+  }
+
+  const first = args[0];
+  if (first === 'init') {
+    if (args.includes('--detox')) {
+      const res = scaffoldDetoxStarter(cwd);
+      console.log(
+        `Scaffolded Detox starter:\n  config: ${res.configPath}\n  test:   ${res.exampleTestPath}`
+      );
+      return 0;
+    }
+    const res = scaffoldMaestroStarter(cwd);
+    console.log(`Scaffolded Maestro starter flow: ${res.flowPath}`);
+    return 0;
+  }
+
+  if (first === 'validate') {
+    const validatePos = collectPositionals(
+      args.slice(1),
+      new Set(['--device', '--out', '--output', '-o'])
+    );
+    const flowPath = validatePos[0];
+    if (!flowPath) {
+      console.error('Usage: openpeach test validate <flow.yaml>');
+      return 2;
+    }
+    const res = validateMaestroFlow(path.resolve(cwd, flowPath));
+    if (args.includes('--json')) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.valid) {
+      console.log(`VALID ${flowPath} (${res.commandCount} step(s))`);
+    } else {
+      console.error(`INVALID ${flowPath}:\n${res.errors.map((e) => `  - ${e}`).join('\n')}`);
+    }
+    return res.valid ? 0 : 1;
+  }
+
+  if (first === 'start' || first === 'keep' || first === 'end') {
+    const statePath = getFlag(args, '--state-file');
+    if (first === 'start') {
+      const appId = getFlag(args, '--app', '--app-id');
+      MaestroDraftSession.start({ statePath, appId });
+      console.log(
+        'Started live Maestro flow draft. Run actions then `openpeach test keep` / `openpeach test end --output <path>`.'
+      );
+      return 0;
+    }
+    const draft = MaestroDraftSession.load(statePath);
+    if (first === 'keep') {
+      const kept = draft.keep();
+      console.log(`Kept ${kept.length} step(s) (${draft.getState().commands.length} total in draft).`);
+      return 0;
+    }
+    const outputPath = getFlag(args, '--output', '-o') ?? path.join(cwd, '.maestro', 'draft.yaml');
+    const ended = draft.end(path.resolve(cwd, outputPath));
+    console.log(`Saved Maestro flow (${ended.commandCount} step(s)) to ${ended.outPath}`);
+    return 0;
+  }
+
+  const reportCardFlag = args.find((a) => a === '--report-card' || a.startsWith('--report-card='));
+  const isCompare = first === 'compare' || Boolean(reportCardFlag);
+  const reportMode: 'full' | 'minimal' =
+    reportCardFlag === '--report-card=minimal' ? 'minimal' : 'full';
+
+  const valueFlags = new Set([
+    '--device',
+    '--out',
+    '--test-output-dir',
+    '--state-file',
+    '--grep',
+    '--screenshot',
+    '--mode',
+    '--app',
+    '--target',
+    '--project',
+    '--port',
+    '--config',
+    '--format',
+    '--output',
+    '-o',
+    '--env',
+    '--include-tags',
+    '--exclude-tags',
+    '--ios-results',
+    '--threshold',
+    '-t',
+  ]);
+  const positionals = collectPositionals(
+    isCompare && first === 'compare' ? args.slice(1) : args,
+    valueFlags
+  );
+  const targetPath = positionals[0];
+
+  const isDetoxRequested =
+    args.includes('--detox') ||
+    Boolean(getFlag(args, '--config')) ||
+    Boolean(
+      targetPath &&
+        /(?:^|\/)(?:e2e|detox)(?:\/|$)|\.test\.[jt]sx?$|\.spec\.[jt]sx?$/i.test(targetPath)
+    );
+
+  if (isDetoxRequested) {
+    const discovered = discoverDetoxSuite(cwd, targetPath);
+    if (!discovered.found) {
+      console.error(
+        'No Detox suite found (checked e2e/, test/e2e/, detox/). Run `openpeach test init --detox` to scaffold one.'
+      );
+      return 1;
+    }
+    const res = await runDetoxJestSuite({
+      cwd,
+      target: targetPath,
+      config: getFlag(args, '--config'),
+      testNamePattern: getFlag(args, '-t', '--grep'),
+      watch: args.includes('--watch'),
+      app: getFlag(args, '--app'),
+      outDir: getFlag(args, '--out') ? path.resolve(cwd, getFlag(args, '--out')!) : undefined,
+    });
+    if (args.includes('--json')) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(
+        `Detox suite ${res.passed ? 'PASS' : 'FAIL'} (runner=${res.runner}, exit=${res.exitCode}, ${res.durationMs}ms)`
+      );
+    }
+    return res.passed ? 0 : 1;
+  }
+
+  // Maestro YAML workspace / flow execution
+  const maestroTarget = targetPath
+    ? path.resolve(cwd, targetPath)
+    : fs.existsSync(path.join(cwd, '.maestro'))
+      ? path.join(cwd, '.maestro')
+      : path.join(cwd, 'maestro');
+
+  const includeTags = getFlag(args, '--include-tags')
+    ?.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const excludeTags = getFlag(args, '--exclude-tags')
+    ?.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const envMap: Record<string, string> = {};
+  for (const pair of getRepeatableFlags(args, '--env')) {
+    const eq = pair.indexOf('=');
+    if (eq > 0) envMap[pair.slice(0, eq)] = pair.slice(eq + 1);
+  }
+
+  await installSkiaTextMeasurer();
+  const session = await createAgentSession({
+    target: getFlag(args, '--target'),
+    projectDir: getFlag(args, '--project'),
+    device: devicePreset.id,
+  });
+
+  const outDir = getFlag(args, '--out', '--test-output-dir')
+    ? path.resolve(cwd, getFlag(args, '--out', '--test-output-dir')!)
+    : undefined;
+
+  const screenshotsCaptured: Array<{ name: string; png: Uint8Array }> = [];
+  const renderShot = async (): Promise<Uint8Array | null> => {
+    if (!session.loop.scene) return null;
+    const rendered = await renderSceneWithSkia(session.loop.scene, {
+      device: session.device.id,
+      width: session.device.width,
+      height: session.device.height,
+      scale: session.device.scale,
+    });
+    return rendered.png;
+  };
+
+  const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
+    platform: session.device.os === 'android' ? 'android' : 'ios',
+    onLaunchApp: async () => {
+      await session.reset();
+    },
+    onScreenshot: async (name: string) => {
+      const png = await renderShot();
+      if (!png) return '';
+      screenshotsCaptured.push({ name, png });
+      const shotDir = outDir ?? os.tmpdir();
+      fs.mkdirSync(shotDir, { recursive: true });
+      const shotPath = path.join(shotDir, `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}.png`);
+      fs.writeFileSync(shotPath, png);
+      return shotPath;
+    },
+  });
+
+  const runner = new MaestroRunner({
+    driver,
+    env: envMap,
+    screenshotsDir: outDir,
+    failureOutDir: outDir,
+    renderScreenshot: renderShot,
+  });
+  const suiteResult: MaestroSuiteResult = await runner.runWorkspace(maestroTarget, {
+    includeTags,
+    excludeTags,
+  });
+
+  const formatFlag = getFlag(args, '--format');
+  if (formatFlag === 'junit') {
+    const xml = formatMaestroJUnitXml(suiteResult);
+    const outPath = getFlag(args, '--output', '-o');
+    if (outPath) {
+      const abs = path.resolve(cwd, outPath);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, xml, 'utf8');
+      console.log(`Wrote JUnit XML report to ${abs}`);
+    } else {
+      console.log(xml);
+    }
+  } else if (args.includes('--json') && !isCompare) {
+    console.log(JSON.stringify(suiteResult, null, 2));
+  } else if (!isCompare) {
+    console.log(
+      `Maestro Suite: ${suiteResult.passed ? 'PASS' : 'FAIL'} (${suiteResult.passedFlows}/${suiteResult.totalFlows} flows, ${suiteResult.durationMs}ms)`
+    );
+    for (const flow of suiteResult.flows) {
+      console.log(
+        `  [${flow.passed ? 'PASS' : 'FAIL'}] ${flow.filePath ? path.basename(flow.filePath) : flow.name} (${flow.steps.length} steps, ${flow.durationMs}ms)${flow.failureBundle ? ` -> bundle: ${flow.failureBundle.dir}` : ''}`
+      );
+      if (!flow.passed && flow.error) {
+        console.error(`         ${flow.error}`);
+      }
+    }
+  }
+
+  if (isCompare) {
+    const iosResultsDir = getFlag(args, '--ios-results');
+    const thresholdRaw = getFlag(args, '--threshold');
+    const threshold = thresholdRaw ? Number(thresholdRaw) : 0.5;
+    const reportOutDir = outDir ?? path.join(cwd, 'openpeach-report-card');
+    const finalTree = describeScene(session).tree;
+
+    const openpeachSide: ReportCardSideInput = {
+      durationMs: suiteResult.durationMs,
+      tests: suiteResult.flows.map((f) => ({
+        name: f.filePath ? path.basename(f.filePath) : f.name,
+        passed: f.passed,
+        durationMs: f.durationMs,
+        error: f.error,
+      })),
+      screenshots: screenshotsCaptured.map((s) => ({
+        name: s.name,
+        pngBytes: s.png,
+      })),
+      accessibilityTrees: finalTree ? [{ name: 'final', tree: finalTree }] : [],
+    };
+
+    let iosSide: ReportCardSideInput;
+    if (iosResultsDir) {
+      const loaded = await loadSavedIosResults(path.resolve(cwd, iosResultsDir));
+      iosSide = {
+        durationMs: loaded.durationMs,
+        appearance: loaded.appearance,
+        tests: loaded.tests,
+        screenshots: loaded.screenshots.map((s) => ({ name: s.name, pngPath: s.path })),
+        accessibilityTrees: loaded.accessibilityTrees,
+      };
+    } else {
+      iosSide = openpeachSide;
+    }
+
+    const card = await generateReportCard({
+      ios: iosSide,
+      openpeach: openpeachSide,
+      outDir: reportOutDir,
+      threshold: Number.isFinite(threshold) ? threshold : 0.5,
+      mode: reportMode,
+      title: `OpenPeach Report Card (${devicePreset.id})`,
+    });
+
+    if (args.includes('--json')) {
+      console.log(
+        JSON.stringify(
+          reportMode === 'minimal' ? card.minimalSummary : card.report,
+          null,
+          2
+        )
+      );
+    } else {
+      const scoreText =
+        card.gradeResult.score !== null
+          ? `${card.gradeResult.score}/100 (${card.gradeResult.grade})`
+          : 'N/A';
+      console.log(
+        `OpenPeach Report Card: ${card.gradeResult.passed ? 'PASS' : 'FAIL'} — Score ${scoreText}\n  JSON: ${card.reportJsonPath}\n  HTML: ${card.reportHtmlPath}`
+      );
+    }
+    return suiteResult.passed && card.gradeResult.passed ? 0 : 1;
+  }
+
+  return suiteResult.passed ? 0 : 1;
+}
+
+export async function runMediaRecordCommand(
+  args: string[],
+  devicePreset: DevicePreset,
+  cwd: string = process.cwd()
+): Promise<number> {
+  const first = args[0];
+  let oprecInput: string | undefined;
+  let formatRaw = getFlag(args, '--format');
+  const framesFlag = getFlag(args, '--frames');
+  const outArg = getFlag(args, '--output', '--out', '-o');
+  const fpsFlag = getFlag(args, '--fps');
+
+  if (first === 'render') {
+    const renderPos = collectPositionals(
+      args.slice(1),
+      new Set([
+        '--format',
+        '--frames',
+        '--output',
+        '--out',
+        '-o',
+        '--fps',
+        '--device',
+        '--target',
+        '--project',
+      ])
+    );
+    if (renderPos[0]) {
+      oprecInput = path.resolve(cwd, renderPos[0]);
+    }
+  }
+  if (!formatRaw && framesFlag) {
+    formatRaw = 'frames';
+  }
+  if (!formatRaw && outArg) {
+    const ext = path.extname(outArg).toLowerCase();
+    if (ext === '.mp4') formatRaw = 'mp4';
+    else if (ext === '.webm') formatRaw = 'webm';
+    else if (ext === '.gif') formatRaw = 'gif';
+  }
+  const format = (formatRaw ?? 'mp4').toLowerCase() as MediaExportFormat;
+  const outPath = outArg
+    ? path.resolve(cwd, outArg)
+    : path.join(os.tmpdir(), format === 'frames' ? 'openpeach-frames' : `openpeach-recording.${format}`);
+
+  await installSkiaTextMeasurer();
+  let source: Parameters<typeof exportOprecToMedia>[0];
+  if (oprecInput) {
+    source = oprecInput;
+  } else {
+    const session = await createAgentSession({
+      target: getFlag(args, '--target'),
+      projectDir: getFlag(args, '--project'),
+      device: devicePreset.id,
+    });
+    const snapshotScene = (scene: unknown) => JSON.parse(JSON.stringify(scene));
+    const frames = [];
+    if (session.loop.scene) frames.push(snapshotScene(session.loop.scene));
+    for (let i = 0; i < 4; i++) {
+      session.loop.step();
+      if (session.loop.scene) frames.push(snapshotScene(session.loop.scene));
+    }
+    source = frames;
+  }
+
+  const res = await exportOprecToMedia(source, {
+    format,
+    outPath,
+    device: devicePreset.id,
+    fps: fpsFlag ? Number(fpsFlag) : 30,
+    frameCount: framesFlag ? Number(framesFlag) : undefined,
+  });
+
+  if (args.includes('--json')) {
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.log(
+      `Exported ${res.format} (${res.frameCount} frame(s), ${res.bytes} bytes) -> ${res.outputPath}`
+    );
+  }
+  return 0;
+}
+
+export async function runAdvancedScreenshotCommand(
+  args: string[],
+  devicePreset: DevicePreset,
+  cwd: string = process.cwd()
+): Promise<number> {
+  const sub = args[0];
+  await installSkiaTextMeasurer();
+
+  if (sub === 'appstore') {
+    const planPath = getFlag(args, '--plan');
+    if (!planPath) {
+      console.error(
+        'Usage: openpeach screenshot appstore --plan <plan.yaml> [--capture-only|--compose-only] [--out <dir>]'
+      );
+      return 2;
+    }
+    const resolvedPlan = path.resolve(cwd, planPath);
+    const outDir = path.resolve(
+      cwd,
+      getFlag(args, '--out', '--output') ?? path.join(path.dirname(resolvedPlan), 'screenshots-out')
+    );
+    const res = await runAppStoreScreenshotPlan(resolvedPlan, {
+      outDir,
+      baseDir: path.dirname(resolvedPlan),
+      captureOnly: args.includes('--capture-only'),
+      composeOnly: args.includes('--compose-only'),
+    });
+    if (args.includes('--json')) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(
+        `App Store screenshots complete: ${res.manifest.outputs.length} asset(s), manifest -> ${res.manifestPath}`
+      );
+    }
+    return 0;
+  }
+
+  const session = await createAgentSession({
+    target: getFlag(args, '--target'),
+    projectDir: getFlag(args, '--project'),
+    device: devicePreset.id,
+  });
+  if (!session.loop.scene) {
+    console.error('Cannot capture screenshot: active scene is empty.');
+    return 1;
+  }
+
+  if (sub === 'layers') {
+    const rawIds = getFlag(args, '--ids');
+    if (!rawIds) {
+      console.error('Usage: openpeach screenshot layers --ids <testID,testID,...> [--out-dir <dir>]');
+      return 2;
+    }
+    const ids = rawIds
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const outDir = path.resolve(
+      cwd,
+      getFlag(args, '--out-dir', '--out') ?? path.join(os.tmpdir(), 'openpeach-layers')
+    );
+    const res = await captureIsolatedLayers(session.loop.scene, ids, {
+      outDir,
+      device: session.device.id,
+    });
+    if (args.includes('--json')) {
+      console.log(JSON.stringify(res.manifest, null, 2));
+    } else {
+      console.log(
+        `Captured ${res.manifest.layers.length} isolated layer(s) -> ${path.join(outDir, 'manifest.json')}`
+      );
+    }
+    return 0;
+  }
+
+  const areaRaw = getFlag(args, '--area', '--rect', '--crop');
+  const nodeId = getFlag(args, '--id', '--testid');
+  const nodeText = getFlag(args, '--text');
+  const outPath = path.resolve(
+    cwd,
+    getFlag(args, '--output', '--out', '-o', '--file', '--path') ??
+      path.join(os.tmpdir(), 'openpeach-screenshot.png')
+  );
+
+  const shot = await captureCroppedScreenshot(session.loop.scene, {
+    device: session.device.id,
+    area: areaRaw ? parseCropArea(areaRaw) : undefined,
+    id: nodeId,
+    text: nodeText,
+    noShell: args.includes('--no-shell'),
+    shellOnly: args.includes('--shell-only'),
+    outPath,
+  });
+
+  if (args.includes('--base64')) {
+    console.log(Buffer.from(shot.png).toString('base64'));
+  } else if (args.includes('--json')) {
+    console.log(
+      JSON.stringify(
+        {
+          path: shot.outputPath ?? outPath,
+          width: shot.width,
+          height: shot.height,
+          scale: shot.scale,
+          bytes: shot.png.byteLength,
+          cropLogicalRect: shot.logicalRect,
+        },
+        null,
+        2
+      )
+    );
+  } else {
+    console.log(
+      `SAVED ${shot.outputPath ?? outPath} (${shot.width}x${shot.height}@${shot.scale}x, ${shot.png.byteLength} bytes)`
+    );
+  }
+  return 0;
+}
+
+export async function runMetroOpenCommand(
+  targetInput: string | undefined,
+  args: string[],
+  devicePreset: DevicePreset,
+  cwd: string = process.cwd()
+): Promise<number> {
+  const projectRoot = path.resolve(cwd, getFlag(args, '--project-root') ?? '.');
+  const loadedConfig = await loadOpenPeachConfig(projectRoot);
+  const platform: 'ios' | 'android' = devicePreset.os === 'android' ? 'android' : 'ios';
+
+  if (!targetInput) {
+    const discovered = await discoverRunningDevServers();
+    if (args.includes('--json')) {
+      console.log(JSON.stringify({ servers: discovered }, null, 2));
+    } else if (discovered.length === 0) {
+      console.log(
+        'No running Metro/Expo/One dev servers found on default ports (8081, 8082, 19000, 19001, 19006, 3000).\nStart your dev server or pass a port/path: openpeach open 8081 | openpeach open ./your-app'
+      );
+    } else {
+      console.log('Running dev servers:');
+      for (const s of discovered) {
+        console.log(`  - ${s.kind} at ${s.url} (port ${s.port})`);
+      }
+    }
+    return 0;
+  }
+
+  const parsed = parseMetroTarget(targetInput);
+  const fetched = await fetchMetroBundle(parsed, {
+    platform,
+    dev: !args.includes('--prod'),
+    projectRoot,
+    config: loadedConfig?.config,
+  });
+
+  if (args.includes('--json')) {
+    console.log(
+      JSON.stringify(
+        {
+          target: parsed,
+          platform,
+          device: devicePreset.id,
+          bundleUrl: fetched.bundleUrl,
+          serverUrl: fetched.serverUrl,
+          bundleBytes: fetched.bytes,
+          hasSourceMap: Boolean(fetched.sourceMap),
+          configPath: loadedConfig?.configPath ?? null,
+          configApplied: fetched.configApplied,
+        },
+        null,
+        2
+      )
+    );
+  } else {
+    console.log(
+      `Connected to ${parsed.kind} (${fetched.bundleUrl ?? parsed.input}) for ${devicePreset.id} (${platform}) — bundle ${fetched.bytes} bytes${loadedConfig?.configPath ? `, config=${path.basename(loadedConfig.configPath)}` : ''}`
+    );
+  }
+  return 0;
+}

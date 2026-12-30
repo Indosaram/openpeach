@@ -9,6 +9,7 @@
 import {
   DEVICE_PRESETS,
   REFERENCE_DEVICE_METRICS,
+  type DevicePreset,
   type DevicePresetId,
   type ReferenceDeviceMetrics,
   type SafeAreaInsets,
@@ -22,6 +23,8 @@ export interface DeviceToolbarPreset {
   id: 'iphone-16-pro' | 'iphone-se' | 'ipad-air' | 'pixel-9';
   /** Closest core simulator preset ID for runtime layout sync. */
   runtimePresetId: DevicePresetId;
+  /** The device a runtime lays the app out for: the core preset with this entry's own metrics. */
+  device: DevicePreset;
   name: string;
   shortLabel: string;
   width: number;
@@ -65,9 +68,22 @@ function toolbarPreset(
   metrics: ReferenceDeviceMetrics,
   hasDynamicIsland: boolean
 ): DeviceToolbarPreset {
+  const core = DEVICE_PRESETS[runtimePresetId];
   return {
     id,
     runtimePresetId,
+    device: {
+      ...core,
+      ...metrics,
+      cutout:
+        core.cutout.kind === 'dynamic-island' && !hasDynamicIsland
+          ? { kind: 'none', left: 0, width: 0, height: 0, top: 0, borderRadius: 0 }
+          : core.cutout,
+      homeIndicator:
+        metrics.homeIndicatorHeight > 0
+          ? core.homeIndicator
+          : { kind: 'none', width: 0, height: 0, bottom: 0, borderRadius: 0 },
+    },
     name,
     shortLabel: `${name} (${Math.round(metrics.width)}×${Math.round(metrics.height)} @${metrics.scale}x)`,
     width: metrics.width,

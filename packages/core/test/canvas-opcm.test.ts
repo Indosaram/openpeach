@@ -12,6 +12,7 @@ import {
   OP_CONTENT,
   OP_FIELD,
   OP_FILL_RULE,
+  OP_GRADIENT,
   OP_IMAGE_RENDERING,
   OP_KIND,
   OP_LINE_BREAK,
@@ -100,20 +101,20 @@ describe('OP_COMMIT_VERSION_MINOR 4-way lockstep', () => {
 
     expect(embeddedHeaderSrc).toBe(headerSrc);
     expect(headerSrc).toMatch(/#define\s+OP_COMMIT_VERSION_MAJOR\s+2\b/);
-    expect(headerSrc).toMatch(/#define\s+OP_COMMIT_VERSION_MINOR\s+0\b/);
+    expect(headerSrc).toMatch(/#define\s+OP_COMMIT_VERSION_MINOR\s+1\b/);
     expect(headerSrc).toMatch(/#define\s+OP_CONTENT_CANVAS\s+5\b/);
     expect(headerSrc).toMatch(/#define\s+OP_FIELD_BACKDROP_BLUR_SIGMA\s+26\b/);
     expect(headerSrc).toMatch(/#define\s+OP_FIELD_FOREGROUND_PALETTE\s+30\b/);
     expect(headerSrc).toMatch(/#define\s+OP_FIELD_SEMANTICS\s+32\b/);
     expect(headerSrc).toMatch(/#define\s+OP_IMAGE_RENDERING_MULTICOLOR\s+4\b/);
     expect(OP_COMMIT.VERSION_MAJOR).toBe(2);
-    expect(OP_COMMIT.VERSION_MINOR).toBe(0);
+    expect(OP_COMMIT.VERSION_MINOR).toBe(1);
     expect(OP_CONTENT.CANVAS).toBe(5);
     expect(compositorSrc).toContain('OP_CONTENT_CANVAS');
     expect(compositorSrc).toContain('OP_VCMD_SAVE_LAYER');
     expect(compositorSrc).toContain('OP_FIELD_SEMANTICS');
     expect(workerSrc).toMatch(/const\s+OP_COMMIT_VERSION_MAJOR\s*=\s*2\b/);
-    expect(workerSrc).toMatch(/const\s+OP_COMMIT_VERSION_MINOR\s*=\s*0\b/);
+    expect(workerSrc).toMatch(/const\s+OP_COMMIT_VERSION_MINOR\s*=\s*1\b/);
     expect(workerSrc).toMatch(/const\s+OP_CONTENT_CANVAS\s*=\s*5\b/);
   });
 
@@ -175,7 +176,7 @@ describe('OP_COMMIT_VERSION_MINOR 4-way lockstep', () => {
 });
 
 describe('OP_CONTENT.CANVAS wire codec and SceneCommitApplier', () => {
-  test('encodes and decodes all 11 OP_VCMD vector opcodes losslessly', () => {
+  test('encodes and decodes all 12 OP_VCMD vector opcodes losslessly', () => {
     const bezierPath: PathElement[] = [
       { verb: OP_PATH.MOVE, points: [[10, 10]] },
       { verb: OP_PATH.CUBIC, points: [[40, 0], [80, 90], [110, 60]] },
@@ -208,6 +209,17 @@ describe('OP_CONTENT.CANVAS wire codec and SceneCommitApplier', () => {
         miterLimit: 10,
         dashPhase: 1,
         dashes: [6, 3],
+        path: bezierPath,
+      },
+      {
+        op: OP_VCMD.FILL_GRADIENT,
+        gradientKind: OP_GRADIENT.LINEAR,
+        geometry: [0, 10, 0, 110],
+        fillRule: OP_FILL_RULE.NONZERO,
+        stops: [
+          { location: 0, color: [1, 0, 0, 1] },
+          { location: 1, color: [0, 0, 1, 0.5] },
+        ],
         path: bezierPath,
       },
       { op: OP_VCMD.SAVE_LAYER, opacity: 0.5, blendMode: 2 },
@@ -265,6 +277,104 @@ describe('OP_CONTENT.CANVAS wire codec and SceneCommitApplier', () => {
     const canvasNode = fastScene!.children?.[0];
     expect(canvasNode?.vectorDrawList).toBeDefined();
     expect(canvasNode!.vectorDrawList!.ops.length).toBeGreaterThan(0);
+  });
+});
+
+describe('OP_VCMD.FILL_GRADIENT', () => {
+  const W = 100;
+  const H = 100;
+  const gradientCommit = (command: CommitVectorCommand) =>
+    encodeCommit({
+      sequence: 1,
+      ops: [
+        { op: 'create', id: 1, kind: OP_KIND.ROOT },
+        { op: 'setLayer', id: 1, fields: rectFields(0, 0, W, H, [0, 0, 0, 1]) },
+        { op: 'create', id: 2, kind: OP_KIND.LAYER },
+        { op: 'setLayer', id: 2, fields: rectFields(0, 0, W, H, [0, 0, 0, 0]) },
+        { op: 'insert', parent: 1, id: 2, index: 0 },
+        { op: 'setContent', id: 2, content: { kind: OP_CONTENT.CANVAS, commands: [command] } },
+      ],
+    });
+  const linear: CommitVectorCommand = {
+    op: OP_VCMD.FILL_GRADIENT,
+    gradientKind: OP_GRADIENT.LINEAR,
+    geometry: [0, 0, 0, H],
+    fillRule: OP_FILL_RULE.NONZERO,
+    stops: [
+      { location: 0, color: [1, 0, 0, 1] },
+      { location: 1, color: [0, 0, 1, 1] },
+    ],
+    path: rectPath(0, 0, W, H),
+  };
+  const radial: CommitVectorCommand = {
+    op: OP_VCMD.FILL_GRADIENT,
+    gradientKind: OP_GRADIENT.RADIAL,
+    geometry: [50, 50, 10, 40],
+    fillRule: OP_FILL_RULE.NONZERO,
+    stops: [
+      { location: 0, color: [1, 1, 1, 1] },
+      { location: 1, color: [1, 1, 1, 0] },
+    ],
+    path: rectPath(0, 0, W, H),
+  };
+
+  test('a gradient fill stays one path op with a gradient paint', () => {
+    const fillOf = (command: CommitVectorCommand) => {
+      const applier = new SceneCommitApplier();
+      applier.applyBytes(gradientCommit(command));
+      const ops = applier.toSceneInput()!.children![0]!.vectorDrawList!.ops;
+      expect(ops.length).toBe(1);
+      const op = ops[0]!;
+      if (op.type !== 'path') throw new Error(`expected a path op, got ${op.type}`);
+      return op.paint?.fill;
+    };
+    expect(fillOf(linear)).toEqual({
+      kind: 'linearGradient',
+      units: 'userSpaceOnUse',
+      x1: 0,
+      y1: 0,
+      x2: 0,
+      y2: H,
+      stops: [
+        { offset: 0, color: 'rgba(255, 0, 0, 1)' },
+        { offset: 1, color: 'rgba(0, 0, 255, 1)' },
+      ],
+    });
+    expect(fillOf(radial)).toEqual({
+      kind: 'radialGradient',
+      units: 'userSpaceOnUse',
+      cx: 50,
+      cy: 50,
+      r: 40,
+      stops: [
+        { offset: 0.25, color: 'rgba(255, 255, 255, 1)' },
+        { offset: 1, color: 'rgba(255, 255, 255, 0)' },
+      ],
+    });
+  });
+
+  test('the native compositor interpolates linear and radial stops', () => {
+    const pixelsOf = (command: CommitVectorCommand) => {
+      const session = new NativeCompositorSession({ width: W, height: H, scale: 1 });
+      try {
+        session.commitAndRender(gradientCommit(command), 0);
+        return Uint8Array.from(session.readPixels());
+      } finally {
+        session.destroy();
+      }
+    };
+    const at = (px: Uint8Array, x: number, y: number, channel: number) => px[(y * W + x) * 4 + channel]!;
+
+    const lin = pixelsOf(linear);
+    for (const y of [5, 50, 95]) {
+      const t = (y + 0.5) / H;
+      expect(Math.abs(at(lin, 50, y, 0) - 255 * (1 - t))).toBeLessThanOrEqual(2);
+      expect(Math.abs(at(lin, 50, y, 2) - 255 * t)).toBeLessThanOrEqual(2);
+    }
+    const rad = pixelsOf(radial);
+    expect(at(rad, 55, 50, 0)).toBe(255);
+    expect(Math.abs(at(rad, 75, 50, 0) - 127)).toBeLessThanOrEqual(6);
+    expect(at(rad, 95, 50, 0)).toBe(0);
   });
 });
 

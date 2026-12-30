@@ -37,6 +37,8 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
     "WebKit",
     "UserNotifications",
     "SpriteKit",
+    "CryptoKit",
+    "OpenPeachSecurity",
 ]
 
 let package = Package(
@@ -76,6 +78,11 @@ let package = Package(
         .library(name: "WebKit", targets: ["WebKit"]),
         .library(name: "UserNotifications", targets: ["UserNotifications"]),
         .library(name: "SpriteKit", targets: ["SpriteKit"]),
+        .library(name: "CryptoKit", targets: ["CryptoKit"]),
+        // Named `OpenPeachSecurity` (like `OpenPeachFoundation`) because on macOS Darwin,
+        // `Foundation` transitively imports Apple's system `Security` Clang module; naming
+        // this target `Security` shadows Darwin's system framework during `swift test`.
+        .library(name: "OpenPeachSecurity", targets: ["OpenPeachSecurity"]),
         .library(name: "ExpoModulesCore", targets: ["ExpoModulesCore"]),
     ],
     targets: [
@@ -149,6 +156,16 @@ let package = Package(
             name: "SpriteKit",
             dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "UIKit", "SwiftUI", "OpenPeachCommit"]
         ),
+        .target(
+            name: "CryptoKit",
+            dependencies: ["OpenPeachFoundation", "LocalAuthentication"]
+        ),
+        // Named `OpenPeachSecurity` to avoid shadowing Darwin's system `Security` framework
+        // imported transitively by `Foundation` on macOS hosts (same pattern as `OpenPeachFoundation`).
+        .target(
+            name: "OpenPeachSecurity",
+            dependencies: ["OpenPeachFoundation", "LocalAuthentication", "CryptoKit"]
+        ),
         // Phase 4: Clean-room ExpoModulesCore wasm32 port + HapticsModule + FontModule.
         .target(
             name: "ExpoModulesCore",
@@ -168,6 +185,7 @@ let package = Package(
             dependencies: allSDKTargets
         ),
         .testTarget(name: "SpriteKitTests", dependencies: allSDKTargets),
+        .testTarget(name: "CryptoKitSecurityTests", dependencies: allSDKTargets),
         .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
     ]
 )

@@ -200,6 +200,7 @@ export {
   DEVICE_PRESETS,
   DEFAULT_DEVICE_PRESET_ID,
   VALID_DEVICE_PRESET_IDS,
+  VALID_FOLDABLE_POSTURES,
   IPHONE_12_PRO_DEVICE_MEASUREMENT,
   GALAXY_NOTE20_DEVICE_MEASUREMENT,
   IOS_NAVIGATION_BAR_MEASUREMENTS,
@@ -207,12 +208,19 @@ export {
   UnknownDevicePresetError,
   isDevicePresetId,
   resolveDevicePreset,
+  resolveDevicePresetWithOptions,
   listDevicePresets,
 } from './device-presets.ts';
 export type {
   DevicePresetId,
   DeviceOS,
   DeviceFormFactor,
+  FoldablePosture,
+  DeviceFoldableSpec,
+  FoldPaneBounds,
+  FoldBounds,
+  DeviceResolutionOptions,
+  ResolvedDevicePreset,
   SafeAreaInsets,
   DeviceCutoutSpec,
   DeviceHomeIndicatorSpec,
@@ -222,6 +230,69 @@ export type {
   ReferenceDeviceId,
   ReferenceDeviceMetrics,
 } from './device-presets.ts';
+
+export {
+  ALL_DEVICE_SETTINGS_KEYS,
+  FONT_SIZE_MIN,
+  FONT_SIZE_STANDARD_MAX,
+  FONT_SIZE_MAX,
+  DEFAULT_FONT_SIZE,
+  DYNAMIC_TYPE_SCALE_PRESETS,
+  DEFAULT_DEVICE_SETTINGS,
+  DeviceSettingsValidationError,
+  validateDeviceSettingsPatch,
+  DeviceSettingsStore,
+  parseSettingsCliFlags,
+  toEffectiveThemeEnvironment,
+} from './device-settings.ts';
+export type {
+  DeviceSettings,
+  DeviceOrientation,
+  LandscapeSide,
+  ColorSchemePreference,
+  A11yMode,
+  A11yDepth,
+  DeviceSettingsKey,
+  DeviceSettingsValidationResult,
+  DeviceSettingsListener,
+  DeviceSettingsLayers,
+  ResetDeviceSettingsOptions,
+  ParsedSettingsCliFlags,
+  EffectiveThemeEnvironment,
+} from './device-settings.ts';
+
+export {
+  ALLOWED_OPENPEACH_CONFIG_KEYS,
+  OPENPEACH_CONFIG_FILENAMES,
+  CONFIG_URL_PARAM_KEY,
+  OpenPeachConfigError,
+  satisfiesSemverRange,
+  findOpenPeachConfigFile,
+  loadOpenPeachConfig,
+  resolveModuleOverride,
+  resolvePackageNativeStub,
+  applyNetworkRemap,
+  mergeOpenPeachConfig,
+  serializeConfigForUrl,
+  parseConfigFromUrl,
+  checkConfigApplicabilityWarnings,
+} from './openpeach-config.ts';
+export type {
+  OpenPeachConfig,
+  PeachConfig,
+  ModuleOverrideEntry,
+  PackageStubObject,
+  PackageStubEntry,
+  OpenPeachOpenConfig,
+  OpenPeachNetworkConfig,
+  OpenPeachVersionsConfig,
+  DiscoveredPackageStubSource,
+  OpenPeachConfigWarning,
+  LoadedOpenPeachConfig,
+  ResolvedModuleOverride,
+  ResolvedPackageNativeStub,
+  OpenPeachAppKind,
+} from './openpeach-config.ts';
 
 export {
   SF_SYMBOLS,
@@ -432,6 +503,48 @@ export type {
   ParsedXcodeTarget,
   ParsedXcodeTargetsResult,
 } from './xcode-targets.ts';
+
+export {
+  parseXcworkspace,
+  parseXcworkspaceXml,
+  discoverXcodeSchemes,
+  parseXcscheme,
+  parseXcconfig,
+  resolveXcodeBuildSettings,
+  expandInfoPlistVariables,
+  parseCartfileResolved,
+  parseCartfileResolvedContent,
+  discoverRustFfiCrates,
+  buildRustFfiCrateToWasm,
+  probeSwiftWasm64Support,
+  aggregateSwiftMissingApis,
+} from './xcode-workspace.ts';
+export type {
+  ParsedXcworkspace,
+  ParsedXcodeScheme,
+  ResolvedXcodeBuildSettings,
+  CartfileResolvedEntry,
+  ParsedCarthageResult,
+  DiscoveredRustFfiCrate,
+  BuildRustFfiResult,
+  SwiftWasm64ProbeResult,
+  SwiftMissingApiReport,
+} from './xcode-workspace.ts';
+
+export {
+  computeSwiftLiteralPatch,
+  applyLiteralPatchToScene,
+  SwiftStatePreservationStore,
+} from './swift-live-patch.ts';
+export type {
+  SwiftLiteralKind,
+  SwiftLiteralChange,
+  SwiftLiteralPatchResult,
+  ApplyLiteralPatchResult,
+  SwiftViewNodeStateSnapshot,
+  SwiftStateRestorePayload,
+  SwiftStateApplyResult,
+} from './swift-live-patch.ts';
 
 export {
   SHARED_SWIFTWASM_CACHE_ENV,

@@ -35,6 +35,7 @@ import {
   OP_FIELD,
   OP_FILL_MODE,
   OP_FILL_RULE,
+  OP_GRADIENT,
   OP_GRAVITY,
   OP_IMAGE_RENDERING,
   OP_KIND,
@@ -63,6 +64,7 @@ import {
   type Rgba,
 } from './scene-commit-format.ts';
 import type { SpringConfig } from './ffi.ts';
+import { VECTOR_PATH_VERB } from './scene.ts';
 import type {
   NodeStyle,
   Rect,
@@ -72,7 +74,9 @@ import type {
   TimingAnimationConfig,
   TimingEasing,
   VectorDrawOp,
+  VectorLinearGradient,
   VectorPathOp,
+  VectorRadialGradient,
 } from './scene.ts';
 
 // ---------------------------------------------------------------------------------------------
@@ -1087,6 +1091,39 @@ function cssColor(color: ArrayLike<number>): string {
   return `rgba(${channel(color[0]!)}, ${channel(color[1]!)}, ${channel(color[2]!)}, ${alpha})`;
 }
 
+function gradientPaint(
+  cmd: Extract<CommitVectorCommand, { op: typeof OP_VCMD.FILL_GRADIENT }>,
+  ox: number,
+  oy: number
+): VectorLinearGradient | VectorRadialGradient {
+  const [a, b, c, d] = cmd.geometry;
+  if (cmd.gradientKind === OP_GRADIENT.LINEAR) {
+    return {
+      kind: 'linearGradient',
+      units: 'userSpaceOnUse',
+      x1: a - ox,
+      y1: b - oy,
+      x2: c - ox,
+      y2: d - oy,
+      stops: cmd.stops.map((stop) => ({ offset: stop.location, color: cssColor(stop.color) })),
+    };
+  }
+  // The paint's stops run from the center, so a start radius becomes an offset for the first stop.
+  const inner = Math.max(0, c);
+  const outer = Math.max(inner + 1e-6, d);
+  return {
+    kind: 'radialGradient',
+    units: 'userSpaceOnUse',
+    cx: a - ox,
+    cy: b - oy,
+    r: outer,
+    stops: cmd.stops.map((stop) => ({
+      offset: (inner + (outer - inner) * stop.location) / outer,
+      color: cssColor(stop.color),
+    })),
+  };
+}
+
 function colorAt(values: Float64Array, base: number, alphaScale = 1): string | undefined {
   const alpha = values[base + 3]! * alphaScale;
   if (!(alpha > 0)) return undefined;
@@ -1253,6 +1290,24 @@ const PATH_COMMAND: Readonly<Record<number, string>> = {
   [OP_PATH.CLOSE]: 'Z',
 };
 
+const PATH_VERB: Readonly<Record<number, number>> = {
+  [OP_PATH.MOVE]: VECTOR_PATH_VERB.MOVE,
+  [OP_PATH.LINE]: VECTOR_PATH_VERB.LINE,
+  [OP_PATH.QUAD]: VECTOR_PATH_VERB.QUAD,
+  [OP_PATH.CUBIC]: VECTOR_PATH_VERB.CUBIC,
+  [OP_PATH.CLOSE]: VECTOR_PATH_VERB.CLOSE,
+};
+
+/** A vector op's path commands in the node's local space (layer coordinates minus the bounds origin). */
+function pathCommands(path: readonly PathElement[], originX: number, originY: number): number[] {
+  const out: number[] = [];
+  for (const element of path) {
+    out.push(PATH_VERB[element.verb]!);
+    for (const [x, y] of element.points) out.push(x - originX, y - originY);
+  }
+  return out;
+}
+
 /** SVG path data in the node's local space (layer coordinates minus the bounds origin). */
 function svgPathData(path: readonly PathElement[], originX: number, originY: number): string {
   const parts: string[] = [];
@@ -1280,7 +1335,7 @@ function shapeOp(shape: CommitShape, v: Float64Array): VectorDrawOp {
   const fill = shape.fill[3] > 0 ? cssColor(shape.fill) : 'none';
   const op: VectorPathOp = {
     type: 'path',
-    d: svgPathData(shape.path, v[S_BOUNDS]!, v[S_BOUNDS + 1]!),
+    d: pathCommands(shape.path, v[S_BOUNDS]!, v[S_BOUNDS + 1]!),
     fillRule: shape.fillRule === OP_FILL_RULE.EVEN_ODD ? 'evenodd' : 'nonzero',
     paint: { fill },
   };
@@ -1330,7 +1385,7 @@ function canvasCommandsToVectorOps(commands: CommitVectorCommand[], v: Float64Ar
     matrix: [number, number, number, number, number, number];
     layerOpacity?: number;
     layerBlendMode?: number;
-    clipStack: Array<{ d: string; fillRule: 'nonzero' | 'evenodd'; inverse: boolean }>;
+    clipStack: Array<{ d: number[]; fillRule: 'nonzero' | 'evenodd'; inverse: boolean }>;
   }
   const root: Frame = {
     ops: [],
@@ -1407,7 +1462,7 @@ function canvasCommandsToVectorOps(commands: CommitVectorCommand[], v: Float64Ar
         cur.matrix = multiplyAffine6(cur.matrix, cmd.matrix);
         break;
       case OP_VCMD.CLIP_PATH: {
-        const d = svgPathData(cmd.path, ox, oy);
+        const d = pathCommands(cmd.path, ox, oy);
         if (d.length > 0) {
           cur.clipStack.push({
             d,
@@ -1424,7 +1479,7 @@ function canvasCommandsToVectorOps(commands: CommitVectorCommand[], v: Float64Ar
         cur.blendMode = cmd.blendMode;
         break;
       case OP_VCMD.FILL_PATH: {
-        const d = svgPathData(cmd.path, ox, oy);
+        const d = pathCommands(cmd.path, ox, oy);
         if (d.length === 0 || cur.opacity <= 0 || cmd.fill[3] <= 0) break;
         const op: VectorPathOp = {
           type: 'path',
@@ -1438,8 +1493,23 @@ function canvasCommandsToVectorOps(commands: CommitVectorCommand[], v: Float64Ar
         cur.ops.push(wrapWithState(cur, wrapped));
         break;
       }
+      case OP_VCMD.FILL_GRADIENT: {
+        const d = pathCommands(cmd.path, ox, oy);
+        if (d.length === 0 || cur.opacity <= 0) break;
+        const op: VectorPathOp = {
+          type: 'path',
+          d,
+          fillRule: cmd.fillRule === OP_FILL_RULE.EVEN_ODD ? 'evenodd' : 'nonzero',
+          opacity: cur.opacity,
+          paint: { fill: gradientPaint(cmd, ox, oy) },
+        };
+        const wrapped =
+          cur.blendMode !== 0 ? ({ type: 'group', blendMode: cur.blendMode, children: [op] } as VectorDrawOp) : op;
+        cur.ops.push(wrapWithState(cur, wrapped));
+        break;
+      }
       case OP_VCMD.STROKE_PATH: {
-        const d = svgPathData(cmd.path, ox, oy);
+        const d = pathCommands(cmd.path, ox, oy);
         if (d.length === 0 || cur.opacity <= 0 || cmd.stroke[3] <= 0 || cmd.lineWidth <= 0) break;
         const op: VectorPathOp = {
           type: 'path',

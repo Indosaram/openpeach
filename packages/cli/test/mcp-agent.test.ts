@@ -1,10 +1,15 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createMcpServerController } from '../src/commands/mcp.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const CLI_ENTRY = path.join(REPO_ROOT, 'packages/cli/src/cli.ts');
+
+// Every test starts the CLI and some render through Skia, which takes longer than the default 5 s on
+// a busy machine.
+setDefaultTimeout(60_000);
 
 function runCli(args: string[]) {
   return Bun.spawnSync(['bun', CLI_ENTRY, ...args], {
@@ -163,6 +168,15 @@ describe('MCP stdio server end-to-end', () => {
       'openpeach_do',
       'openpeach_screenshot',
       'openpeach_reset',
+      'openpeach_studio_status',
+      'openpeach_studio_read',
+      'openpeach_studio_edit',
+      'openpeach_studio_screenshot',
+      'openpeach_studio_tap',
+      'openpeach_studio_undo',
+      'openpeach_sim_command',
+      'openpeach_test_maestro',
+      'openpeach_compat',
     ]);
 
     // 3. initial describe (Count: 0)
@@ -252,5 +266,195 @@ describe('MCP stdio server end-to-end', () => {
     const parsed = JSON.parse(body!);
     expect(parsed.id).toBe(99);
     expect(parsed.result).toEqual({});
+  });
+});
+
+describe('MCP protocol', () => {
+  function callTool(id: number, name: string, args: Record<string, unknown> = {}) {
+    return { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } };
+  }
+
+  async function callText(controller: ReturnType<typeof createMcpServerController>, name: string, args = {}) {
+    const response = (await controller.handleMessage(callTool(1, name, args))) as {
+      result: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    return { isError: response.result.isError ?? false, text: response.result.content.at(-1)?.text ?? '' };
+  }
+
+  test('agrees on a protocol version it speaks', async () => {
+    const controller = createMcpServerController();
+    const negotiate = async (protocolVersion: string) => {
+      const response = await controller.handleMessage({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion },
+      });
+      return (response as { result: { protocolVersion: string } }).result.protocolVersion;
+    };
+    expect(await negotiate('2024-11-05')).toBe('2024-11-05');
+    expect(await negotiate('2025-06-18')).toBe('2025-06-18');
+    expect(await negotiate('1999-01-01')).toBe('2025-11-25');
+  });
+
+  test('answers malformed requests and batches', async () => {
+    const controller = createMcpServerController();
+    const invalid = { jsonrpc: '2.0', id: null, error: { code: -32600 } };
+    for (const message of [null, 7, 'ping', {}, { jsonrpc: '2.0', id: null, method: 'ping' }, []]) {
+      expect(await controller.handleMessage(message)).toMatchObject(invalid);
+    }
+    const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
+    const note = { jsonrpc: '2.0', method: 'notifications/initialized' };
+    expect(await controller.handleMessage([ping, note, null])).toMatchObject([{ id: 1, result: {} }, invalid]);
+    expect(await controller.handleMessage([note])).toBeNull();
+  });
+
+  test('checks tool names and arguments before running anything', async () => {
+    const controller = createMcpServerController();
+    expect(await controller.handleMessage(callTool(5, 'openpeach_nope'))).toMatchObject({
+      id: 5,
+      error: { code: -32602 },
+    });
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['openpeach_do', { action: 'fly', target: 'x' }, 'arguments.action must be one of: tap, type, scroll'],
+      ['openpeach_do', { action: 'tap' }, 'missing "target"'],
+      ['openpeach_describe', { fromat: 'json' }, 'has no "fromat"'],
+      ['openpeach_studio_tap', { x: 2, y: 0 }, 'arguments.x must be at most 1'],
+      ['openpeach_studio_edit', { edits: [{ content: 'x' }] }, 'arguments.edits[0] is missing "path"'],
+      ['openpeach_studio_edit', { edits: [] }, 'arguments.edits must not be empty'],
+    ];
+    for (const [name, args, message] of cases) {
+      const { isError, text } = await callText(controller, name, args);
+      expect(isError).toBe(true);
+      expect(text).toContain(message);
+    }
+  });
+
+  test('a failed reset keeps the session that was running', async () => {
+    const controller = createMcpServerController({ target: 'demo' });
+    await callText(controller, 'openpeach_do', { action: 'tap', target: 'btn-inc' });
+    const failed = await callText(controller, 'openpeach_reset', { target: 'rn', project: '/nonexistent-project' });
+    expect(failed.isError).toBe(true);
+    const after = await callText(controller, 'openpeach_describe');
+    expect(after).toMatchObject({ isError: false });
+    expect(after.text).toContain('Count: 1');
+  });
+
+  test('refuses a project for a target that cannot open it', async () => {
+    const controller = createMcpServerController({ target: 'swift', projectDir: REPO_ROOT });
+    const { isError, text } = await callText(controller, 'openpeach_describe');
+    expect(isError).toBe(true);
+    expect(text).toContain('--target rn');
+    expect(text).toContain('openpeach studio');
+  });
+
+  test('changes the app in a running Studio', async () => {
+    const received: Array<{ route: string; body: unknown }> = [];
+    const diagnostics = [{ file: 'App.swift', line: 2, column: 1, message: 'expected expression' }];
+    const studio = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const route = `${req.method} ${new URL(req.url).pathname.replace('/api/studio/', '')}`;
+        if (route === 'GET status') return Response.json({ ok: true, studioMode: true, access: 'full' });
+        if (route === 'GET file') return Response.json({ ok: true, path: 'App.swift', content: 'let a = 1', hash: 'h' });
+        const body = (await req.json()) as { edits?: Array<{ content?: string }> };
+        received.push({ route, body });
+        if (route === 'POST preview') {
+          return Response.json({ ok: true, version: 4, texts: ['1000 pts'], pngBase64: 'aW1n', mimeType: 'image/png' });
+        }
+        if (body.edits?.[0]?.content === 'broken') {
+          return Response.json(
+            { ok: false, code: 'build_failed', error: 'failed', diagnostics, rolledBack: true },
+            { status: 422 }
+          );
+        }
+        return Response.json({
+          ok: true,
+          activityId: 'a1',
+          editStats: [{ path: 'App.swift', added: 1, removed: 1 }],
+          build: { status: 'ok', version: 5 },
+        });
+      },
+    });
+    try {
+      const controller = createMcpServerController({ studioUrl: `http://127.0.0.1:${studio.port}` });
+      expect(await callText(controller, 'openpeach_studio_read', { path: 'App.swift' })).toEqual({
+        isError: false,
+        text: 'let a = 1',
+      });
+      const edits = [{ path: 'App.swift', oldText: '1', newText: '2' }];
+      const edited = await callText(controller, 'openpeach_studio_edit', { edits, label: 'Two' });
+      expect(edited.isError).toBe(false);
+      expect(edited.text).toContain('version 5');
+      const failed = await callText(controller, 'openpeach_studio_edit', {
+        edits: [{ path: 'App.swift', content: 'broken' }],
+      });
+      expect(failed.isError).toBe(true);
+      expect(failed.text).toContain('App.swift:2:1: expected expression');
+      const tapped = await controller.handleMessage(callTool(9, 'openpeach_studio_tap', { x: 0.5, y: 0.25 }));
+      expect(tapped).toMatchObject({
+        id: 9,
+        result: { content: [{ type: 'image', data: 'aW1n', mimeType: 'image/png' }, { type: 'text' }] },
+      });
+      expect(received[0]).toMatchObject({ route: 'POST edit', body: { source: 'mcp', label: 'Two', edits } });
+      expect(received.at(-1)).toEqual({ route: 'POST preview', body: { action: 'tap', x: 0.5, y: 0.25 } });
+    } finally {
+      await studio.stop(true);
+    }
+  });
+
+  test('answers a ping while a tool call is running', async () => {
+    const asked = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const studio = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch() {
+        asked.resolve();
+        await gate.promise;
+        return Response.json({ ok: true, studioMode: true, access: 'full', content: 'text' });
+      },
+    });
+    const client = new McpStdioClient(['--studio', `http://127.0.0.1:${studio.port}`]);
+    try {
+      await client.sendNewline(callTool(1, 'openpeach_studio_read', { path: 'App.swift' }));
+      await asked.promise;
+      await client.sendNewline({ jsonrpc: '2.0', id: 2, method: 'ping' });
+      expect(await client.readLineJson()).toEqual({ jsonrpc: '2.0', id: 2, result: {} });
+      gate.resolve();
+      expect(await client.readLineJson()).toMatchObject({ id: 1, result: { content: [{ text: 'text' }] } });
+    } finally {
+      gate.resolve();
+      expect(await client.close()).toBe(0);
+      await studio.stop(true);
+    }
+  });
+
+  test('keeps what the app prints out of the protocol stream', async () => {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-mcp-rn-'));
+    fs.writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ name: 'noisy', main: 'index.js', dependencies: { 'react-native': '*', react: '*' } })
+    );
+    fs.writeFileSync(
+      path.join(projectDir, 'index.js'),
+      [
+        "import React from 'react';",
+        "import { AppRegistry, Text } from 'react-native';",
+        "console.log('noise from the app');",
+        "AppRegistry.registerComponent('noisy', () => () => React.createElement(Text, null, 'Hello'));",
+      ].join('\n')
+    );
+    const client = new McpStdioClient(['--target', 'rn', '--project', projectDir]);
+    try {
+      await client.sendNewline(callTool(1, 'openpeach_describe'));
+      const response = await client.readLineJson();
+      expect(response.id).toBe(1);
+      expect(response.result.content[0].text).toContain('Hello');
+    } finally {
+      await client.close();
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    }
   });
 });

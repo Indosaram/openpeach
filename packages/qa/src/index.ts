@@ -292,3 +292,8 @@ export {
   type IpaTestReport,
 } from './ipa-runner';
 
+export * from './maestro-runner';
+export * from './report-card';
+export * from './compat-registry';
+export * from './media-export';
+

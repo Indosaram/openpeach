@@ -41,7 +41,7 @@ import {
   type CommitOp,
   type CommitShape,
 } from '../src/scene-commit-format.ts';
-import { computeLayout } from '../src/scene.ts';
+import { computeLayout, VECTOR_PATH_VERB } from '../src/scene.ts';
 import { encodeRgbaToPng, renderSceneWithSkia } from '../src/skia-renderer.ts';
 
 const fixtureDir = path.join(import.meta.dir, 'fixtures/scene-commit');
@@ -446,7 +446,8 @@ describe('SceneCommitApplier — op round-trip', () => {
     const pOp = pathNode!.vectorDrawList!.ops[0]!;
     expect(pOp.type).toBe('path');
     if (pOp.type === 'path') {
-      expect(pOp.d).toBe('M 0 0 Q 10 -5 20 0 C 25 5 25 15 20 20 Z');
+      const { MOVE, QUAD, CUBIC, CLOSE } = VECTOR_PATH_VERB;
+      expect(pOp.d).toEqual([MOVE, 0, 0, QUAD, 10, -5, 20, 0, CUBIC, 25, 5, 25, 15, 20, 20, CLOSE]);
       expect(pOp.fillRule).toBe('evenodd');
       expect(pOp.trimStart).toBe(0.1);
       expect(pOp.trimEnd).toBe(0.9);

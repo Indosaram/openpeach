@@ -27,7 +27,7 @@ let assetOverrides = null;
 
 // OPCM wire-format version lockstep (mirrors op_commit.h / scene-commit-format.ts / native/compositor)
 const OP_COMMIT_VERSION_MAJOR = 2;
-const OP_COMMIT_VERSION_MINOR = 0;
+const OP_COMMIT_VERSION_MINOR = 1;
 const OP_CONTENT_CANVAS = 5;
 const OP_VCMD = {
   SAVE: 1,
@@ -298,6 +298,12 @@ let skiaSurfaceHeightPx = 0;
 let webglContextLost = false;
 let forceFullRepaint = true;
 let prevNodeRecords = null;
+// Content key of each node of the frame being drawn, found while collecting the layer records.
+let frameContentKeys = new WeakMap();
+let changingContentSeq = 0;
+let isRecordingPicture = false;
+// The part of the scene the frame being drawn can change, or null outside a frame.
+let framePaintRegion = null;
 let lastFrameNumber = 0;
 let boundContextCanvas = null;
 let boundContextLostHandler = null;
@@ -436,7 +442,19 @@ function createSkiaSurface(ck, targetCanvas) {
   if (!ck || !targetCanvas) return null;
   let surface = null;
   let resolvedBackend = 'Skia-CanvasKit-Wasm';
-  if (typeof ck.MakeWebGLCanvasSurface === 'function') {
+  if (typeof ck.MakeWebGPUCanvasSurface === 'function' && typeof navigator !== 'undefined' && navigator.gpu) {
+    try {
+      const colorSpace = (ck.ColorSpace && ck.ColorSpace.SRGB) ? ck.ColorSpace.SRGB : null;
+      surface = ck.MakeWebGPUCanvasSurface(targetCanvas, colorSpace);
+      if (surface) {
+        resolvedBackend = 'Skia-Graphite-WebGPU';
+        webgpuAvailable = true;
+      }
+    } catch {
+      surface = null;
+    }
+  }
+  if (!surface && typeof ck.MakeWebGLCanvasSurface === 'function') {
     try {
       // Dirty-rect partial repaints require preserving the WebGL backbuffer between frames;
       // otherwise the browser clears untouched regions outside the dirty clip to solid black.
@@ -807,12 +825,39 @@ function getGlassBlurSigma(node) {
   return Number.isFinite(raw) && raw > 0 ? Math.max(1.5, raw) : 0;
 }
 
+function sameData(a, b) {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameData(a[i], b[i])) return false;
+    return true;
+  }
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (const key of keys) if (!sameData(a[key], b[key])) return false;
+  return true;
+}
+
+function vectorOf(node) {
+  return node.vectorDrawList || (node.props && node.props.vectorDrawList);
+}
+
+// A drawing that differs from the previous frame's is still changing (a game canvas), so it gets a one-off key
+// and no cached picture: writing it out as text and recording it would serve this frame only. Once it holds
+// still for a frame it gets its content as the key.
+function vectorContentKey(vec, prev) {
+  if (!vec) return { vecKey: '', changing: false };
+  if (!prev || !prev.vec) return { vecKey: JSON.stringify(vec), changing: false };
+  if (!sameData(prev.vec, vec)) return { vecKey: `changing:${++changingContentSeq}`, changing: true };
+  return { vecKey: prev.changing ? JSON.stringify(vec) : prev.vecKey, changing: false };
+}
+
 // Local-space content fingerprint: excludes presentationTransform, opacity, and world position (r.x, r.y)
 // so transform & opacity animations replay cached local-space SkPictures without re-recording (Invariant 6).
-function computeLocalContentKey(node, r, isRoot) {
+function computeLocalContentKey(node, r, isRoot, vecKey) {
   const st = node.style || {};
   const imgKey = typeof node.imageBase64 === 'string' && node.imageBase64.length > 0 ? imageDataKey(node.imageBase64) : '';
-  const vec = node.vectorDrawList || (node.props && node.props.vectorDrawList);
   const svgStr = node.svgPath || (node.props && node.props.svgPath) || st.svgPath || '';
   const sfSym = node.sfSymbol || node.systemImage || (node.props && (node.props.sfSymbol || node.props.systemImage)) || st.sfSymbol || '';
   const symMode = st.symbolRenderingMode || (node.props && node.props.symbolRenderingMode) || '';
@@ -862,9 +907,31 @@ function computeLocalContentKey(node, r, isRoot) {
     sfSym,
     symMode,
     fgPalette ? JSON.stringify(fgPalette) : '',
-    vec ? JSON.stringify(vec) : '',
+    vecKey,
     showHitboxes && node.testID ? node.testID : '',
   ]);
+}
+
+// Skia drops a recorded picture whose bounds miss the clip. A subtree made only of such pictures can be skipped
+// before any canvas call when all of its bounds miss the painted region; the margin covers Skia's rounding.
+const SKIP_MARGIN = 4;
+function isOutsideFramePaint(node) {
+  const frameKey = framePaintRegion && frameContentKeys.get(node);
+  const reach = frameKey && frameKey.reach;
+  if (!reach) return false;
+  const region = framePaintRegion;
+  return (
+    reach.x > region.x + region.width + SKIP_MARGIN ||
+    reach.y > region.y + region.height + SKIP_MARGIN ||
+    reach.x + reach.width < region.x - SKIP_MARGIN ||
+    reach.y + reach.height < region.y - SKIP_MARGIN
+  );
+}
+
+function sameTransform(a, b) {
+  if (a.opacity !== b.opacity) return false;
+  for (let i = 0; i < 6; i++) if (a.worldMatrix[i] !== b.worldMatrix[i]) return false;
+  return true;
 }
 
 function collectSceneLayerRecords(rootNode, viewportRect, dt) {
@@ -889,8 +956,11 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt) {
     const rawWorldBounds = transformRect2D(worldMatrix, localVisual);
     const clippedWorldBounds = ancestorClip ? intersectRects(rawWorldBounds, ancestorClip) : rawWorldBounds;
     const glassSigma = getGlassBlurSigma(node);
-    const localContentHash = computeLocalContentKey(node, r, isRoot);
-    const transformHash = `${worldMatrix[0].toFixed(4)},${worldMatrix[1].toFixed(4)},${worldMatrix[2].toFixed(2)},${worldMatrix[3].toFixed(4)},${worldMatrix[4].toFixed(4)},${worldMatrix[5].toFixed(2)},${opacity.toFixed(4)}`;
+    const vec = vectorOf(node);
+    const { vecKey, changing } = vectorContentKey(vec, prevNodeRecords && prevNodeRecords.get(nodeKey));
+    const localContentHash = computeLocalContentKey(node, r, isRoot, vecKey);
+    const frameKey = { key: localContentHash, changing, reach: null };
+    frameContentKeys.set(node, frameKey);
 
     const rec = {
       key: nodeKey,
@@ -898,7 +968,11 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt) {
       zIndex: zCounter++,
       worldBounds: clippedWorldBounds,
       localContentHash,
-      transformHash,
+      vec,
+      vecKey,
+      changing,
+      worldMatrix,
+      opacity,
       hasGlass: glassSigma > 0,
       glassSigma,
     };
@@ -916,9 +990,15 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt) {
     }
 
     const children = node.children || [];
+    // Where the subtree can paint; null when some of it is not a recorded picture, or steps a spring as it paints.
+    let reach =
+      isRoot || changing || node.spring || getGlassConfig(node) || localM9[6] !== 0 || localM9[7] !== 0 ? null : rawWorldBounds;
     for (let i = 0; i < children.length; i++) {
-      walk(children[i], false, nodeKey, `${path}.${i}`, childAncestorMatrix, childClip);
+      const childReach = walk(children[i], false, nodeKey, `${path}.${i}`, childAncestorMatrix, childClip);
+      reach = reach && childReach ? unionRects(reach, childReach) : reach && childReach === undefined ? reach : null;
     }
+    frameKey.reach = reach;
+    return reach;
   }
 
   walk(rootNode, true, null, '0', IDENTITY_MATRIX_2D, viewportRect);
@@ -966,7 +1046,7 @@ function computeDirtyUnionForFrame(prevRecords, currRecords, glassLayers, extraD
     if (
       prev.parentKey !== curr.parentKey ||
       prev.localContentHash !== curr.localContentHash ||
-      prev.transformHash !== curr.transformHash
+      !sameTransform(prev, curr)
     ) {
       if (prev.worldBounds) dirtyUnion = unionRects(dirtyUnion, prev.worldBounds);
       if (curr.worldBounds) dirtyUnion = unionRects(dirtyUnion, curr.worldBounds);
@@ -1069,7 +1149,10 @@ function getOrRecordLocalSkPicture(ck, node, r, isRoot) {
   // Backdrop-dependent glass layers and root ambient wallpaper are painted directly against the live surface.
   if (glassCfg || (isRoot && !st.linearGradient && !st.backgroundColor)) return null;
 
-  const key = computeLocalContentKey(node, r, isRoot);
+  const frameKey = frameContentKeys.get(node);
+  if (frameKey && frameKey.changing) return null;
+  // A node painted on its own, outside a frame, has no collected key.
+  const key = frameKey ? frameKey.key : computeLocalContentKey(node, r, isRoot, vectorContentKey(vectorOf(node), null).vecKey);
   const cached = skiaPictureCache.get(key);
   if (cached) {
     cached.lastUsedSeq = ++cacheTouchSeq;
@@ -1091,9 +1174,11 @@ function getOrRecordLocalSkPicture(ck, node, r, isRoot) {
   let picture = null;
   try {
     const recCanvas = recorder.beginRecording(cullRect);
+    isRecordingPicture = true;
     paintNodeLocalContentSkia(ck, recCanvas, node, r, isRoot);
     picture = recorder.finishRecordingAsPicture();
   } finally {
+    isRecordingPicture = false;
     if (typeof recorder.delete === 'function') {
       recorder.delete();
     }
@@ -2190,8 +2275,8 @@ function buildWorkerSkPathForOp(ck, op) {
   try {
     switch (op.type) {
       case 'path': {
-        if (!op.d || typeof op.d !== 'string') return null;
-        let skPath = ck.Path.MakeFromSVGString(op.d);
+        if (!op.d || op.d.length === 0) return null;
+        let skPath = typeof op.d === 'string' ? ck.Path.MakeFromSVGString(op.d) : ck.Path.MakeFromCmds(op.d);
         if (!skPath) {
           console.warn(`[OpenPeach VectorDrawList] Skipping malformed SVG path: "${op.d.slice(0, 80)}"`);
           return null;
@@ -2357,6 +2442,142 @@ function resolveWorkerBlendMode(ck, mode) {
     case 27: return bm.Plus;
     default: return bm.SrcOver;
   }
+}
+
+// Side of the squares a large path is split into, in device pixels.
+// 192 was the fastest of 64, 128, 192 and 256 for the Powderline game on a Galaxy Note20 (Adreno 650).
+const PATH_CELL_PX = 192;
+
+// Ganesh draws a many-point path by building a coverage mask on the CPU, as large as the path's visible part, and
+// uploading it. Only pixels on the outline need that mask. So split a large fill into pixel-aligned cells: cells the
+// outline cannot reach are plain rectangles, and the rest draw the path clipped to them. The clips are not
+// antialiased and share no pixel, so every pixel is painted once with the coverage it had before.
+// Strokes are left whole: Skia picks another way to antialias a clipped stroke, and its edge pixels change.
+function drawPathByCells(skCanvas, ck, path, paint) {
+  // Inside a picture the canvas matrix is not the one that decides device pixels.
+  if (isRecordingPicture || path.countPoints() <= 12) return false;
+  const m = skCanvas.getTotalMatrix();
+  if (m[1] !== 0 || m[3] !== 0 || m[6] !== 0 || m[7] !== 0 || !(m[0] > 0) || !(m[4] > 0)) return false;
+  const b = path.getBounds();
+  const left = Math.max(0, Math.floor(b[0] * m[0] + m[2] - 1));
+  const top = Math.max(0, Math.floor(b[1] * m[4] + m[5] - 1));
+  const right = Math.min(skiaSurfaceWidthPx, Math.ceil(b[2] * m[0] + m[2] + 1));
+  const bottom = Math.min(skiaSurfaceHeightPx, Math.ceil(b[3] * m[4] + m[5] + 1));
+  const cols = Math.ceil((right - left) / PATH_CELL_PX);
+  const rows = Math.ceil((bottom - top) / PATH_CELL_PX);
+  if (!(cols > 0 && rows > 0) || cols * rows < 6) return false;
+
+  const OUTLINE = 1;
+  const INSIDE = 2;
+  const cells = new Uint8Array(cols * rows);
+  // Marks the cells a box reaches, with a pixel to spare.
+  const mark = (x0, y0, x1, y1) => {
+    const c0 = Math.max(0, Math.floor((Math.min(x0, x1) - 1 - left) / PATH_CELL_PX));
+    const c1 = Math.min(cols - 1, Math.floor((Math.max(x0, x1) + 1 - left) / PATH_CELL_PX));
+    const r0 = Math.max(0, Math.floor((Math.min(y0, y1) - 1 - top) / PATH_CELL_PX));
+    const r1 = Math.min(rows - 1, Math.floor((Math.max(y0, y1) + 1 - top) / PATH_CELL_PX));
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) cells[r * cols + c] = OUTLINE;
+  };
+  const markLine = (x0, y0, x1, y1) => {
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) / PATH_CELL_PX));
+    // A line entirely off screen reaches no cell, however long it is.
+    if (Math.max(x0, x1) < left - 1 || Math.min(x0, x1) > right + 1) return;
+    if (Math.max(y0, y1) < top - 1 || Math.min(y0, y1) > bottom + 1) return;
+    for (let i = 0; i < steps; i++) {
+      const t0 = i / steps;
+      const t1 = (i + 1) / steps;
+      mark(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0, x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1);
+    }
+  };
+  const cmds = path.toCmds();
+  let x = 0;
+  let y = 0;
+  let startX = 0;
+  let startY = 0;
+  for (let i = 0; i < cmds.length; ) {
+    const verb = cmds[i++];
+    if (verb === ck.MOVE_VERB) {
+      markLine(x, y, startX, startY); // a fill closes the contour it leaves
+      x = startX = cmds[i++] * m[0] + m[2];
+      y = startY = cmds[i++] * m[4] + m[5];
+    } else if (verb === ck.LINE_VERB) {
+      const nx = cmds[i++] * m[0] + m[2];
+      const ny = cmds[i++] * m[4] + m[5];
+      markLine(x, y, nx, ny);
+      x = nx;
+      y = ny;
+    } else if (verb === ck.QUAD_VERB || verb === ck.CUBIC_VERB) {
+      // A curve stays inside the box around its end and control points.
+      let minX = x;
+      let maxX = x;
+      let minY = y;
+      let maxY = y;
+      for (let n = verb === ck.QUAD_VERB ? 2 : 3; n > 0; n--) {
+        x = cmds[i++] * m[0] + m[2];
+        y = cmds[i++] * m[4] + m[5];
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+      mark(minX, minY, maxX, maxY);
+    } else if (verb === ck.CLOSE_VERB) {
+      markLine(x, y, startX, startY);
+      x = startX;
+      y = startY;
+    } else {
+      return false;
+    }
+  }
+  markLine(x, y, startX, startY);
+
+  // Runs of equal cells along each row, joined with the same run in the row above.
+  const runs = [];
+  let above = [];
+  let outlineCells = 0;
+  for (let r = 0; r < rows; r++) {
+    const current = [];
+    for (let c = 0; c < cols; ) {
+      const kindAt = (col) => {
+        const at = r * cols + col;
+        if (cells[at] === OUTLINE) return OUTLINE;
+        // The middle of the cell's visible part: the outline is not tracked past the edge of the surface.
+        const cx = (left + col * PATH_CELL_PX + Math.min(right, left + (col + 1) * PATH_CELL_PX)) / 2;
+        const cy = (top + r * PATH_CELL_PX + Math.min(bottom, top + (r + 1) * PATH_CELL_PX)) / 2;
+        return path.contains((cx - m[2]) / m[0], (cy - m[5]) / m[4]) ? INSIDE : 0;
+      };
+      const kind = kindAt(c);
+      let end = c + 1;
+      // Between two outline cells every cell of a run lies on the same side of the outline.
+      while (end < cols && (cells[r * cols + end] === OUTLINE) === (kind === OUTLINE)) end++;
+      if (kind === OUTLINE) outlineCells += end - c;
+      if (kind !== 0) {
+        const joined = above.find((run) => run.kind === kind && run.c0 === c && run.c1 === end);
+        if (joined) joined.r1 = r + 1;
+        const run = joined || { kind, c0: c, c1: end, r0: r, r1: r + 1 };
+        if (!joined) runs.push(run);
+        current.push(run);
+      }
+      c = end;
+    }
+    above = current;
+  }
+  if (outlineCells * 2 > cols * rows || runs.length > 24) return false;
+
+  for (const run of runs) {
+    const rect = ck.LTRBRect(
+      (left + run.c0 * PATH_CELL_PX - m[2]) / m[0],
+      (top + run.r0 * PATH_CELL_PX - m[5]) / m[4],
+      (Math.min(right, left + run.c1 * PATH_CELL_PX) - m[2]) / m[0],
+      (Math.min(bottom, top + run.r1 * PATH_CELL_PX) - m[5]) / m[4]
+    );
+    skCanvas.save();
+    skCanvas.clipRect(rect, ck.ClipOp.Intersect, false);
+    if (run.kind === INSIDE) skCanvas.drawPaint(paint);
+    else skCanvas.drawPath(path, paint);
+    skCanvas.restore();
+  }
+  return true;
 }
 
 function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPaint) {
@@ -2568,7 +2789,7 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
       skCanvas.save();
       applyVectorTransformToCanvas(skCanvas, op.transform, objBounds);
       if (fillBundle) {
-        skCanvas.drawPath(skPath, fillBundle.paint);
+        if (!drawPathByCells(skCanvas, ck, skPath, fillBundle.paint)) skCanvas.drawPath(skPath, fillBundle.paint);
       }
       if (strokeBundle) {
         skCanvas.drawPath(skPath, strokeBundle.paint);
@@ -3314,6 +3535,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
 
 function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
   if (!node || (node.style && node.style.hidden === true)) return;
+  if (isOutsideFramePaint(node)) return;
   const r = node.presentationRect || node.modelRect;
   if (!r) return;
 
@@ -3447,7 +3669,12 @@ function renderFrameSkia(frameNumber, dt, options = {}) {
     }
 
     beginSpringFrame();
-    paintNodeSkia(ck, skCanvas, currentScene, true, '0', dt);
+    framePaintRegion = isFullRepaint ? viewportRect : dirtyUnion;
+    try {
+      paintNodeSkia(ck, skCanvas, currentScene, true, '0', dt);
+    } finally {
+      framePaintRegion = null;
+    }
     endSpringFrame();
 
     if (showDamage && currentDamageRects && currentDamageRects.length > 0) {
@@ -3701,10 +3928,42 @@ function renderFrame(frameNumber = 0, options = {}) {
 // 5. Worker Message Bus
 // ---------------------------------------------------------------------------
 let initGeneration = 0;
+let shellPort = null;
 
-self.onmessage = async (event) => {
-  const msg = event.data;
+function bindShellPort(port) {
+  if (shellPort && typeof shellPort.close === 'function') {
+    try {
+      shellPort.onmessage = null;
+      shellPort.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
+  shellPort = port || null;
+  if (shellPort) {
+    shellPort.onmessage = (portEvent) => {
+      void handleCompositorMessage(
+        portEvent ? portEvent.data : null,
+        portEvent ? portEvent.ports : null
+      );
+    };
+    if (typeof shellPort.start === 'function') {
+      shellPort.start();
+    }
+  }
+}
+
+async function handleCompositorMessage(msg, ports) {
   if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'bind_shell_port') {
+    const port = (ports && ports[0]) || msg.port || null;
+    bindShellPort(port);
+    if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+      self.postMessage({ type: 'compositor_shell_bound', ok: Boolean(shellPort) });
+    }
+    return;
+  }
 
   if (msg.type === 'init') {
     const myGen = ++initGeneration;
@@ -3787,7 +4046,11 @@ self.onmessage = async (event) => {
   if (msg.type === 'render') {
     currentScene = msg.scene;
     currentDamageRects = Array.isArray(msg.damageRects) ? msg.damageRects : [];
-    renderFrame(msg.frameNumber || 0, { encodePng: msg.encodePng === true });
+    try {
+      renderFrame(msg.frameNumber || 0, { encodePng: msg.encodePng === true });
+    } finally {
+      self.postMessage({ type: 'render_done' });
+    }
     return;
   }
 
@@ -3811,6 +4074,7 @@ self.onmessage = async (event) => {
 
   if (msg.type === 'dispose') {
     initGeneration += 1;
+    bindShellPort(null);
     detachWebGLContextListeners();
     teardownSkiaResources({ includeFontProvider: msg.includeFontProvider === true });
     canvas = null;
@@ -3842,6 +4106,7 @@ self.onmessage = async (event) => {
   if (msg.type === 'capture_png') {
     const requestId = msg.requestId;
     try {
+      if (webglContextLost) throw new Error('The browser took away the graphics context; the app is not drawn');
       if (canvas && typeof canvas.convertToBlob === 'function') {
         if (currentScene) renderFrame(msg.frameNumber || 0, { encodePng: false });
         const blob = await canvas.convertToBlob({ type: 'image/png' });
@@ -3900,6 +4165,10 @@ self.onmessage = async (event) => {
       ...next,
     });
   }
+}
+
+self.onmessage = (event) => {
+  return handleCompositorMessage(event ? event.data : null, event ? event.ports : null);
 };
 
 if (typeof self !== 'undefined') {

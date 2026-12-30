@@ -358,7 +358,8 @@ function buildDeviceShowcaseScene(preset: DevicePreset): SceneNodeInput {
 describe('Todo 18 — Multi-Device Presets & Chrome', () => {
   test('calibrated presets define exact dimensions, densities, cutouts, and safe areas', () => {
     const presets = listDevicePresets();
-    expect(presets.map((p) => p.id)).toEqual([
+    expect(presets.map((p) => p.id)).toEqual([...VALID_DEVICE_PRESET_IDS]);
+    expect(presets.slice(0, 7).map((p) => p.id)).toEqual([
       'iphone-17-pro',
       'iphone-12-pro',
       'ipad-pro-11',

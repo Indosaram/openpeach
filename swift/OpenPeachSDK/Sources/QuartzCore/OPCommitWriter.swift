@@ -140,6 +140,36 @@ public struct OPCommitText: Equatable, Sendable {
     }
 }
 
+public struct OPCommitGradient: Equatable, Sendable {
+    public enum Geometry: Equatable, Sendable {
+        case linear(start: CGPoint, end: CGPoint)
+        case radial(center: CGPoint, startRadius: Double, endRadius: Double)
+    }
+
+    public struct Stop: Equatable, Sendable {
+        public var location: Double
+        public var color: (Double, Double, Double, Double)
+
+        public init(location: Double, color: (Double, Double, Double, Double)) {
+            self.location = location
+            self.color = color
+        }
+
+        public static func == (lhs: Stop, rhs: Stop) -> Bool {
+            lhs.location == rhs.location && lhs.color == rhs.color
+        }
+    }
+
+    public var geometry: Geometry
+    /// Ascending by location.
+    public var stops: [Stop]
+
+    public init(geometry: Geometry, stops: [Stop]) {
+        self.geometry = geometry
+        self.stops = stops
+    }
+}
+
 public enum OPCommitVectorCommand: Equatable {
     case save
     case restore
@@ -161,6 +191,7 @@ public enum OPCommitVectorCommand: Equatable {
     case drawText(rect: CGRect, text: OPCommitText)
     case drawImage(imageId: UInt32, renderingMode: UInt32, tint: (Double, Double, Double, Double), rect: CGRect)
     case saveLayer(opacity: Double, blendMode: UInt32)
+    case fillGradient(path: CGPath, gradient: OPCommitGradient, fillRule: CGPathFillRule)
 
     public static func == (lhs: OPCommitVectorCommand, rhs: OPCommitVectorCommand) -> Bool {
         switch (lhs, rhs) {
@@ -185,6 +216,8 @@ public enum OPCommitVectorCommand: Equatable {
             return id1 == id2 && m1 == m2 && r1 == r2 && t1.0 == t2.0 && t1.1 == t2.1 && t1.2 == t2.2 && t1.3 == t2.3
         case let (.saveLayer(o1, b1), .saveLayer(o2, b2)):
             return o1 == o2 && b1 == b2
+        case let (.fillGradient(p1, g1, r1), .fillGradient(p2, g2, r2)):
+            return p1 == p2 && g1 == g2 && r1 == r2
         default:
             return false
         }
@@ -571,6 +604,23 @@ public enum OPCommitEncoder {
                 u32(UInt32(OP_VCMD_SAVE_LAYER))
                 f64(opacity)
                 u32(blendMode)
+            case let .fillGradient(fillPath, gradient, fillRule):
+                u32(UInt32(OP_VCMD_FILL_GRADIENT))
+                switch gradient.geometry {
+                case let .linear(start, end):
+                    u32(UInt32(OP_GRADIENT_LINEAR))
+                    quad((Double(start.x), Double(start.y), Double(end.x), Double(end.y)))
+                case let .radial(center, startRadius, endRadius):
+                    u32(UInt32(OP_GRADIENT_RADIAL))
+                    quad((Double(center.x), Double(center.y), startRadius, endRadius))
+                }
+                u32(UInt32(fillRule.rawValue))
+                u32(UInt32(gradient.stops.count))
+                for stop in gradient.stops {
+                    f64(stop.location)
+                    quad(stop.color)
+                }
+                path(fillPath)
             }
         }
 

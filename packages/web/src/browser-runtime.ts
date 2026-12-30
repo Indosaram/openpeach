@@ -72,9 +72,37 @@ import {
   VALID_DEVICE_PRESET_IDS,
   listDevicePresets,
   resolveDevicePreset,
+  resolveDevicePresetWithOptions,
   type DevicePreset,
   type DevicePresetId,
 } from '../../core/src/device-presets.ts';
+import {
+  DEFAULT_DEVICE_SETTINGS,
+  DeviceSettingsStore,
+  toEffectiveThemeEnvironment,
+} from '../../core/src/device-settings.ts';
+import {
+  createA11yDomMirror,
+  installGlobalA11yMirrorHandle,
+} from './a11y-dom-mirror.ts';
+import {
+  createTestBridge,
+  installOpenPeachTestBridge,
+} from './test-bridge.ts';
+import {
+  AgentCursorController,
+  CUPERTINO_SYMBOLS,
+  CanvasBoardController,
+  MATERIAL_SYMBOLS,
+  ThreeDStageController,
+  renderAgentCursorSvg,
+  renderCanvasBoardSvg,
+} from './canvas-controller.ts';
+import {
+  WorkerOrchestrator,
+  detectSharedArrayBufferSupport,
+  probeWebGpuGraphiteSupport,
+} from './worker-orchestrator.ts';
 import {
   NavigationStackController,
   TabViewController,
@@ -117,7 +145,17 @@ import {
   type DeferredPackManifest,
 } from '../../core/src/deferred-pack-client.ts';
 import { SceneCommitApplier, type ResolvedImage } from '../../core/src/scene-commit.ts';
-import { OP_ROLE, OP_TICK, OP_TOUCH_PHASE, type ScreenOrientation } from '../../core/src/scene-commit-format.ts';
+import {
+  OP_ROLE,
+  OP_SCREEN_METRICS,
+  OP_STATUS,
+  OP_STYLE,
+  OP_TICK,
+  OP_TOUCH_PHASE,
+  screenMetricsFromDevicePreset,
+  writeScreenMetrics,
+  type ScreenOrientation,
+} from '../../core/src/scene-commit-format.ts';
 import * as ReactNativeRuntime from '../../react-native/src/index.ts';
 import { createFabricRoot, type FabricRoot } from '../../react-native/src/fabric-renderer.ts';
 import * as MockBusBridge from '../../react-native/src/runtime/mock-bus.ts';
@@ -265,70 +303,11 @@ import {
   type MountedGitHubDispatchPanel,
   type ResolvedGitHubOAuthConfig,
 } from './github-dispatch-client.ts';
-import {
-  DEFAULT_PROVIDER_CONFIG,
-  DEFAULT_STUDIO_QUICK_MODS,
-  STUDIO_PROVIDER_STORAGE_KEY,
-  StudioUiController,
-  buildApiProviderConfig,
-  createStudioUiController,
-  formatDurationSeconds,
-  formatEditChipText,
-  loadStoredProviderConfig,
-  mountIosStudioPanel,
-  normalizeProviderConfig,
-  saveStoredProviderConfig,
-  type MountIosStudioPanelOptions,
-  type MountedIosStudioPanel,
-  type StudioBuildStatus,
-  type StudioChatApiMessage,
-  type StudioChatApiProviderConfig,
-  type StudioChatEntry,
-  type StudioClipboardLike,
-  type StudioFetchLike,
-  type StudioGameTemplateSummary,
-  type StudioLlmProviderKind,
-  type StudioProviderConfig,
-  type StudioQuickMod,
-  type StudioStatusResponse,
-  type StudioStorageLike,
-  type StudioTab,
-  type StudioUiControllerOptions,
-  type StudioUiListener,
-  type StudioUiState,
-} from './studio-ui-controller.ts';
+import { LatestFrameQueue, LivePreview, encodePreviewImage } from './live-preview.ts';
+import { openStudioAccess } from './studio-ui-controller.ts';
+import { mountIosStudioPanel } from './studio-ui-panel.ts';
 
 export {
-  DEFAULT_PROVIDER_CONFIG,
-  DEFAULT_STUDIO_QUICK_MODS,
-  STUDIO_PROVIDER_STORAGE_KEY,
-  StudioUiController,
-  buildApiProviderConfig,
-  createStudioUiController,
-  formatDurationSeconds,
-  formatEditChipText,
-  loadStoredProviderConfig,
-  mountIosStudioPanel,
-  normalizeProviderConfig,
-  saveStoredProviderConfig,
-  type MountIosStudioPanelOptions,
-  type MountedIosStudioPanel,
-  type StudioBuildStatus,
-  type StudioChatApiMessage,
-  type StudioChatApiProviderConfig,
-  type StudioChatEntry,
-  type StudioClipboardLike,
-  type StudioFetchLike,
-  type StudioGameTemplateSummary,
-  type StudioLlmProviderKind,
-  type StudioProviderConfig,
-  type StudioQuickMod,
-  type StudioStatusResponse,
-  type StudioStorageLike,
-  type StudioTab,
-  type StudioUiControllerOptions,
-  type StudioUiListener,
-  type StudioUiState,
   DAEMON_PROTOCOL_VERSION,
   DAEMON_ROUTES,
   DAEMON_STORAGE_KEYS,
@@ -776,6 +755,14 @@ export function createBrowserScrollController(
   };
 }
 
+/**
+ * Core `resolveDevicePreset` keeps only the id of a preset object. The toolbar's iPhone SE and iPad
+ * Air share an id with a larger device, so a preset object is used as it is here.
+ */
+function toDevicePreset(device?: DevicePresetId | DevicePreset): DevicePreset {
+  return typeof device === 'object' ? device : resolveDevicePreset(device);
+}
+
 export async function createBrowserLandmarksRuntime(options?: {
   device?: DevicePresetId | DevicePreset;
   width?: number;
@@ -792,7 +779,7 @@ export async function createBrowserLandmarksRuntime(options?: {
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
       : Date.now();
-  let activePreset = resolveDevicePreset(options?.device);
+  let activePreset = toDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
   const wasmUrl = options?.wasmUrl ?? '/openpeach_landmarks.wasm';
@@ -1522,7 +1509,7 @@ export async function createBrowserLandmarksRuntime(options?: {
     },
     getInteractiveRects,
     setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
-      activePreset = resolveDevicePreset(nextDevice);
+      activePreset = toDevicePreset(nextDevice);
       width = activePreset.width;
       height = activePreset.height;
       scrollController.setBounds(scrollController.getState().maxScroll, height);
@@ -1566,7 +1553,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
   dynamicTypeScale?: number;
 }) {
   await ensureBrowserSkiaTextMeasurer();
-  let activePreset = resolveDevicePreset(options?.device);
+  let activePreset = toDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
   let theme: ThemeEnvironment = normalizeThemeEnvironment({
@@ -2084,7 +2071,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
       };
     },
     setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
-      activePreset = resolveDevicePreset(nextDevice);
+      activePreset = toDevicePreset(nextDevice);
       width = activePreset.width;
       height = activePreset.height;
       return buildScene();
@@ -2299,7 +2286,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   dynamicTypeScale?: number;
 }) {
   await ensureBrowserSkiaTextMeasurer();
-  let activePreset = resolveDevicePreset(options?.device);
+  let activePreset = toDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
   let theme: ThemeEnvironment = normalizeThemeEnvironment({
@@ -3472,7 +3459,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     },
     getInteractiveRects,
     setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
-      activePreset = resolveDevicePreset(nextDevice);
+      activePreset = toDevicePreset(nextDevice);
       width = activePreset.width;
       height = activePreset.height;
       statusBarHeight = activePreset.statusBarHeight;
@@ -3800,7 +3787,7 @@ export async function createBrowserC3DemoRuntime(options?: {
   onRender?: (result: BrowserRenderResult) => void;
 }) {
   await ensureBrowserSkiaTextMeasurer();
-  let activePreset = resolveDevicePreset(options?.device);
+  let activePreset = toDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
   let theme: ThemeEnvironment = normalizeThemeEnvironment({
@@ -4672,7 +4659,7 @@ export async function createBrowserC3DemoRuntime(options?: {
   }
 
   function setDevice(device: DevicePresetId | DevicePreset): BrowserRenderResult {
-    activePreset = resolveDevicePreset(device);
+    activePreset = toDevicePreset(device);
     width = activePreset.width;
     height = activePreset.height;
     statusBarHeight = activePreset.statusBarHeight;
@@ -5529,7 +5516,7 @@ export async function createBrowserReactNativeAppRuntime(
   const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
   (globalThis as any).__OPENPEACH_PREVIEW_ID__ = sanitizedPreviewId;
 
-  let activePreset = resolveDevicePreset(options.device);
+  let activePreset = toDevicePreset(options.device);
   let width = options.width ?? activePreset.width;
   let height = options.height ?? activePreset.height;
   let theme: ThemeEnvironment = normalizeThemeEnvironment({
@@ -5910,7 +5897,7 @@ export async function createBrowserReactNativeAppRuntime(
     },
     setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
       const prevSafeArea = activePreset.safeArea;
-      activePreset = resolveDevicePreset(nextDevice);
+      activePreset = toDevicePreset(nextDevice);
       ExpoExtendedBridge.applyDeviceToExpoBridges(activePreset);
       width = activePreset.width;
       height = activePreset.height;
@@ -6538,7 +6525,7 @@ export async function createBrowserFrameworkRuntime(
       : Date.now();
   const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
 
-  let activePreset = resolveDevicePreset(options.device);
+  let activePreset = toDevicePreset(options.device);
   let orientation: ScreenOrientation = options.orientation ?? 'portrait';
   let width = options.width ?? (orientation === 'portrait' ? activePreset.width : activePreset.height);
   let height = options.height ?? (orientation === 'portrait' ? activePreset.height : activePreset.width);
@@ -6593,6 +6580,28 @@ export async function createBrowserFrameworkRuntime(
     registerFont: options.registerFont,
     deferredPackLoader,
     hostImports: options.hostImports,
+    // The core host writes metrics for the preset's id; this app must see the exact device instead.
+    // This option is the one that hands a host import the instance's memory.
+    swiftDataHost: {
+      createWasmHostImports: (getMemoryU8) => ({
+        op_screen_metrics: (outPtr: number): number => {
+          const memory = getMemoryU8();
+          const offset = outPtr >>> 0;
+          if (offset + OP_SCREEN_METRICS.SIZE > memory.byteLength) {
+            return OP_STATUS.INVALID;
+          }
+          writeScreenMetrics(
+            new DataView(memory.buffer, memory.byteOffset, memory.byteLength),
+            offset,
+            screenMetricsFromDevicePreset(activePreset, {
+              orientation,
+              userInterfaceStyle: theme.colorScheme === 'dark' ? OP_STYLE.DARK : OP_STYLE.LIGHT,
+            })
+          );
+          return OP_STATUS.OK;
+        },
+      }),
+    },
     ...({
       onAudioCommand: (cmd: string | Record<string, unknown>) => audioEngine.handleCommand(cmd),
     } as Record<string, unknown>),
@@ -6762,8 +6771,12 @@ export async function createBrowserFrameworkRuntime(
       const needs = runTick();
       return buildFrame(undefined, needs);
     },
-    setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
-      activePreset = resolveDevicePreset(nextDevice);
+    setDevice(
+      nextDevice: DevicePresetId | DevicePreset,
+      nextOrientation: ScreenOrientation = orientation
+    ): BrowserRenderResult {
+      activePreset = toDevicePreset(nextDevice);
+      orientation = nextOrientation;
       width = orientation === 'portrait' ? activePreset.width : activePreset.height;
       height = orientation === 'portrait' ? activePreset.height : activePreset.width;
       wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
@@ -7002,6 +7015,24 @@ if (typeof window !== 'undefined') {
     VALID_DEVICE_PRESET_IDS,
     listDevicePresets,
     resolveDevicePreset,
+    resolveDevicePresetWithOptions,
+    DEFAULT_DEVICE_SETTINGS,
+    DeviceSettingsStore,
+    toEffectiveThemeEnvironment,
+    createA11yDomMirror,
+    installGlobalA11yMirrorHandle,
+    createTestBridge,
+    installOpenPeachTestBridge,
+    CanvasBoardController,
+    AgentCursorController,
+    ThreeDStageController,
+    CUPERTINO_SYMBOLS,
+    MATERIAL_SYMBOLS,
+    renderCanvasBoardSvg,
+    renderAgentCursorSvg,
+    WorkerOrchestrator,
+    detectSharedArrayBufferSupport,
+    probeWebGpuGraphiteSupport,
     buildDeviceStatusBar,
     buildDeviceChromeOverlay,
     buildHomeIndicator,
@@ -7051,13 +7082,11 @@ if (typeof window !== 'undefined') {
     resolveGitHubOAuthConfig,
     validateGitHubHtmlUrl,
     mountStudioRemoteConsole,
-    StudioUiController,
-    createStudioUiController,
     mountIosStudioPanel,
-    STUDIO_PROVIDER_STORAGE_KEY,
-    DEFAULT_STUDIO_QUICK_MODS,
-    buildApiProviderConfig,
-    formatEditChipText,
+    openStudioAccess,
+    LivePreview,
+    LatestFrameQueue,
+    encodePreviewImage,
     GPS_PRESETS,
     NETWORK_PRESETS,
     SENSOR_PRESETS,

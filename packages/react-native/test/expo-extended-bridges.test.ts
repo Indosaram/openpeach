@@ -435,7 +435,7 @@ describe('Todo 10: 10 High-Frequency Expo SDK Bridges & Mock Control Panel UI', 
     });
 
     test('expo-device identity follows each device preset and resets to the default preset', () => {
-      const expected = {
+      const expectedOriginal = {
         'iphone-17-pro': { osName: 'iOS', deviceType: DeviceType.PHONE },
         'iphone-12-pro': { osName: 'iOS', deviceType: DeviceType.PHONE },
         'ipad-pro-11': { osName: 'iPadOS', deviceType: DeviceType.TABLET },
@@ -444,14 +444,31 @@ describe('Todo 10: 10 High-Frequency Expo SDK Bridges & Mock Control Panel UI', 
         'macos-desktop': { osName: 'macOS', deviceType: DeviceType.DESKTOP },
         'windows-desktop': { osName: 'Windows', deviceType: DeviceType.DESKTOP },
       } as const;
+      const expectedOsNameByOs = {
+        ios: 'iOS',
+        ipados: 'iPadOS',
+        android: 'Android',
+        macos: 'macOS',
+        windows: 'Windows',
+      } as const;
+      const expectedDeviceTypeByFormFactor = {
+        phone: DeviceType.PHONE,
+        tablet: DeviceType.TABLET,
+        desktop: DeviceType.DESKTOP,
+      } as const;
       for (const preset of listDevicePresets()) {
         configureExpoDevice(expoDeviceStateFromPreset(preset));
         expect(ExpoDevice.brand).toBe(preset.brand);
         expect(ExpoDevice.manufacturer).toBe(preset.manufacturer);
         expect(ExpoDevice.modelName).toBe(preset.modelName);
         expect(ExpoDevice.osVersion).toBe(preset.osVersion);
-        expect(ExpoDevice.osName).toBe(expected[preset.id].osName);
-        expect(ExpoDevice.deviceType).toBe(expected[preset.id].deviceType);
+        expect(ExpoDevice.osName).toBe(expectedOsNameByOs[preset.os]);
+        expect(ExpoDevice.deviceType).toBe(expectedDeviceTypeByFormFactor[preset.formFactor]);
+        if (preset.id in expectedOriginal) {
+          const explicit = expectedOriginal[preset.id as keyof typeof expectedOriginal];
+          expect(ExpoDevice.osName).toBe(explicit.osName);
+          expect(ExpoDevice.deviceType).toBe(explicit.deviceType);
+        }
       }
       resetExtendedBridges();
       expect(ExpoDevice.modelName).toBe(resolveDevicePreset().modelName);

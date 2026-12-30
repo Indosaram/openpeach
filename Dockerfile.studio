@@ -1,10 +1,11 @@
-# OpenPeach "Develop iOS in iOS" Studio — Cross-Platform Docker Image (Windows / Linux / Cloud)
-# Runs Swift 6 + SwiftWasm SDK + Bun with zero macOS / Xcode dependency.
+# OpenPeach Studio: cross-platform Docker image (Windows / Linux / cloud)
+# Runs Swift, the Swift SDK for WebAssembly and Bun with no macOS or Xcode.
+# The compiler and the WebAssembly SDK must be the same release.
 
-FROM swift:6.1-noble
+FROM swift:6.4.3-noble
 
-ARG SWIFT_WASM_SDK_URL=""
-ARG BUN_VERSION="latest"
+ARG SWIFT_WASM_SDK_URL="https://download.swift.org/swift-6.4.3-release/wasm-sdk/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE_wasm.artifactbundle.tar.gz"
+ARG SWIFT_WASM_SDK_CHECKSUM="5f24408dc9737ce4cb23b7e3ed4306cabfa02cc02f22ab260b14579b955d4b12"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BUN_INSTALL=/root/.bun \
@@ -22,23 +23,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install Bun
 RUN curl -fsSL https://bun.sh/install | bash
 
-# Optionally install the Swift WebAssembly SDK at build time if SWIFT_WASM_SDK_URL is provided
-RUN if [ -n "$SWIFT_WASM_SDK_URL" ]; then \
-      swift sdk install "$SWIFT_WASM_SDK_URL"; \
-    fi
+RUN swift sdk install "$SWIFT_WASM_SDK_URL" --checksum "$SWIFT_WASM_SDK_CHECKSUM"
 
 WORKDIR /app
-COPY package.json bun.lock* ./
+COPY package.json bun.lock tsconfig.json ./
 COPY packages ./packages
 COPY swift ./swift
 COPY scripts ./scripts
 COPY examples ./examples
+# Favicons and the web app manifest that the Studio page links to
+COPY docs/favicon.ico docs/favicon.svg docs/apple-touch-icon.png docs/site.webmanifest docs/icon-*.png ./docs/
 
-RUN bun install --frozen-lockfile || bun install
-RUN bun run build:cli
+RUN bun install --frozen-lockfile
 RUN mkdir -p /cache/swiftwasm
 
 EXPOSE 4173
 
-# Default: launch Powderline Snowboarding Studio bound to 0.0.0.0 for iPhone LAN access
+# Requests from the host reach the container over its network, so they need the key that the log
+# prints at start: open http://localhost:4173/?key=<key>
 CMD ["bun", "run", "packages/cli/src/cli.ts", "studio", "examples/powderline-game", "--host", "0.0.0.0", "--port", "4173"]

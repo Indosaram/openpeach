@@ -102,7 +102,8 @@ export {
 
 const DEFAULT_WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
 const DEFAULT_SWIFT_SDK = 'swift-6.4.3-RELEASE_wasm';
-const BRIDGE_GENERATOR_VERSION = 'openpeach-swiftwasm-bridge-v2';
+// v3: artifacts cached before sources were hashed as staged may hold another revision's code.
+const BRIDGE_GENERATOR_VERSION = 'openpeach-swiftwasm-bridge-v3';
 const TARGET_NAME = 'OpenPeachWasmApp';
 
 export const OPENPEACH_SDK_PRODUCTS = [
@@ -3354,7 +3355,8 @@ function syncLocalPackageTargets(
   localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[],
   activeNonLocalTargetNames: ReadonlySet<string>,
   pipeline: SwiftPipeline = 'framework'
-): void {
+): StagedSwiftSource[] {
+  const staged: StagedSwiftSource[] = [];
   const sourcesRoot = path.join(cacheDir, 'Sources');
   fs.mkdirSync(sourcesRoot, { recursive: true });
 
@@ -3405,6 +3407,7 @@ function syncLocalPackageTargets(
       }
       const transformed = sanitizeSwiftSourceForWasm(raw, pipeline);
       writeFileIfChanged(destPath, transformed);
+      staged.push({ stagedPath: destPath, sourcePath: entry.absSrc, raw, transformed });
     }
 
     // Scan `.xcassets` inside the local target's sourceDir to emit GeneratedAssetSymbols.swift
@@ -3448,6 +3451,7 @@ function syncLocalPackageTargets(
       }
     }
   }
+  return staged;
 }
 
 function syncAppSources(
@@ -3455,7 +3459,8 @@ function syncAppSources(
   scan: ScannedSwiftUIProject,
   pipeline: SwiftPipeline = 'framework',
   excluded?: { ownedFiles: ReadonlySet<string>; localPackageDirs: readonly string[] }
-): void {
+): StagedSwiftSource[] {
+  const staged: StagedSwiftSource[] = [];
   const appSourcesRoot = path.join(cacheDir, 'Sources', TARGET_NAME, 'AppSources');
   fs.mkdirSync(appSourcesRoot, { recursive: true });
 
@@ -3496,6 +3501,7 @@ function syncAppSources(
       primaryEntryResolved === null || path.resolve(entry.absSrc) === primaryEntryResolved;
     const transformed = sanitizeSwiftSourceForWasm(raw, pipeline, isPrimaryEntryFile);
     writeFileIfChanged(destPath, transformed);
+    staged.push({ stagedPath: destPath, sourcePath: entry.absSrc, raw, transformed });
   }
 
   // Emit Xcode 15/16-compatible GeneratedAssetSymbols.swift from scanned .xcassets catalogs
@@ -3518,6 +3524,7 @@ function syncAppSources(
       fs.rmSync(existing, { force: true });
     }
   }
+  return staged;
 }
 
 function frameworkNeedsSynthesizedEntry(scan: ScannedSwiftUIProject): boolean {
@@ -3597,6 +3604,97 @@ function parseSwiftDiagnostics(output: string): SwiftCompilerDiagnostic[] {
     });
   }
   return diagnostics;
+}
+
+/** A project source and the copy of it the compiler reads. */
+interface StagedSwiftSource {
+  stagedPath: string;
+  sourcePath: string;
+  raw: string;
+  transformed: string;
+}
+
+/**
+ * Line of the project file that line `stagedLine` of its staged copy came from. Staging rewrites
+ * some lines and adds or drops others, so count from the nearest line that both files hold once.
+ */
+function sourceLineFor(source: StagedSwiftSource, stagedLine: number): number {
+  if (source.raw === source.transformed) return stagedLine;
+  const rawLines = source.raw.split('\n');
+  const stagedLines = source.transformed.split('\n');
+  const uniqueLines = (lines: string[]) => {
+    const seen = new Map<string, number>();
+    lines.forEach((text, index) => seen.set(text, seen.has(text) ? -1 : index));
+    return seen;
+  };
+  const rawUnique = uniqueLines(rawLines);
+  const stagedUnique = uniqueLines(stagedLines);
+  const anchorAt = (index: number): number | null => {
+    const text = stagedLines[index] ?? '';
+    const rawIndex = rawUnique.get(text) ?? -1;
+    return rawIndex >= 0 && stagedUnique.get(text) === index ? rawIndex : null;
+  };
+
+  const index = stagedLine - 1;
+  let above = -1;
+  let rawAbove = -1;
+  for (let i = index; i >= 0; i--) {
+    const anchor = anchorAt(i);
+    if (anchor !== null) {
+      above = i;
+      rawAbove = anchor;
+      break;
+    }
+  }
+  if (above === index) return rawAbove + 1;
+  let below = stagedLines.length;
+  let rawBelow = rawLines.length;
+  for (let i = index + 1; i < stagedLines.length; i++) {
+    const anchor = anchorAt(i);
+    if (anchor !== null) {
+      below = i;
+      rawBelow = anchor;
+      break;
+    }
+  }
+  const fromAbove = rawAbove + (index - above);
+  const fromBelow = rawBelow - (below - index);
+  const matches = (candidate: number) => rawLines[candidate] === stagedLines[index];
+  const picked = !matches(fromAbove) && matches(fromBelow) ? fromBelow : fromAbove;
+  return Math.max(rawAbove + 1, Math.min(picked, rawBelow - 1, rawLines.length - 1)) + 1;
+}
+
+/** Compiler diagnostics with staged copies named as the project files they were made from. */
+function parseProjectDiagnostics(
+  output: string,
+  projectRoot: string,
+  cacheDir: string,
+  staged: readonly StagedSwiftSource[]
+): SwiftCompilerDiagnostic[] {
+  const byRelativePath = new Map(
+    staged.map((source) => [path.relative(cacheDir, source.stagedPath), source])
+  );
+  const roots = [cacheDir, fs.existsSync(cacheDir) ? fs.realpathSync(cacheDir) : cacheDir];
+  const seen = new Set<string>();
+  const located: SwiftCompilerDiagnostic[] = [];
+  for (const diagnostic of parseSwiftDiagnostics(output)) {
+    const source = roots
+      .map((root) => byRelativePath.get(path.relative(root, diagnostic.file)))
+      .find((match) => match !== undefined);
+    const entry = source
+      ? {
+          ...diagnostic,
+          file: path.relative(projectRoot, source.sourcePath).split(path.sep).join('/'),
+          line: sourceLineFor(source, diagnostic.line),
+        }
+      : diagnostic;
+    // SwiftPM prints a diagnostic again for every module that sees the file.
+    const key = JSON.stringify(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    located.push(entry);
+  }
+  return located;
 }
 
 function syncSdkTargetSymlinks(cacheDir: string, discoveredTargets: DiscoveredSdkTarget[]): void {
@@ -3839,9 +3937,9 @@ export function computeProjectSwiftWasmContentHash(
 
 function planSwiftWasmBuild(
   projectDir: string,
-  options: BuildSwiftWasmOptions
+  options: BuildSwiftWasmOptions,
+  started = performance.now()
 ): SwiftWasmBuildPlan {
-  const started = performance.now();
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const cacheRoot = path.resolve(
     options.cacheRoot ?? path.join(workspaceRoot, '.build/swiftwasm-cache')
@@ -4035,7 +4133,7 @@ function planSwiftWasmBuild(
     writeFileIfChanged(path.join(cacheDir, 'Package.swift'), packageSwiftContent);
     const bridgePath = path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift');
 
-    syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
+    const stagedSources = syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
     if (needsWasiDarwinShim) {
       const wasiDarwinSrc = path.join(workspaceRoot, 'swift', 'OpenPeachSDK', 'Sources', 'WasiDarwin', 'Darwin.swift');
       if (fs.existsSync(wasiDarwinSrc)) {
@@ -4044,7 +4142,7 @@ function planSwiftWasmBuild(
         ensureSymlink(path.join(darwinDestDir, 'Darwin.swift'), wasiDarwinSrc);
       }
     }
-    syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles);
+    stagedSources.push(...syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles));
     const fwBridge = generateFrameworkWasmBridgeSwift(scan);
     if (fwBridge !== null) {
       writeFileIfChanged(bridgePath, fwBridge);
@@ -4137,6 +4235,7 @@ function planSwiftWasmBuild(
     return {
       getSwiftPmInvocation,
       resourceFiles,
+      stagedSources,
       directLinkInput,
       sdkLinkManifestPath,
       sdkScratchPath: sdkPrebuilt?.scratchPath,
@@ -4168,7 +4267,7 @@ function planSwiftWasmBuild(
       fs.rmSync(cachedWasmPath, { force: true });
       fs.rmSync(cacheMetaPath, { force: true });
       const combined = [stderr, stdout].filter(Boolean).join('\n');
-      const diagnostics = parseSwiftDiagnostics(combined);
+      const diagnostics = parseProjectDiagnostics(combined, scan.rootDir, cacheDir, prepared.stagedSources);
       const firstErr = diagnostics.find((d) => d.severity === 'error');
       const summary = firstErr
         ? `${firstErr.file}:${firstErr.line}:${firstErr.column}: ${firstErr.message}`
@@ -4318,14 +4417,43 @@ function planSwiftWasmBuild(
         ? buildHitResult(sharedCachePath)
         : null,
     prepare,
+    stagedSourcesAreCurrent: () =>
+      scanSwiftUIProject(projectDir, { env: options.env }).sourceSha256 === scan.sourceSha256,
+    replan: () => planSwiftWasmBuild(projectDir, options, started),
     locateBuiltWasm,
     complete,
   };
 }
 
+/** Restaging only repeats when a source was saved within the milliseconds a staging pass takes. */
+const MAX_STAGING_PASSES = 10;
+
+/**
+ * Stages the sources for a compile while the build lock is held. A plan made before the wait for
+ * the lock, or a file saved during staging, would put one revision's code under another's hash, so
+ * plan again until the staged copy is the one that was hashed.
+ */
+function stageUnderLock(
+  initial: SwiftWasmBuildPlan,
+  sdkPrebuilt: OpenPeachSdkPrebuiltResult | undefined
+): { plan: SwiftWasmBuildPlan; hit: SwiftWasmBuildResult } | { plan: SwiftWasmBuildPlan; prepared: PreparedSwiftWasmCompile } {
+  let plan = initial;
+  for (let pass = 0; pass < MAX_STAGING_PASSES; pass++) {
+    if (!plan.stagedSourcesAreCurrent()) {
+      plan = plan.replan();
+    }
+    const hit = plan.lockedHit();
+    if (hit) return { plan, hit };
+    const prepared = plan.prepare(sdkPrebuilt);
+    if (plan.stagedSourcesAreCurrent()) return { plan, prepared };
+  }
+  throw new Error('The project sources kept changing while they were being copied for the build');
+}
+
 interface PreparedSwiftWasmCompile {
   getSwiftPmInvocation: () => { args: string[]; commandStr: string };
   resourceFiles: Record<string, string>;
+  stagedSources: readonly StagedSwiftSource[];
   directLinkInput?: DirectLinkBuildInput;
   sdkLinkManifestPath?: string;
   sdkScratchPath?: string;
@@ -4352,6 +4480,10 @@ interface SwiftWasmBuildPlan {
   lockedHit: () => SwiftWasmBuildResult | null;
   /** Writes the ephemeral SwiftPM package and returns the compiler invocation. */
   prepare: (sdkPrebuilt?: OpenPeachSdkPrebuiltResult) => PreparedSwiftWasmCompile;
+  /** Whether the project on disk still has the sources this plan was hashed from. */
+  stagedSourcesAreCurrent: () => boolean;
+  /** The same build planned from the sources on disk now. */
+  replan: () => SwiftWasmBuildPlan;
   /** Returns path to the newly built `.wasm` in `<cacheDir>/.build/release`. */
   locateBuiltWasm: () => string | null;
   /** Validates compiler output and commits the `.wasm` into the caches. */
@@ -4547,7 +4679,7 @@ function planEmbeddedSwiftWasmBuild(
   };
 }
 
-function stageEmbeddedSwiftPackage(plan: EmbeddedBuildPlan): Record<string, string> {
+function stageEmbeddedSwiftPackage(plan: EmbeddedBuildPlan): StagedEmbeddedPackage {
   const targetSourcesDir = path.join(plan.embeddedCacheDir, 'Sources', TARGET_NAME);
   fs.mkdirSync(targetSourcesDir, { recursive: true });
   writeFileIfChanged(
@@ -4557,18 +4689,64 @@ function stageEmbeddedSwiftPackage(plan: EmbeddedBuildPlan): Record<string, stri
 
   const stagedEntries = computeStagedSwiftRelativePaths(plan.scan.rootDir, plan.scan.swiftSources);
   const expectedFiles = new Set<string>();
+  const stagedSources: StagedSwiftSource[] = [];
   for (const entry of stagedEntries) {
     const destPath = path.join(targetSourcesDir, entry.stagedRelPosix);
     expectedFiles.add(destPath);
     const content = fs.readFileSync(entry.absSrc, 'utf8');
     writeFileIfChanged(destPath, content);
+    stagedSources.push({ stagedPath: destPath, sourcePath: entry.absSrc, raw: content, transformed: content });
   }
   for (const existing of collectFilesRecursive(targetSourcesDir)) {
     if (!expectedFiles.has(existing)) {
       fs.rmSync(existing, { force: true });
     }
   }
-  return syncJsonResources(plan.embeddedCacheDir, plan.scan);
+  return { resourceFiles: syncJsonResources(plan.embeddedCacheDir, plan.scan), stagedSources };
+}
+
+interface StagedEmbeddedPackage {
+  resourceFiles: Record<string, string>;
+  stagedSources: readonly StagedSwiftSource[];
+}
+
+type EmbeddedBuildOutcome =
+  | { ok: true; result: SwiftWasmBuildResult }
+  | { ok: false; diagnostic: EmbeddedFallbackDiagnostic; compilerDiagnostics?: SwiftCompilerDiagnostic[] };
+
+/** The Embedded Swift counterpart of {@link stageUnderLock}. */
+function stageEmbeddedUnderLock(
+  initial: EmbeddedBuildPlan,
+  replan: () => EmbeddedPlanAttempt
+): { outcome: EmbeddedBuildOutcome } | { plan: EmbeddedBuildPlan; staged: StagedEmbeddedPackage } {
+  const isCurrent = (candidate: EmbeddedBuildPlan) =>
+    scanSwiftUIProject(candidate.scan.rootDir).sourceSha256 === candidate.scan.sourceSha256;
+  let plan = initial;
+  for (let pass = 0; pass < MAX_STAGING_PASSES; pass++) {
+    if (!isCurrent(plan)) {
+      const attempt = replan();
+      if (attempt.kind === 'fallback') return { outcome: { ok: false, diagnostic: attempt.diagnostic } };
+      plan = attempt.plan;
+    }
+    if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
+      const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
+      return {
+        outcome: {
+          ok: true,
+          result: finalizeEmbeddedBuildResult(
+            plan,
+            plan.sharedCachePath,
+            true,
+            plan.wasmOptMode !== 'off',
+            resourceFiles
+          ),
+        },
+      };
+    }
+    const staged = stageEmbeddedSwiftPackage(plan);
+    if (isCurrent(plan)) return { plan, staged };
+  }
+  throw new Error('The project sources kept changing while they were being copied for the build');
 }
 
 function finalizeEmbeddedBuildResult(
@@ -4632,40 +4810,31 @@ function locateEmbeddedBuiltWasm(embeddedCacheDir: string): string | null {
 }
 
 function buildEmbeddedSwiftWasmSync(
-  plan: EmbeddedBuildPlan
-): { ok: true; result: SwiftWasmBuildResult } | { ok: false; diagnostic: EmbeddedFallbackDiagnostic } {
-  fs.mkdirSync(plan.sharedCacheDir, { recursive: true });
-  if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
-    const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
+  initialPlan: EmbeddedBuildPlan,
+  replan: () => EmbeddedPlanAttempt
+): EmbeddedBuildOutcome {
+  fs.mkdirSync(initialPlan.sharedCacheDir, { recursive: true });
+  if (!initialPlan.forceRebuild && hasValidWasmMagic(initialPlan.sharedCachePath)) {
+    const resourceFiles = syncJsonResources(initialPlan.embeddedCacheDir, initialPlan.scan);
     return {
       ok: true,
       result: finalizeEmbeddedBuildResult(
-        plan,
-        plan.sharedCachePath,
+        initialPlan,
+        initialPlan.sharedCachePath,
         true,
-        plan.wasmOptMode !== 'off',
+        initialPlan.wasmOptMode !== 'off',
         resourceFiles
       ),
     };
   }
 
   return withBuildLock(
-    plan.lockPath,
+    initialPlan.lockPath,
     (lock) => {
-      if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
-        const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
-        return {
-          ok: true as const,
-          result: finalizeEmbeddedBuildResult(
-            plan,
-            plan.sharedCachePath,
-            true,
-            plan.wasmOptMode !== 'off',
-            resourceFiles
-          ),
-        };
-      }
-      const resourceFiles = stageEmbeddedSwiftPackage(plan);
+      const current = stageEmbeddedUnderLock(initialPlan, replan);
+      if ('outcome' in current) return current.outcome;
+      const { plan } = current;
+      const { resourceFiles, stagedSources } = current.staged;
       lock.refresh();
       const proc = Bun.spawnSync(plan.swiftBuildArgs, {
         cwd: plan.workspaceRoot,
@@ -4686,6 +4855,12 @@ function buildEmbeddedSwiftWasmSync(
             details: [firstLine],
             fallbackSdk: DEFAULT_SWIFT_SDK,
           },
+          compilerDiagnostics: parseProjectDiagnostics(
+            combined,
+            plan.scan.rootDir,
+            plan.embeddedCacheDir,
+            stagedSources
+          ),
         };
       }
 
@@ -4754,47 +4929,36 @@ function buildEmbeddedSwiftWasmSync(
         ),
       };
     },
-    plan.lockOptions
+    initialPlan.lockOptions
   );
 }
 
 async function buildEmbeddedSwiftWasmAsync(
-  plan: EmbeddedBuildPlan
-): Promise<
-  { ok: true; result: SwiftWasmBuildResult } | { ok: false; diagnostic: EmbeddedFallbackDiagnostic }
-> {
-  fs.mkdirSync(plan.sharedCacheDir, { recursive: true });
-  if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
-    const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
+  initialPlan: EmbeddedBuildPlan,
+  replan: () => EmbeddedPlanAttempt
+): Promise<EmbeddedBuildOutcome> {
+  fs.mkdirSync(initialPlan.sharedCacheDir, { recursive: true });
+  if (!initialPlan.forceRebuild && hasValidWasmMagic(initialPlan.sharedCachePath)) {
+    const resourceFiles = syncJsonResources(initialPlan.embeddedCacheDir, initialPlan.scan);
     return {
       ok: true,
       result: finalizeEmbeddedBuildResult(
-        plan,
-        plan.sharedCachePath,
+        initialPlan,
+        initialPlan.sharedCachePath,
         true,
-        plan.wasmOptMode !== 'off',
+        initialPlan.wasmOptMode !== 'off',
         resourceFiles
       ),
     };
   }
 
   return withBuildLockAsync(
-    plan.lockPath,
+    initialPlan.lockPath,
     async () => {
-      if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
-        const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
-        return {
-          ok: true as const,
-          result: finalizeEmbeddedBuildResult(
-            plan,
-            plan.sharedCachePath,
-            true,
-            plan.wasmOptMode !== 'off',
-            resourceFiles
-          ),
-        };
-      }
-      const resourceFiles = stageEmbeddedSwiftPackage(plan);
+      const current = stageEmbeddedUnderLock(initialPlan, replan);
+      if ('outcome' in current) return current.outcome;
+      const { plan } = current;
+      const { resourceFiles, stagedSources } = current.staged;
       const proc = Bun.spawn(plan.swiftBuildArgs, {
         cwd: plan.workspaceRoot,
         stdout: 'pipe',
@@ -4817,6 +4981,12 @@ async function buildEmbeddedSwiftWasmAsync(
             details: [firstLine],
             fallbackSdk: DEFAULT_SWIFT_SDK,
           },
+          compilerDiagnostics: parseProjectDiagnostics(
+            combined,
+            plan.scan.rootDir,
+            plan.embeddedCacheDir,
+            stagedSources
+          ),
         };
       }
 
@@ -4884,7 +5054,7 @@ async function buildEmbeddedSwiftWasmAsync(
         ),
       };
     },
-    plan.lockOptions
+    initialPlan.lockOptions
   );
 }
 
@@ -4916,7 +5086,8 @@ function throwForcedEmbeddedError(
   projectDir: string,
   diagnostic: EmbeddedFallbackDiagnostic,
   command = `swift build --swift-sdk ${EMBEDDED_SWIFT_SDK}`,
-  cacheDir = ''
+  cacheDir = '',
+  compilerDiagnostics: SwiftCompilerDiagnostic[] = []
 ): never {
   const detailsText =
     diagnostic.details.length > 0 ? `\n  - ${diagnostic.details.join('\n  - ')}` : '';
@@ -4927,7 +5098,7 @@ function throwForcedEmbeddedError(
     exitCode: 1,
     stdout: '',
     stderr: diagnostic.details.join('\n'),
-    diagnostics: [],
+    diagnostics: compilerDiagnostics,
     command,
     projectDir: path.resolve(projectDir),
     cacheDir,
@@ -4960,7 +5131,9 @@ export function buildSwiftWasmProject(
   if (selection.profile === 'embedded') {
     const attempt = planEmbeddedSwiftWasmBuild(projectDir, options);
     if (attempt.kind === 'plan') {
-      const embeddedOut = buildEmbeddedSwiftWasmSync(attempt.plan);
+      const embeddedOut = buildEmbeddedSwiftWasmSync(attempt.plan, () =>
+        planEmbeddedSwiftWasmBuild(projectDir, options)
+      );
       if (embeddedOut.ok) {
         return embeddedOut.result;
       }
@@ -4969,7 +5142,8 @@ export function buildSwiftWasmProject(
           projectDir,
           embeddedOut.diagnostic,
           attempt.plan.commandStr,
-          attempt.plan.embeddedCacheDir
+          attempt.plan.embeddedCacheDir,
+          embeddedOut.compilerDiagnostics
         );
       }
       fallbackDiagnostic = embeddedOut.diagnostic;
@@ -4991,7 +5165,7 @@ export function buildSwiftWasmProject(
       }
     : options;
 
-  const plan = planSwiftWasmBuild(projectDir, effectiveOptions);
+  const initialPlan = planSwiftWasmBuild(projectDir, effectiveOptions);
   const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
     ...res,
     buildProfile: 'full',
@@ -5005,21 +5179,21 @@ export function buildSwiftWasmProject(
       : {}),
   });
 
-  const hit = plan.cachedHit();
+  const hit = initialPlan.cachedHit();
   if (hit) return attachProfile(hit);
 
   // Ensure prebuilt OpenPeachSDK cache before acquiring the app build lock (separate lock file)
-  const sdkPrebuilt = plan.sdkPrebuiltOptions
-    ? buildOpenPeachSdkPrebuiltWithInfo(plan.sdkPrebuiltOptions, plan.sdkInfo ?? undefined)
+  const sdkPrebuilt = initialPlan.sdkPrebuiltOptions
+    ? buildOpenPeachSdkPrebuiltWithInfo(initialPlan.sdkPrebuiltOptions, initialPlan.sdkInfo ?? undefined)
     : undefined;
 
   // Cache miss: acquire cross-process build lock so parallel builds never contend
   return attachProfile(withBuildLock(
-    plan.lockPath,
+    initialPlan.lockPath,
     (lock) => {
-      const lockedHit = plan.lockedHit();
-      if (lockedHit) return lockedHit;
-      const prepared = plan.prepare(sdkPrebuilt);
+      const staged = stageUnderLock(initialPlan, sdkPrebuilt);
+      if ('hit' in staged) return staged.hit;
+      const { plan, prepared } = staged;
       // The heartbeat timer cannot fire while spawnSync blocks; refresh around the compile.
       lock.refresh();
 
@@ -5087,7 +5261,7 @@ export function buildSwiftWasmProject(
         { linkMode: 'swiftpm', wasmOptApplied }
       );
     },
-    plan.lockOptions
+    initialPlan.lockOptions
   ));
 }
 
@@ -5117,7 +5291,9 @@ export async function buildSwiftWasmProjectAsync(
   if (selection.profile === 'embedded') {
     const attempt = planEmbeddedSwiftWasmBuild(projectDir, options);
     if (attempt.kind === 'plan') {
-      const embeddedOut = await buildEmbeddedSwiftWasmAsync(attempt.plan);
+      const embeddedOut = await buildEmbeddedSwiftWasmAsync(attempt.plan, () =>
+        planEmbeddedSwiftWasmBuild(projectDir, options)
+      );
       if (embeddedOut.ok) {
         return embeddedOut.result;
       }
@@ -5126,7 +5302,8 @@ export async function buildSwiftWasmProjectAsync(
           projectDir,
           embeddedOut.diagnostic,
           attempt.plan.commandStr,
-          attempt.plan.embeddedCacheDir
+          attempt.plan.embeddedCacheDir,
+          embeddedOut.compilerDiagnostics
         );
       }
       fallbackDiagnostic = embeddedOut.diagnostic;
@@ -5148,7 +5325,7 @@ export async function buildSwiftWasmProjectAsync(
       }
     : options;
 
-  const plan = planSwiftWasmBuild(projectDir, effectiveOptions);
+  const initialPlan = planSwiftWasmBuild(projectDir, effectiveOptions);
   const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
     ...res,
     buildProfile: 'full',
@@ -5162,19 +5339,19 @@ export async function buildSwiftWasmProjectAsync(
       : {}),
   });
 
-  const hit = plan.cachedHit();
+  const hit = initialPlan.cachedHit();
   if (hit) return attachProfile(hit);
 
-  const sdkPrebuilt = plan.sdkPrebuiltOptions
-    ? await buildOpenPeachSdkPrebuiltAsyncWithInfo(plan.sdkPrebuiltOptions, plan.sdkInfo ?? undefined)
+  const sdkPrebuilt = initialPlan.sdkPrebuiltOptions
+    ? await buildOpenPeachSdkPrebuiltAsyncWithInfo(initialPlan.sdkPrebuiltOptions, initialPlan.sdkInfo ?? undefined)
     : undefined;
 
   return attachProfile(await withBuildLockAsync(
-    plan.lockPath,
+    initialPlan.lockPath,
     async () => {
-      const lockedHit = plan.lockedHit();
-      if (lockedHit) return lockedHit;
-      const prepared = plan.prepare(sdkPrebuilt);
+      const staged = stageUnderLock(initialPlan, sdkPrebuilt);
+      if ('hit' in staged) return staged.hit;
+      const { plan, prepared } = staged;
 
       if (prepared.directLinkInput) {
         const directOut = await compileAndLinkDirectAsync(
@@ -5239,6 +5416,6 @@ export async function buildSwiftWasmProjectAsync(
         { linkMode: 'swiftpm', wasmOptApplied }
       );
     },
-    plan.lockOptions
+    initialPlan.lockOptions
   ));
 }

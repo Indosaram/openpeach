@@ -90,6 +90,11 @@
  *                                        DRAW_IMAGE    u32 image_id, u32 rendering_mode, COLOR tint,
  *                                                      RECT rect (x, y, w, h)
  *                                        SAVE_LAYER    f64 opacity, u32 blend_mode
+ *                                        FILL_GRADIENT u32 gradient_kind (OP_GRADIENT_*), 4 x f64 geometry
+ *                                                      (LINEAR: x0, y0, x1, y1; RADIAL: cx, cy,
+ *                                                      start_radius, end_radius), u32 fill_rule,
+ *                                                      u32 stop_count, stop_count x (f64 location,
+ *                                                      COLOR), path. Added in version 2.1.
  *   OP_CODE_ADD_ANIMATION     u32 layer_id, string key, u16 field_id, u8 component (OP_COMPONENT_*),
  *                             u8 kind (OP_ANIM_*), u32 flags (OP_ANIM_FLAG_*), u32 fill_mode,
  *                             u32 calculation_mode, f64 begin_time (absolute op_clock_now seconds;
@@ -119,7 +124,7 @@ extern "C" {
 /* Buffer header */
 #define OP_COMMIT_MAGIC 0x4D43504Fu
 #define OP_COMMIT_VERSION_MAJOR 2
-#define OP_COMMIT_VERSION_MINOR 0
+#define OP_COMMIT_VERSION_MINOR 1
 #define OP_COMMIT_LITTLE_ENDIAN 1
 #define OP_COMMIT_ALIGNMENT 4
 #define OP_COMMIT_HEADER_SIZE 24
@@ -318,6 +323,11 @@ extern "C" {
 #define OP_VCMD_DRAW_TEXT 9
 #define OP_VCMD_DRAW_IMAGE 10
 #define OP_VCMD_SAVE_LAYER 11
+#define OP_VCMD_FILL_GRADIENT 12
+
+/* Gradient kinds for OP_VCMD_FILL_GRADIENT (version 2.1) */
+#define OP_GRADIENT_LINEAR 0
+#define OP_GRADIENT_RADIAL 1
 
 /* Clip flags for OP_VCMD_CLIP_PATH */
 #define OP_CLIP_FLAG_INVERSE 1

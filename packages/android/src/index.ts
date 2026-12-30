@@ -49,3 +49,7 @@ export {
   type AndroidEntryPoint,
   type AndroidProjectScan,
 } from './project-scanner.ts';
+
+export * from './manifest-gradle.ts';
+export * from './lifecycle.ts';
+export * from './wasm-compiler.ts';

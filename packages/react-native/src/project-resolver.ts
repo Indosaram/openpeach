@@ -1834,6 +1834,30 @@ export function createProjectResolverPlugin(
         namespace: 'openpeach-project-adapter',
       }));
 
+      // 1e. openpeach-kit / peach-kit stub primitives (root and subpaths)
+      build.onResolve(
+        { filter: /^(?:openpeach-kit|peach-kit)(?:\/(haptics|animation|materials|text|ui|runtime))?$/ },
+        (args) => ({
+          path: args.path,
+          namespace: 'openpeach-kit-adapter',
+        })
+      );
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-kit-adapter' }, (args) => {
+        const kitPath = path.resolve(import.meta.dir, './openpeach-kit.ts');
+        const subpath = args.path.includes('/') ? args.path.slice(args.path.indexOf('/') + 1) : '';
+        if (!subpath) {
+          return {
+            contents: `export * from ${JSON.stringify(kitPath)};\nexport { default } from ${JSON.stringify(kitPath)};\n`,
+            loader: 'ts',
+          };
+        }
+        return {
+          contents: `import * as kit from ${JSON.stringify(kitPath)};\nconst sub = kit[${JSON.stringify(subpath)}] ?? {};\nexport default sub;\nexport const haptics = kit.haptics;\nexport const spring = kit.animation.spring;\nexport const springResponse = kit.animation.springResponse;\nexport const ProgressiveBlurView = kit.materials.ProgressiveBlurView;\nexport const NumericText = kit.text.NumericText;\nexport const { Host, HStack, VStack, ZStack, Spacer, Divider, ScrollView, List, Section, Text, Button, Toggle, Switch, Slider, Stepper, Picker, ProgressView, TextField, SecureField, Image, Rectangle, RoundedRectangle, Capsule, Circle, LinearGradient, GlassEffectContainer } = kit.ui;\nexport const { getPlatform, getSystemPermissions, getNativeNotifications, getNativeAlerts, getDeviceSettings } = kit.runtime;\n`,
+          loader: 'ts',
+        };
+      });
+
       // 2. @expo/vector-icons and subpaths (e.g. @expo/vector-icons/Ionicons), and the
       // react-native-vector-icons family modules it wraps (same components, same fonts).
       build.onResolve({ filter: /^(@expo\/vector-icons(\/.*)?|react-native-vector-icons\/[A-Za-z0-9]+)$/ }, (args) => ({

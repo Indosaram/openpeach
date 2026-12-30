@@ -3,18 +3,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.studio
-      args:
-        # Pass the official Swift Wasm SDK bundle URL matching your Swift version:
-        # e.g. SWIFT_WASM_SDK_URL=https://github.com/swiftwasm/swift/releases/download/.../swift-wasm-sdk.artifactbundle.tar.gz
-        SWIFT_WASM_SDK_URL: ${SWIFT_WASM_SDK_URL:-}
+    # Open http://localhost:4173/?key=<key>; "docker compose logs" shows the key of this run.
     ports:
       - "${OPENPEACH_PORT:-4173}:4173"
     environment:
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
-      OPENAI_MODEL: ${OPENAI_MODEL:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENPEACH_SWIFTWASM_CACHE_DIR: /cache/swiftwasm
     volumes:
       - openpeach_wasm_cache:/cache/swiftwasm

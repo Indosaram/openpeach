@@ -10,7 +10,7 @@ import type { DevicePreset } from './device-presets';
 export const OP_COMMIT = {
   MAGIC: 0x4d43504f,
   VERSION_MAJOR: 2,
-  VERSION_MINOR: 0,
+  VERSION_MINOR: 1,
   LITTLE_ENDIAN: 1,
   ALIGNMENT: 4,
   HEADER_SIZE: 24,
@@ -214,7 +214,9 @@ export const OP_VCMD = {
   DRAW_TEXT: 9,
   DRAW_IMAGE: 10,
   SAVE_LAYER: 11,
+  FILL_GRADIENT: 12,
 } as const;
+export const OP_GRADIENT = { LINEAR: 0, RADIAL: 1 } as const;
 export const OP_CLIP_FLAG = { INVERSE: 1 } as const;
 export const OP_IMAGE_RENDERING = {
   ORIGINAL: 0,
@@ -417,6 +419,11 @@ export interface CommitText {
 
 export type AffineMatrix6 = [number, number, number, number, number, number];
 
+export interface CommitGradientStop {
+  location: number;
+  color: Rgba;
+}
+
 export type CommitVectorCommand =
   | { op: typeof OP_VCMD.SAVE }
   | { op: typeof OP_VCMD.RESTORE }
@@ -438,7 +445,16 @@ export type CommitVectorCommand =
     }
   | { op: typeof OP_VCMD.DRAW_TEXT; rect: Rect4; text: CommitText }
   | { op: typeof OP_VCMD.DRAW_IMAGE; imageId: number; renderingMode: number; tint: Rgba; rect: Rect4 }
-  | { op: typeof OP_VCMD.SAVE_LAYER; opacity: number; blendMode: number };
+  | { op: typeof OP_VCMD.SAVE_LAYER; opacity: number; blendMode: number }
+  | {
+      op: typeof OP_VCMD.FILL_GRADIENT;
+      gradientKind: number;
+      /** LINEAR: x0, y0, x1, y1. RADIAL: cx, cy, start radius, end radius. */
+      geometry: Quad;
+      fillRule: number;
+      stops: CommitGradientStop[];
+      path: PathElement[];
+    };
 
 export type CommitContent =
   | { kind: typeof OP_CONTENT.NONE }
@@ -709,6 +725,17 @@ function writeVectorCommand(w: ByteWriter, cmd: CommitVectorCommand): void {
     case OP_VCMD.SAVE_LAYER:
       w.f64(cmd.opacity);
       w.u32(cmd.blendMode);
+      break;
+    case OP_VCMD.FILL_GRADIENT:
+      w.u32(cmd.gradientKind);
+      writeQuad(w, cmd.geometry);
+      w.u32(cmd.fillRule);
+      w.u32(cmd.stops.length);
+      for (const stop of cmd.stops) {
+        w.f64(stop.location);
+        writeQuad(w, stop.color);
+      }
+      writePath(w, cmd.path);
       break;
   }
 }
@@ -1063,6 +1090,15 @@ function readVectorCommand(r: ByteReader): CommitVectorCommand {
       const opacity = r.f64();
       const blendMode = r.u32();
       return { op, opacity, blendMode };
+    }
+    case OP_VCMD.FILL_GRADIENT: {
+      const gradientKind = r.u32();
+      const geometry = readQuad(r);
+      const fillRule = r.u32();
+      const stops: CommitGradientStop[] = [];
+      for (let count = r.u32(); count > 0; count--) stops.push({ location: r.f64(), color: readQuad(r) });
+      const path = readPath(r);
+      return { op, gradientKind, geometry, fillRule, stops, path };
     }
     default:
       throw new CommitFormatError(`unknown vector command op ${op}`, r.offset);

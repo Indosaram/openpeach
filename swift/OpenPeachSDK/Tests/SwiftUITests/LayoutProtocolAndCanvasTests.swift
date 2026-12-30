@@ -467,58 +467,39 @@ final class CanvasRenderingTests: XCTestCase {
         XCTAssertEqual(contentKind, UInt32(OP_CONTENT_CANVAS))
     }
 
-    private func recordedFills(_ shading: GraphicsContext.Shading, in rect: CGRect) -> [(bounds: CGRect, rgba: [Double])] {
-        let ctx = GraphicsContext(clipBoundingRect: rect)
-        ctx.fill(Path(rect), with: shading)
-        return ctx.recordedCommands.compactMap {
-            guard case let .fillPath(path, c, _) = $0 else { return nil }
-            return (path.boundingBox, [c.0, c.1, c.2, c.3])
-        }
-    }
-
-    func testCanvasLinearGradientFillInterpolatesStopsAcrossThePath() {
+    func testCanvasGradientFillsRecordOneCommandEach() {
         let rect = CGRect(x: 0, y: 0, width: 40, height: 100)
-        let fills = recordedFills(
-            .linearGradient(
-                Gradient(colors: [
-                    Color(red: 1, green: 0, blue: 0, opacity: 1), Color(red: 0, green: 0, blue: 1, opacity: 0.5),
-                ]),
-                startPoint: .zero,
-                endPoint: CGPoint(x: 0, y: 100)
-            ),
-            in: rect
+        let ctx = GraphicsContext(clipBoundingRect: rect)
+        let gradient = Gradient(stops: [
+            .init(color: Color(red: 0, green: 0, blue: 1, opacity: 0.5), location: 1),
+            .init(color: Color(red: 1, green: 0, blue: 0, opacity: 1), location: 0),
+        ])
+        ctx.fill(
+            Path(rect),
+            with: .linearGradient(gradient, startPoint: .zero, endPoint: CGPoint(x: 0, y: 100))
         )
-        XCTAssertGreaterThan(fills.count, 16)
-        XCTAssertEqual(fills[0].rgba[0], 1, accuracy: 0.05)
-        XCTAssertEqual(fills[fills.count / 2].rgba[0], 0.5, accuracy: 0.06)
-        XCTAssertEqual(fills[fills.count - 1].rgba[2], 1, accuracy: 0.05)
-        XCTAssertEqual(fills[fills.count - 1].rgba[3], 0.5, accuracy: 0.05)
-        // Bands tile the path exactly: no gap and no overlap that would double-composite alpha.
-        XCTAssertEqual(fills[0].bounds.minY, 0, accuracy: 1e-6)
-        for (a, b) in zip(fills, fills.dropFirst()) {
-            XCTAssertEqual(a.bounds.maxY, b.bounds.minY, accuracy: 1e-6)
-        }
-        XCTAssertEqual(fills[fills.count - 1].bounds.maxY, 100, accuracy: 1e-6)
-    }
+        ctx.fill(
+            Path(rect),
+            with: .radialGradient(gradient, center: CGPoint(x: 20, y: 50), startRadius: 5, endRadius: 30)
+        )
 
-    func testCanvasRadialGradientFadesOutwardAndSkipsTransparentExterior() {
-        let fills = recordedFills(
-            .radialGradient(
-                Gradient(colors: [Color(red: 1, green: 1, blue: 1, opacity: 0.8), Color(red: 1, green: 1, blue: 1, opacity: 0)]),
-                center: CGPoint(x: 50, y: 50),
-                startRadius: 0,
-                endRadius: 30
-            ),
-            in: CGRect(x: 0, y: 0, width: 100, height: 100)
-        )
-        XCTAssertGreaterThan(fills.count, 16)
-        XCTAssertEqual(fills[0].bounds.width, 60, accuracy: 0.5)
-        for (a, b) in zip(fills, fills.dropFirst()) {
-            XCTAssertGreaterThan(a.bounds.width, b.bounds.width)
+        let fills = ctx.recordedCommands.compactMap { command -> OPCommitGradient? in
+            guard case let .fillGradient(path, gradient, _) = command else { return nil }
+            XCTAssertEqual(path.boundingBox, rect)
+            return gradient
         }
-        // Nested discs composite to the gradient's own alpha at the center.
-        let centerAlpha = 1 - fills.reduce(1.0) { $0 * (1 - $1.rgba[3]) }
-        XCTAssertEqual(centerAlpha, 0.8, accuracy: 0.02)
+        let stops = [
+            OPCommitGradient.Stop(location: 0, color: (1, 0, 0, 1)),
+            OPCommitGradient.Stop(location: 1, color: (0, 0, 1, 0.5)),
+        ]
+        XCTAssertEqual(fills, [
+            OPCommitGradient(geometry: .linear(start: .zero, end: CGPoint(x: 0, y: 100)), stops: stops),
+            OPCommitGradient(
+                geometry: .radial(center: CGPoint(x: 20, y: 50), startRadius: 5, endRadius: 30),
+                stops: stops
+            ),
+        ])
+        XCTAssertFalse(ctx.recordedCommands.contains { if case .clipPath = $0 { return true }; return false })
     }
 
     func testDragGestureReportsPressMoveAndRelease() {
