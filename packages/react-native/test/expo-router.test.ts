@@ -33,6 +33,7 @@ import {
   Stack,
   Tabs,
   Unmatched,
+  parseHref,
   useFocusEffect,
   useGlobalSearchParams,
   useLocalSearchParams,
@@ -40,6 +41,12 @@ import {
   useRouter,
   useSegments,
   type ExpoRouterComponentMap,
+  type ExpoRouterHref,
+  type ExpoRouterManifest,
+  type ExpoRouterMatchResult,
+  type ExpoRouterParams,
+  type ExpoRouterRouteEntry,
+  type ExpoRouterSegment,
   type StackProps,
 } from '../src/runtime/expo-router.ts';
 
@@ -825,3 +832,334 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     root.unmount();
   });
 });
+
+function makeSyntheticSegment(raw: string): ExpoRouterSegment {
+  if (raw.startsWith('(') && raw.endsWith(')')) {
+    return { raw, kind: 'group', groupName: raw.slice(1, -1) };
+  }
+  if (raw === 'index') {
+    return { raw, kind: 'index' };
+  }
+  if (raw === '+not-found') {
+    return { raw, kind: 'not-found' };
+  }
+  if (raw.startsWith('[[...') && raw.endsWith(']]')) {
+    return { raw, kind: 'optional-catch-all', paramName: raw.slice(5, -2) };
+  }
+  if (raw.startsWith('[...') && raw.endsWith(']')) {
+    return { raw, kind: 'catch-all', paramName: raw.slice(4, -1) };
+  }
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    return { raw, kind: 'dynamic', paramName: raw.slice(1, -1) };
+  }
+  return { raw, kind: 'static' };
+}
+
+function makeSyntheticRoute(
+  routeKey: string,
+  specificityOverride?: number
+): ExpoRouterRouteEntry {
+  const parts = routeKey.split('/').filter(Boolean);
+  const segments = parts.map(makeSyntheticSegment);
+  const urlSegments = segments.filter((s, idx) => {
+    if (s.kind === 'group') return false;
+    if (s.kind === 'index' && idx === segments.length - 1) return false;
+    return true;
+  });
+  const paramNames = urlSegments
+    .filter((s) => s.paramName)
+    .map((s) => s.paramName!);
+  const isDynamic = urlSegments.some(
+    (s) => s.kind === 'dynamic' || s.kind === 'catch-all' || s.kind === 'optional-catch-all'
+  );
+  const isIndex = segments[segments.length - 1]?.kind === 'index';
+  const isNotFound = segments.some((s) => s.kind === 'not-found');
+  let specificity = 0;
+  for (const s of urlSegments) {
+    if (s.kind === 'static') specificity += 100;
+    else if (s.kind === 'dynamic') specificity += 10;
+    else if (s.kind === 'catch-all') specificity += 2;
+    else if (s.kind === 'optional-catch-all') specificity += 1;
+  }
+  return {
+    routeKey,
+    pattern: `/${urlSegments.map((s) => (s.paramName ? `:${s.paramName}` : s.raw)).join('/')}`,
+    pathnamePattern: `/${urlSegments.map((s) => s.raw).join('/')}`,
+    filePath: `/app/${routeKey}.tsx`,
+    relativePath: `app/${routeKey}.tsx`,
+    segments,
+    urlSegments,
+    groups: segments.filter((s) => s.kind === 'group').map((s) => s.groupName!),
+    layoutChain: ['_layout'],
+    isIndex,
+    isNotFound,
+    isDynamic,
+    paramNames,
+    presentation: 'card',
+    specificity: specificityOverride ?? specificity,
+  };
+}
+
+function naiveMatchExpoRoute(
+  manifest: ExpoRouterManifest | null,
+  href: ExpoRouterHref
+): ExpoRouterMatchResult {
+  const { pathname, search, queryParams } = parseHref(href);
+  const pathParts = pathname === '/' ? [] : pathname.slice(1).split('/').filter(Boolean);
+
+  if (manifest && Array.isArray(manifest.routes)) {
+    const sorted = [...manifest.routes].sort((a, b) => b.specificity - a.specificity);
+    for (const route of sorted) {
+      if (route.isNotFound) continue;
+      const urlSegs = route.urlSegments;
+      const params: ExpoRouterParams = {};
+      let pIdx = 0;
+      let matched = true;
+      let terminated = false;
+      for (let sIdx = 0; sIdx < urlSegs.length; sIdx++) {
+        const seg = urlSegs[sIdx]!;
+        if (seg.kind === 'catch-all') {
+          if (pIdx >= pathParts.length) {
+            matched = false;
+          } else {
+            const rest = pathParts.slice(pIdx).map((part) => {
+              try {
+                return decodeURIComponent(part);
+              } catch {
+                return part;
+              }
+            });
+            if (seg.paramName) params[seg.paramName] = rest;
+            terminated = true;
+          }
+          break;
+        }
+        if (seg.kind === 'optional-catch-all') {
+          const rest = pathParts.slice(pIdx).map((part) => {
+            try {
+              return decodeURIComponent(part);
+            } catch {
+              return part;
+            }
+          });
+          if (seg.paramName && rest.length > 0) params[seg.paramName] = rest;
+          terminated = true;
+          break;
+        }
+        if (pIdx >= pathParts.length) {
+          matched = false;
+          break;
+        }
+        const part = pathParts[pIdx]!;
+        if (seg.kind === 'dynamic') {
+          if (seg.paramName) {
+            try {
+              params[seg.paramName] = decodeURIComponent(part);
+            } catch {
+              params[seg.paramName] = part;
+            }
+          }
+          pIdx++;
+        } else if (seg.kind === 'static') {
+          if (part !== seg.raw) {
+            matched = false;
+            break;
+          }
+          pIdx++;
+        }
+      }
+      if (matched && (terminated || pIdx === pathParts.length)) {
+        return {
+          matched: true,
+          pathname,
+          search,
+          route,
+          routeKey: route.routeKey,
+          segments: route.segments.filter((s) => s.kind !== 'index').map((s) => s.raw),
+          params: { ...queryParams, ...params },
+          presentation: route.presentation,
+        };
+      }
+    }
+  }
+
+  const notFound = manifest?.notFoundRoute ?? null;
+  return {
+    matched: false,
+    pathname,
+    search,
+    route: notFound,
+    routeKey: notFound ? notFound.routeKey : '+not-found',
+    segments: ['+not-found'],
+    params: { ...queryParams },
+    presentation: 'card',
+  };
+}
+
+function buildSyntheticManifest(routeCount: number): ExpoRouterManifest {
+  const routes: ExpoRouterRouteEntry[] = [
+    makeSyntheticRoute('(tabs)/index'),
+    makeSyntheticRoute('(tabs)/settings'),
+    makeSyntheticRoute('(auth)/login'),
+    makeSyntheticRoute('item/[id]'),
+    makeSyntheticRoute('item/[id]/reviews/[reviewId]'),
+    makeSyntheticRoute('[org]/settings'),
+    makeSyntheticRoute('docs/[...slug]'),
+    makeSyntheticRoute('files/[[...path]]'),
+  ];
+  for (let i = 0; routes.length < routeCount; i++) {
+    const mod = i % 5;
+    if (mod === 0) {
+      routes.push(makeSyntheticRoute(`(tabs)/section-${i}/page-${i}`));
+    } else if (mod === 1) {
+      routes.push(makeSyntheticRoute(`catalog-${i}/[itemId]`));
+    } else if (mod === 2) {
+      routes.push(makeSyntheticRoute(`workspace-${i}/[teamId]/members/[memberId]`));
+    } else if (mod === 3) {
+      routes.push(makeSyntheticRoute(`static-${i}`));
+    } else {
+      routes.push(makeSyntheticRoute(`archive-${i}/[...rest]`));
+    }
+  }
+  const notFoundRoute = makeSyntheticRoute('+not-found');
+  return {
+    appDir: '/app',
+    appDirRelative: 'app',
+    layouts: [],
+    routes,
+    notFoundRoute,
+    initialRoute: '/',
+  };
+}
+
+describe('Memoized WeakMap Route Index parity, tie-breaking, invalidation & scale', () => {
+  test('exact deepEqual parity vs naive scan across static, dynamic, optional/catch-all, groups, ties, queries, slashes, and misses', () => {
+    const notFoundRoute = makeSyntheticRoute('+not-found');
+    const manifest: ExpoRouterManifest = {
+      appDir: '/app',
+      appDirRelative: 'app',
+      layouts: [],
+      notFoundRoute,
+      initialRoute: '/',
+      routes: [
+        makeSyntheticRoute('(tabs)/index'),
+        makeSyntheticRoute('(marketing)/index', 0), // tied specificity with (tabs)/index
+        makeSyntheticRoute('(tabs)/settings'),
+        makeSyntheticRoute('(alt)/settings', 100), // tied static specificity -> earlier wins
+        makeSyntheticRoute('item/[id]', 110),
+        makeSyntheticRoute('item/special', 110), // tied static vs dynamic -> earlier dynamic wins
+        makeSyntheticRoute('tie-static/special', 110),
+        makeSyntheticRoute('tie-static/[id]', 110), // tied static vs dynamic -> earlier static wins
+        makeSyntheticRoute('[org]/profile', 110),
+        makeSyntheticRoute('acme/[section]', 110), // tied wildcard-first vs static-first -> earlier wins
+        makeSyntheticRoute('docs/[...slug]', 102),
+        makeSyntheticRoute('docs/intro', 102), // tied catch-all vs static -> earlier catch-all wins
+        makeSyntheticRoute('files/[[...path]]', 101),
+        makeSyntheticRoute('boosted/[...any]', 999), // catch-all with higher specificity than static
+        makeSyntheticRoute('boosted/exact', 200),
+        makeSyntheticRoute('users/[id]/posts/[postId]'),
+        notFoundRoute,
+      ],
+    };
+
+    const probes: ExpoRouterHref[] = [
+      '/',
+      '///',
+      '/?tab=home',
+      '/settings/',
+      '/settings?theme=dark&lang=en',
+      '/item/42?ref=feed',
+      '/item/special',
+      '/item/hello%20world/',
+      '/tie-static/special',
+      '/tie-static/99',
+      '/acme/profile',
+      '/acme/billing',
+      '/other/profile',
+      '/docs/intro',
+      '/docs/guides/getting-started/install/',
+      '/docs',
+      '/files',
+      '/files/',
+      '/files/a/b/c.txt?dl=1',
+      '/boosted/exact',
+      '/users/u-1/posts/p-2?sort=asc',
+      '/does/not/exist?from=404',
+      { pathname: '/users/[id]/posts/[postId]', params: { id: 'u7', postId: 'p9', extra: '1' } },
+      { pathname: '/files/[[...path]]', params: { path: ['dir', 'file.md'] } },
+      { pathname: '/files/[[...path]]', params: {} },
+    ];
+
+    // Run twice to exercise both cold index build and warm WeakMap hit
+    for (let pass = 0; pass < 2; pass++) {
+      for (const href of probes) {
+        const expected = naiveMatchExpoRoute(manifest, href);
+        const actual = matchExpoRoute(manifest, href);
+        expect(actual).toEqual(expected);
+      }
+    }
+
+    // Mutating returned segments must not corrupt cached displaySegments
+    const first = matchExpoRoute(manifest, '/settings');
+    first.segments.push('MUTATED');
+    const second = matchExpoRoute(manifest, '/settings');
+    expect(second.segments).toEqual(['(tabs)', 'settings']);
+  });
+
+  test('automatically invalidates WeakMap cache on manifest.routes push, pop, and array replacement', () => {
+    const manifest: ExpoRouterManifest = {
+      appDir: '/app',
+      appDirRelative: 'app',
+      layouts: [],
+      routes: [makeSyntheticRoute('(tabs)/index')],
+      initialRoute: '/',
+    };
+
+    expect(matchExpoRoute(manifest, '/fresh').matched).toBe(false);
+
+    // Push a new route -> routesLen changes -> cache invalidates
+    manifest.routes.push(makeSyntheticRoute('fresh'));
+    const afterPush = matchExpoRoute(manifest, '/fresh');
+    expect(afterPush.matched).toBe(true);
+    expect(afterPush.routeKey).toBe('fresh');
+
+    // Pop the route -> routesLen changes -> cache invalidates
+    manifest.routes.pop();
+    expect(matchExpoRoute(manifest, '/fresh').matched).toBe(false);
+
+    // Replace manifest.routes with same-length array -> routesRef changes -> cache invalidates
+    manifest.routes = [makeSyntheticRoute('replaced')];
+    const afterReplace = matchExpoRoute(manifest, '/replaced');
+    expect(afterReplace.matched).toBe(true);
+    expect(afterReplace.routeKey).toBe('replaced');
+    expect(matchExpoRoute(manifest, '/').matched).toBe(false);
+  });
+
+  test('bad condition: 500-route and 2,000-route manifests x 500 matches preserve exact deepEqual parity', () => {
+    for (const routeCount of [500, 2000]) {
+      const manifest = buildSyntheticManifest(routeCount);
+      const queries: string[] = [];
+      for (let i = 0; i < 500; i++) {
+        const kind = i % 6;
+        if (kind === 0) {
+          queries.push(`/section-${(i * 5) % routeCount}/page-${(i * 5) % routeCount}`);
+        } else if (kind === 1) {
+          queries.push(`/catalog-${((i * 5) % (routeCount - 10)) + 1}/item-${i}?v=${i}`);
+        } else if (kind === 2) {
+          queries.push(`/workspace-${((i * 5) % (routeCount - 10)) + 2}/t${i}/members/m${i}`);
+        } else if (kind === 3) {
+          queries.push(`/static-${((i * 5) % (routeCount - 10)) + 3}`);
+        } else if (kind === 4) {
+          queries.push(`/archive-${((i * 5) % (routeCount - 10)) + 4}/2026/12/doc-${i}`);
+        } else {
+          queries.push(`/missing/path/${i}`);
+        }
+      }
+
+      for (const href of queries) {
+        expect(matchExpoRoute(manifest, href)).toEqual(naiveMatchExpoRoute(manifest, href));
+      }
+    }
+  });
+});
+

@@ -481,37 +481,248 @@ function tryMatchRouteEntry(
   return params;
 }
 
+interface CompiledRoute {
+  route: ExpoRouterRouteEntry;
+  order: number;
+  specificity: number;
+  displaySegments: string[];
+}
+
+interface RouteIndex {
+  routesRef: ExpoRouterRouteEntry[];
+  routesLen: number;
+  staticMap: Map<string, CompiledRoute>;
+  dynamicByLenAndFirst: Map<string, CompiledRoute[]>;
+  dynamicWildcardByLen: Map<number, CompiledRoute[]>;
+  catchAllByFirst: Map<string, CompiledRoute[]>;
+  catchAllWildcard: CompiledRoute[];
+}
+
+const EMPTY_PATH_PARTS: string[] = [];
+const routeIndexCache = new WeakMap<ExpoRouterManifest, RouteIndex>();
+
+function compareCompiledRoutes(a: CompiledRoute, b: CompiledRoute): number {
+  return b.specificity - a.specificity || a.order - b.order;
+}
+
+function beatsCandidate(candidate: CompiledRoute, currentBest: CompiledRoute | null): boolean {
+  if (!currentBest) return true;
+  return (
+    candidate.specificity > currentBest.specificity ||
+    (candidate.specificity === currentBest.specificity && candidate.order < currentBest.order)
+  );
+}
+
+function buildRouteIndex(routes: ExpoRouterRouteEntry[]): RouteIndex {
+  const staticMap = new Map<string, CompiledRoute>();
+  const dynamicByLenAndFirst = new Map<string, CompiledRoute[]>();
+  const dynamicWildcardByLen = new Map<number, CompiledRoute[]>();
+  const catchAllByFirst = new Map<string, CompiledRoute[]>();
+  const catchAllWildcard: CompiledRoute[] = [];
+
+  for (let i = 0; i < routes.length; i++) {
+    const route = routes[i]!;
+    if (route.isNotFound) continue;
+
+    const displaySegments: string[] = [];
+    for (let s = 0; s < route.segments.length; s++) {
+      const seg = route.segments[s]!;
+      if (seg.kind !== 'index') {
+        displaySegments.push(seg.raw);
+      }
+    }
+
+    const compiled: CompiledRoute = {
+      route,
+      order: i,
+      specificity: route.specificity,
+      displaySegments,
+    };
+
+    const urlSegs = route.urlSegments;
+    let hasDynamic = false;
+    let hasCatchAllOrSpecial = false;
+
+    for (let s = 0; s < urlSegs.length; s++) {
+      const seg = urlSegs[s]!;
+      if (seg.kind === 'static') {
+        if (seg.raw.length === 0 || seg.raw.includes('/')) {
+          hasCatchAllOrSpecial = true;
+          break;
+        }
+      } else if (seg.kind === 'dynamic') {
+        hasDynamic = true;
+      } else {
+        hasCatchAllOrSpecial = true;
+        break;
+      }
+    }
+
+    if (hasCatchAllOrSpecial) {
+      const firstSeg = urlSegs[0];
+      if (
+        firstSeg &&
+        firstSeg.kind === 'static' &&
+        firstSeg.raw.length > 0 &&
+        !firstSeg.raw.includes('/')
+      ) {
+        let bucket = catchAllByFirst.get(firstSeg.raw);
+        if (!bucket) {
+          bucket = [];
+          catchAllByFirst.set(firstSeg.raw, bucket);
+        }
+        bucket.push(compiled);
+      } else {
+        catchAllWildcard.push(compiled);
+      }
+    } else if (!hasDynamic) {
+      const staticKey =
+        urlSegs.length === 0 ? '/' : `/${urlSegs.map((s) => s.raw).join('/')}`;
+      const existing = staticMap.get(staticKey);
+      if (!existing || beatsCandidate(compiled, existing)) {
+        staticMap.set(staticKey, compiled);
+      }
+    } else {
+      const len = urlSegs.length;
+      const firstSeg = urlSegs[0]!;
+      if (firstSeg.kind === 'static') {
+        const key = `${len}:${firstSeg.raw}`;
+        let bucket = dynamicByLenAndFirst.get(key);
+        if (!bucket) {
+          bucket = [];
+          dynamicByLenAndFirst.set(key, bucket);
+        }
+        bucket.push(compiled);
+      } else {
+        let bucket = dynamicWildcardByLen.get(len);
+        if (!bucket) {
+          bucket = [];
+          dynamicWildcardByLen.set(len, bucket);
+        }
+        bucket.push(compiled);
+      }
+    }
+  }
+
+  for (const bucket of dynamicByLenAndFirst.values()) {
+    if (bucket.length > 1) bucket.sort(compareCompiledRoutes);
+  }
+  for (const bucket of dynamicWildcardByLen.values()) {
+    if (bucket.length > 1) bucket.sort(compareCompiledRoutes);
+  }
+  for (const bucket of catchAllByFirst.values()) {
+    if (bucket.length > 1) bucket.sort(compareCompiledRoutes);
+  }
+  if (catchAllWildcard.length > 1) {
+    catchAllWildcard.sort(compareCompiledRoutes);
+  }
+
+  return {
+    routesRef: routes,
+    routesLen: routes.length,
+    staticMap,
+    dynamicByLenAndFirst,
+    dynamicWildcardByLen,
+    catchAllByFirst,
+    catchAllWildcard,
+  };
+}
+
+function getRouteIndex(manifest: ExpoRouterManifest): RouteIndex {
+  const routes = manifest.routes;
+  const cached = routeIndexCache.get(manifest);
+  if (cached && cached.routesRef === routes && cached.routesLen === routes.length) {
+    return cached;
+  }
+  const built = buildRouteIndex(routes);
+  routeIndexCache.set(manifest, built);
+  return built;
+}
+
 export function matchExpoRoute(
   manifest: ExpoRouterManifest | null,
   href: ExpoRouterHref
 ): ExpoRouterMatchResult {
   const { pathname, search, queryParams } = parseHref(href);
-  const pathParts = pathname === '/' ? [] : pathname.slice(1).split('/').filter(Boolean);
 
   if (manifest && Array.isArray(manifest.routes)) {
-    const sorted = [...manifest.routes].sort((a, b) => b.specificity - a.specificity);
-    for (const route of sorted) {
-      if (route.isNotFound) continue;
-      const pathParams = tryMatchRouteEntry(route, pathParts);
-      if (pathParams !== null) {
-        const mergedParams: ExpoRouterParams = {
-          ...queryParams,
-          ...pathParams,
-        };
-        const segs = route.segments
-          .filter((s) => s.kind !== 'index')
-          .map((s) => s.raw);
-        return {
-          matched: true,
-          pathname,
-          search,
-          route,
-          routeKey: route.routeKey,
-          segments: segs,
-          params: mergedParams,
-          presentation: route.presentation,
-        };
+    const index = getRouteIndex(manifest);
+    const pathParts = pathname === '/' ? EMPTY_PATH_PARTS : pathname.slice(1).split('/');
+
+    let best: CompiledRoute | null = index.staticMap.get(pathname) ?? null;
+    let bestParams: ExpoRouterParams | null = null;
+
+    if (pathParts.length > 0) {
+      const firstPart = pathParts[0]!;
+      const firstBucket = index.dynamicByLenAndFirst.get(`${pathParts.length}:${firstPart}`);
+      if (firstBucket) {
+        for (let i = 0; i < firstBucket.length; i++) {
+          const candidate = firstBucket[i]!;
+          if (!beatsCandidate(candidate, best)) break;
+          const params = tryMatchRouteEntry(candidate.route, pathParts);
+          if (params !== null) {
+            best = candidate;
+            bestParams = params;
+            break;
+          }
+        }
       }
+
+      const wildBucket = index.dynamicWildcardByLen.get(pathParts.length);
+      if (wildBucket) {
+        for (let i = 0; i < wildBucket.length; i++) {
+          const candidate = wildBucket[i]!;
+          if (!beatsCandidate(candidate, best)) break;
+          const params = tryMatchRouteEntry(candidate.route, pathParts);
+          if (params !== null) {
+            best = candidate;
+            bestParams = params;
+            break;
+          }
+        }
+      }
+
+      const catchAllFirst = index.catchAllByFirst.get(firstPart);
+      if (catchAllFirst) {
+        for (let i = 0; i < catchAllFirst.length; i++) {
+          const candidate = catchAllFirst[i]!;
+          if (!beatsCandidate(candidate, best)) break;
+          const params = tryMatchRouteEntry(candidate.route, pathParts);
+          if (params !== null) {
+            best = candidate;
+            bestParams = params;
+            break;
+          }
+        }
+      }
+    }
+
+    const catchAllWild = index.catchAllWildcard;
+    for (let i = 0; i < catchAllWild.length; i++) {
+      const candidate = catchAllWild[i]!;
+      if (!beatsCandidate(candidate, best)) break;
+      const params = tryMatchRouteEntry(candidate.route, pathParts);
+      if (params !== null) {
+        best = candidate;
+        bestParams = params;
+        break;
+      }
+    }
+
+    if (best !== null) {
+      const mergedParams: ExpoRouterParams = bestParams
+        ? { ...queryParams, ...bestParams }
+        : { ...queryParams };
+      return {
+        matched: true,
+        pathname,
+        search,
+        route: best.route,
+        routeKey: best.route.routeKey,
+        segments: best.displaySegments.slice(),
+        params: mergedParams,
+        presentation: best.route.presentation,
+      };
     }
   }
 
