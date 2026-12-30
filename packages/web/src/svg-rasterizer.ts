@@ -3,7 +3,7 @@ import type { LayoutNode, VectorDrawOp, VectorImageOp } from '../../core/src/sce
 const SVG_DATA_URL = 'data:image/svg+xml';
 
 /** Rasters kept at once; a size animation makes one per step, and older sizes are cheap to redraw. */
-const MAX_RASTERS = 256;
+const DEFAULT_MAX_RASTERS = 1024;
 
 /** Longest edge the compositor can upload: MAX_TEXTURE_SIZE of Apple GPUs (Metal Feature Set Tables). */
 const MAX_EDGE = 16384;
@@ -19,7 +19,16 @@ type InlineImageOp = VectorImageOp & { imageBase64?: string };
  */
 export class SvgRasterizer {
   private readonly images = new Map<string, HTMLImageElement>();
+  private readonly imageIds = new WeakMap<HTMLImageElement, number>();
   private readonly rasters = new Map<string, string | undefined>();
+  private readonly maxRasters: number;
+  private nextImageId = 1;
+  private scratchCanvas: HTMLCanvasElement | null = null;
+  private scratchContext: CanvasRenderingContext2D | null = null;
+
+  constructor(maxRasters: number = DEFAULT_MAX_RASTERS) {
+    this.maxRasters = Math.max(1, Math.floor(maxRasters));
+  }
 
   /** Decodes an SVG data URL ahead of time, because frames are built synchronously. */
   async load(source: string | undefined): Promise<void> {
@@ -33,6 +42,18 @@ export class SvgRasterizer {
       return;
     }
     this.images.set(source, image);
+    this.imageIds.set(image, this.nextImageId++);
+  }
+
+  /** Releases cached rasters and the scratch canvas. */
+  dispose(): void {
+    this.rasters.clear();
+    if (this.scratchCanvas) {
+      this.scratchCanvas.width = 0;
+      this.scratchCanvas.height = 0;
+    }
+    this.scratchCanvas = null;
+    this.scratchContext = null;
   }
 
   /** Replaces every loaded SVG in a laid-out scene by a PNG with `pixelScale` pixels per point. */
@@ -42,8 +63,9 @@ export class SvgRasterizer {
       const fit = node.contentMode ?? node.style?.contentMode ?? 'fill';
       node.imageBase64 = this.rasterize(image, node.modelRect.width * pixelScale, node.modelRect.height * pixelScale, fit);
     }
-    const { canvasSvgImages, ...props } = node.props ?? {};
-    if (canvasSvgImages && node.vectorDrawList) {
+    const rawProps = node.props;
+    if (rawProps && rawProps.canvasSvgImages && node.vectorDrawList) {
+      const { canvasSvgImages, ...props } = rawProps;
       const sources = new Map(Object.entries(canvasSvgImages).map(([id, source]) => [Number(id), String(source)] as const));
       node.props = props;
       node.vectorDrawList = {
@@ -51,7 +73,10 @@ export class SvgRasterizer {
         ops: node.vectorDrawList.ops.map((op) => this.inlineImages(op, sources, pixelScale, pixelScale)),
       };
     }
-    for (const child of node.children ?? []) this.rasterizeScene(child, pixelScale);
+    const children = node.children;
+    if (children) {
+      for (let i = 0; i < children.length; i++) this.rasterizeScene(children[i]!, pixelScale);
+    }
   }
 
   private inlineImages(op: VectorDrawOp, sources: ReadonlyMap<number, string>, scaleX: number, scaleY: number): VectorDrawOp {
@@ -72,18 +97,39 @@ export class SvgRasterizer {
     return inlined;
   }
 
+  private getImageId(image: HTMLImageElement): number {
+    let id = this.imageIds.get(image);
+    if (id === undefined) {
+      id = this.nextImageId++;
+      this.imageIds.set(image, id);
+    }
+    return id;
+  }
+
   /** The drawing placed in a box of `width` by `height` pixels, so the compositor only copies it. */
   private rasterize(image: HTMLImageElement, width: number, height: number, fit: Fit): string | undefined {
     const boxWidth = Math.min(Math.ceil(width), MAX_EDGE);
     const boxHeight = Math.min(Math.ceil(height), MAX_EDGE);
     if (!(boxWidth > 0 && boxHeight > 0 && image.naturalWidth > 0 && image.naturalHeight > 0)) return undefined;
-    const key = `${boxWidth}x${boxHeight}|${fit}|${image.src}`;
-    if (this.rasters.has(key)) return this.rasters.get(key);
-    const canvas = document.createElement('canvas');
-    canvas.width = boxWidth;
-    canvas.height = boxHeight;
-    const context = canvas.getContext('2d');
-    if (!context) throw new Error('SvgRasterizer: the page has no 2D canvas');
+    const key = `${this.getImageId(image)}|${boxWidth}x${boxHeight}|${fit}`;
+    if (this.rasters.has(key)) {
+      const cached = this.rasters.get(key);
+      this.rasters.delete(key);
+      this.rasters.set(key, cached);
+      return cached;
+    }
+    let canvas = this.scratchCanvas;
+    let context = this.scratchContext;
+    if (!canvas || !context) {
+      canvas = document.createElement('canvas');
+      context = canvas.getContext('2d');
+      if (!context) throw new Error('SvgRasterizer: the page has no 2D canvas');
+      this.scratchCanvas = canvas;
+      this.scratchContext = context;
+    }
+    if (canvas.width !== boxWidth) canvas.width = boxWidth;
+    if (canvas.height !== boxHeight) canvas.height = boxHeight;
+    context.clearRect?.(0, 0, boxWidth, boxHeight);
     const zoomX = boxWidth / image.naturalWidth;
     const zoomY = boxHeight / image.naturalHeight;
     const zoom = fit === 'cover' ? Math.max(zoomX, zoomY) : Math.min(zoomX, zoomY);
@@ -94,7 +140,10 @@ export class SvgRasterizer {
     // A canvas larger than the browser can allocate encodes to an empty URL.
     const png = url.startsWith('data:image/png') ? url : undefined;
     if (!png) console.warn(`[OpenPeach] an SVG image of ${boxWidth}x${boxHeight} pixels is too large to draw`);
-    if (this.rasters.size >= MAX_RASTERS) this.rasters.delete(this.rasters.keys().next().value!);
+    if (this.rasters.size >= this.maxRasters) {
+      const oldest = this.rasters.keys().next();
+      if (!oldest.done) this.rasters.delete(oldest.value);
+    }
     this.rasters.set(key, png);
     return png;
   }
