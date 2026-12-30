@@ -103,7 +103,12 @@ function createFakeTaskScheduler() {
   let runningArgs: string | null = null;
 
   const readArguments = (xmlPath: string): string | null => {
-    const match = /<Arguments>([^<]*)<\/Arguments>/.exec(fs.readFileSync(xmlPath, 'utf8'));
+    const raw = fs.readFileSync(xmlPath);
+    const text =
+      raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe
+        ? raw.subarray(2).toString('utf16le')
+        : raw.toString('utf8');
+    const match = /<Arguments>([^<]*)<\/Arguments>/.exec(text);
     return match ? match[1] ?? null : null;
   };
 

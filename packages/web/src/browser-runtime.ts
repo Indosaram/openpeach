@@ -304,7 +304,12 @@ import {
   type ResolvedGitHubOAuthConfig,
 } from './github-dispatch-client.ts';
 import { LatestFrameQueue, LivePreview, encodePreviewImage } from './live-preview.ts';
-import { SceneDeltaEncoder, type SceneDelta } from './scene-delta.ts';
+import {
+  SceneDeltaEncoder,
+  compactDamageRects,
+  type CompactDamagePayload,
+  type SceneDelta,
+} from './scene-delta.ts';
 import { openStudioAccess } from './studio-ui-controller.ts';
 import { mountIosStudioPanel } from './studio-ui-panel.ts';
 
@@ -330,6 +335,7 @@ export {
   PREVIEW_MANIFEST_FILENAME,
   PreviewHubController,
   SceneDeltaEncoder,
+  compactDamageRects,
   WS_TOKEN_SUBPROTOCOL_PREFIX,
   assertSafePreviewNavigationUrl,
   buildPkceAuthUrl,
@@ -408,6 +414,7 @@ export {
   type PreviewManifestEntry,
   type PreviewManifestV1,
   type ResolvedGitHubOAuthConfig,
+  type CompactDamagePayload,
   type SceneDelta,
   type ResolvedManifestTarget,
   type WindowDaemonBootstrap,
@@ -772,12 +779,12 @@ export async function createBrowserLandmarksRuntime(options?: {
   height?: number;
   wasmUrl?: string;
   expectedEtag?: string | null;
+  expectedSha256?: string | null;
   cache?: WasmByteCacheStore | null;
   revalidateEtag?: boolean;
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
 }) {
-  await ensureBrowserSkiaTextMeasurer();
   const bootStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
@@ -788,44 +795,47 @@ export async function createBrowserLandmarksRuntime(options?: {
   const wasmUrl = options?.wasmUrl ?? '/openpeach_landmarks.wasm';
   const wasmCache = options?.cache !== undefined ? options.cache : createIndexedDBWasmByteCache();
 
-  const [loadedWasm, dataResp] = await Promise.all([
+  // Overlap Skia text measurer init, SwiftWasm load/compile, and JSON+image preloads;
+  // join all three strictly before SwiftWasm instantiation so op_text_measure and op_image_info are ready.
+  const [, loadedWasm, { landmarkJsonText, landmarks, imageCache, imageInfoCache }] = await Promise.all([
+    ensureBrowserSkiaTextMeasurer(),
     loadSwiftWasmWithCache({
       url: wasmUrl,
       expectedEtag: options?.expectedEtag,
       cache: wasmCache,
       revalidateEtag: options?.revalidateEtag ?? true,
     }),
-    fetch('/assets/landmarks/landmarkData.json'),
+    (async () => {
+      const dataResp = await fetch('/assets/landmarks/landmarkData.json');
+      if (!dataResp.ok) {
+        throw new Error(`Failed to fetch /assets/landmarks/landmarkData.json (HTTP ${dataResp.status})`);
+      }
+      const landmarkJsonText = await dataResp.text();
+      const landmarks: LandmarkRecord[] = JSON.parse(landmarkJsonText);
+      const imageCache = new Map<string, string>();
+      const imageInfoCache = new Map<string, { dataUrl: string; width: number; height: number }>();
+      await Promise.all(
+        landmarks.map(async (lm) => {
+          const url = `/assets/landmarks/images/${lm.imageName}.jpg`;
+          const asset = await fetchImageAssetWithDimensions(url);
+          if (asset) {
+            imageCache.set(lm.imageName, asset.dataUrl);
+            imageCache.set(url, asset.dataUrl);
+            imageInfoCache.set(lm.imageName, asset);
+            imageInfoCache.set(url, asset);
+          }
+        })
+      );
+      return { landmarkJsonText, landmarks, imageCache, imageInfoCache };
+    })(),
   ]);
-  if (!dataResp.ok) {
-    throw new Error(`Failed to fetch /assets/landmarks/landmarkData.json (HTTP ${dataResp.status})`);
-  }
 
-  const landmarkJsonText = await dataResp.text();
-  const landmarks: LandmarkRecord[] = JSON.parse(landmarkJsonText);
   const landmarkByName = new Map<string, LandmarkRecord>();
   const landmarkById = new Map<number, LandmarkRecord>();
   for (const lm of landmarks) {
     landmarkByName.set(lm.name, lm);
     landmarkById.set(lm.id, lm);
   }
-
-  // Preload all landmark images with intrinsic dimensions BEFORE SwiftWasm instantiation
-  // so synchronous `op_image_info` lookups during boot/layout resolve every image.
-  const imageCache = new Map<string, string>();
-  const imageInfoCache = new Map<string, { dataUrl: string; width: number; height: number }>();
-  await Promise.all(
-    landmarks.map(async (lm) => {
-      const url = `/assets/landmarks/images/${lm.imageName}.jpg`;
-      const asset = await fetchImageAssetWithDimensions(url);
-      if (asset) {
-        imageCache.set(lm.imageName, asset.dataUrl);
-        imageCache.set(url, asset.dataUrl);
-        imageInfoCache.set(lm.imageName, asset);
-        imageInfoCache.set(url, asset);
-      }
-    })
-  );
 
   const instStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -1555,7 +1565,6 @@ export async function createBrowserStickerSmashRuntime(options?: {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
 }) {
-  await ensureBrowserSkiaTextMeasurer();
   let activePreset = toDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
@@ -1564,7 +1573,8 @@ export async function createBrowserStickerSmashRuntime(options?: {
     dynamicTypeScale: options?.dynamicTypeScale,
   });
 
-  const [bgDataUrl, emoji1, emoji2, emoji3] = await Promise.all([
+  const [, bgDataUrl, emoji1, emoji2, emoji3] = await Promise.all([
+    ensureBrowserSkiaTextMeasurer(),
     fetchAsDataUrl('/assets/stickersmash/background-image.png'),
     fetchAsDataUrl('/assets/stickersmash/emoji1.png'),
     fetchAsDataUrl('/assets/stickersmash/emoji2.png'),
@@ -5388,28 +5398,39 @@ async function installBrowserSkiaTextMeasurer(): Promise<void> {
     return resolveAsset(matched || fallbackRel);
   };
 
-  if (typeof (globalThis as any).CanvasKitInit !== 'function') {
-    await loadStaticScript(resolveAsset(assets.canvaskitJsUrl || 'canvaskit/canvaskit.js'));
-  }
-  const ck = await (globalThis as any).CanvasKitInit({
-    locateFile: (file: string) =>
-      file === 'canvaskit.wasm' && assets.canvaskitWasmUrl
-        ? resolveAsset(assets.canvaskitWasmUrl)
-        : resolveAsset(`canvaskit/${file}`),
-  });
-
-  const provider = ck.TypefaceFontProvider.Make();
-  let loadedFont = false;
-  for (const group of BROWSER_FONT_GROUPS) {
+  const loadFontGroup = async (group: (typeof BROWSER_FONT_GROUPS)[number]): Promise<ArrayBuffer | null> => {
     for (const file of group.files) {
       const resp = await fetch(resolveFontAsset(file)).catch(() => null);
       if (!resp || !resp.ok) continue;
       const buf = await resp.arrayBuffer();
-      if (buf.byteLength === 0) continue;
-      for (const family of group.families) provider.registerFont(buf, family);
-      loadedFont = true;
-      break;
+      if (buf.byteLength > 0) return buf;
     }
+    return null;
+  };
+
+  // Start font downloads immediately in parallel with CanvasKit script + WASM compilation.
+  const fontsPromise = Promise.all(BROWSER_FONT_GROUPS.map(loadFontGroup));
+  const ckPromise = (async () => {
+    if (typeof (globalThis as any).CanvasKitInit !== 'function') {
+      await loadStaticScript(resolveAsset(assets.canvaskitJsUrl || 'canvaskit/canvaskit.js'));
+    }
+    return (globalThis as any).CanvasKitInit({
+      locateFile: (file: string) =>
+        file === 'canvaskit.wasm' && assets.canvaskitWasmUrl
+          ? resolveAsset(assets.canvaskitWasmUrl)
+          : resolveAsset(`canvaskit/${file}`),
+    });
+  })();
+
+  const [ck, fontBuffers] = await Promise.all([ckPromise, fontsPromise]);
+
+  const provider = ck.TypefaceFontProvider.Make();
+  let loadedFont = false;
+  for (let i = 0; i < BROWSER_FONT_GROUPS.length; i++) {
+    const buf = fontBuffers[i];
+    if (!buf) continue;
+    for (const family of BROWSER_FONT_GROUPS[i]!.families) provider.registerFont(buf, family);
+    loadedFont = true;
   }
   if (!loadedFont) {
     provider.delete();
@@ -5513,7 +5534,6 @@ export interface BrowserReactNativeAppRuntimeOptions {
 export async function createBrowserReactNativeAppRuntime(
   options: BrowserReactNativeAppRuntimeOptions = {}
 ) {
-  await ensureBrowserSkiaTextMeasurer();
   registerBrowserHostModules();
 
   const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
@@ -5530,7 +5550,9 @@ export async function createBrowserReactNativeAppRuntime(
   if (options.appBundleUrl && !options.appModule) {
     (globalThis as any).__OPENPEACH_STATIC_APP_MODULE__ = undefined;
     (globalThis as any).__openpeachRegisteredRoot = undefined;
-    await loadStaticScript(options.appBundleUrl);
+    await Promise.all([ensureBrowserSkiaTextMeasurer(), loadStaticScript(options.appBundleUrl)]);
+  } else {
+    await ensureBrowserSkiaTextMeasurer();
   }
 
   const rawModule =
@@ -6034,6 +6056,8 @@ export interface BrowserFrameworkRuntimeOptions {
   dynamicTypeScale?: number;
   files?: Record<string, string | Uint8Array>;
   expectedEtag?: string | null;
+  expectedSha256?: string | null;
+  revalidateEtag?: boolean;
   cache?: WasmByteCacheStore | null;
   commitApplier?: SceneCommitApplier;
   clockNow?: () => number;
@@ -6521,7 +6545,6 @@ export function createWebAudioEngine(): OpenPeachWebAudioEngine {
 export async function createBrowserFrameworkRuntime(
   options: BrowserFrameworkRuntimeOptions
 ) {
-  await ensureBrowserSkiaTextMeasurer();
   const bootStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
@@ -6566,12 +6589,38 @@ export async function createBrowserFrameworkRuntime(
     (window as any).__openpeachAudio = audioEngine;
   }
 
+  // Overlap Skia text measurer load/compile with SwiftWasm fetch/compile when loading by URL;
+  // join both strictly before instantiation so every op_text_measure sees the Skia measurer.
+  let preloadedWasmModule = options.wasmModule;
+  let preloadedWasmBytes = options.wasmBytes;
+  if (!preloadedWasmModule && !preloadedWasmBytes && options.wasmUrl) {
+    const [, loaded] = await Promise.all([
+      ensureBrowserSkiaTextMeasurer(),
+      loadSwiftWasmWithCache({
+        url: options.wasmUrl,
+        expectedEtag: options.expectedEtag,
+        expectedSha256: options.expectedSha256,
+        revalidateEtag: options.revalidateEtag,
+        cache:
+          options.cache !== undefined
+            ? options.cache
+            : createIndexedDBWasmByteCache({ previewId: sanitizedPreviewId }),
+      }),
+    ]);
+    preloadedWasmModule = loaded.module;
+    preloadedWasmBytes = loaded.module ? undefined : loaded.bytes;
+  } else {
+    await ensureBrowserSkiaTextMeasurer();
+  }
+
   const wasmHandle = await instantiateSwiftWasmApp({
-    wasmModule: options.wasmModule,
-    wasmBytes: options.wasmBytes,
+    wasmModule: preloadedWasmModule,
+    wasmBytes: preloadedWasmBytes,
     url: options.wasmUrl,
     previewId: sanitizedPreviewId,
     expectedEtag: options.expectedEtag,
+    expectedSha256: options.expectedSha256,
+    revalidateEtag: options.revalidateEtag,
     cache: options.cache,
     files: options.files ?? {},
     commitApplier,
@@ -7090,6 +7139,8 @@ if (typeof window !== 'undefined') {
     LivePreview,
     LatestFrameQueue,
     SceneDeltaEncoder,
+    compactDamageRects,
+    readImageDimensionsFromBytes,
     encodePreviewImage,
     GPS_PRESETS,
     NETWORK_PRESETS,

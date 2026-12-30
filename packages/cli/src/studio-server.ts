@@ -1061,6 +1061,12 @@ export class StudioTunnelManager {
       this.provider = null;
       this.publicUrl = null;
       this.lastError = 'No tunnel provider found';
+      const installHint =
+        process.platform === 'darwin'
+          ? 'brew install cloudflared'
+          : process.platform === 'win32'
+            ? 'winget install Cloudflare.cloudflared'
+            : 'Install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/';
       return {
         ok: false,
         active: false,
@@ -1068,7 +1074,7 @@ export class StudioTunnelManager {
         publicUrl: null,
         availableProviders: [],
         error: 'No tunnel provider found',
-        installHint: 'brew install cloudflared',
+        installHint,
       };
     }
 

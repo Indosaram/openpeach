@@ -7,6 +7,12 @@ import Foundation
 internal import OpenPeachCommit
 #if os(WASI)
 import WASILibc
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(CRT)
+import CRT
 #endif
 
 public typealias CLLocationDegrees = Double

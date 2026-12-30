@@ -11,6 +11,12 @@ public final class OperationQueue: @unchecked Sendable {
         block()
     }
 }
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(CRT)
+import CRT
 #endif
 
 // MARK: - CoreMotion Value Types

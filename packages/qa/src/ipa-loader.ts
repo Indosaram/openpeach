@@ -271,9 +271,29 @@ export function listZipEntries(buf: Buffer, maxEntries = DEFAULT_IPA_MAX_ENTRIES
     throw new IpaValidationError('INVALID_ARCHIVE', 'Missing ZIP End-of-Central-Directory signature.');
   }
 
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
-  const cdSize = buf.readUInt32LE(eocdOffset + 12);
-  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  const SIG_ZIP64_EOCD_LOCATOR = 0x07064b50;
+  const SIG_ZIP64_EOCD = 0x06064b50;
+
+  let totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  let cdSize = buf.readUInt32LE(eocdOffset + 12);
+  let cdOffset = buf.readUInt32LE(eocdOffset + 16);
+
+  if (
+    (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) &&
+    eocdOffset >= 20 &&
+    buf.readUInt32LE(eocdOffset - 20) === SIG_ZIP64_EOCD_LOCATOR
+  ) {
+    const zip64EocdOffset = Number(buf.readBigUInt64LE(eocdOffset - 12));
+    if (
+      zip64EocdOffset >= 0 &&
+      zip64EocdOffset + 56 <= buf.length &&
+      buf.readUInt32LE(zip64EocdOffset) === SIG_ZIP64_EOCD
+    ) {
+      if (totalEntries === 0xffff) totalEntries = Number(buf.readBigUInt64LE(zip64EocdOffset + 32));
+      if (cdSize === 0xffffffff) cdSize = Number(buf.readBigUInt64LE(zip64EocdOffset + 40));
+      if (cdOffset === 0xffffffff) cdOffset = Number(buf.readBigUInt64LE(zip64EocdOffset + 48));
+    }
+  }
 
   if (totalEntries > maxEntries) {
     throw new IpaSecurityError(
@@ -294,18 +314,46 @@ export function listZipEntries(buf: Buffer, maxEntries = DEFAULT_IPA_MAX_ENTRIES
       throw new IpaValidationError('INVALID_ARCHIVE', `Corrupt ZIP Central Directory header at offset ${cursor}.`);
     }
     const compressionMethod = buf.readUInt16LE(cursor + 10);
-    const compressedSize = buf.readUInt32LE(cursor + 20);
-    const uncompressedSize = buf.readUInt32LE(cursor + 24);
+    let compressedSize = buf.readUInt32LE(cursor + 20);
+    let uncompressedSize = buf.readUInt32LE(cursor + 24);
     const nameLen = buf.readUInt16LE(cursor + 28);
     const extraLen = buf.readUInt16LE(cursor + 30);
     const commentLen = buf.readUInt16LE(cursor + 32);
     const externalAttributes = buf.readUInt32LE(cursor + 38);
-    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+    let localHeaderOffset = buf.readUInt32LE(cursor + 42);
 
     const nameStart = cursor + 46;
     const nameEnd = nameStart + nameLen;
     if (nameEnd + extraLen + commentLen > buf.length) {
       throw new IpaValidationError('INVALID_ARCHIVE', 'ZIP Central Directory entry extends past EOF.');
+    }
+    if (
+      extraLen >= 4 &&
+      (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || localHeaderOffset === 0xffffffff)
+    ) {
+      let exPos = nameEnd;
+      const exEnd = nameEnd + extraLen;
+      while (exPos + 4 <= exEnd) {
+        const headerId = buf.readUInt16LE(exPos);
+        const dataSize = buf.readUInt16LE(exPos + 2);
+        const dataStart = exPos + 4;
+        if (headerId === 0x0001 && dataStart + dataSize <= exEnd) {
+          let fieldPos = dataStart;
+          if (uncompressedSize === 0xffffffff && fieldPos + 8 <= dataStart + dataSize) {
+            uncompressedSize = Number(buf.readBigUInt64LE(fieldPos));
+            fieldPos += 8;
+          }
+          if (compressedSize === 0xffffffff && fieldPos + 8 <= dataStart + dataSize) {
+            compressedSize = Number(buf.readBigUInt64LE(fieldPos));
+            fieldPos += 8;
+          }
+          if (localHeaderOffset === 0xffffffff && fieldPos + 8 <= dataStart + dataSize) {
+            localHeaderOffset = Number(buf.readBigUInt64LE(fieldPos));
+          }
+          break;
+        }
+        exPos = dataStart + dataSize;
+      }
     }
     const name = buf.subarray(nameStart, nameEnd).toString('utf8');
     const posixMode = (externalAttributes >>> 16) & 0o170000;
@@ -336,7 +384,7 @@ export function listZipEntries(buf: Buffer, maxEntries = DEFAULT_IPA_MAX_ENTRIES
   return entries;
 }
 
-function readZipEntryData(buf: Buffer, entry: ZipEntryMeta, remainingBudget: number): Buffer {
+export function readZipEntryData(buf: Buffer, entry: ZipEntryMeta, remainingBudget: number): Buffer {
   const lh = entry.localHeaderOffset;
   if (lh + 30 > buf.length || buf.readUInt32LE(lh) !== SIG_LOCAL_FILE_HEADER) {
     throw new IpaValidationError(
@@ -355,6 +403,50 @@ function readZipEntryData(buf: Buffer, entry: ZipEntryMeta, remainingBudget: num
     );
   }
   const raw = buf.subarray(dataStart, dataEnd);
+  return decompressZipPayload(raw, entry, remainingBudget);
+}
+
+/**
+ * Reads a single ZIP entry directly from disk using its central-directory offset,
+ * avoiding pinning the entire archive buffer in memory across calls.
+ */
+export function readZipEntryDataFromFile(
+  filePath: string,
+  entry: ZipEntryMeta,
+  remainingBudget: number
+): Buffer {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const headerBuf = Buffer.alloc(30);
+    const headerRead = fs.readSync(fd, headerBuf, 0, 30, entry.localHeaderOffset);
+    if (headerRead < 30 || headerBuf.readUInt32LE(0) !== SIG_LOCAL_FILE_HEADER) {
+      throw new IpaValidationError(
+        'INVALID_ARCHIVE',
+        `Invalid local file header for entry "${entry.name}" at offset ${entry.localHeaderOffset}.`
+      );
+    }
+    const nameLen = headerBuf.readUInt16LE(26);
+    const extraLen = headerBuf.readUInt16LE(28);
+    const dataStart = entry.localHeaderOffset + 30 + nameLen + extraLen;
+    const raw = Buffer.alloc(entry.compressedSize);
+    let totalRead = 0;
+    while (totalRead < entry.compressedSize) {
+      const n = fs.readSync(fd, raw, totalRead, entry.compressedSize - totalRead, dataStart + totalRead);
+      if (n <= 0) {
+        throw new IpaValidationError(
+          'INVALID_ARCHIVE',
+          `Compressed payload for "${entry.name}" extends past archive EOF.`
+        );
+      }
+      totalRead += n;
+    }
+    return decompressZipPayload(raw, entry, remainingBudget);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function decompressZipPayload(raw: Buffer, entry: ZipEntryMeta, remainingBudget: number): Buffer {
   if (entry.compressionMethod === 0) {
     if (raw.length > remainingBudget) {
       throw new IpaSecurityError(

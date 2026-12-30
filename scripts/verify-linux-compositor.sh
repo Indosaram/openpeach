@@ -70,8 +70,8 @@ run_linux_pipeline() {
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq
       apt-get install -y -qq --no-install-recommends \
-        build-essential cmake ninja-build pkg-config ca-certificates curl \
-        libfreetype6-dev libfontconfig1-dev libegl1-mesa-dev libvulkan-dev \
+        build-essential cmake ninja-build pkg-config ca-certificates curl unzip \
+        libfreetype6-dev libfontconfig1-dev libgl-dev libegl1-mesa-dev libvulkan-dev \
         fonts-dejavu-core
     else
       echo "[verify-linux-compositor] ERROR: cmake and/or c++ not found on Linux host." >&2

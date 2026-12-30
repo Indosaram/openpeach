@@ -25,6 +25,7 @@ endif()
 find_library(HERMESVM_LIB
   NAMES hermesvm
   PATHS "${HERMES_BUILD_DIR}/lib"
+  PATH_SUFFIXES Release RelWithDebInfo Debug
   NO_DEFAULT_PATH
   REQUIRED
 )
@@ -32,6 +33,7 @@ find_library(HERMESVM_LIB
 find_library(JSI_LIB
   NAMES jsi
   PATHS "${HERMES_BUILD_DIR}/jsi"
+  PATH_SUFFIXES Release RelWithDebInfo Debug
   NO_DEFAULT_PATH
   REQUIRED
 )
@@ -115,9 +117,32 @@ if(APPLE)
   )
 else()
   target_link_libraries(openpeach-hermes-jsi-host PRIVATE OpenSSL::Crypto)
+  if(WIN32)
+    target_compile_definitions(openpeach-hermes-jsi-host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+      target_compile_options(openpeach-hermes-jsi-host PRIVATE /utf-8 /bigobj)
+    endif()
+    target_link_libraries(openpeach-hermes-jsi-host PRIVATE ws2_32 iphlpapi psapi bcrypt)
+  endif()
 endif()
 
 set_target_properties(openpeach-hermes-jsi-host PROPERTIES
   BUILD_RPATH "${HERMES_BUILD_DIR}/lib;${HERMES_BUILD_DIR}/jsi"
   INSTALL_RPATH "${HERMES_BUILD_DIR}/lib;${HERMES_BUILD_DIR}/jsi"
 )
+
+if(WIN32)
+  # Copy built Hermes/JSI runtime DLLs next to the executable when present on Windows.
+  foreach(_dll_dir IN ITEMS "${HERMES_BUILD_DIR}/lib" "${HERMES_BUILD_DIR}/lib/Release" "${HERMES_BUILD_DIR}/jsi" "${HERMES_BUILD_DIR}/jsi/Release")
+    foreach(_dll_name IN ITEMS "hermesvm.dll" "jsi.dll")
+      if(EXISTS "${_dll_dir}/${_dll_name}")
+        add_custom_command(TARGET openpeach-hermes-jsi-host POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_dll_dir}/${_dll_name}"
+            "$<TARGET_FILE_DIR:openpeach-hermes-jsi-host>"
+          VERBATIM
+        )
+      endif()
+    endforeach()
+  endforeach()
+endif()

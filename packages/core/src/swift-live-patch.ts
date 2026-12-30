@@ -1434,29 +1434,41 @@ export function applyLiteralPatchToScene<T extends Record<string, unknown>>(
   changes: readonly SwiftLiteralChange[],
 ): ApplyLiteralPatchResult<T> {
   const startedAt = performance.now();
-  const cloned = deepCloneSceneValue(sceneTree);
 
-  const rootNode: Record<string, unknown> =
-    cloned && typeof cloned === 'object' && cloned.root && typeof cloned.root === 'object'
-      ? (cloned.root as Record<string, unknown>)
-      : cloned;
+  if (changes.length === 0) {
+    return {
+      applied: true,
+      fallbackRequired: false,
+      scene: deepCloneSceneValue(sceneTree),
+      patchedNodeCount: 0,
+      appliedChanges: [],
+      unappliedChanges: [],
+      durationMs: performance.now() - startedAt,
+    };
+  }
 
-  const allNodes: Record<string, unknown>[] = [];
-  const collectNodes = (node: unknown): void => {
+  const readRootNode: Record<string, unknown> =
+    sceneTree && typeof sceneTree === 'object' && sceneTree.root && typeof sceneTree.root === 'object'
+      ? (sceneTree.root as Record<string, unknown>)
+      : sceneTree;
+
+  const readNodes: Record<string, unknown>[] = [];
+  const collectNodes = (node: unknown, out: Record<string, unknown>[]): void => {
     if (!node || typeof node !== 'object') return;
     const rec = node as Record<string, unknown>;
-    allNodes.push(rec);
+    out.push(rec);
     if (Array.isArray(rec.children)) {
-      for (const child of rec.children) {
-        collectNodes(child);
+      for (let i = 0; i < rec.children.length; i++) {
+        collectNodes(rec.children[i], out);
       }
     }
   };
-  collectNodes(rootNode);
+  collectNodes(readRootNode, readNodes);
 
-  // Plan all changes against the pre-patch scene snapshot while tracking claimed (node, field)
-  // pairs so swapped/chained edits ("A"->"B", "B"->"A") never double-mutate the same field.
-  const plannedByChange: NodeMatchPlan[] = [];
+  // Validate all changes against the read-only scene snapshot BEFORE deep-cloning,
+  // tracking claimed (node, field) pairs so swapped/chained edits never double-mutate
+  // and rejected/ambiguous patches pay zero cloning cost.
+  const plannedTargets: Array<{ nodeIndex: number; change: SwiftLiteralChange; claimedIds: Set<string> }> = [];
   const claimedFields = new WeakMap<object, Set<string>>();
 
   const isClaimed = (node: object, fieldId: string): boolean =>
@@ -1472,33 +1484,31 @@ export function applyLiteralPatchToScene<T extends Record<string, unknown>>(
   };
 
   for (const change of changes) {
-    let matches: NodeMatchPlan[] = [];
-    for (const node of allNodes) {
+    let matches: Array<{ nodeIndex: number; plan: NodeMatchPlan }> = [];
+    for (let idx = 0; idx < readNodes.length; idx++) {
+      const node = readNodes[idx]!;
       const plan = collectNodeMatchesForChange(node, change);
       if (!plan) continue;
-      // Filter out fields already claimed by an earlier change
       const unclaimedMutations = plan.mutations.filter((m) => !isClaimed(m.node, m.fieldId));
       if (unclaimedMutations.length === 0) continue;
-      // Reject ambiguous multiple textRun hits on the same node
       const textRunHits = unclaimedMutations.filter((m) => m.fieldId.startsWith('style.textRuns['));
       if (textRunHits.length > 1) {
         return {
           applied: false,
           fallbackRequired: true,
           reason: `Ambiguous literal patch for ${change.kind} "${String(change.before)}" matched multiple text runs on one node.`,
-          scene: cloned,
+          scene: sceneTree,
           patchedNodeCount: 0,
           appliedChanges: [],
           unappliedChanges: [...changes],
           durationMs: performance.now() - startedAt,
         };
       }
-      matches.push({ ...plan, mutations: unclaimedMutations });
+      matches.push({ nodeIndex: idx, plan: { ...plan, mutations: unclaimedMutations } });
     }
 
-    // Disambiguate by preferred node type when contextHint names a specific view type (e.g. Button vs Text)
     if (matches.length > 1) {
-      const typedMatches = matches.filter((m) => m.typeMatchesHint);
+      const typedMatches = matches.filter((m) => m.plan.typeMatchesHint);
       if (typedMatches.length === 1) {
         matches = typedMatches;
       }
@@ -1513,7 +1523,7 @@ export function applyLiteralPatchToScene<T extends Record<string, unknown>>(
         applied: false,
         fallbackRequired: true,
         reason,
-        scene: cloned,
+        scene: sceneTree,
         patchedNodeCount: 0,
         appliedChanges: [],
         unappliedChanges: [...changes],
@@ -1522,19 +1532,41 @@ export function applyLiteralPatchToScene<T extends Record<string, unknown>>(
     }
 
     const chosen = matches[0]!;
-    for (const mut of chosen.mutations) {
+    const claimedIds = new Set<string>();
+    for (const mut of chosen.plan.mutations) {
       claimField(mut.node, mut.fieldId);
+      claimedIds.add(mut.fieldId);
     }
-    plannedByChange.push(chosen);
+    plannedTargets.push({ nodeIndex: chosen.nodeIndex, change, claimedIds });
   }
 
-  // Apply all planned mutations atomically after ambiguity checks pass
-  const patchedNodes = new Set<object>();
-  for (const plan of plannedByChange) {
+  // All changes validated unambiguously — clone once and apply planned mutations atomically.
+  const cloned = deepCloneSceneValue(sceneTree);
+  const clonedRootNode: Record<string, unknown> =
+    cloned && typeof cloned === 'object' && cloned.root && typeof cloned.root === 'object'
+      ? (cloned.root as Record<string, unknown>)
+      : cloned;
+  const clonedNodes: Record<string, unknown>[] = [];
+  collectNodes(clonedRootNode, clonedNodes);
+
+  // Build mutation closures on the pre-patch cloned tree BEFORE executing any of them,
+  // so chained swaps ("A" -> "B", "B" -> "A") read pre-patch values identically.
+  const clonedMutations: NodeMatchPlan['mutations'] = [];
+  for (const target of plannedTargets) {
+    const clonedNode = clonedNodes[target.nodeIndex]!;
+    const plan = collectNodeMatchesForChange(clonedNode, target.change);
+    if (!plan) continue;
     for (const mut of plan.mutations) {
-      mut.apply();
-      patchedNodes.add(mut.node);
+      if (target.claimedIds.has(mut.fieldId)) {
+        clonedMutations.push(mut);
+      }
     }
+  }
+
+  const patchedNodes = new Set<object>();
+  for (const mut of clonedMutations) {
+    mut.apply();
+    patchedNodes.add(mut.node);
   }
 
   return {

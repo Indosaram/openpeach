@@ -5,3 +5,10 @@
 // API this module (which shadows Apple's CoreGraphics overlay) restores in CGGeometryHost.swift.
 // Everything Foundation does not provide on either platform is declared here once.
 @_exported import Foundation
+#if canImport(Glibc)
+@_exported import Glibc
+#elseif canImport(Musl)
+@_exported import Musl
+#elseif canImport(CRT)
+@_exported import CRT
+#endif

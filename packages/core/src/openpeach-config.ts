@@ -15,10 +15,34 @@ import {
   type DeviceSettings,
 } from './device-settings.ts';
 
+function encodeFileUrlPath(posixPath: string): string {
+  return posixPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
 function toFileUrlHref(absPath: string): string {
-  const normalized = absPath.replace(/\\/g, '/');
+  // Strip Windows extended-length prefixes (\\?\UNC\server\share -> \\server\share, \\?\C:\... -> C:\...)
+  const cleaned = absPath
+    .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+    .replace(/^\\\\\?\\/, '');
+  const normalized = cleaned.replace(/\\/g, '/');
+  // Windows UNC path: //server/share/path -> file://server/share/path
+  if (normalized.startsWith('//') && !normalized.startsWith('///')) {
+    const rest = normalized.slice(2);
+    const slashIdx = rest.indexOf('/');
+    const host = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+    const pathPart = slashIdx >= 0 ? rest.slice(slashIdx) : '/';
+    return `file://${host}${encodeFileUrlPath(pathPart)}`;
+  }
   const prefixed = normalized.startsWith('/') ? normalized : `/${normalized}`;
-  return `file://${encodeURI(prefixed).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+  // Preserve Windows drive colon (e.g. /C:/...) without percent-encoding ':'
+  const encoded = prefixed
+    .split('/')
+    .map((seg, idx) => (idx === 1 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  return `file://${encoded}`;
 }
 
 // ============================================================================

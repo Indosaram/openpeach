@@ -11,6 +11,7 @@
  * with SHA-256 checksum verification helpers and project config pin discovery.
  */
 
+import { spawnSync as cpSpawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -141,10 +142,37 @@ function registryPath(stateDir: string): string {
   return path.join(stateDir, 'toolchain-registry.json');
 }
 
+function normalizeForPrefixCheck(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isStrictlyInsideDir(child: string, parent: string): boolean {
+  const c = normalizeForPrefixCheck(child);
+  const p = normalizeForPrefixCheck(parent);
+  if (c === p) return false;
+  const prefix = p.endsWith(path.sep) ? p : p + path.sep;
+  return c.startsWith(prefix);
+}
+
+function moveDirSafe(src: string, dst: string): void {
+  try {
+    fs.renameSync(src, dst);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EXDEV')) {
+      fs.cpSync(src, dst, { recursive: true, force: true });
+      fs.rmSync(src, { recursive: true, force: true });
+      return;
+    }
+    throw err;
+  }
+}
+
 function pathsOverlap(a: string, b: string): boolean {
-  const ra = path.resolve(a);
-  const rb = path.resolve(b);
-  return ra === rb || ra.startsWith(rb + path.sep) || rb.startsWith(ra + path.sep);
+  const ra = normalizeForPrefixCheck(a);
+  const rb = normalizeForPrefixCheck(b);
+  return ra === rb || isStrictlyInsideDir(ra, rb) || isStrictlyInsideDir(rb, ra);
 }
 
 export class ToolchainManager {
@@ -205,7 +233,7 @@ export class ToolchainManager {
     }
     const baseDir = path.resolve(categorySubdir(this.stateDir, category));
     const installDir = path.resolve(baseDir, version);
-    if (!installDir.startsWith(baseDir + path.sep)) {
+    if (!isStrictlyInsideDir(installDir, baseDir)) {
       throw new Error(`Refusing to install outside toolchain root: ${installDir}`);
     }
     let computedSha: string | null = null;
@@ -291,15 +319,15 @@ export class ToolchainManager {
 
       let hadBackup = false;
       if (fs.existsSync(installDir)) {
-        fs.renameSync(installDir, backupDir);
+        moveDirSafe(installDir, backupDir);
         hadBackup = true;
       }
       try {
-        fs.renameSync(stageDir, installDir);
+        moveDirSafe(stageDir, installDir);
       } catch (swapErr) {
         if (hadBackup && !fs.existsSync(installDir) && fs.existsSync(backupDir)) {
           try {
-            fs.renameSync(backupDir, installDir);
+            moveDirSafe(backupDir, installDir);
           } catch {
             // best-effort rollback
           }
@@ -428,7 +456,7 @@ export class ToolchainManager {
     }
     const base = path.resolve(categorySubdir(this.stateDir, category));
     const target = path.resolve(base, version);
-    if (!target.startsWith(base + path.sep)) {
+    if (!isStrictlyInsideDir(target, base)) {
       throw new Error(`Refusing to remove path outside toolchain directory: ${target}`);
     }
 
@@ -454,7 +482,7 @@ export class ToolchainManager {
       } catch {
         throw new Error(`Refusing to remove unresolvable symlink outside toolchain directory: ${target}`);
       }
-      if (!realTarget.startsWith(realBase + path.sep)) {
+      if (!isStrictlyInsideDir(realTarget, realBase)) {
         throw new Error(`Refusing to remove path escaping toolchain directory: ${target}`);
       }
       fs.rmSync(target, { recursive: true, force: true });
@@ -528,14 +556,40 @@ export function readProjectToolchainPins(appDirInput?: string): ProjectToolchain
   return { sourceFile: null };
 }
 
+function quoteWinCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) return '""';
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
 function probeBinaryVersion(binary: string, args: string[]): {
   available: boolean;
   path: string | null;
   version: string | null;
 } {
-  const binPath = Bun.which(binary);
+  const binPath =
+    Bun.which(binary) ??
+    (process.platform === 'win32'
+      ? Bun.which(`${binary}.bat`) ?? Bun.which(`${binary}.cmd`)
+      : null);
   if (!binPath) return { available: false, path: null, version: null };
   try {
+    if (process.platform === 'win32' && /\.(?:bat|cmd)$/i.test(binPath)) {
+      const cmdLine = `"${[quoteWinCmdArg(binPath), ...args.map(quoteWinCmdArg)].join(' ')}"`;
+      const res = cpSpawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+        encoding: 'utf8',
+        timeout: 2500,
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+      });
+      const out = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
+      return {
+        available: res.status === 0,
+        path: binPath,
+        version: out.split('\n')[0]?.trim() || null,
+      };
+    }
     const res = Bun.spawnSync([binPath, ...args], {
       stdout: 'pipe',
       stderr: 'pipe',

@@ -41,6 +41,19 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
     "OpenPeachSecurity",
 ]
 
+#if os(macOS)
+let uttypeHostDependencies: [Target.Dependency] = [
+    .target(name: "UniformTypeIdentifiersHostBridge", condition: .when(platforms: [.macOS])),
+]
+let osHostDependencies: [Target.Dependency] = [
+    "OSLog",
+    .target(name: "osHostBridge", condition: .when(platforms: [.macOS])),
+]
+#else
+let uttypeHostDependencies: [Target.Dependency] = []
+let osHostDependencies: [Target.Dependency] = ["OSLog"]
+#endif
+
 let package = Package(
     name: "OpenPeachSDK",
     platforms: [.macOS(.v14)],
@@ -113,27 +126,14 @@ let package = Package(
         .target(name: "CoreMotion"),
         .target(name: "CoreBluetooth"),
         .target(
-            name: "UniformTypeIdentifiersHostBridge",
-            path: "Sources/UniformTypeIdentifiers/HostBridge"
-        ),
-        .target(
             name: "UniformTypeIdentifiers",
-            dependencies: [
-                .target(name: "UniformTypeIdentifiersHostBridge", condition: .when(platforms: [.macOS])),
-            ],
+            dependencies: uttypeHostDependencies,
             exclude: ["HostBridge"]
         ),
         .target(name: "OSLog"),
         .target(
-            name: "osHostBridge",
-            path: "Sources/os/HostBridge"
-        ),
-        .target(
             name: "os",
-            dependencies: [
-                "OSLog",
-                .target(name: "osHostBridge", condition: .when(platforms: [.macOS])),
-            ],
+            dependencies: osHostDependencies,
             exclude: ["HostBridge"]
         ),
         .target(name: "MapKit", dependencies: ["CoreLocation", "CoreGraphics", "UIKit", "SwiftUI"]),
@@ -189,3 +189,18 @@ let package = Package(
         .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
     ]
 )
+
+#if os(macOS)
+// Objective-C host bridges are macOS-only; declaring them conditionally prevents SwiftPM on
+// Linux/Windows from attempting to compile `.m` sources without an Apple ObjC runtime.
+package.targets.append(contentsOf: [
+    .target(
+        name: "UniformTypeIdentifiersHostBridge",
+        path: "Sources/UniformTypeIdentifiers/HostBridge"
+    ),
+    .target(
+        name: "osHostBridge",
+        path: "Sources/os/HostBridge"
+    ),
+])
+#endif

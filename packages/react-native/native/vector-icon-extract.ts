@@ -14,7 +14,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { readVectorIconFont, vectorIconFamilySources } from '../src/runtime/vector-icon-glyphs.ts';
 
@@ -53,7 +53,7 @@ async function extractPackage(pkg: string, version: string): Promise<void> {
       const fonts: Record<string, string> = {};
       for (const [style, ttf] of Object.entries(source.fonts)) {
         const file = style === 'default' ? `${family}.json.gz` : `${family}.${style}.json.gz`;
-        const font = readVectorIconFont(ttf, source.glyphmap, `${pkg}@${version} ${ttf.split('/').pop()}`);
+        const font = readVectorIconFont(ttf, source.glyphmap, `${pkg}@${version} ${basename(ttf)}`);
         glyphCount += Object.keys(font.glyphs).length;
         // gzipSync writes mtime 0, so the same tarball gives byte-identical files.
         writeFileSync(join(outDir, file), gzipSync(JSON.stringify(font), { level: 9 }));

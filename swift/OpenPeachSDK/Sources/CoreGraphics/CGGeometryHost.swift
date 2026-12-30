@@ -2,7 +2,7 @@
 // This module shadows Apple's CoreGraphics overlay, so its extensions are missing there; on wasm
 // swift-corelibs-foundation already declares all of this, which is why the file is host-only.
 // Semantics follow Apple's CGGeometry documentation (CGRectStandardize, CGRectIntegral, ...).
-#if !os(WASI)
+#if canImport(Darwin)
 import Foundation
 
 extension CGPoint: @retroactive Equatable {

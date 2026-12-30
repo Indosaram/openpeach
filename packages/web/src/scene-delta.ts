@@ -251,6 +251,54 @@ function encodeNode(before: LayoutNode, after: LayoutNode): SceneDelta {
   };
 }
 
+export interface CompactDamagePayload {
+  damageRects: Rect[];
+  damageCount: number;
+}
+
+const EMPTY_COMPACT_DAMAGE: CompactDamagePayload = { damageRects: [], damageCount: 0 };
+
+/**
+ * Collapses a list of per-node damage rectangles into a single bounding rect when the
+ * damage debug overlay is disabled. Preserves the exact AABB union and original rect count
+ * so the worker computes the identical `dirtyUnion`, `damageCount`, and pixels without
+ * structured-cloning thousands of DamageRect objects across `postMessage`.
+ */
+export function compactDamageRects(
+  damageRects: readonly (Rect | null | undefined)[] | null | undefined
+): CompactDamagePayload {
+  if (!damageRects || damageRects.length === 0) return EMPTY_COMPACT_DAMAGE;
+  const count = damageRects.length;
+  let hasAny = false;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const r = damageRects[i];
+    if (!r || !(r.width > 0) || !(r.height > 0)) continue;
+    const x0 = r.x;
+    const y0 = r.y;
+    const x1 = x0 + r.width;
+    const y1 = y0 + r.height;
+    if (!hasAny) {
+      minX = x0;
+      minY = y0;
+      maxX = x1;
+      maxY = y1;
+      hasAny = true;
+    } else {
+      if (x0 < minX) minX = x0;
+      if (y0 < minY) minY = y0;
+      if (x1 > maxX) maxX = x1;
+      if (y1 > maxY) maxY = y1;
+    }
+  }
+  return hasAny
+    ? { damageRects: [{ x: minX, y: minY, width: maxX - minX, height: maxY - minY }], damageCount: count }
+    : { damageRects: [], damageCount: count };
+}
+
 /**
  * Turns each scene into its difference from the one encoded before it, for one compositor worker that applies
  * them in order (`applySceneDelta` in compositor-worker.js). Laid-out scenes are never changed in place.

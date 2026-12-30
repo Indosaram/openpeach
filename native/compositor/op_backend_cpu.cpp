@@ -6,6 +6,8 @@
 
 #if defined(__APPLE__)
 #include "include/ports/SkFontMgr_mac_ct.h"
+#elif defined(_WIN32)
+#include "include/ports/SkTypeface_win.h"
 #endif
 
 #include <algorithm>
@@ -52,6 +54,8 @@ class CpuBackend final : public CompositorBackend {
     font_mgr_ = SkFontMgr_New_CoreText(nullptr);
 #elif defined(__linux__)
     font_mgr_ = createLinuxFontManager();
+#elif defined(_WIN32)
+    font_mgr_ = SkFontMgr_New_DirectWrite();
 #endif
     if (!font_mgr_) {
       font_mgr_ = SkFontMgr::RefEmpty();

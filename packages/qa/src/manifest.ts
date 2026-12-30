@@ -414,6 +414,28 @@ const LINUX_CHROME_PATHS = [
   '/usr/bin/google-chrome-stable',
 ];
 
+const WINDOWS_CHROME_BINS = ['chrome', 'msedge', 'chromium'];
+
+function getWindowsChromePaths(env: Record<string, string | undefined>): string[] {
+  const progFiles = env.PROGRAMFILES || env.ProgramFiles || 'C:\\Program Files';
+  const progFilesX86 =
+    env['PROGRAMFILES(X86)'] || env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const localAppData = env.LOCALAPPDATA || env.LocalAppData;
+  const out = [
+    path.win32.join(progFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.win32.join(progFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.win32.join(progFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.win32.join(progFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ];
+  if (localAppData) {
+    out.push(
+      path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.win32.join(localAppData, 'Chromium', 'Application', 'chrome.exe'),
+    );
+  }
+  return out;
+}
+
 function defaultWhichSync(bin: string): string | null {
   try {
     return Bun.which(bin);
@@ -451,6 +473,20 @@ export function resolveChromeBinary(options: ChromeBinaryResolutionOptions = {})
 
   if (platform === 'darwin') {
     for (const candidate of MACOS_CHROME_CANDIDATES) {
+      searched.push(candidate);
+      if (existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  } else if (platform === 'win32') {
+    for (const bin of WINDOWS_CHROME_BINS) {
+      searched.push(bin);
+      const resolved = whichSync(bin);
+      if (resolved && existsSync(resolved)) {
+        return resolved;
+      }
+    }
+    for (const candidate of getWindowsChromePaths(env)) {
       searched.push(candidate);
       if (existsSync(candidate)) {
         return candidate;

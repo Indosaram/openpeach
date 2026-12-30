@@ -119,8 +119,20 @@ export class SceneRecorder {
 
   private evictOldest(entries: OprecLine[], bytes: number[], count: number): void {
     entries.splice(0, count);
-    for (const size of bytes.splice(0, count)) this.byteSize -= size;
+    for (let i = 0; i < count; i++) {
+      const sz = bytes[i];
+      if (sz >= 0) this.byteSize -= sz;
+    }
+    bytes.splice(0, count);
     this.evictedCount += count;
+  }
+
+  private flushUnmeasuredBytes(entries: OprecLine[], bytes: number[]): void {
+    for (let i = bytes.length - 1; i >= 0 && bytes[i] < 0; i--) {
+      const sz = jsonlLineBytes(entries[i]);
+      bytes[i] = sz;
+      this.byteSize += sz;
+    }
   }
 
   private evictCommitGroups(): void {
@@ -142,9 +154,7 @@ export class SceneRecorder {
       event: { ...event },
     };
     this.inputs.push(entry);
-    const size = jsonlLineBytes(entry);
-    this.inputBytes.push(size);
-    this.byteSize += size;
+    this.inputBytes.push(-1);
     if (this.inputs.length > this.maxInputs) {
       this.evictOldest(this.inputs, this.inputBytes, this.inputs.length - this.maxInputs);
     }
@@ -184,9 +194,7 @@ export class SceneRecorder {
       diff,
     };
     this.commits.push(entry);
-    const size = jsonlLineBytes(entry);
-    this.commitBytes.push(size);
-    this.byteSize += size;
+    this.commitBytes.push(-1);
     this.evictCommitGroups();
     return entry;
   }
@@ -210,9 +218,7 @@ export class SceneRecorder {
       ...(params.headers ? { headers: { ...params.headers } } : {}),
     };
     this.network.push(entry);
-    const size = jsonlLineBytes(entry);
-    this.networkBytes.push(size);
-    this.byteSize += size;
+    this.networkBytes.push(-1);
     if (this.network.length > this.maxNetworkEntries) {
       this.evictOldest(
         this.network,
@@ -263,6 +269,10 @@ export class SceneRecorder {
     const durationMs =
       lastCommit && firstCommit ? Math.max(0, lastCommit.timestampMs - firstCommit.timestampMs) : 0;
 
+    this.flushUnmeasuredBytes(this.inputs, this.inputBytes);
+    this.flushUnmeasuredBytes(this.commits, this.commitBytes);
+    this.flushUnmeasuredBytes(this.network, this.networkBytes);
+
     return {
       commitCount: this.commits.length,
       inputCount: this.inputs.length,
@@ -274,18 +284,25 @@ export class SceneRecorder {
   }
 
   static parseJSONL(jsonl: string): OprecRecording {
-    const rawLines = jsonl
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-
     let header: OprecHeader | null = null;
     const inputs: OprecInputEntry[] = [];
     const commits: OprecCommitEntry[] = [];
     const network: OprecNetworkEntry[] = [];
 
-    for (const raw of rawLines) {
-      const parsed = JSON.parse(raw) as OprecLine;
+    const len = jsonl.length;
+    let start = 0;
+    while (start < len) {
+      let nl = jsonl.indexOf('\n', start);
+      if (nl === -1) nl = len;
+      let s = start;
+      let e = nl;
+      if (e > s && jsonl.charCodeAt(e - 1) === 13) e--;
+      while (s < e && jsonl.charCodeAt(s) <= 32) s++;
+      while (e > s && jsonl.charCodeAt(e - 1) <= 32) e--;
+      start = nl + 1;
+      if (s === e) continue;
+
+      const parsed = JSON.parse(jsonl.slice(s, e)) as OprecLine;
       if (parsed.kind === 'header') {
         header = parsed;
       } else if (parsed.kind === 'input') {
@@ -450,11 +467,21 @@ export class GoLiveResumer {
 
     let targetCommit: OprecCommitEntry | undefined;
     if (options.frameNumber !== undefined) {
-      targetCommit =
-        [...commits].reverse().find((c) => c.frameNumber <= options.frameNumber!) ?? commits[0];
+      for (let i = commits.length - 1; i >= 0; i--) {
+        if (commits[i].frameNumber <= options.frameNumber) {
+          targetCommit = commits[i];
+          break;
+        }
+      }
+      if (!targetCommit) targetCommit = commits[0];
     } else if (options.timestampMs !== undefined) {
-      targetCommit =
-        [...commits].reverse().find((c) => c.timestampMs <= options.timestampMs!) ?? commits[0];
+      for (let i = commits.length - 1; i >= 0; i--) {
+        if (commits[i].timestampMs <= options.timestampMs) {
+          targetCommit = commits[i];
+          break;
+        }
+      }
+      if (!targetCommit) targetCommit = commits[0];
     } else {
       targetCommit = lastCommit;
     }
@@ -469,8 +496,19 @@ export class GoLiveResumer {
     // the recorded per-frame dt (not a fixed 1/fps), so variable-frame-time sessions
     // replay springs, momentum and gesture timing exactly.
     const frameTimestamps = new Map<number, number>();
-    for (const c of commits) frameTimestamps.set(c.frameNumber, c.timestampMs);
-    const sortedFrames = [...frameTimestamps.keys()].sort((a, b) => a - b);
+    const sortedFrames: number[] = [];
+    let isSorted = true;
+    let prevFrame = -Infinity;
+    for (let i = 0; i < commits.length; i++) {
+      const c = commits[i];
+      if (!frameTimestamps.has(c.frameNumber)) {
+        if (c.frameNumber < prevFrame) isSorted = false;
+        prevFrame = c.frameNumber;
+        sortedFrames.push(c.frameNumber);
+      }
+      frameTimestamps.set(c.frameNumber, c.timestampMs);
+    }
+    if (!isSorted) sortedFrames.sort((a, b) => a - b);
     const timestampForFrame = (frame: number): number | undefined => {
       const exact = frameTimestamps.get(frame);
       if (exact !== undefined) return exact;

@@ -9,6 +9,7 @@
  *   openpeach screenshot [--out <file.png>] [--target ...] [--project <dir>] [--device <preset>] [--base64]
  */
 
+import { spawn as cpSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -219,7 +220,47 @@ function extractSceneJson(rawStdout: string, label: string): any {
   }
 }
 
+function quoteWinCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) {
+    throw new Error('Invalid control character in command argument');
+  }
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
 async function runTool(command: string[], cwd: string): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  if (process.platform === 'win32' && command.length > 0) {
+    const bin = command[0]!;
+    const resolved =
+      Bun.which(bin) ??
+      (/\.(?:exe|bat|cmd)$/i.test(bin) ? null : Bun.which(`${bin}.bat`) ?? Bun.which(`${bin}.cmd`));
+    const target = resolved ?? bin;
+    if (/\.(?:bat|cmd)$/i.test(target)) {
+      const cmdLine = `"${[quoteWinCmdArg(target), ...command.slice(1).map(quoteWinCmdArg)].join(' ')}"`;
+      return new Promise((resolve) => {
+        const child = cpSpawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+          cwd,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsVerbatimArguments: true,
+          windowsHide: true,
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.on('data', (d: Buffer | string) => { stdout += d.toString(); });
+        child.stderr?.on('data', (d: Buffer | string) => { stderr += d.toString(); });
+        child.on('error', (err) => resolve({ exitCode: 127, stdout, stderr: err.message }));
+        child.on('close', (code) => resolve({ exitCode: code ?? 1, stdout, stderr }));
+      });
+    }
+    const proc = Bun.spawn([target, ...command.slice(1)], { cwd, stdout: 'pipe', stderr: 'pipe' });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { exitCode, stdout, stderr };
+  }
   const proc = Bun.spawn(command, { cwd, stdout: 'pipe', stderr: 'pipe' });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -231,8 +272,9 @@ async function runTool(command: string[], cwd: string): Promise<{ exitCode: numb
 
 async function loadSwiftSceneIR(): Promise<any> {
   const repoRoot = resolvePackageRoot();
+  const swiftBin = process.env.OPENPEACH_SWIFT_BIN?.trim() || 'swift';
   const { exitCode, stdout, stderr } = await runTool(
-    ['swift', 'run', '--package-path', path.join(repoRoot, 'swift/OpenPeachSDK'), 'OpenPeachSDKDemo'],
+    [swiftBin, 'run', '--package-path', path.join(repoRoot, 'swift/OpenPeachSDK'), 'OpenPeachSDKDemo'],
     repoRoot
   );
   if (exitCode !== 0 || stdout.trim().length === 0) {

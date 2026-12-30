@@ -1,4 +1,7 @@
 import CoreGraphics
+#if canImport(Dispatch)
+import Dispatch
+#endif
 import Foundation
 import QuartzCore
 import UIKit

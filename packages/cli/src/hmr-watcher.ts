@@ -206,6 +206,7 @@ export class HmrWatcher {
 
   private listeners = new Set<(msg: HmrBroadcastMessage) => void>();
   private watcher: fs.FSWatcher | null = null;
+  private dirWatchers = new Map<string, { watcher: fs.FSWatcher; ino: number }>();
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private outDir: string | null = null;
   private running = false;
@@ -353,17 +354,12 @@ export class HmrWatcher {
     this.currentSceneHash = initial.sceneHash;
     this.frameNumber = 1;
 
-    // 2. Start Bun-native recursive fs.watch when enabled
+    // 2. Start Bun-native recursive fs.watch when enabled.
+    // On Linux, recursive `fs.watch` creates an inotify watch on every subdir (including
+    // `node_modules` and `.git`), exhausting `max_user_watches`; walk non-ignored dirs instead.
     this.running = true;
     if (this.watchEnabled) {
-      this.watcher = fs.watch(this.projectDir, { recursive: true }, (_eventType, rawFilename) => {
-        if (!this.running || !rawFilename) return;
-        const relPosix = toPosixRelative(this.projectDir, String(rawFilename));
-        if (!shouldWatchRelativePath(relPosix)) return;
-        this.scheduleRebuild(relPosix);
-      });
-
-      this.watcher.on('error', (err) => {
+      const handleWatcherError = (err: unknown) => {
         if (!this.running) return;
         const errMsg: HmrErrorMessage = {
           type: 'hmr_error',
@@ -377,7 +373,104 @@ export class HmrWatcher {
         this.errorCount += 1;
         this.lastError = errMsg;
         this.emit(errMsg);
-      });
+      };
+
+      if (process.platform === 'linux') {
+        const isIgnoredDir = (dirAbs: string): boolean => {
+          const relDir = toPosixRelative(this.projectDir, dirAbs);
+          return Boolean(relDir && relDir.split('/').some((seg) => IGNORED_SEGMENTS.has(seg)));
+        };
+        const evictDirAndDescendants = (dirAbs: string): void => {
+          const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
+          for (const [k, entry] of Array.from(this.dirWatchers.entries())) {
+            if (k === dirAbs || k.startsWith(prefix)) {
+              try {
+                entry.watcher.close();
+              } catch {
+                // ignore
+              }
+              this.dirWatchers.delete(k);
+            }
+          }
+        };
+        const attachDir = (dirAbs: string): boolean => {
+          if (!this.running || isIgnoredDir(dirAbs)) return false;
+          let st: fs.Stats;
+          try {
+            st = fs.lstatSync(dirAbs);
+          } catch {
+            return false;
+          }
+          if (!st.isDirectory() || st.isSymbolicLink()) return false;
+          const existing = this.dirWatchers.get(dirAbs);
+          if (existing) {
+            if (existing.ino === st.ino) return false;
+            evictDirAndDescendants(dirAbs);
+          }
+          try {
+            const w = fs.watch(dirAbs, { recursive: false }, (_eventType, rawFilename) => {
+              if (!this.running || !rawFilename) return;
+              const full = path.join(dirAbs, String(rawFilename));
+              const relPosix = toPosixRelative(this.projectDir, full);
+              if (relPosix && relPosix.split('/').some((seg) => IGNORED_SEGMENTS.has(seg))) return;
+              try {
+                const childStat = fs.lstatSync(full);
+                if (childStat.isDirectory() && !childStat.isSymbolicLink()) {
+                  attachTree(full, true);
+                  return;
+                }
+              } catch {
+                // File or dir was deleted; clean up any stale watcher under `full`
+                evictDirAndDescendants(full);
+              }
+              if (!shouldWatchRelativePath(relPosix)) return;
+              this.scheduleRebuild(relPosix);
+            });
+            w.on('error', (err) => {
+              this.dirWatchers.delete(dirAbs);
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code === 'ENOENT' || code === 'ENOTDIR') return;
+              handleWatcherError(err);
+            });
+            this.dirWatchers.set(dirAbs, { watcher: w, ino: st.ino });
+            return true;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+              handleWatcherError(err);
+            }
+            return false;
+          }
+        };
+        const attachTree = (rootDir: string, emitExistingFiles: boolean): void => {
+          if (!attachDir(rootDir)) return;
+          try {
+            for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+              if (IGNORED_SEGMENTS.has(entry.name)) continue;
+              const child = path.join(rootDir, entry.name);
+              if (entry.isDirectory() && !entry.isSymbolicLink()) {
+                attachTree(child, emitExistingFiles);
+              } else if (emitExistingFiles && entry.isFile()) {
+                const relPosix = toPosixRelative(this.projectDir, child);
+                if (shouldWatchRelativePath(relPosix)) {
+                  this.scheduleRebuild(relPosix);
+                }
+              }
+            }
+          } catch {
+            // ignore unreadable subdir
+          }
+        };
+        attachTree(this.projectDir, false);
+      } else {
+        this.watcher = fs.watch(this.projectDir, { recursive: true }, (_eventType, rawFilename) => {
+          if (!this.running || !rawFilename) return;
+          const relPosix = toPosixRelative(this.projectDir, String(rawFilename));
+          if (!shouldWatchRelativePath(relPosix)) return;
+          this.scheduleRebuild(relPosix);
+        });
+        this.watcher.on('error', handleWatcherError);
+      }
     }
 
     return this.getInitialKeyframePacket();
@@ -402,6 +495,14 @@ export class HmrWatcher {
       }
       this.watcher = null;
     }
+    for (const { watcher } of this.dirWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+    this.dirWatchers.clear();
 
     if (this.inFlightRebuild) {
       try {

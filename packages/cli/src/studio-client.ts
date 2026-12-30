@@ -304,9 +304,14 @@ export async function findStudio(options: { studioUrl?: string; cwd?: string } =
   const only = running.length === 1 ? running[0] : undefined;
   if (only) return only.client;
   if (running.length > 1) {
-    const cwd = `${realPath(options.cwd ?? process.cwd())}${path.sep}`;
+    const norm = (p: string) => {
+      const rp = realPath(p);
+      const folded = process.platform === 'win32' ? rp.toLowerCase() : rp;
+      return folded.endsWith(path.sep) ? folded : folded + path.sep;
+    };
+    const cwd = norm(options.cwd ?? process.cwd());
     const holding = running
-      .filter(({ projectDir }) => cwd.startsWith(`${realPath(projectDir)}${path.sep}`))
+      .filter(({ projectDir }) => cwd.startsWith(norm(projectDir)))
       .sort((a, b) => b.projectDir.length - a.projectDir.length)[0];
     if (holding) return holding.client;
     const list = running.map(({ client, projectDir }) => `  ${client.url}  ${projectDir}`).join('\n');

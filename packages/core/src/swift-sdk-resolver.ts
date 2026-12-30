@@ -45,7 +45,8 @@ export class WasiSysrootNotFoundError extends Error {
 function resolveHomeDir(options?: SwiftPmSdksDirsOptions): string {
   const explicit = options?.homeDir?.trim();
   if (explicit) return explicit;
-  const envHome = (options?.env ?? process.env).HOME?.trim();
+  const env = options?.env ?? process.env;
+  const envHome = env.HOME?.trim() || env.USERPROFILE?.trim();
   if (envHome) return envHome;
   return os.homedir();
 }
@@ -81,14 +82,27 @@ export function getSwiftPmSdksDirs(options?: SwiftPmSdksDirsOptions): string[] {
   const platform = options?.platform ?? process.platform;
   const home = resolveHomeDir(options);
   const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
+  const localAppData = env.LOCALAPPDATA?.trim();
+  const appData = env.APPDATA?.trim();
 
   const macOsIdiomatic = path.join(home, 'Library', 'org.swift.swiftpm', 'swift-sdks');
   const dotSwiftPm = path.join(home, '.swiftpm', 'swift-sdks');
   const xdgSwiftPm = xdgConfigHome ? path.join(xdgConfigHome, 'swiftpm', 'swift-sdks') : null;
+  const winLocalSwiftPm = localAppData
+    ? path.join(localAppData, 'org.swift.swiftpm', 'swift-sdks')
+    : path.join(home, 'AppData', 'Local', 'org.swift.swiftpm', 'swift-sdks');
+  const winRoamingSwiftPm = appData
+    ? path.join(appData, 'org.swift.swiftpm', 'swift-sdks')
+    : path.join(home, 'AppData', 'Roaming', 'org.swift.swiftpm', 'swift-sdks');
 
   const dirs: string[] = [];
   if (platform === 'darwin') {
     pushUnique(dirs, macOsIdiomatic);
+    if (xdgSwiftPm) pushUnique(dirs, xdgSwiftPm);
+    pushUnique(dirs, dotSwiftPm);
+  } else if (platform === 'win32') {
+    pushUnique(dirs, winLocalSwiftPm);
+    pushUnique(dirs, winRoamingSwiftPm);
     if (xdgSwiftPm) pushUnique(dirs, xdgSwiftPm);
     pushUnique(dirs, dotSwiftPm);
   } else {

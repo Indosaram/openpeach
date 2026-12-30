@@ -967,6 +967,11 @@ export function patchArm64IosAppForSimulator(
   appBundleDir: string,
   executableName: string | null
 ): Arm64RepackResult {
+  if (process.platform !== 'darwin') {
+    throw new Error(
+      `patchArm64IosAppForSimulator requires macOS Apple Silicon (darwin/arm64) with /usr/bin/vtool and /usr/bin/codesign; current host is ${process.platform}/${process.arch}.`,
+    );
+  }
   const strippedDirs: string[] = [];
   const errors: string[] = [];
   let patchedCount = 0;

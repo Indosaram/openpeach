@@ -587,6 +587,13 @@ function writeString(w: ByteWriter, value: string): void {
   w.pad();
 }
 
+const VALUE_COMPONENT_COUNT: Record<number, number> = {
+  [OP_VT.VEC2]: 2,
+  [OP_VT.RECT]: 4,
+  [OP_VT.COLOR]: 4,
+  [OP_VT.TRANSFORM3D]: 16,
+};
+
 function writeValue(w: ByteWriter, value: CommitValue): void {
   switch (value.type) {
     case OP_VT.U32:
@@ -599,7 +606,7 @@ function writeValue(w: ByteWriter, value: CommitValue): void {
     case OP_VT.RECT:
     case OP_VT.COLOR:
     case OP_VT.TRANSFORM3D: {
-      const expected = { [OP_VT.VEC2]: 2, [OP_VT.RECT]: 4, [OP_VT.COLOR]: 4, [OP_VT.TRANSFORM3D]: 16 }[value.type];
+      const expected = VALUE_COMPONENT_COUNT[value.type]!;
       if (value.value.length !== expected) {
         throw new CommitFormatError(`value type ${value.type} needs ${expected} components`, w.length);
       }

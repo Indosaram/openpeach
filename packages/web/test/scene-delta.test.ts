@@ -11,7 +11,7 @@ import {
 } from '../../core/src/index.ts';
 import { getLayoutShiftOrigin } from '../../core/src/scene.ts';
 import { LatestFrameQueue } from '../src/live-preview.ts';
-import { SceneDeltaEncoder, type SceneDelta } from '../src/scene-delta.ts';
+import { SceneDeltaEncoder, compactDamageRects, type SceneDelta } from '../src/scene-delta.ts';
 
 const WORKER_PATH = path.resolve(import.meta.dir, '../public/compositor-worker.js');
 const WORKER_SRC = fs.readFileSync(WORKER_PATH, 'utf8');
@@ -205,11 +205,19 @@ describe('SceneDeltaEncoder and compositor worker delta rendering', () => {
         encodePng: true,
         damageRects: structuredClone(damageRects),
       });
+      const compacted = compactDamageRects(damageRects);
+      if (step > 0) {
+        expect(compacted.damageRects.length).toBeLessThanOrEqual(1);
+        expect(compacted.damageCount).toBe(damageRects.length);
+      }
       const deltaRes = deltaWorker.internals.renderDeltaForTest(structuredClone(delta), {
         frameNumber: step,
         encodePng: true,
-        damageRects: structuredClone(damageRects),
+        damageRects: compacted.damageRects,
+        damageCount: compacted.damageCount,
       });
+      expect(deltaRes.damageCount).toBe(fullRes.damageCount);
+      expect(deltaRes.dirtyRect).toEqual(fullRes.dirtyRect);
       expect(Buffer.from(deltaRes.pngBytes).equals(Buffer.from(fullRes.pngBytes))).toBe(true);
     }
 

@@ -142,23 +142,36 @@ function runVersionProbe(binary: string, args: string[]): string | null {
 }
 
 function findChromeBinary(): string | null {
-  const candidates = [
-    'google-chrome',
-    'chromium',
-    'chromium-browser',
-    'chrome',
-  ];
+  const candidates =
+    process.platform === 'win32'
+      ? ['chrome', 'msedge', 'chromium']
+      : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'chrome'];
   for (const bin of candidates) {
     const resolved = Bun.which(bin);
     if (resolved) return resolved;
   }
-  const commonPaths = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ];
+  const commonPaths: string[] = [];
+  if (process.platform === 'win32') {
+    const progFiles = process.env.PROGRAMFILES || process.env.ProgramFiles || 'C:\\Program Files';
+    const progFilesX86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+    const localAppData = process.env.LOCALAPPDATA;
+    commonPaths.push(
+      path.join(progFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(progFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      ...(localAppData ? [path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
+      path.join(progFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(progFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    );
+  } else {
+    commonPaths.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+    );
+  }
   for (const p of commonPaths) {
     if (fs.existsSync(p)) return p;
   }
@@ -190,7 +203,10 @@ export function runDoctorChecks(): DoctorReport {
       label: 'Bun Runtime',
       status: 'WARN',
       detail: bunVersion === 'unknown' ? 'Bun version unavailable' : `Bun v${bunVersion} (older than 1.1)`,
-      remediation: 'Install or upgrade Bun (>= 1.1): curl -fsSL https://bun.sh/install | bash',
+      remediation:
+        process.platform === 'win32'
+          ? 'Install or upgrade Bun (>= 1.1): powershell -c "irm bun.sh/install.ps1 | iex"'
+          : 'Install or upgrade Bun (>= 1.1): curl -fsSL https://bun.sh/install | bash',
     });
   }
 
@@ -281,7 +297,8 @@ export function runDoctorChecks(): DoctorReport {
   }
 
   // 6. Optional Swift / SwiftWasm toolchain
-  const swiftBin = Bun.which('swift');
+  const envSwift = process.env.OPENPEACH_SWIFT_BIN?.trim();
+  const swiftBin = (envSwift && fs.existsSync(envSwift) ? envSwift : null) ?? Bun.which('swift');
   if (swiftBin) {
     const swiftVer = runVersionProbe(swiftBin, ['--version']);
     const hasWasmLd = Boolean(Bun.which('wasm-ld'));

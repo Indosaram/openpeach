@@ -757,7 +757,8 @@ export async function loadSwiftWasmWithCache(
   }
 
   const sha256FromEtag = extractSha256FromEtag(responseEtag);
-  const sha256 = sha256FromEtag ?? (responseEtag ? null : await computeSha256Hex(rawBytes));
+  const sha256 =
+    sha256FromEtag ?? (cache && !responseEtag ? await computeSha256Hex(rawBytes) : null);
   const versionToken = responseEtag ?? sha256 ?? String(rawBytes.byteLength);
 
   if (cache) {
@@ -1321,6 +1322,40 @@ function encodeUleb128(value: number): number[] {
   return out;
 }
 
+const sharedWasmEntryEncoder = new TextEncoder();
+const OPENPEACH_WASM_APP_ENTRY_SECTION_BYTES = sharedWasmEntryEncoder.encode(
+  OPENPEACH_WASM_APP_ENTRY_SECTION
+);
+const OPENPEACH_WASM_APP_ENTRY_NAME_LEN_BYTES = encodeUleb128(
+  OPENPEACH_WASM_APP_ENTRY_SECTION_BYTES.byteLength
+);
+
+/**
+ * Encodes the standard WebAssembly custom section (`openpeach.entry`) bytes
+ * for a Swift `@main` App struct or `UIApplicationDelegate` type name.
+ */
+export function encodeWasmAppEntrySection(appEntryName: string): Uint8Array | null {
+  const trimmed = appEntryName.trim();
+  if (!trimmed) return null;
+  const payloadBytes = sharedWasmEntryEncoder.encode(trimmed);
+  const sectionPayloadLen =
+    OPENPEACH_WASM_APP_ENTRY_NAME_LEN_BYTES.length +
+    OPENPEACH_WASM_APP_ENTRY_SECTION_BYTES.byteLength +
+    payloadBytes.byteLength;
+  const sectionLenBytes = encodeUleb128(sectionPayloadLen);
+  const section = new Uint8Array(1 + sectionLenBytes.length + sectionPayloadLen);
+  let offset = 0;
+  section[offset++] = 0x00;
+  section.set(sectionLenBytes, offset);
+  offset += sectionLenBytes.length;
+  section.set(OPENPEACH_WASM_APP_ENTRY_NAME_LEN_BYTES, offset);
+  offset += OPENPEACH_WASM_APP_ENTRY_NAME_LEN_BYTES.length;
+  section.set(OPENPEACH_WASM_APP_ENTRY_SECTION_BYTES, offset);
+  offset += OPENPEACH_WASM_APP_ENTRY_SECTION_BYTES.byteLength;
+  section.set(payloadBytes, offset);
+  return section;
+}
+
 /**
  * Appends a standard WebAssembly custom section (`openpeach.entry`) carrying the
  * real Swift `@main` App struct or `UIApplicationDelegate` type name.
@@ -1329,66 +1364,24 @@ export function appendWasmAppEntrySection(
   wasmBytes: Uint8Array,
   appEntryName: string
 ): Uint8Array {
-  const trimmed = appEntryName.trim();
-  if (!trimmed) return wasmBytes;
-  const encoder = new TextEncoder();
-  const nameBytes = encoder.encode(OPENPEACH_WASM_APP_ENTRY_SECTION);
-  const payloadBytes = encoder.encode(trimmed);
-  const nameLenBytes = encodeUleb128(nameBytes.byteLength);
-  const sectionPayloadLen = nameLenBytes.length + nameBytes.byteLength + payloadBytes.byteLength;
-  const sectionLenBytes = encodeUleb128(sectionPayloadLen);
-  const sectionSize = 1 + sectionLenBytes.length + sectionPayloadLen;
+  const section = encodeWasmAppEntrySection(appEntryName);
+  if (!section) return wasmBytes;
+  const sectionSize = section.byteLength;
   // Avoid duplicating the exact same trailing custom section on repeated calls.
   if (wasmBytes.byteLength >= sectionSize) {
     const start = wasmBytes.byteLength - sectionSize;
-    let matches = wasmBytes[start] === 0x00;
-    let idx = start + 1;
-    if (matches) {
-      for (const b of sectionLenBytes) {
-        if (wasmBytes[idx++] !== b) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) {
-      for (const b of nameLenBytes) {
-        if (wasmBytes[idx++] !== b) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) {
-      for (const b of nameBytes) {
-        if (wasmBytes[idx++] !== b) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) {
-      for (const b of payloadBytes) {
-        if (wasmBytes[idx++] !== b) {
-          matches = false;
-          break;
-        }
+    let matches = true;
+    for (let i = 0; i < sectionSize; i++) {
+      if (wasmBytes[start + i] !== section[i]) {
+        matches = false;
+        break;
       }
     }
     if (matches) return wasmBytes;
   }
   const out = new Uint8Array(wasmBytes.byteLength + sectionSize);
-  let offset = 0;
-  out.set(wasmBytes, offset);
-  offset += wasmBytes.byteLength;
-  out[offset++] = 0x00;
-  out.set(sectionLenBytes, offset);
-  offset += sectionLenBytes.length;
-  out.set(nameLenBytes, offset);
-  offset += nameLenBytes.length;
-  out.set(nameBytes, offset);
-  offset += nameBytes.byteLength;
-  out.set(payloadBytes, offset);
+  out.set(wasmBytes, 0);
+  out.set(section, wasmBytes.byteLength);
   return out;
 }
 

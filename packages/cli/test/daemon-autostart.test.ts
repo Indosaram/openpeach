@@ -231,7 +231,7 @@ describe('Windows (win32) Task Scheduler generator & installer', () => {
     expect(def.serviceName).toBe(WINDOWS_TASK_NAME);
     expect(def.targetPath).toBe('C:\\Users\\Jane & Doe\\AppData\\Local\\OpenPeach\\openpeach-daemon.xml');
 
-    expect(def.content).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+    expect(def.content).toContain('<?xml version="1.0" encoding="UTF-16"?>');
     expect(def.content).toContain('<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">');
     expect(def.content).toContain('<LogonTrigger>');
     expect(def.content).toContain('<RunLevel>LeastPrivilege</RunLevel>');

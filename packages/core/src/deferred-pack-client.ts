@@ -195,6 +195,7 @@ export class DeferredPackLoader {
   private cacheEpoch = 0;
   private manifestRequestSeq = 0;
   private appliedManifestSeq = 0;
+  private inFlightManifest: Promise<DeferredPackManifest> | null = null;
   private readonly chunkCache = new Map<string, Uint8Array>();
   private readonly inFlight = new Map<string, Promise<Uint8Array>>();
   private readonly fetchHistory: DeferredPackFetchMetrics[] = [];
@@ -217,51 +218,82 @@ export class DeferredPackLoader {
     expectedManifestSha256?: string;
     forceRefresh?: boolean;
   }): Promise<DeferredPackManifest> {
-    const expectedHash = options?.expectedManifestSha256 ?? this.expectedManifestSha256;
-    let candidate = this.manifest;
-    let fetchedNew = false;
-    let requestSeq = 0;
-
-    if (!candidate || options?.forceRefresh) {
-      requestSeq = ++this.manifestRequestSeq;
-      const url = resolvePackUrl(this.baseUrl, this.manifestUrl);
-      const res = await this.fetchFn(url, { method: 'GET' });
-      if (!res.ok) {
-        throw new Error(`Failed to fetch deferred pack manifest from ${url}: HTTP ${res.status}`);
+    if (!this.manifest && !options?.forceRefresh && this.inFlightManifest) {
+      const shared = await this.inFlightManifest;
+      const expectedHash = options?.expectedManifestSha256 ?? this.expectedManifestSha256;
+      if (expectedHash) {
+        const actualHash = shared.manifestSha256 ?? '';
+        if (!actualHash || actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
+          throw new DeferredPackVersionMismatchError({
+            expectedSha256: expectedHash,
+            actualSha256: actualHash || '<missing>',
+            source: 'manifest',
+          });
+        }
       }
-      const parsed = (await res.json()) as DeferredPackManifest;
-      if (!parsed || !Array.isArray(parsed.deferred)) {
-        throw new Error(`Invalid deferred pack manifest payload from ${url}`);
-      }
-      candidate = parsed;
-      fetchedNew = true;
+      return shared;
     }
 
-    if (expectedHash) {
-      const actualHash = candidate.manifestSha256 ?? '';
-      if (!actualHash || actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
-        throw new DeferredPackVersionMismatchError({
-          expectedSha256: expectedHash,
-          actualSha256: actualHash || '<missing>',
-          source: 'manifest',
-        });
+    const doLoad = async (): Promise<DeferredPackManifest> => {
+      const expectedHash = options?.expectedManifestSha256 ?? this.expectedManifestSha256;
+      let candidate = this.manifest;
+      let fetchedNew = false;
+      let requestSeq = 0;
+
+      if (!candidate || options?.forceRefresh) {
+        requestSeq = ++this.manifestRequestSeq;
+        const url = resolvePackUrl(this.baseUrl, this.manifestUrl);
+        const res = await this.fetchFn(url, { method: 'GET' });
+        if (!res.ok) {
+          throw new Error(`Failed to fetch deferred pack manifest from ${url}: HTTP ${res.status}`);
+        }
+        const parsed = (await res.json()) as DeferredPackManifest;
+        if (!parsed || !Array.isArray(parsed.deferred)) {
+          throw new Error(`Invalid deferred pack manifest payload from ${url}`);
+        }
+        candidate = parsed;
+        fetchedNew = true;
+      }
+
+      if (expectedHash) {
+        const actualHash = candidate.manifestSha256 ?? '';
+        if (!actualHash || actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
+          throw new DeferredPackVersionMismatchError({
+            expectedSha256: expectedHash,
+            actualSha256: actualHash || '<missing>',
+            source: 'manifest',
+          });
+        }
+      }
+
+      if (fetchedNew) {
+        if (requestSeq < this.appliedManifestSeq && this.manifest !== null) {
+          return this.manifest;
+        }
+        const prevHash = this.manifest?.manifestSha256?.toLowerCase() ?? '';
+        const nextHash = candidate.manifestSha256?.toLowerCase() ?? '';
+        if (this.manifest !== null && (!prevHash || !nextHash || prevHash !== nextHash)) {
+          this.clearCache();
+        }
+        this.manifest = candidate;
+        this.appliedManifestSeq = requestSeq;
+      }
+
+      return this.manifest!;
+    };
+
+    if (!this.manifest && !options?.forceRefresh) {
+      const pending = doLoad();
+      this.inFlightManifest = pending;
+      try {
+        return await pending;
+      } finally {
+        if (this.inFlightManifest === pending) {
+          this.inFlightManifest = null;
+        }
       }
     }
-
-    if (fetchedNew) {
-      if (requestSeq < this.appliedManifestSeq && this.manifest !== null) {
-        return this.manifest;
-      }
-      const prevHash = this.manifest?.manifestSha256?.toLowerCase() ?? '';
-      const nextHash = candidate.manifestSha256?.toLowerCase() ?? '';
-      if (this.manifest !== null && (!prevHash || !nextHash || prevHash !== nextHash)) {
-        this.clearCache();
-      }
-      this.manifest = candidate;
-      this.appliedManifestSeq = requestSeq;
-    }
-
-    return this.manifest!;
+    return doLoad();
   }
 
   /** Returns the currently loaded manifest, or `null` if not yet fetched. */

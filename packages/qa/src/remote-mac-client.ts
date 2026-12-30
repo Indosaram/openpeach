@@ -668,9 +668,14 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
 
     for (const safeName of validatedNames) {
       const targetPath = path.resolve(realOutDir, safeName);
+      const rel = path.relative(realOutDir, targetPath);
+      const parentRel = path.relative(realOutDir, path.dirname(targetPath));
       if (
-        !targetPath.startsWith(realOutDir + path.sep) ||
-        path.dirname(targetPath) !== realOutDir
+        !rel ||
+        rel === '..' ||
+        rel.startsWith('..' + path.sep) ||
+        path.isAbsolute(rel) ||
+        parentRel !== ''
       ) {
         throw new RemoteMacClientError(
           'ARTIFACT_SECURITY',

@@ -18,6 +18,7 @@ let currentScene = null;
 // The scene the next `sceneDelta` builds on. A `render` with a whole `scene` does not change it.
 let deltaScene = null;
 let currentDamageRects = [];
+let currentDamageCount = 0;
 let showHitboxes = false;
 let showDamage = false;
 let backendName = 'Skia-CanvasKit-Wasm';
@@ -91,12 +92,13 @@ async function loadWasmEngine() {
 
     let result = null;
     if (typeof WebAssembly.instantiateStreaming === 'function') {
+      const resp = await fetch(wasmUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const clone = typeof resp.clone === 'function' ? resp.clone() : null;
       try {
-        result = await WebAssembly.instantiateStreaming(fetch(wasmUrl), {});
+        result = await WebAssembly.instantiateStreaming(Promise.resolve(resp), {});
       } catch {
-        const resp = await fetch(wasmUrl);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const bytes = await resp.arrayBuffer();
+        const bytes = clone ? await clone.arrayBuffer() : await (await fetch(wasmUrl)).arrayBuffer();
         result = await WebAssembly.instantiate(bytes, {});
       }
     } else {
@@ -1523,23 +1525,6 @@ function getOrRecordLocalSkPicture(ck, node, r, isRoot) {
 async function initSkia(targetCanvas) {
   try {
     if (typeof importScripts !== 'function') return false;
-    const ckJsPath = (assetOverrides && assetOverrides.canvaskitJsUrl) || 'canvaskit/canvaskit.js';
-    const ckWasmOverride = assetOverrides && assetOverrides.canvaskitWasmUrl;
-    importScripts(resolveAssetUrl(ckJsPath));
-    if (typeof self.CanvasKitInit !== 'function') return false;
-
-    const ck = await self.CanvasKitInit({
-      locateFile: (file) => {
-        if (ckWasmOverride && file === 'canvaskit.wasm') {
-          return resolveAssetUrl(ckWasmOverride);
-        }
-        return resolveAssetUrl('canvaskit/' + file);
-      },
-    });
-    if (!ck) return false;
-
-    const provider = ck.TypefaceFontProvider.Make();
-    let loadedFont = false;
     const configuredFonts = Array.isArray(assetOverrides && assetOverrides.fonts)
       ? assetOverrides.fonts
       : [];
@@ -1570,24 +1555,49 @@ async function initSkia(targetCanvas) {
       },
     ];
 
-    for (const group of fontGroups) {
+    const loadFontGroup = async (group) => {
       for (const url of group.urls) {
         try {
           const resp = await fetch(url);
           if (resp && resp.ok) {
             const buf = await resp.arrayBuffer();
-            if (buf && buf.byteLength > 0) {
-              for (const fam of group.families) {
-                provider.registerFont(buf, fam);
-              }
-              loadedFont = true;
-              break;
-            }
+            if (buf && buf.byteLength > 0) return buf;
           }
         } catch {
           // Ignore missing font candidate and try next fallback
         }
       }
+      return null;
+    };
+
+    const ckJsPath = (assetOverrides && assetOverrides.canvaskitJsUrl) || 'canvaskit/canvaskit.js';
+    const ckWasmOverride = assetOverrides && assetOverrides.canvaskitWasmUrl;
+    const fontsPromise = Promise.all(fontGroups.map(loadFontGroup));
+    importScripts(resolveAssetUrl(ckJsPath));
+    if (typeof self.CanvasKitInit !== 'function') return false;
+
+    const [ck, fontBuffers] = await Promise.all([
+      self.CanvasKitInit({
+        locateFile: (file) => {
+          if (ckWasmOverride && file === 'canvaskit.wasm') {
+            return resolveAssetUrl(ckWasmOverride);
+          }
+          return resolveAssetUrl('canvaskit/' + file);
+        },
+      }),
+      fontsPromise,
+    ]);
+    if (!ck) return false;
+
+    const provider = ck.TypefaceFontProvider.Make();
+    let loadedFont = false;
+    for (let i = 0; i < fontGroups.length; i++) {
+      const buf = fontBuffers[i];
+      if (!buf) continue;
+      for (const fam of fontGroups[i].families) {
+        provider.registerFont(buf, fam);
+      }
+      loadedFont = true;
     }
 
     const surface = createSkiaSurface(ck, targetCanvas);
@@ -4242,7 +4252,7 @@ function renderFrameSkia(frameNumber, dt, options = {}) {
     type: 'frame_rendered',
     frameNumber,
     renderTimeMs,
-    damageCount: currentDamageRects.length,
+    damageCount: currentDamageCount,
     dirtyRectClipped,
     dirtyAreaRatio,
     dirtyRect: dirtyUnion,
@@ -4431,7 +4441,7 @@ function renderFrame(frameNumber = 0, options = {}) {
     type: 'frame_rendered',
     frameNumber,
     renderTimeMs,
-    damageCount: currentDamageRects.length,
+    damageCount: currentDamageCount,
     encodePng: options.encodePng === true,
     backend: backendName,
     skiaLoaded,
@@ -4604,15 +4614,13 @@ async function handleCompositorMessage(msg, ports) {
     targetCanvas.width = Math.round(logicalWidth * dpr);
     targetCanvas.height = Math.round(logicalHeight * dpr);
 
-    // Load wasm32 spring physics engine first
-    await loadWasmEngine();
-    if (myGen !== initGeneration) return;
-
-    // Primary: Real Skia / CanvasKit WASM rendering pipeline
-    const skiaReady = await initSkia(targetCanvas);
+    // Load wasm32 spring physics engine and Skia / CanvasKit WASM pipeline in parallel
+    const [, skiaReady] = await Promise.all([loadWasmEngine(), initSkia(targetCanvas)]);
     if (myGen !== initGeneration) {
-      detachWebGLContextListeners();
-      teardownSkiaResources({ includeFontProvider: false });
+      if (skiaReady) {
+        detachWebGLContextListeners();
+        teardownSkiaResources({ includeFontProvider: false });
+      }
       return;
     }
     if (!skiaReady) {
@@ -4674,6 +4682,7 @@ async function handleCompositorMessage(msg, ports) {
     if (msg.sceneDelta !== undefined) deltaScene = applySceneDelta(deltaScene, msg.sceneDelta);
     currentScene = msg.sceneDelta !== undefined ? deltaScene : msg.scene;
     currentDamageRects = Array.isArray(msg.damageRects) ? msg.damageRects : [];
+    currentDamageCount = typeof msg.damageCount === 'number' ? msg.damageCount : currentDamageRects.length;
     try {
       renderFrame(msg.frameNumber || 0, { encodePng: msg.encodePng === true });
     } finally {
@@ -4869,6 +4878,7 @@ if (typeof self !== 'undefined') {
       currentScene = null;
       deltaScene = null;
       currentDamageRects = [];
+      currentDamageCount = 0;
       prevRootRecord = null;
       forceFullRepaint = true;
       createSkiaSurface(ck, targetCanvas);
@@ -4878,12 +4888,14 @@ if (typeof self !== 'undefined') {
     renderSceneForTest(scene, options = {}) {
       currentScene = scene;
       currentDamageRects = Array.isArray(options.damageRects) ? options.damageRects : [];
+      currentDamageCount = typeof options.damageCount === 'number' ? options.damageCount : currentDamageRects.length;
       return renderFrame(options.frameNumber ?? 0, { encodePng: options.encodePng === true });
     },
     renderDeltaForTest(sceneDelta, options = {}) {
       deltaScene = applySceneDelta(deltaScene, sceneDelta);
       currentScene = deltaScene;
       currentDamageRects = Array.isArray(options.damageRects) ? options.damageRects : [];
+      currentDamageCount = typeof options.damageCount === 'number' ? options.damageCount : currentDamageRects.length;
       return renderFrame(options.frameNumber ?? 0, { encodePng: options.encodePng === true });
     },
   };

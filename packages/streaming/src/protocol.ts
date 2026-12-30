@@ -437,12 +437,32 @@ function childSegments(children: SerializableSceneNode[], scheme: ScenePathSchem
     for (let i = 0; i < len; i++) out[i] = String(i);
     return out;
   }
-  const counts = new Map<string, number>();
+  if (len === 1) {
+    const tid = children[0].testID;
+    return [tid !== undefined ? encodeTestIdSegment(tid) : '0'];
+  }
+  if (len === 2) {
+    const t0 = children[0].testID;
+    const t1 = children[1].testID;
+    if (t0 !== undefined && t0 === t1) return ['0', '1'];
+    return [
+      t0 !== undefined ? encodeTestIdSegment(t0) : '0',
+      t1 !== undefined ? encodeTestIdSegment(t1) : '1',
+    ];
+  }
+  let counts: Map<string, number> | null = null;
   for (let i = 0; i < len; i++) {
     const tid = children[i].testID;
-    if (tid !== undefined) counts.set(tid, (counts.get(tid) ?? 0) + 1);
+    if (tid !== undefined) {
+      if (!counts) counts = new Map<string, number>();
+      counts.set(tid, (counts.get(tid) ?? 0) + 1);
+    }
   }
   const out = new Array<string>(len);
+  if (!counts) {
+    for (let i = 0; i < len; i++) out[i] = String(i);
+    return out;
+  }
   for (let i = 0; i < len; i++) {
     const tid = children[i].testID;
     out[i] = tid !== undefined && counts.get(tid) === 1 ? encodeTestIdSegment(tid) : String(i);
@@ -501,7 +521,9 @@ function flattenScene(
   parentMatrix: AffineMatrix2D | null = null
 ): Map<string, FlatNode> {
   if (!node) return out;
-  positions?.set(path, positionalPath);
+  if (positions && node.spring && node.testID === undefined) {
+    positions.set(path, positionalPath);
+  }
   if (visualRects) {
     if (node.presentationRect || node.modelRect) {
       if (parentMatrix === null) {
@@ -518,20 +540,24 @@ function flattenScene(
       visualRects.set(path, null);
     }
   }
-  const childMatrix = visualRects ? composeNodeTransform(node, parentMatrix) : null;
   const flat = toFlatNode(node, scheme);
   out.set(path, flat);
   const children = node.children;
+  const len = children.length;
+  if (len === 0) return out;
+  const childMatrix = visualRects ? composeNodeTransform(node, parentMatrix) : null;
   const childKeys = flat.childKeys;
-  for (let i = 0; i < children.length; i++) {
+  const trackPos = Boolean(positions && scheme === 'keyed');
+  for (let i = 0; i < len; i++) {
     const seg = childKeys ? childKeys[i] : String(i);
+    const childPath = `${path}.${seg}`;
     flattenScene(
       children[i],
       scheme,
-      `${path}.${seg}`,
+      childPath,
       out,
       positions,
-      `${positionalPath}.${i}`,
+      trackPos ? `${positionalPath}.${i}` : childPath,
       visualRects,
       childMatrix
     );
@@ -995,20 +1021,27 @@ function applyPatchTrie(
     const newChildren: SerializableSceneNode[] = [];
     if (childCount > 0) {
       let prevChildMap: Map<string, SerializableSceneNode> | null = null;
+      let prevSegs: string[] | null = null;
       const prevChildren = prevNode ? prevNode.children : null;
       if (prevChildren && prevChildren.length > 0 && scheme === 'keyed') {
-        const prevSegs = childSegments(prevChildren, 'keyed');
-        prevChildMap = new Map<string, SerializableSceneNode>();
-        for (let i = 0; i < prevSegs.length; i++) {
-          prevChildMap.set(prevSegs[i], prevChildren[i]);
-        }
+        prevSegs = childSegments(prevChildren, 'keyed');
       }
       const trieChildren = trie.children;
       for (let i = 0; i < childCount; i++) {
         const seg = childKeys ? childKeys[i] : String(i);
         let prevChild: SerializableSceneNode | null = null;
-        if (prevChildMap) {
-          prevChild = prevChildMap.get(seg) ?? null;
+        if (prevSegs && prevChildren) {
+          if (i < prevSegs.length && prevSegs[i] === seg) {
+            prevChild = prevChildren[i];
+          } else {
+            if (!prevChildMap) {
+              prevChildMap = new Map<string, SerializableSceneNode>();
+              for (let j = 0; j < prevSegs.length; j++) {
+                prevChildMap.set(prevSegs[j], prevChildren[j]);
+              }
+            }
+            prevChild = prevChildMap.get(seg) ?? null;
+          }
         } else if (prevChildren) {
           const idx = childKeys ? Number(seg) : i;
           if (Number.isInteger(idx) && idx >= 0 && idx < prevChildren.length && (!childKeys || String(idx) === seg)) {
@@ -1240,12 +1273,17 @@ class BinaryWriter {
 
   writeUint16(v: number): void {
     this.ensure(2);
-    this.view.setUint16(this.pos, v, true);
-    this.pos += 2;
+    this.buf[this.pos++] = v & 0xff;
+    this.buf[this.pos++] = (v >>> 8) & 0xff;
   }
 
   writeVarUint(v: number): void {
     let n = v >>> 0;
+    if (n < 0x80) {
+      this.ensure(1);
+      this.buf[this.pos++] = n;
+      return;
+    }
     this.ensure(5);
     while (n >= 0x80) {
       this.buf[this.pos++] = (n & 0x7f) | 0x80;
@@ -1277,7 +1315,28 @@ class BinaryWriter {
       this.writeUint8(0);
       return;
     }
-    // Fast ASCII path avoids TextEncoder allocation for keys, colors, and paths
+    // Optimistic single-pass ASCII write for short strings (< 128 chars: 1-byte varint length)
+    if (len < 0x80) {
+      this.ensure(1 + len);
+      const startPos = this.pos;
+      const buf = this.buf;
+      buf[startPos] = len;
+      let p = startPos + 1;
+      for (let i = 0; i < len; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0x80) {
+          this.pos = startPos;
+          const encoded = textEncoder.encode(s);
+          this.writeVarUint(encoded.length);
+          this.writeRawBytes(encoded, encoded.length);
+          return;
+        }
+        buf[p++] = c;
+      }
+      this.pos = p;
+      return;
+    }
+    // Longer strings: check ASCII or fall back to TextEncoder
     let isAscii = true;
     for (let i = 0; i < len; i++) {
       if (s.charCodeAt(i) >= 0x80) {
@@ -1288,9 +1347,12 @@ class BinaryWriter {
     if (isAscii) {
       this.writeVarUint(len);
       this.ensure(len);
+      const buf = this.buf;
+      let p = this.pos;
       for (let i = 0; i < len; i++) {
-        this.buf[this.pos++] = s.charCodeAt(i);
+        buf[p++] = s.charCodeAt(i);
       }
+      this.pos = p;
       return;
     }
     const encoded = textEncoder.encode(s);
@@ -1316,23 +1378,40 @@ class BinaryReader {
   }
 
   readUint8(): number {
-    this.checkBounds(1);
+    if (this.pos >= this.buf.length) {
+      throw new Error('Unexpected end of binary SceneDiffPacket');
+    }
     return this.buf[this.pos++];
   }
 
   readUint16(): number {
-    this.checkBounds(2);
-    const v = this.view.getUint16(this.pos, true);
-    this.pos += 2;
-    return v;
+    const p = this.pos;
+    if (p + 2 > this.buf.length) {
+      throw new Error('Unexpected end of binary SceneDiffPacket');
+    }
+    this.pos = p + 2;
+    return this.buf[p] | (this.buf[p + 1] << 8);
   }
 
   readVarUint(): number {
-    let result = 0;
-    let shift = 0;
+    const p = this.pos;
+    const buf = this.buf;
+    if (p >= buf.length) {
+      throw new Error('Unexpected end of binary SceneDiffPacket');
+    }
+    const b0 = buf[p];
+    if (b0 < 0x80) {
+      this.pos = p + 1;
+      return b0;
+    }
+    let result = b0 & 0x7f;
+    let shift = 7;
+    this.pos = p + 1;
     while (true) {
-      this.checkBounds(1);
-      const b = this.buf[this.pos++];
+      if (this.pos >= buf.length) {
+        throw new Error('Unexpected end of binary SceneDiffPacket');
+      }
+      const b = buf[this.pos++];
       result |= (b & 0x7f) << shift;
       if ((b & 0x80) === 0) return result >>> 0;
       shift += 7;
@@ -1346,36 +1425,38 @@ class BinaryReader {
   }
 
   readFloat64(): number {
-    this.checkBounds(8);
-    const v = this.view.getFloat64(this.pos, true);
-    this.pos += 8;
+    const p = this.pos;
+    if (p + 8 > this.buf.length) {
+      throw new Error('Unexpected end of binary SceneDiffPacket');
+    }
+    const v = this.view.getFloat64(p, true);
+    this.pos = p + 8;
     return v;
   }
 
   readUtf8String(): string {
     const byteLen = this.readVarUint();
     if (byteLen === 0) return '';
-    this.checkBounds(byteLen);
     const start = this.pos;
     const end = start + byteLen;
+    if (end > this.buf.length) {
+      throw new Error('Unexpected end of binary SceneDiffPacket');
+    }
     this.pos = end;
-    if (byteLen <= 48) {
+    const buf = this.buf;
+    if (byteLen <= 64) {
       let ascii = true;
       for (let i = start; i < end; i++) {
-        if (this.buf[i] >= 0x80) {
+        if (buf[i] >= 0x80) {
           ascii = false;
           break;
         }
       }
       if (ascii) {
-        let out = '';
-        for (let i = start; i < end; i++) {
-          out += String.fromCharCode(this.buf[i]);
-        }
-        return out;
+        return String.fromCharCode.apply(null, buf.subarray(start, end) as unknown as number[]);
       }
     }
-    return textDecoder.decode(this.buf.subarray(start, end));
+    return textDecoder.decode(buf.subarray(start, end));
   }
 }
 
@@ -1773,13 +1854,14 @@ function writeSceneNodeRecursive(
 }
 
 function readSceneNodeRecursive(r: BinaryReader, strings: string[]): SerializableSceneNode {
-  const body = readNodeBody(r, strings, false);
+  const body = readNodeBody(r, strings, false) as SerializableSceneNode;
   const childCount = r.readVarUint();
   const children = new Array<SerializableSceneNode>(childCount);
   for (let i = 0; i < childCount; i++) {
     children[i] = readSceneNodeRecursive(r, strings);
   }
-  return { ...body, children };
+  body.children = children;
+  return body;
 }
 
 // Reusable module-level scratch buffers for zero-GC-churn binary encoding.
@@ -1906,7 +1988,7 @@ export function encodeSceneDiffBinary(packet: SceneDiffPacket): Uint8Array {
       writeGenericValue(body, packet.accessibilityTree, internScratchString);
     }
 
-    // Assemble header + string table + body into final independent Uint8Array copy
+    // Assemble header + string table + body in a single final Uint8Array allocation
     out.writeUint8(OPSD_MAGIC_0);
     out.writeUint8(OPSD_MAGIC_1);
     out.writeUint8(OPSD_MAGIC_2);
@@ -1916,8 +1998,12 @@ export function encodeSceneDiffBinary(packet: SceneDiffPacket): Uint8Array {
     for (let i = 0; i < strings.length; i++) {
       out.writeUtf8String(strings[i]);
     }
-    out.writeRawBytes(body.buf, body.pos);
-    return out.buf.slice(0, out.pos);
+    const headerLen = out.pos;
+    const bodyLen = body.pos;
+    const result = new Uint8Array(headerLen + bodyLen);
+    result.set(out.buf.subarray(0, headerLen), 0);
+    result.set(body.buf.subarray(0, bodyLen), headerLen);
+    return result;
   } finally {
     strings.length = 0;
     scratchStrMap.clear();

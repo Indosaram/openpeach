@@ -2,6 +2,14 @@
 #include "fabric_ui_manager.h"
 #include "macos_system_bridge.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <windows.h>
+#include <psapi.h>
+#include <bcrypt.h>
+#else
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #ifdef __APPLE__
@@ -11,12 +19,13 @@
 #include <unistd.h>
 #endif
 #include <net/if.h>
-#include <stdlib.h>
-#include <sys/statvfs.h>
 #include <time.h>
+#endif
+#include <stdlib.h>
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -54,6 +63,13 @@ double getHostTotalMemoryBytes() {
     return static_cast<double>(memsize);
   }
   return 0.0;
+#elif defined(_WIN32)
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof(status);
+  if (GlobalMemoryStatusEx(&status)) {
+    return static_cast<double>(status.ullTotalPhys);
+  }
+  return 0.0;
 #else
   long pages = sysconf(_SC_PHYS_PAGES);
   long pageSize = sysconf(_SC_PAGESIZE);
@@ -70,6 +86,12 @@ double getProcessResidentMemoryBytes() {
     return static_cast<double>(info.resident_size);
   }
   return 0.0;
+#elif defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS pmc{};
+  if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+    return static_cast<double>(pmc.WorkingSetSize);
+  }
+  return 0.0;
 #else
   std::ifstream ifs("/proc/self/statm");
   long totalPages = 0, rssPages = 0;
@@ -82,6 +104,9 @@ double getProcessResidentMemoryBytes() {
 }
 
 double getHostUptimeMillis() {
+#ifdef _WIN32
+  return static_cast<double>(GetTickCount64());
+#else
   struct timespec ts {};
 #ifdef __APPLE__
   if (clock_gettime(CLOCK_UPTIME_RAW, &ts) == 0) {
@@ -90,10 +115,39 @@ double getHostUptimeMillis() {
 #endif
     return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) / 1e6;
   }
-  return 0.0;
+  return static_cast<double>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+#endif
 }
 
 std::string getHostIpAddress() {
+#ifdef _WIN32
+  ULONG bufLen = 15000;
+  std::vector<uint8_t> buf(bufLen);
+  auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+  if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                           nullptr, adapters, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+    buf.resize(bufLen);
+    adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+  }
+  if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                           nullptr, adapters, &bufLen) == NO_ERROR) {
+    for (auto* aa = adapters; aa != nullptr; aa = aa->Next) {
+      if (aa->OperStatus != IfOperStatusUp || aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+      for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+        if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+        char ipBuf[INET_ADDRSTRLEN] = {0};
+        auto* sin = reinterpret_cast<struct sockaddr_in*>(ua->Address.lpSockaddr);
+        if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
+          return std::string(ipBuf);
+        }
+      }
+    }
+  }
+  return "127.0.0.1";
+#else
   struct ifaddrs* ifaddr = nullptr;
   if (getifaddrs(&ifaddr) != 0 || !ifaddr) return "127.0.0.1";
   std::string result = "127.0.0.1";
@@ -110,6 +164,24 @@ std::string getHostIpAddress() {
   }
   freeifaddrs(ifaddr);
   return result;
+#endif
+}
+
+std::string stripFileUriLocalPath(const std::string& uri) {
+  if (uri.rfind("file://", 0) != 0) return uri;
+  std::string p = uri.substr(7);
+  if (p.size() >= 3 && p[0] == '/' && std::isalpha(static_cast<unsigned char>(p[1])) && p[2] == ':') {
+    return p.substr(1);
+  }
+  return p;
+}
+
+std::string toFileUri(std::string p) {
+  std::replace(p.begin(), p.end(), '\\', '/');
+  if (!p.empty() && p[0] != '/') {
+    return "file:///" + p;
+  }
+  return "file://" + p;
 }
 
 int androidApiLevelFromOsVersion(const std::string& osVer) {
@@ -122,9 +194,11 @@ int androidApiLevelFromOsVersion(const std::string& osVer) {
 }
 
 std::string randomUuidV4() {
-  uint8_t b[16];
+  uint8_t b[16] = {};
 #ifdef __APPLE__
   arc4random_buf(b, sizeof(b));
+#elif defined(_WIN32)
+  BCryptGenRandom(nullptr, b, static_cast<ULONG>(sizeof(b)), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 #else
   std::ifstream ur("/dev/urandom", std::ios::binary);
   ur.read(reinterpret_cast<char*>(b), sizeof(b));
@@ -419,21 +493,25 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     return resolvePromise(rt, jsi::Value(getProcessResidentMemoryBytes()));
   });
   rnDeviceInfo->addMethod("getFreeDiskStorageSync", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    struct statvfs st {};
-    return jsi::Value(statvfs("/", &st) == 0 ? static_cast<double>(st.f_bavail) * static_cast<double>(st.f_frsize) : 0.0);
+    std::error_code ec;
+    auto sp = std::filesystem::space(std::filesystem::temp_directory_path(ec), ec);
+    return jsi::Value(!ec ? static_cast<double>(sp.available) : 0.0);
   });
   rnDeviceInfo->addMethod("getFreeDiskStorage", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    struct statvfs st {};
-    double b = statvfs("/", &st) == 0 ? static_cast<double>(st.f_bavail) * static_cast<double>(st.f_frsize) : 0.0;
+    std::error_code ec;
+    auto sp = std::filesystem::space(std::filesystem::temp_directory_path(ec), ec);
+    double b = !ec ? static_cast<double>(sp.available) : 0.0;
     return resolvePromise(rt, jsi::Value(b));
   });
   rnDeviceInfo->addMethod("getTotalDiskCapacitySync", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    struct statvfs st {};
-    return jsi::Value(statvfs("/", &st) == 0 ? static_cast<double>(st.f_blocks) * static_cast<double>(st.f_frsize) : 0.0);
+    std::error_code ec;
+    auto sp = std::filesystem::space(std::filesystem::temp_directory_path(ec), ec);
+    return jsi::Value(!ec ? static_cast<double>(sp.capacity) : 0.0);
   });
   rnDeviceInfo->addMethod("getTotalDiskCapacity", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    struct statvfs st {};
-    double b = statvfs("/", &st) == 0 ? static_cast<double>(st.f_blocks) * static_cast<double>(st.f_frsize) : 0.0;
+    std::error_code ec;
+    auto sp = std::filesystem::space(std::filesystem::temp_directory_path(ec), ec);
+    double b = !ec ? static_cast<double>(sp.capacity) : 0.0;
     return resolvePromise(rt, jsi::Value(b));
   });
   rnDeviceInfo->addMethod("getUserAgentSync", [buildUserAgent](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
@@ -663,8 +741,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
         loadedFonts->push_back(fontFamily);
       }
       if (count >= 2 && args[1].isString()) {
-        std::string uri = args[1].asString(rt).utf8(rt);
-        if (uri.rfind("file://", 0) == 0) uri = uri.substr(7);
+        std::string uri = stripFileUriLocalPath(args[1].asString(rt).utf8(rt));
         if (!uri.empty() && std::filesystem::exists(uri)) {
           state_.loadedFontPaths[fontFamily] = uri;
         }
@@ -1454,9 +1531,10 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     std::string fontFilePath;
     auto fit = state_.loadedFontPaths.find(fontFamily);
     if (fit != state_.loadedFontPaths.end()) fontFilePath = fit->second;
-    std::string baseDir = state_.config.storageDir.empty() ? "/tmp/openpeach-expo-font-utils"
-                                                           : (state_.config.storageDir + "/expo-font-utils");
     std::error_code ec;
+    std::string baseDir = state_.config.storageDir.empty()
+        ? (std::filesystem::temp_directory_path(ec) / "openpeach-expo-font-utils").string()
+        : (std::filesystem::path(state_.config.storageDir) / "expo-font-utils").string();
     std::filesystem::create_directories(baseDir, ec);
     std::string outPath = baseDir + "/glyph_" + randomUuidV4() + ".png";
     double scale = (state_.config.scale > 0.0) ? state_.config.scale : 1.0;
@@ -1467,7 +1545,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
       return rejectPromise(rt, "ERR_FONT_UTILS", err.empty() ? "Failed to render glyphs to image" : err);
     }
     jsi::Object res(rt);
-    res.setProperty(rt, "uri", jsi::String::createFromUtf8(rt, "file://" + outPath));
+    res.setProperty(rt, "uri", jsi::String::createFromUtf8(rt, toFileUri(outPath)));
     res.setProperty(rt, "width", outW);
     res.setProperty(rt, "height", outH);
     res.setProperty(rt, "scale", scale);
@@ -1597,7 +1675,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
       jsi::Array assets(rt, r.files.size());
       for (size_t i = 0; i < r.files.size(); ++i) {
         jsi::Object a(rt);
-        a.setProperty(rt, "uri", jsi::String::createFromUtf8(rt, "file://" + r.files[i].path));
+        a.setProperty(rt, "uri", jsi::String::createFromUtf8(rt, toFileUri(r.files[i].path)));
         a.setProperty(rt, "name", jsi::String::createFromUtf8(rt, r.files[i].name));
         a.setProperty(rt, "mimeType", jsi::String::createFromUtf8(rt, r.files[i].mimeType));
         a.setProperty(rt, "size", static_cast<double>(r.files[i].size));
@@ -1610,15 +1688,18 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   registerModule("ExpoDocumentPicker", expoDocPicker);
 
   auto cropTmpDir = [this]() -> std::string {
-    std::string base = state_.config.storageDir.empty() ? "/tmp/openpeach-cropper" : (state_.config.storageDir + "/cropper");
     std::error_code ec;
+    std::string base = state_.config.storageDir.empty()
+        ? (std::filesystem::temp_directory_path(ec) / "openpeach-cropper").string()
+        : (std::filesystem::path(state_.config.storageDir) / "cropper").string();
     std::filesystem::create_directories(base, ec);
     return base;
   };
   auto buildPickedImageObj = [](jsi::Runtime& rt, const PickedFile& f) {
     jsi::Object o(rt);
-    o.setProperty(rt, "path", jsi::String::createFromUtf8(rt, "file://" + f.path));
-    o.setProperty(rt, "sourceURL", jsi::String::createFromUtf8(rt, "file://" + f.path));
+    std::string uri = toFileUri(f.path);
+    o.setProperty(rt, "path", jsi::String::createFromUtf8(rt, uri));
+    o.setProperty(rt, "sourceURL", jsi::String::createFromUtf8(rt, uri));
     o.setProperty(rt, "filename", jsi::String::createFromUtf8(rt, f.name));
     o.setProperty(rt, "mime", jsi::String::createFromUtf8(rt, f.mimeType));
     o.setProperty(rt, "size", static_cast<double>(f.size));
@@ -1688,8 +1769,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     if (count < 1 || !args[0].isObject()) return rejectPromise(rt, "E_PICKER_ERROR", "openCropper requires options object");
     auto o = args[0].getObject(rt);
     std::string src = (o.hasProperty(rt, "path") && o.getProperty(rt, "path").isString())
-        ? o.getProperty(rt, "path").asString(rt).utf8(rt) : "";
-    if (src.rfind("file://", 0) == 0) src = src.substr(7);
+        ? stripFileUriLocalPath(o.getProperty(rt, "path").asString(rt).utf8(rt)) : "";
     int w = (o.hasProperty(rt, "width") && o.getProperty(rt, "width").isNumber())
         ? static_cast<int>(o.getProperty(rt, "width").getNumber()) : 0;
     int h = (o.hasProperty(rt, "height") && o.getProperty(rt, "height").isNumber())
@@ -1715,8 +1795,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   });
   cropPicker->addMethod("cleanSingle", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 1 && args[0].isString()) {
-      std::string p = args[0].asString(rt).utf8(rt);
-      if (p.rfind("file://", 0) == 0) p = p.substr(7);
+      std::string p = stripFileUriLocalPath(args[0].asString(rt).utf8(rt));
       std::error_code ec;
       std::filesystem::remove(p, ec);
     }
@@ -1997,7 +2076,7 @@ void NativeModuleRegistry::registerDeviceUiModules() {
                            r.errorMessage.empty() ? "Camera unavailable" : r.errorMessage);
     }
     jsi::Object o(rt);
-    o.setProperty(rt, "uri", jsi::String::createFromUtf8(rt, "file://" + r.file.path));
+    o.setProperty(rt, "uri", jsi::String::createFromUtf8(rt, toFileUri(r.file.path)));
     o.setProperty(rt, "width", r.file.width);
     o.setProperty(rt, "height", r.file.height);
     return resolvePromise(rt, std::move(o));

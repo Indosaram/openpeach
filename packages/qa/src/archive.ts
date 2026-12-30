@@ -209,7 +209,7 @@ function readCollectedFile(file: CollectedFile): Buffer {
 
   let fd: number;
   try {
-    fd = openSync(file.fullPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    fd = openSync(file.fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   } catch (err) {
     if ((err as NodeJS.ErrnoException | null)?.code === 'ELOOP') throw changed('replaced by a symlink');
     throw err;
@@ -546,7 +546,8 @@ function validateEntryPath(rawPath: string, isDir: boolean, resolvedDest: string
 
   const relPosix = cleanSegments.join('/');
   const candidate = path.resolve(resolvedDest, ...cleanSegments);
-  if (candidate !== resolvedDest && !candidate.startsWith(resolvedDest + path.sep)) {
+  const relFromDest = path.relative(resolvedDest, candidate);
+  if (relFromDest === '..' || relFromDest.startsWith('..' + path.sep) || path.isAbsolute(relFromDest)) {
     throw new ArchiveSecurityError(
       'PATH_TRAVERSAL',
       `Archive entry escapes destination directory: "${rawPath}"`,
@@ -769,12 +770,17 @@ export async function extractSafeTarGz(
   // Phase 2: Materialize validated entries into canonicalized destDir.
   mkdirSync(resolvedDest, { recursive: true });
   const realDest = realpathSync(resolvedDest);
+  const isInsideRealDest = (candidate: string, allowEqual = false): boolean => {
+    const rel = path.relative(realDest, candidate);
+    if (rel === '') return allowEqual;
+    return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  };
 
   for (const entry of validatedEntries) {
     const segments = entry.relPosix.split('/');
     const targetPath = path.resolve(realDest, ...segments);
 
-    if (!targetPath.startsWith(realDest + path.sep)) {
+    if (!isInsideRealDest(targetPath, false)) {
       throw new ArchiveSecurityError(
         'PATH_TRAVERSAL',
         `Canonical target path escapes destination directory: "${entry.relPosix}"`,
@@ -803,7 +809,7 @@ export async function extractSafeTarGz(
 
       mkdirSync(targetPath, { recursive: true });
       const realEntryDir = realpathSync(targetPath);
-      if (realEntryDir !== realDest && !realEntryDir.startsWith(realDest + path.sep)) {
+      if (!isInsideRealDest(realEntryDir, true)) {
         throw new ArchiveSecurityError(
           'PATH_TRAVERSAL',
           `Canonical directory escapes destination: "${entry.relPosix}"`,
@@ -815,7 +821,7 @@ export async function extractSafeTarGz(
     const parentDir = path.dirname(targetPath);
     mkdirSync(parentDir, { recursive: true });
     const realParentDir = realpathSync(parentDir);
-    if (realParentDir !== realDest && !realParentDir.startsWith(realDest + path.sep)) {
+    if (!isInsideRealDest(realParentDir, true)) {
       throw new ArchiveSecurityError(
         'PATH_TRAVERSAL',
         `Canonical parent directory escapes destination: "${entry.relPosix}"`,

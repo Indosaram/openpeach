@@ -7,9 +7,11 @@
  * Xcode / Detox servers.
  */
 
+import { spawn as cpSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 export interface DiscoveredDetoxSuite {
   cwd: string;
@@ -684,7 +686,7 @@ module.exports.default = OpenPeachDetoxEnvironment;
 
   const bunPreloadSource = `// Auto-generated Bun preload for remapping 'detox' imports to OpenPeach
 import { plugin } from 'bun';
-import shim from ${JSON.stringify(mjsPath)};
+import shim from ${JSON.stringify(pathToFileURL(mjsPath).href)};
 
 globalThis.by = shim.by;
 globalThis.element = shim.element;
@@ -940,9 +942,12 @@ function normalizeAppOption(app: string | number | undefined): string | undefine
 
 function resolveLocalJestBinary(cwd: string): string | null {
   let current = path.resolve(cwd);
+  const binNames = process.platform === 'win32' ? ['jest.cmd', 'jest.exe', 'jest'] : ['jest'];
   for (let i = 0; i < 6; i++) {
-    const candidate = path.join(current, 'node_modules', '.bin', 'jest');
-    if (isExistingFile(candidate)) return candidate;
+    for (const binName of binNames) {
+      const candidate = path.join(current, 'node_modules', '.bin', binName);
+      if (isExistingFile(candidate)) return candidate;
+    }
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
@@ -950,10 +955,61 @@ function resolveLocalJestBinary(cwd: string): string | null {
   return null;
 }
 
+function quoteWinCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) {
+    throw new Error('Invalid control character in command argument');
+  }
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
 async function defaultSpawnProcess(
   command: string[],
   options: { cwd: string; env: Record<string, string | undefined> }
 ): Promise<DetoxSpawnResult> {
+  if (process.platform === 'win32' && command.length > 0) {
+    const bin = command[0]!;
+    const pathKey = Object.keys(options.env).find((k) => k.toLowerCase() === 'path');
+    const customPath = pathKey ? options.env[pathKey] : undefined;
+    const whichOpts = typeof customPath === 'string' ? { PATH: customPath } : undefined;
+    const resolved =
+      Bun.which(bin, whichOpts) ??
+      (/\.(?:exe|bat|cmd)$/i.test(bin)
+        ? null
+        : Bun.which(`${bin}.cmd`, whichOpts) ?? Bun.which(`${bin}.bat`, whichOpts));
+    const target = resolved ?? bin;
+    if (/\.(?:cmd|bat)$/i.test(target)) {
+      const cmdLine = `"${[quoteWinCmdArg(target), ...command.slice(1).map(quoteWinCmdArg)].join(' ')}"`;
+      return new Promise<DetoxSpawnResult>((resolve) => {
+        const child = cpSpawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+          cwd: options.cwd,
+          env: options.env as NodeJS.ProcessEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsVerbatimArguments: true,
+          windowsHide: true,
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.on('data', (d: Buffer | string) => { stdout += d.toString(); });
+        child.stderr?.on('data', (d: Buffer | string) => { stderr += d.toString(); });
+        child.on('error', (err) => resolve({ exitCode: 127, stdout, stderr: err.message }));
+        child.on('close', (code) => resolve({ exitCode: code ?? 1, stdout, stderr }));
+      });
+    }
+    const proc = Bun.spawn([target, ...command.slice(1)], {
+      cwd: options.cwd,
+      env: options.env as Record<string, string>,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { exitCode, stdout, stderr };
+  }
   const proc = Bun.spawn(command, {
     cwd: options.cwd,
     env: options.env as Record<string, string>,
@@ -1150,7 +1206,8 @@ export async function runDetoxJestSuite(
       command.push(discovered.targetFile);
     }
   } else {
-    command = ['bun', 'test', '--preload', shim.bunPreloadPath];
+    const bunExe = typeof Bun !== 'undefined' && process.execPath ? process.execPath : 'bun';
+    command = [bunExe, 'test', '--preload', shim.bunPreloadPath];
     if (opts.testNamePattern) {
       command.push('-t', opts.testNamePattern);
     }

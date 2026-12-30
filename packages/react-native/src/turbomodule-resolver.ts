@@ -575,7 +575,8 @@ function extractCanonicalPackageName(specifier: string): string | null {
     !specifier ||
     specifier.startsWith('.') ||
     specifier.startsWith('/') ||
-    specifier.startsWith('node:')
+    specifier.startsWith('node:') ||
+    /^[A-Za-z]:[\\/]/.test(specifier)
   ) {
     return null;
   }

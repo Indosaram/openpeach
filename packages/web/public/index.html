@@ -3784,19 +3784,30 @@
       typeof window.OpenPeachBrowserRuntime.SceneDeltaEncoder === 'function'
         ? new window.OpenPeachBrowserRuntime.SceneDeltaEncoder()
         : null;
+    const compactDamage =
+      window.OpenPeachBrowserRuntime &&
+      typeof window.OpenPeachBrowserRuntime.compactDamageRects === 'function'
+        ? window.OpenPeachBrowserRuntime.compactDamageRects
+        : null;
     const frameQueue = new window.OpenPeachBrowserRuntime.LatestFrameQueue((frame) => {
+      const damagePayload =
+        !showDamage && compactDamage
+          ? compactDamage(frame.damageRects)
+          : { damageRects: frame.damageRects, damageCount: frame.damageRects ? frame.damageRects.length : 0 };
       if (sceneDeltaEncoder) {
         worker.postMessage({
           type: 'render',
           sceneDelta: sceneDeltaEncoder.encode(frame.scene),
-          damageRects: frame.damageRects,
+          damageRects: damagePayload.damageRects,
+          damageCount: damagePayload.damageCount,
           frameNumber: frame.frameNumber,
         });
       } else {
         worker.postMessage({
           type: 'render',
           scene: cloneSceneForWorker(frame.scene),
-          damageRects: frame.damageRects,
+          damageRects: damagePayload.damageRects,
+          damageCount: damagePayload.damageCount,
           frameNumber: frame.frameNumber,
         });
       }
@@ -3869,14 +3880,59 @@
       const windowSize = Math.max(1, options.windowSize ?? 60);
       const maxBufferMs = Math.max(0, options.maxBufferMs ?? 50);
       const round3 = (v) => Math.round(v * 1000) / 1000;
-      let samples = [];
+      const ring = new Float64Array(windowSize);
+      const sorted = new Float64Array(windowSize);
+      let ringHead = 0;
+      let sampleCount = 0;
       let queue = [];
+
+      function recordTransit(transitMs) {
+        const clamped = Math.max(0, Number.isFinite(transitMs) ? transitMs : 0);
+        let count = sampleCount;
+        if (count === windowSize) {
+          const evicted = ring[ringHead];
+          ring[ringHead] = clamped;
+          ringHead = ringHead + 1 === windowSize ? 0 : ringHead + 1;
+          if (evicted === clamped) return;
+          let lo = 0;
+          let hi = count;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (sorted[mid] < evicted) lo = mid + 1;
+            else hi = mid;
+          }
+          if (lo + 1 < count) sorted.copyWithin(lo, lo + 1, count);
+          count -= 1;
+        } else {
+          ring[count] = clamped;
+          sampleCount = count + 1;
+        }
+        let lo = 0;
+        let hi = count;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (sorted[mid] < clamped) lo = mid + 1;
+          else hi = mid;
+        }
+        if (lo < count) sorted.copyWithin(lo + 1, lo, count);
+        sorted[lo] = clamped;
+      }
+
+      function computeTargetDelayMs() {
+        const len = sampleCount;
+        if (len === 0) return 0;
+        const minT = sorted[0];
+        const p95Idx = Math.max(0, Math.min(len - 1, Math.ceil(0.95 * len) - 1));
+        return round3(minT + Math.min(maxBufferMs, sorted[p95Idx] - minT));
+      }
+
       return {
         computeMetrics() {
-          if (samples.length === 0) return { minTransitMs: 0, p95JitterMs: 0, targetDelayMs: 0 };
-          const minT = Math.min(...samples);
-          const jitters = samples.map((s) => s - minT).sort((a, b) => a - b);
-          const p95 = jitters[Math.max(0, Math.min(jitters.length - 1, Math.ceil(0.95 * jitters.length) - 1))];
+          const len = sampleCount;
+          if (len === 0) return { minTransitMs: 0, p95JitterMs: 0, targetDelayMs: 0 };
+          const minT = sorted[0];
+          const p95Idx = Math.max(0, Math.min(len - 1, Math.ceil(0.95 * len) - 1));
+          const p95 = sorted[p95Idx] - minT;
           return {
             minTransitMs: round3(minT),
             p95JitterMs: round3(p95),
@@ -3884,40 +3940,56 @@
           };
         },
         push(packet, nowMs) {
-          const transit = Math.max(0, nowMs - packet.sentAtMs);
-          samples.push(Number.isFinite(transit) ? transit : 0);
-          if (samples.length > windowSize) samples.shift();
-          const { targetDelayMs } = this.computeMetrics();
+          recordTransit(Math.max(0, nowMs - packet.sentAtMs));
+          const targetDelayMs = computeTargetDelayMs();
 
           if (!packet.inMotion) {
-            const flushed = [];
-            const remaining = [];
-            for (const entry of queue) {
-              if (entry.packet.seq <= packet.seq) {
-                flushed.push(entry.packet);
-              } else {
-                remaining.push(entry);
-              }
+            const qLen = queue.length;
+            if (qLen === 0) {
+              return { immediate: packet, flushed: [], playoutAtMs: nowMs, delayMs: 0, bypassed: true, targetDelayMs };
             }
-            queue = remaining;
+            let split = qLen;
+            if (queue[qLen - 1].packet.seq > packet.seq) {
+              let lo = 0;
+              let hi = qLen;
+              while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (queue[mid].packet.seq <= packet.seq) lo = mid + 1;
+                else hi = mid;
+              }
+              split = lo;
+            }
+            const flushed = new Array(split);
+            for (let i = 0; i < split; i++) flushed[i] = queue[i].packet;
+            if (split === qLen) queue.length = 0;
+            else if (split > 0) queue.splice(0, split);
             return { immediate: packet, flushed, playoutAtMs: nowMs, delayMs: 0, bypassed: true, targetDelayMs };
           }
           const playoutAtMs = Math.max(nowMs, packet.sentAtMs + targetDelayMs);
-          if (playoutAtMs - nowMs <= 0.001 && queue.length === 0) {
+          const qLen = queue.length;
+          if (playoutAtMs - nowMs <= 0.001 && qLen === 0) {
             return { immediate: packet, flushed: [], playoutAtMs: nowMs, delayMs: 0, bypassed: false, targetDelayMs };
           }
           // Insert by seq and keep playout times non-decreasing so diffs never play out of order.
-          let lo = 0;
-          let hi = queue.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (queue[mid].packet.seq <= packet.seq) lo = mid + 1;
-            else hi = mid;
-          }
-          const scheduledAtMs = lo > 0 ? Math.max(playoutAtMs, queue[lo - 1].playoutAtMs) : playoutAtMs;
-          queue.splice(lo, 0, { packet, playoutAtMs: scheduledAtMs });
-          for (let i = lo + 1; i < queue.length && queue[i].playoutAtMs < scheduledAtMs; i++) {
-            queue[i].playoutAtMs = scheduledAtMs;
+          let scheduledAtMs = playoutAtMs;
+          if (qLen === 0 || queue[qLen - 1].packet.seq <= packet.seq) {
+            if (qLen > 0 && queue[qLen - 1].playoutAtMs > scheduledAtMs) {
+              scheduledAtMs = queue[qLen - 1].playoutAtMs;
+            }
+            queue.push({ packet, playoutAtMs: scheduledAtMs });
+          } else {
+            let lo = 0;
+            let hi = qLen;
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              if (queue[mid].packet.seq <= packet.seq) lo = mid + 1;
+              else hi = mid;
+            }
+            scheduledAtMs = lo > 0 ? Math.max(playoutAtMs, queue[lo - 1].playoutAtMs) : playoutAtMs;
+            queue.splice(lo, 0, { packet, playoutAtMs: scheduledAtMs });
+            for (let i = lo + 1; i < queue.length && queue[i].playoutAtMs < scheduledAtMs; i++) {
+              queue[i].playoutAtMs = scheduledAtMs;
+            }
           }
           return {
             immediate: null,
@@ -3929,63 +4001,227 @@
           };
         },
         drain(nowMs) {
+          const qLen = queue.length;
           let count = 0;
-          while (count < queue.length && queue[count].playoutAtMs <= nowMs) count += 1;
-          return count === 0 ? [] : queue.splice(0, count).map((entry) => entry.packet);
+          while (count < qLen && queue[count].playoutAtMs <= nowMs) count += 1;
+          if (count === 0) return [];
+          const ready = new Array(count);
+          for (let i = 0; i < count; i++) ready[i] = queue[i].packet;
+          if (count === qLen) queue.length = 0;
+          else queue.splice(0, count);
+          return ready;
         },
       };
     }
 
-    // Scene diff reconstruction. Patch paths are 'positional' ("0.2.1", the default for packets
-    // without pathScheme) or 'keyed' (a child with a sibling-unique testID is `~<encoded testID>`).
-    function childSegments(children, scheme) {
-      if (scheme === 'positional') return children.map((_, i) => String(i));
-      const counts = new Map();
-      for (const child of children) {
-        if (child.testID !== undefined) counts.set(child.testID, (counts.get(child.testID) ?? 0) + 1);
-      }
-      return children.map((child, i) =>
-        child.testID !== undefined && counts.get(child.testID) === 1
-          ? `~${encodeURIComponent(child.testID).replace(/\./g, '%2E')}`
-          : String(i)
-      );
+    // Scene diff reconstruction (mirrors packages/streaming/src/protocol.ts).
+    // Patch paths are 'positional' ("0.2.1", the default for packets without pathScheme)
+    // or 'keyed' (a child with a sibling-unique testID is `~<encoded testID>`).
+    const OPSD_POS_SEGMENTS = Array.from({ length: 64 }, (_, i) => String(i));
+    function encodeKeyedSegment(testID) {
+      return `~${encodeURIComponent(testID).replace(/\./g, '%2E')}`;
     }
 
-    function flattenScene(node, scheme, path = '0', out = new Map()) {
-      if (!node) return out;
-      const { children = [], ...rest } = node;
-      const segments = childSegments(children, scheme);
-      out.set(
-        path,
-        scheme === 'keyed'
-          ? { ...rest, childCount: children.length, childKeys: segments }
-          : { ...rest, childCount: children.length }
-      );
-      for (let i = 0; i < children.length; i++) {
-        flattenScene(children[i], scheme, `${path}.${segments[i]}`, out);
+    function childSegments(children, scheme) {
+      const len = children.length;
+      if (len === 0) return [];
+      if (scheme === 'positional') {
+        const out = new Array(len);
+        for (let i = 0; i < len; i++) out[i] = i < 64 ? OPSD_POS_SEGMENTS[i] : String(i);
+        return out;
+      }
+      if (len === 1) {
+        const id0 = children[0].testID;
+        return [id0 !== undefined ? encodeKeyedSegment(id0) : '0'];
+      }
+      if (len === 2) {
+        const id0 = children[0].testID;
+        const id1 = children[1].testID;
+        if (id0 !== undefined && id0 === id1) return ['0', '1'];
+        return [
+          id0 !== undefined ? encodeKeyedSegment(id0) : '0',
+          id1 !== undefined ? encodeKeyedSegment(id1) : '1',
+        ];
+      }
+      const counts = new Map();
+      let anyTestID = false;
+      for (let i = 0; i < len; i++) {
+        const id = children[i].testID;
+        if (id !== undefined) {
+          anyTestID = true;
+          counts.set(id, (counts.get(id) ?? 0) + 1);
+        }
+      }
+      const out = new Array(len);
+      if (!anyTestID) {
+        for (let i = 0; i < len; i++) out[i] = i < 64 ? OPSD_POS_SEGMENTS[i] : String(i);
+        return out;
+      }
+      for (let i = 0; i < len; i++) {
+        const id = children[i].testID;
+        out[i] = id !== undefined && counts.get(id) === 1
+          ? encodeKeyedSegment(id)
+          : (i < 64 ? OPSD_POS_SEGMENTS[i] : String(i));
       }
       return out;
     }
 
+    function flatNodeToSceneNode(flat, children) {
+      const { childCount: _cc, childKeys: _ck, ...rest } = flat;
+      rest.children = children;
+      return rest;
+    }
+
+    function applyPatchTrie(prevNode, trie, scheme, isRoot) {
+      if (!trie) {
+        if (!prevNode) return null;
+        return isRoot ? { ...prevNode } : prevNode;
+      }
+      if (trie.op === 'remove') return null;
+      if (trie.op === 'upsert' && trie.node) {
+        const flat = trie.node;
+        const childCount = flat.childCount;
+        const childKeys = flat.childKeys;
+        const newChildren = [];
+        if (childCount > 0) {
+          let prevChildMap = null;
+          let prevSegs = null;
+          const prevChildren = prevNode && Array.isArray(prevNode.children) ? prevNode.children : null;
+          if (prevChildren && prevChildren.length > 0 && scheme === 'keyed') {
+            prevSegs = childSegments(prevChildren, 'keyed');
+          }
+          const trieChildren = trie.children;
+          for (let i = 0; i < childCount; i++) {
+            const seg = childKeys ? childKeys[i] : (i < 64 ? OPSD_POS_SEGMENTS[i] : String(i));
+            let prevChild = null;
+            if (prevSegs && prevChildren) {
+              if (i < prevSegs.length && prevSegs[i] === seg) {
+                prevChild = prevChildren[i];
+              } else {
+                if (!prevChildMap) {
+                  prevChildMap = new Map();
+                  for (let j = 0; j < prevSegs.length; j++) prevChildMap.set(prevSegs[j], prevChildren[j]);
+                }
+                prevChild = prevChildMap.get(seg) ?? null;
+              }
+            } else if (prevChildren) {
+              const idx = childKeys ? Number(seg) : i;
+              if (Number.isInteger(idx) && idx >= 0 && idx < prevChildren.length && (!childKeys || String(idx) === seg)) {
+                prevChild = prevChildren[idx];
+              }
+            }
+            const nextChild = applyPatchTrie(prevChild, trieChildren ? trieChildren.get(seg) : undefined, scheme, false);
+            if (nextChild) newChildren.push(nextChild);
+          }
+        }
+        return flatNodeToSceneNode(flat, newChildren);
+      }
+
+      if (!prevNode) return null;
+      const trieChildren = trie.children;
+      if (!trieChildren || trieChildren.size === 0) {
+        return isRoot ? { ...prevNode } : prevNode;
+      }
+      const prevChildren = Array.isArray(prevNode.children) ? prevNode.children : [];
+      const len = prevChildren.length;
+      if (len === 0) {
+        return isRoot ? { ...prevNode } : prevNode;
+      }
+
+      if (scheme === 'positional') {
+        let newChildren = null;
+        let hasNull = false;
+        for (const [seg, childTrie] of trieChildren.entries()) {
+          const idx = Number(seg);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= len || String(idx) !== seg) continue;
+          const prevChild = prevChildren[idx];
+          const nextChild = applyPatchTrie(prevChild, childTrie, scheme, false);
+          if (nextChild !== prevChild) {
+            if (!newChildren) newChildren = prevChildren.slice();
+            if (nextChild === null) {
+              hasNull = true;
+              newChildren[idx] = null;
+            } else {
+              newChildren[idx] = nextChild;
+            }
+          }
+        }
+        if (!newChildren) return isRoot ? { ...prevNode } : prevNode;
+        if (hasNull) {
+          const compacted = [];
+          for (let i = 0; i < newChildren.length; i++) {
+            if (newChildren[i] !== null) compacted.push(newChildren[i]);
+          }
+          newChildren = compacted;
+        }
+        return { ...prevNode, children: newChildren };
+      }
+
+      const prevSegs = childSegments(prevChildren, 'keyed');
+      let newChildren = null;
+      let hasNull = false;
+      for (let i = 0; i < len; i++) {
+        const childTrie = trieChildren.get(prevSegs[i]);
+        if (!childTrie) continue;
+        const prevChild = prevChildren[i];
+        const nextChild = applyPatchTrie(prevChild, childTrie, scheme, false);
+        if (nextChild !== prevChild) {
+          if (!newChildren) newChildren = prevChildren.slice();
+          if (nextChild === null) {
+            hasNull = true;
+            newChildren[i] = null;
+          } else {
+            newChildren[i] = nextChild;
+          }
+        }
+      }
+      if (!newChildren) return isRoot ? { ...prevNode } : prevNode;
+      if (hasNull) {
+        const compacted = [];
+        for (let i = 0; i < newChildren.length; i++) {
+          if (newChildren[i] !== null) compacted.push(newChildren[i]);
+        }
+        newChildren = compacted;
+      }
+      return { ...prevNode, children: newChildren };
+    }
+
     function applySceneDiff(prevScene, packet) {
       if (packet.isKeyframe) return packet.fullScene || null;
-      const flat = flattenScene(prevScene, packet.pathScheme ?? 'positional');
-      for (const p of packet.patches || []) {
-        if (p.op === 'remove') flat.delete(p.path);
-        else if (p.op === 'upsert' && p.node) flat.set(p.path, p.node);
-      }
-      function rebuild(path) {
-        const entry = flat.get(path);
-        if (!entry) return null;
-        const { childCount, childKeys, ...rest } = entry;
-        const children = [];
-        for (let i = 0; i < childCount; i++) {
-          const ch = rebuild(`${path}.${childKeys ? childKeys[i] : i}`);
-          if (ch) children.push(ch);
+      const patches = packet.patches || [];
+      if (patches.length === 0) return prevScene ? { ...prevScene } : null;
+      const scheme = packet.pathScheme ?? 'positional';
+      const rootTrie = {};
+      for (let i = 0; i < patches.length; i++) {
+        const patch = patches[i];
+        const path = patch.path;
+        if (path !== '0' && !path.startsWith('0.')) continue;
+        let cursor = rootTrie;
+        if (path.length > 1) {
+          let start = 2;
+          while (start <= path.length) {
+            const dot = path.indexOf('.', start);
+            const seg = dot === -1 ? path.slice(start) : path.slice(start, dot);
+            if (!cursor.children) cursor.children = new Map();
+            let next = cursor.children.get(seg);
+            if (!next) {
+              next = {};
+              cursor.children.set(seg, next);
+            }
+            cursor = next;
+            if (dot === -1) break;
+            start = dot + 1;
+          }
         }
-        return { ...rest, children };
+        if (patch.op === 'remove') {
+          cursor.op = 'remove';
+          cursor.node = undefined;
+        } else if (patch.op === 'upsert' && patch.node) {
+          cursor.op = 'upsert';
+          cursor.node = patch.node;
+        }
       }
-      return rebuild('0');
+      return applyPatchTrie(prevScene, rootTrie, scheme, true);
     }
 
     // OPSD v1 binary SceneDiffPacket decoder (mirrors packages/streaming/src/protocol.ts).
@@ -4003,6 +4239,210 @@
       );
     }
 
+    class OpsdReader {
+      constructor(bytes) {
+        this.bytes = bytes;
+        this.len = bytes.length;
+        this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        this.pos = 5;
+      }
+      readUint8() {
+        const p = this.pos;
+        if (p >= this.len) throw new Error('Unexpected end of binary SceneDiffPacket');
+        this.pos = p + 1;
+        return this.bytes[p];
+      }
+      readUint16() {
+        const p = this.pos;
+        if (p + 2 > this.len) throw new Error('Unexpected end of binary SceneDiffPacket');
+        this.pos = p + 2;
+        return this.bytes[p] | (this.bytes[p + 1] << 8);
+      }
+      readVarUint() {
+        const bytes = this.bytes;
+        const len = this.len;
+        let p = this.pos;
+        if (p >= len) throw new Error('Unexpected end of binary SceneDiffPacket');
+        const b0 = bytes[p++];
+        if (b0 < 0x80) {
+          this.pos = p;
+          return b0;
+        }
+        let result = b0 & 0x7f;
+        let shift = 7;
+        while (true) {
+          if (p >= len) throw new Error('Unexpected end of binary SceneDiffPacket');
+          const b = bytes[p++];
+          result |= (b & 0x7f) << shift;
+          if ((b & 0x80) === 0) {
+            this.pos = p;
+            return result >>> 0;
+          }
+          shift += 7;
+          if (shift > 35) throw new Error('Malformed varint in binary SceneDiffPacket');
+        }
+      }
+      readVarSint() {
+        const zz = this.readVarUint();
+        return (zz >>> 1) ^ -(zz & 1);
+      }
+      readFloat64() {
+        const p = this.pos;
+        if (p + 8 > this.len) throw new Error('Unexpected end of binary SceneDiffPacket');
+        this.pos = p + 8;
+        return this.view.getFloat64(p, true);
+      }
+      readUtf8String() {
+        const byteLen = this.readVarUint();
+        if (byteLen === 0) return '';
+        const start = this.pos;
+        const end = start + byteLen;
+        if (end > this.len) throw new Error('Unexpected end of binary SceneDiffPacket');
+        this.pos = end;
+        const bytes = this.bytes;
+        if (byteLen <= 128) {
+          let orMask = 0;
+          for (let i = start; i < end; i++) orMask |= bytes[i];
+          if (orMask < 0x80) {
+            return String.fromCharCode.apply(null, bytes.subarray(start, end));
+          }
+        }
+        return OPSD_TEXT_DECODER.decode(bytes.subarray(start, end));
+      }
+      readRect() {
+        const tag = this.readUint8();
+        if (tag === 0) {
+          return { x: this.readVarSint(), y: this.readVarSint(), width: this.readVarSint(), height: this.readVarSint() };
+        }
+        return { x: this.readFloat64(), y: this.readFloat64(), width: this.readFloat64(), height: this.readFloat64() };
+      }
+      readGenericValue(strings) {
+        const tag = this.readUint8();
+        switch (tag) {
+          case 0: return null;
+          case 1: return false;
+          case 2: return true;
+          case 3: return undefined;
+          case 4: return this.readVarSint();
+          case 5: return this.readFloat64();
+          case 6: return strings[this.readVarUint()];
+          case 7: {
+            const len = this.readVarUint();
+            const arr = new Array(len);
+            for (let i = 0; i < len; i++) arr[i] = this.readGenericValue(strings);
+            return arr;
+          }
+          case 8: {
+            const len = this.readVarUint();
+            const obj = {};
+            for (let i = 0; i < len; i++) {
+              const k = strings[this.readVarUint()];
+              obj[k] = this.readGenericValue(strings);
+            }
+            return obj;
+          }
+          default:
+            throw new Error(`Unknown binary value tag: ${tag}`);
+        }
+      }
+      readNodeBody(strings, isFlat) {
+        const type = strings[this.readVarUint()];
+        const flags = this.readUint16();
+        const node = { type };
+        if (flags & (1 << 0)) node.testID = strings[this.readVarUint()];
+        if (flags & (1 << 1)) node.text = strings[this.readVarUint()];
+        if (flags & (1 << 2)) node.placeholder = strings[this.readVarUint()];
+        if (flags & (1 << 3)) node.accessibilityLabel = strings[this.readVarUint()];
+        if (flags & (1 << 4)) node.accessibilityRole = strings[this.readVarUint()];
+        if (flags & (1 << 5)) node.scrollOffset = this.readFloat64();
+        if (flags & (1 << 6)) {
+          const keyCount = this.readVarUint();
+          const style = {};
+          for (let i = 0; i < keyCount; i++) {
+            const k = strings[this.readVarUint()];
+            style[k] = this.readGenericValue(strings);
+          }
+          node.style = style;
+        }
+        if (flags & (1 << 7)) {
+          const tag = this.readUint8();
+          if (tag === 0) node.spring = false;
+          else if (tag === 1) node.spring = true;
+          else {
+            const sm = this.readUint8();
+            const sp = {};
+            if (sm & 1) sp.stiffness = this.readFloat64();
+            if (sm & 2) sp.damping = this.readFloat64();
+            if (sm & 4) sp.mass = this.readFloat64();
+            if (sm & 8) sp.precision = this.readFloat64();
+            node.spring = sp;
+          }
+        }
+        if (flags & (1 << 8)) {
+          const tag = this.readUint8();
+          if (tag === 0) node.glass = false;
+          else if (tag === 1) node.glass = true;
+          else {
+            const gm = this.readUint8();
+            const gl = {};
+            if (gm & 1) gl.blurRadius = this.readFloat64();
+            if (gm & 2) gl.tintColor = strings[this.readVarUint()];
+            if (gm & 4) gl.borderHighlight = strings[this.readVarUint()];
+            if (gm & 8) gl.saturation = this.readFloat64();
+            if (gm & 16) gl.specularOpacity = this.readFloat64();
+            node.glass = gl;
+          }
+        }
+        if (flags & (1 << 9)) node.modelRect = this.readRect();
+        if (flags & (1 << 10)) {
+          if (flags & (1 << 14)) {
+            const mr = node.modelRect;
+            node.presentationRect = { x: mr.x, y: mr.y, width: mr.width, height: mr.height };
+          } else {
+            node.presentationRect = this.readRect();
+          }
+        }
+        if (flags & (1 << 12)) {
+          node.presentationTransform = { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
+        } else if (flags & (1 << 11)) {
+          node.presentationTransform = {
+            translateX: this.readFloat64(),
+            translateY: this.readFloat64(),
+            scale: this.readFloat64(),
+            opacity: this.readFloat64(),
+          };
+        }
+        if (flags & (1 << 15)) {
+          const tm = this.readUint8();
+          if (tm & 1) node.focused = (tm & 2) !== 0;
+          if (tm & 4) node.caretVisible = (tm & 8) !== 0;
+          if (tm & 16) node.selectionStart = this.readVarUint();
+          if (tm & 32) node.selectionEnd = this.readVarUint();
+          if (tm & 64) node.composingText = strings[this.readVarUint()];
+        }
+        if (isFlat) {
+          node.childCount = this.readVarUint();
+          if (flags & (1 << 13)) {
+            const ckLen = this.readVarUint();
+            const ck = new Array(ckLen);
+            for (let i = 0; i < ckLen; i++) ck[i] = strings[this.readVarUint()];
+            node.childKeys = ck;
+          }
+        }
+        return node;
+      }
+      readSceneNodeRecursive(strings) {
+        const body = this.readNodeBody(strings, false);
+        const childCount = this.readVarUint();
+        const children = new Array(childCount);
+        for (let i = 0; i < childCount; i++) {
+          children[i] = this.readSceneNodeRecursive(strings);
+        }
+        body.children = children;
+        return body;
+      }
+    }
+
     function decodeSceneDiffBinary(input) {
       const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
       if (bytes.length < 6) {
@@ -4015,248 +4455,53 @@
         throw new Error(`Unsupported binary SceneDiffPacket version: ${bytes[4]}`);
       }
 
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      let pos = 5;
-
-      function checkBounds(extra) {
-        if (pos + extra > bytes.length) {
-          throw new Error('Unexpected end of binary SceneDiffPacket');
-        }
-      }
-      function readUint8() {
-        checkBounds(1);
-        return bytes[pos++];
-      }
-      function readUint16() {
-        checkBounds(2);
-        const v = view.getUint16(pos, true);
-        pos += 2;
-        return v;
-      }
-      function readVarUint() {
-        let result = 0;
-        let shift = 0;
-        while (true) {
-          checkBounds(1);
-          const b = bytes[pos++];
-          result |= (b & 0x7f) << shift;
-          if ((b & 0x80) === 0) return result >>> 0;
-          shift += 7;
-          if (shift > 35) throw new Error('Malformed varint in binary SceneDiffPacket');
-        }
-      }
-      function readVarSint() {
-        const zz = readVarUint();
-        return (zz >>> 1) ^ -(zz & 1);
-      }
-      function readFloat64() {
-        checkBounds(8);
-        const v = view.getFloat64(pos, true);
-        pos += 8;
-        return v;
-      }
-      function readUtf8String() {
-        const byteLen = readVarUint();
-        if (byteLen === 0) return '';
-        checkBounds(byteLen);
-        const start = pos;
-        const end = start + byteLen;
-        pos = end;
-        if (byteLen <= 48) {
-          let ascii = true;
-          for (let i = start; i < end; i++) {
-            if (bytes[i] >= 0x80) {
-              ascii = false;
-              break;
-            }
-          }
-          if (ascii) {
-            let out = '';
-            for (let i = start; i < end; i++) out += String.fromCharCode(bytes[i]);
-            return out;
-          }
-        }
-        return OPSD_TEXT_DECODER.decode(bytes.subarray(start, end));
-      }
-      function readRect() {
-        const tag = readUint8();
-        if (tag === 0) {
-          return { x: readVarSint(), y: readVarSint(), width: readVarSint(), height: readVarSint() };
-        }
-        return { x: readFloat64(), y: readFloat64(), width: readFloat64(), height: readFloat64() };
-      }
-      function readGenericValue(strings) {
-        const tag = readUint8();
-        switch (tag) {
-          case 0: return null;
-          case 1: return false;
-          case 2: return true;
-          case 3: return undefined;
-          case 4: return readVarSint();
-          case 5: return readFloat64();
-          case 6: return strings[readVarUint()];
-          case 7: {
-            const len = readVarUint();
-            const arr = new Array(len);
-            for (let i = 0; i < len; i++) arr[i] = readGenericValue(strings);
-            return arr;
-          }
-          case 8: {
-            const len = readVarUint();
-            const obj = {};
-            for (let i = 0; i < len; i++) {
-              const k = strings[readVarUint()];
-              obj[k] = readGenericValue(strings);
-            }
-            return obj;
-          }
-          default:
-            throw new Error(`Unknown binary value tag: ${tag}`);
-        }
-      }
-      function readNodeBody(strings, isFlat) {
-        const type = strings[readVarUint()];
-        const flags = readUint16();
-        const node = { type };
-        if (flags & (1 << 0)) node.testID = strings[readVarUint()];
-        if (flags & (1 << 1)) node.text = strings[readVarUint()];
-        if (flags & (1 << 2)) node.placeholder = strings[readVarUint()];
-        if (flags & (1 << 3)) node.accessibilityLabel = strings[readVarUint()];
-        if (flags & (1 << 4)) node.accessibilityRole = strings[readVarUint()];
-        if (flags & (1 << 5)) node.scrollOffset = readFloat64();
-        if (flags & (1 << 6)) {
-          const keyCount = readVarUint();
-          const style = {};
-          for (let i = 0; i < keyCount; i++) {
-            const k = strings[readVarUint()];
-            style[k] = readGenericValue(strings);
-          }
-          node.style = style;
-        }
-        if (flags & (1 << 7)) {
-          const tag = readUint8();
-          if (tag === 0) node.spring = false;
-          else if (tag === 1) node.spring = true;
-          else {
-            const sm = readUint8();
-            const sp = {};
-            if (sm & 1) sp.stiffness = readFloat64();
-            if (sm & 2) sp.damping = readFloat64();
-            if (sm & 4) sp.mass = readFloat64();
-            if (sm & 8) sp.precision = readFloat64();
-            node.spring = sp;
-          }
-        }
-        if (flags & (1 << 8)) {
-          const tag = readUint8();
-          if (tag === 0) node.glass = false;
-          else if (tag === 1) node.glass = true;
-          else {
-            const gm = readUint8();
-            const gl = {};
-            if (gm & 1) gl.blurRadius = readFloat64();
-            if (gm & 2) gl.tintColor = strings[readVarUint()];
-            if (gm & 4) gl.borderHighlight = strings[readVarUint()];
-            if (gm & 8) gl.saturation = readFloat64();
-            if (gm & 16) gl.specularOpacity = readFloat64();
-            node.glass = gl;
-          }
-        }
-        if (flags & (1 << 9)) node.modelRect = readRect();
-        if (flags & (1 << 10)) {
-          if (flags & (1 << 14)) {
-            const mr = node.modelRect;
-            node.presentationRect = { x: mr.x, y: mr.y, width: mr.width, height: mr.height };
-          } else {
-            node.presentationRect = readRect();
-          }
-        }
-        if (flags & (1 << 12)) {
-          node.presentationTransform = { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
-        } else if (flags & (1 << 11)) {
-          node.presentationTransform = {
-            translateX: readFloat64(),
-            translateY: readFloat64(),
-            scale: readFloat64(),
-            opacity: readFloat64(),
-          };
-        }
-        if (flags & (1 << 15)) {
-          const tm = readUint8();
-          if (tm & 1) node.focused = (tm & 2) !== 0;
-          if (tm & 4) node.caretVisible = (tm & 8) !== 0;
-          if (tm & 16) node.selectionStart = readVarUint();
-          if (tm & 32) node.selectionEnd = readVarUint();
-          if (tm & 64) node.composingText = strings[readVarUint()];
-        }
-        if (isFlat) {
-          node.childCount = readVarUint();
-          if (flags & (1 << 13)) {
-            const ckLen = readVarUint();
-            const ck = new Array(ckLen);
-            for (let i = 0; i < ckLen; i++) ck[i] = strings[readVarUint()];
-            node.childKeys = ck;
-          }
-        }
-        return node;
-      }
-      function readSceneNodeRecursive(strings) {
-        const body = readNodeBody(strings, false);
-        const childCount = readVarUint();
-        const children = new Array(childCount);
-        for (let i = 0; i < childCount; i++) {
-          children[i] = readSceneNodeRecursive(strings);
-        }
-        body.children = children;
-        return body;
-      }
-
-      const strCount = readVarUint();
+      const r = new OpsdReader(bytes);
+      const strCount = r.readVarUint();
       const strings = new Array(strCount);
-      for (let i = 0; i < strCount; i++) strings[i] = readUtf8String();
+      for (let i = 0; i < strCount; i++) strings[i] = r.readUtf8String();
 
-      const pktFlags = readUint8();
+      const pktFlags = r.readUint8();
       const isKeyframe = (pktFlags & (1 << 0)) !== 0;
       const inMotion = (pktFlags & (1 << 1)) !== 0;
       const schemeCode = (pktFlags & (0b11 << 2)) >>> 2;
       const pathScheme = schemeCode === 1 ? 'keyed' : schemeCode === 2 ? 'positional' : undefined;
 
-      const seq = readVarUint();
-      const frameNumber = readVarUint();
-      const displayTimestampMs = readFloat64();
-      const sentAtMs = readFloat64();
-      const sceneHash = strings[readVarUint()];
+      const seq = r.readVarUint();
+      const frameNumber = r.readVarUint();
+      const displayTimestampMs = r.readFloat64();
+      const sentAtMs = r.readFloat64();
+      const sceneHash = strings[r.readVarUint()];
 
-      const damageCount = readVarUint();
+      const damageCount = r.readVarUint();
       const damageRects = new Array(damageCount);
-      for (let i = 0; i < damageCount; i++) damageRects[i] = readRect();
+      for (let i = 0; i < damageCount; i++) damageRects[i] = r.readRect();
 
-      const springCount = readVarUint();
+      const springCount = r.readVarUint();
       const springs = new Array(springCount);
       for (let i = 0; i < springCount; i++) {
-        const nodeKey = strings[readVarUint()];
-        const propIdx = readUint8();
+        const nodeKey = strings[r.readVarUint()];
+        const propIdx = r.readUint8();
         springs[i] = {
           nodeKey,
           property: OPSD_ANIM_PROPS[propIdx] ?? 'translateX',
-          from: readFloat64(),
-          to: readFloat64(),
-          velocity: readFloat64(),
-          stiffness: readFloat64(),
-          damping: readFloat64(),
-          mass: readFloat64(),
-          precision: readFloat64(),
+          from: r.readFloat64(),
+          to: r.readFloat64(),
+          velocity: r.readFloat64(),
+          stiffness: r.readFloat64(),
+          damping: r.readFloat64(),
+          mass: r.readFloat64(),
+          precision: r.readFloat64(),
         };
       }
 
-      const patchCount = readVarUint();
+      const patchCount = r.readVarUint();
       const patches = new Array(patchCount);
       for (let i = 0; i < patchCount; i++) {
-        const opTag = readUint8();
-        const path = strings[readVarUint()];
+        const opTag = r.readUint8();
+        const path = strings[r.readVarUint()];
         if (opTag === 0) patches[i] = { op: 'remove', path };
         else if (opTag === 1) patches[i] = { op: 'upsert', path };
-        else patches[i] = { op: 'upsert', path, node: readNodeBody(strings, true) };
+        else patches[i] = { op: 'upsert', path, node: r.readNodeBody(strings, true) };
       }
 
       const packet = {
@@ -4274,11 +4519,11 @@
         damageRects,
       };
       if (pktFlags & (1 << 4)) {
-        const hasNode = readUint8();
-        packet.fullScene = hasNode === 0 ? null : readSceneNodeRecursive(strings);
+        const hasNode = r.readUint8();
+        packet.fullScene = hasNode === 0 ? null : r.readSceneNodeRecursive(strings);
       }
       if (pktFlags & (1 << 5)) {
-        packet.accessibilityTree = readGenericValue(strings);
+        packet.accessibilityTree = r.readGenericValue(strings);
       }
       return packet;
     }
@@ -4629,7 +4874,7 @@
 
     // Boots an OpenPeachSDK app (`openpeach run` or a static export) with the framework runtime:
     // binary commits in, touches out, host bridge calls logged to the Mock Control Panel.
-    function createSwiftUIAppRuntime({ wasmUrl, appName, previewId, files, cache, resolveImageInfo }) {
+    function createSwiftUIAppRuntime({ wasmUrl, appName, previewId, files, cache, resolveImageInfo, expectedSha256 }) {
       const rtApi = window.OpenPeachBrowserRuntime;
       return rtApi.createBrowserFrameworkRuntime({
         wasmUrl,
@@ -4638,6 +4883,7 @@
         files,
         cache,
         resolveImageInfo,
+        ...(expectedSha256 ? { expectedSha256 } : {}),
         hostImports: rtApi.createStaticSwiftWasmHostImports(previewId),
         device: activePreset.device || activeDevice,
         orientation: runtimeOrientation(),
@@ -4651,28 +4897,43 @@
       return activeOrientation === 'landscape' ? 'landscapeLeft' : 'portrait';
     }
 
+    function bytesToBase64DataUrl(bytes, mime) {
+      let binary = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + chunk)));
+      }
+      return `data:${mime || 'application/octet-stream'};base64,${btoa(binary)}`;
+    }
+
+    let initialRunConfigOnce = null;
+
     // Loads the project's asset-catalog images before boot, because `op_image_info` is synchronous.
     // The worker gets each image once, by id, when the app is shown: ids start again with every
     // build, and the app on screen still draws with the old ones. Canvas draws only carry the id.
     async function loadProjectImages(names) {
       const images = new Map();
+      const readDims =
+        window.OpenPeachBrowserRuntime &&
+        typeof window.OpenPeachBrowserRuntime.readImageDimensionsFromBytes === 'function'
+          ? window.OpenPeachBrowserRuntime.readImageDimensionsFromBytes
+          : null;
       await Promise.all(
         names.map(async (name, index) => {
           const resp = await fetch(`/assets/project/images/${encodeURIComponent(name)}`, { cache: 'no-cache' });
           if (!resp.ok) throw new Error(`Image asset "${name}" failed to load (HTTP ${resp.status})`);
-          const blob = await resp.blob();
-          const imageBase64 = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = () => reject(reader.error);
-            reader.readAsDataURL(blob);
-          });
-          const probe = new Image();
-          probe.src = imageBase64;
-          await probe.decode();
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          const mime = (resp.headers.get('content-type') || 'image/png').split(';')[0].trim();
+          const imageBase64 = bytesToBase64DataUrl(bytes, mime);
+          let dims = readDims ? readDims(bytes) : null;
+          if (!dims) {
+            const probe = new Image();
+            probe.src = imageBase64;
+            await probe.decode();
+            dims = { width: probe.naturalWidth, height: probe.naturalHeight };
+          }
           const id = index + 1;
-          const bytes = new Uint8Array(await blob.arrayBuffer());
-          images.set(name, { id, width: probe.naturalWidth, height: probe.naturalHeight, scale: 1, imageBase64, bytes });
+          images.set(name, { id, width: dims.width, height: dims.height, scale: 1, imageBase64, bytes });
         })
       );
       return images;
@@ -4681,27 +4942,37 @@
     // `openpeach run` and `openpeach studio`: loads the build the server serves now, with the
     // project's JSON resources and images, so `Bundle.main` and `Image(_:)` lookups resolve.
     async function loadSwiftUIProject() {
-      const status = studioMode ? await fetchJson('/api/studio/status') : null;
-      const cfg = await fetchJson('/api/run-config');
+      const cachedCfg = initialRunConfigOnce;
+      initialRunConfigOnce = null;
+      const [status, cfg] = await Promise.all([
+        studioMode ? fetchJson('/api/studio/status') : Promise.resolve(null),
+        cachedCfg ? Promise.resolve(cachedCfg) : fetchJson('/api/run-config'),
+      ]);
       window.__OPENPEACH_STATE__.runConfig = cfg;
       const appName = cfg.appName || 'SwiftUI App';
+      const loadedDevice = activePreset.device || activeDevice;
+      const loadedOrientation = runtimeOrientation();
+      const loadedColorScheme = activeTheme.colorScheme;
+      const loadedDynamicTypeScale = activeTheme.dynamicTypeScale;
       const files = {};
-      await Promise.all(
-        (cfg.jsonResources || []).map(async (name) => {
-          const resp = await fetch(`/assets/project/resources/${encodeURIComponent(name)}`, { cache: 'no-cache' });
-          if (!resp.ok) throw new Error(`Resource "${name}" failed to load (HTTP ${resp.status})`);
-          files[name] = await resp.text();
-        })
-      );
-      const images = await loadProjectImages(cfg.imageAssets || []);
+      const [, images] = await Promise.all([
+        Promise.all(
+          (cfg.jsonResources || []).map(async (name) => {
+            const resp = await fetch(`/assets/project/resources/${encodeURIComponent(name)}`, { cache: 'no-cache' });
+            if (!resp.ok) throw new Error(`Resource "${name}" failed to load (HTTP ${resp.status})`);
+            files[name] = await resp.text();
+          })
+        ),
+        loadProjectImages(cfg.imageAssets || []),
+      ]);
       const wasmUrl = `${cfg.wasmUrl}${cfg.wasmUrl.includes('?') ? '&' : '?'}v=${Date.now()}`;
       const runtime = isLandmarksProject(cfg)
         ? await window.OpenPeachBrowserRuntime.createBrowserLandmarksRuntime({
             wasmUrl,
             cache: null,
-            device: activePreset.device || activeDevice,
-            colorScheme: activeTheme.colorScheme,
-            dynamicTypeScale: activeTheme.dynamicTypeScale,
+            device: loadedDevice,
+            colorScheme: loadedColorScheme,
+            dynamicTypeScale: loadedDynamicTypeScale,
           })
         : await createSwiftUIAppRuntime({
             wasmUrl,
@@ -4725,9 +4996,22 @@
           browserRuntimeTarget = 'swiftui-project';
           scrubbing = false;
           updateTargetUI('swiftui-project', `Live SwiftUI Project: ${appName}`, false);
-          // The device or theme may have changed while the app was loading.
-          shownRuntime.setTheme({ ...activeTheme });
-          const frame = shownRuntime.setDevice(activePreset.device || activeDevice, runtimeOrientation());
+          // Re-apply theme/device only if either changed while the app was loading.
+          const themeChanged =
+            activeTheme.colorScheme !== loadedColorScheme ||
+            activeTheme.dynamicTypeScale !== loadedDynamicTypeScale;
+          const nextDevice = activePreset.device || activeDevice;
+          const nextOrientation = runtimeOrientation();
+          const deviceChanged = nextDevice !== loadedDevice || nextOrientation !== loadedOrientation;
+          let frame;
+          if (themeChanged) {
+            frame = shownRuntime.setTheme({ ...activeTheme });
+          }
+          if (deviceChanged) {
+            frame = shownRuntime.setDevice(nextDevice, nextOrientation);
+          } else if (!frame) {
+            frame = shownRuntime.getSnapshot();
+          }
           presentBrowserResult(frame);
           ensureFrameworkFrameLoop(frame);
         },
@@ -6539,6 +6823,7 @@
               wasmUrl: resolveStaticAssetUrl(STATIC_CONFIG.wasmUrl),
               appName: STATIC_CONFIG.appName || 'swiftui-app',
               previewId: STATIC_CONFIG.previewId || 'default',
+              expectedSha256: STATIC_CONFIG.wasmSha256 || null,
               files: Object.keys(staticSwiftFiles).length > 0 ? staticSwiftFiles : undefined,
             });
             const initialStaticRes = browserRuntime.getSnapshot();
@@ -6674,6 +6959,7 @@
               if (!studioMode && isLandmarksProject(cfg)) {
                 await switchTargetPlatform('landmarks-wasm', { wasmUrl: cfg.wasmUrl });
               } else {
+                initialRunConfigOnce = cfg;
                 await livePreview.load(null);
               }
               return;

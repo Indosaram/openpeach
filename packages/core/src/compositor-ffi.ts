@@ -16,6 +16,7 @@ import {
   isValidFontPayload,
   onCustomFontRegistryChange,
 } from './font-registry.ts';
+import { resolveBundledFontsDir } from './package-paths.ts';
 
 export const OP_COMP_STATUS = {
   OK: 0,
@@ -300,8 +301,12 @@ function ensureBunModules(): boolean {
 
 function resolveCandidateLibraryPaths(): string[] {
   if (!ensureBunModules() || !bunFfiModule || !nodePathModule) return [];
-  const ext = bunFfiModule.suffix; // 'dylib' on macOS, 'so' on Linux
-  const fileName = `libopenpeach_compositor.${ext}`;
+  const ext = bunFfiModule.suffix; // 'dylib' on macOS, 'so' on Linux, 'dll' on Windows
+  const isWin = typeof process !== 'undefined' && process.platform === 'win32';
+  const fileNames = isWin
+    ? [`openpeach_compositor.${ext}`, `libopenpeach_compositor.${ext}`]
+    : [`libopenpeach_compositor.${ext}`];
+  const buildSubdirs = isWin ? ['', 'Release', 'Debug'] : [''];
   const candidates: string[] = [];
 
   const envPath =
@@ -310,13 +315,21 @@ function resolveCandidateLibraryPaths(): string[] {
     candidates.push(envPath.trim());
   }
 
+  const pushBuildCandidates = (baseDir: string) => {
+    for (const sub of buildSubdirs) {
+      for (const fileName of fileNames) {
+        candidates.push(
+          sub ? nodePathModule!.join(baseDir, sub, fileName) : nodePathModule!.join(baseDir, fileName)
+        );
+      }
+    }
+  };
+
   try {
     const moduleDir = typeof import.meta?.dir === 'string' ? import.meta.dir : '';
     if (moduleDir) {
-      candidates.push(
-        nodePathModule.resolve(moduleDir, '../../../native/compositor/build', fileName),
-        nodePathModule.resolve(moduleDir, '../../native/compositor/build', fileName)
-      );
+      pushBuildCandidates(nodePathModule.resolve(moduleDir, '../../../native/compositor/build'));
+      pushBuildCandidates(nodePathModule.resolve(moduleDir, '../../native/compositor/build'));
     }
   } catch {
     // Ignore import.meta.dir unavailable
@@ -325,7 +338,7 @@ function resolveCandidateLibraryPaths(): string[] {
   try {
     const cwd = typeof process !== 'undefined' && typeof process.cwd === 'function' ? process.cwd() : '';
     if (cwd) {
-      candidates.push(nodePathModule.resolve(cwd, 'native/compositor/build', fileName));
+      pushBuildCandidates(nodePathModule.resolve(cwd, 'native/compositor/build'));
     }
   } catch {
     // Ignore cwd unavailable
@@ -557,6 +570,8 @@ export function getNativeCompositorLibraryPath(): string | null {
  * Owns pre-allocated typed-array FFI scratch buffers (zero per-frame JSON or
  * RGBA heap churn). Always call `destroy()` when done.
  */
+const sharedTextEncoder = new TextEncoder();
+
 export class NativeCompositorSession {
   private readonly syms: NativeCompositorSymbols;
   private readonly ffi: BunFfiModule;
@@ -572,7 +587,6 @@ export class NativeCompositorSession {
   // Pre-allocated 136-byte aligned buffer for op_comp_stats_t
   private readonly statsBuf: ArrayBuffer;
   private readonly statsU32: Uint32Array;
-  private readonly statsU64: BigUint64Array;
   private readonly statsF64: Float64Array;
   // Pre-allocated out-pointer scratch for op_comp_encode_png
   private readonly outPngPtrBuf = new BigUint64Array(1);
@@ -596,6 +610,19 @@ export class NativeCompositorSession {
     this.syms = syms;
     this.ffi = bunFfiModule;
 
+    // Ensure the native Linux FontConfig backend can find OpenPeach's bundled OFL fonts
+    // even when invoked from a user project directory outside the repo root.
+    if (typeof process !== 'undefined' && process.env && !process.env.OPENPEACH_BUNDLED_FONT_DIR) {
+      try {
+        const bundledDir = resolveBundledFontsDir();
+        if (bundledDir) {
+          process.env.OPENPEACH_BUNDLED_FONT_DIR = bundledDir;
+        }
+      } catch {
+        // Ignore bundled font dir resolution failure
+      }
+    }
+
     const width = Math.trunc(options.width);
     const height = Math.trunc(options.height);
     const scale = options.scale ?? 1.0;
@@ -618,7 +645,6 @@ export class NativeCompositorSession {
 
     this.statsBuf = new ArrayBuffer(OP_COMP_STATS_BYTE_LENGTH);
     this.statsU32 = new Uint32Array(this.statsBuf);
-    this.statsU64 = new BigUint64Array(this.statsBuf);
     this.statsF64 = new Float64Array(this.statsBuf);
 
     if (options.cacheBudgetBytes !== undefined) {
@@ -767,33 +793,32 @@ export class NativeCompositorSession {
       throw new Error(`op_comp_get_stats failed with ${statusName(rc)}`);
     }
     const u32 = this.statsU32;
-    const u64 = this.statsU64;
     const f64 = this.statsF64;
-    const backendKind = u32[1] ?? 0;
+    const backendKind = u32[1]!;
     return {
-      structSize: u32[0] ?? 0,
+      structSize: u32[0]!,
       backendKind,
       backendName: backendNameFromKind(backendKind),
-      viewportWidth: u32[2] ?? 0,
-      viewportHeight: u32[3] ?? 0,
-      surfaceAllocCount: u32[4] ?? 0,
-      frameCount: u32[5] ?? 0,
-      layerCount: u32[6] ?? 0,
-      activeAnimCount: u32[7] ?? 0,
-      dirtyRectCount: u32[8] ?? 0,
-      fullRepaintCount: u32[9] ?? 0,
-      dirtyPixelArea: Number(u64[5] ?? 0n), // offset 40
-      viewportPixelArea: Number(u64[6] ?? 0n), // offset 48
-      cacheBytes: Number(u64[7] ?? 0n), // offset 56
-      cacheBudgetBytes: Number(u64[8] ?? 0n), // offset 64
-      pictureCacheHits: Number(u64[9] ?? 0n), // offset 72
-      pictureCacheMisses: Number(u64[10] ?? 0n), // offset 80
-      lastFrameMs: f64[11] ?? 0, // offset 88
-      lastFrameTimeSec: f64[12] ?? 0, // offset 96
-      commitCount: Number(u64[13] ?? 0n), // offset 104
-      lastCommitSeq: Number(u64[14] ?? 0n), // offset 112
-      cacheEvictions: Number(u64[15] ?? 0n), // offset 120
-      dirtyAreaRatio: f64[16] ?? 0, // offset 128
+      viewportWidth: u32[2]!,
+      viewportHeight: u32[3]!,
+      surfaceAllocCount: u32[4]!,
+      frameCount: u32[5]!,
+      layerCount: u32[6]!,
+      activeAnimCount: u32[7]!,
+      dirtyRectCount: u32[8]!,
+      fullRepaintCount: u32[9]!,
+      dirtyPixelArea: u32[10]! + u32[11]! * 4294967296, // offset 40
+      viewportPixelArea: u32[12]! + u32[13]! * 4294967296, // offset 48
+      cacheBytes: u32[14]! + u32[15]! * 4294967296, // offset 56
+      cacheBudgetBytes: u32[16]! + u32[17]! * 4294967296, // offset 64
+      pictureCacheHits: u32[18]! + u32[19]! * 4294967296, // offset 72
+      pictureCacheMisses: u32[20]! + u32[21]! * 4294967296, // offset 80
+      lastFrameMs: f64[11]!, // offset 88
+      lastFrameTimeSec: f64[12]!, // offset 96
+      commitCount: u32[26]! + u32[27]! * 4294967296, // offset 104
+      lastCommitSeq: u32[28]! + u32[29]! * 4294967296, // offset 112
+      cacheEvictions: u32[30]! + u32[31]! * 4294967296, // offset 120
+      dirtyAreaRatio: f64[16]!, // offset 128
     };
   }
 
@@ -825,7 +850,7 @@ export class NativeCompositorSession {
     if (!family || !family.trim()) return false;
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     if (!isValidFontPayload(bytes)) return false;
-    const familyNullTerm = new TextEncoder().encode(`${family.trim()}\0`);
+    const familyNullTerm = sharedTextEncoder.encode(`${family.trim()}\0`);
     const rc = this.syms.op_comp_register_font(
       h,
       this.ffi.ptr(familyNullTerm),
@@ -1045,7 +1070,7 @@ export class NativeCompositorSession {
   ): NativeLayerPresentation {
     const h = this.requireHandle();
     const keyBytes =
-      key && key.length > 0 ? new TextEncoder().encode(`${key}\0`) : null;
+      key && key.length > 0 ? sharedTextEncoder.encode(`${key}\0`) : null;
     const rc = this.syms.op_comp_cancel_animation(
       h,
       layerId >>> 0,

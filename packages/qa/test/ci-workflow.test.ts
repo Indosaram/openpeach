@@ -30,15 +30,63 @@ describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => 
     expect(result.valid).toBe(true);
     expect(result.errors).toEqual([]);
     expect(result.ubuntuJobs.length).toBeGreaterThanOrEqual(1);
+    expect(result.windowsJobs.length).toBeGreaterThanOrEqual(1);
     expect(result.macosJobs.length).toBeGreaterThanOrEqual(1);
     expect(result.macosParityJobs.length).toBeGreaterThanOrEqual(1);
 
     // Explicit structural assertions on Tier 1 and Tier 2 jobs
     const ubuntuJob = parsed.jobs[result.ubuntuJobs[0]!];
+    const windowsJob = parsed.jobs[result.windowsJobs[0]!];
     const macosSwiftJob = parsed.jobs[result.macosJobs[0]!];
     const macosParityJob = parsed.jobs[result.macosParityJobs[0]!];
 
     expect(ubuntuJob['runs-on']).toBe('ubuntu-latest');
+    expect(
+      ubuntuJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('bun run build:native')
+      )
+    ).toBe(true);
+    expect(
+      ubuntuJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('ctest --test-dir native/compositor/build')
+      )
+    ).toBe(true);
+    expect(
+      ubuntuJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('cross-platform-portability.test.ts')
+      )
+    ).toBe(true);
+
+    expect(windowsJob['runs-on']).toBe('windows-latest');
+    expect(
+      windowsJob.steps.some((s: any) => s.uses === 'oven-sh/setup-bun@v2')
+    ).toBe(true);
+    expect(
+      windowsJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('bun run build:native')
+      )
+    ).toBe(true);
+    expect(
+      windowsJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('ctest --test-dir native/compositor/build')
+      )
+    ).toBe(true);
+    expect(
+      windowsJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('dist/cli.js build')
+      )
+    ).toBe(true);
+    expect(
+      windowsJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('cross-platform-portability.test.ts')
+      )
+    ).toBe(true);
+    expect(
+      windowsJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('scripts/install.ps1')
+      )
+    ).toBe(true);
+
     expect(macosSwiftJob['runs-on']).toBe('macos-15');
     expect(macosSwiftJob.if).toContain('schedule');
     expect(macosSwiftJob.if).toContain('workflow_dispatch');
@@ -137,6 +185,21 @@ describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => 
       })
       .filter((file) => /-race\.test\.ts$/.test(file));
     expect(raceSuites.filter((file) => !listed.includes(file))).toEqual([]);
+  });
+
+  test('every Tier 1 Windows test file exists and has no duplicates', () => {
+    const yamlText = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
+    const winStart = yamlText.indexOf('Run Tier 1 Windows cross-platform unit & integration tests');
+    const winEnd = yamlText.indexOf('Build CLI bundle & smoke check Windows static export');
+    expect(winStart).toBeGreaterThan(0);
+    expect(winEnd).toBeGreaterThan(winStart);
+    const winRun = yamlText.slice(winStart, winEnd);
+    const listed: string[] = winRun.match(/packages\/[\w-]+\/(?:test|src\/__tests__)\/[\w.-]+\.test\.ts/g) ?? [];
+
+    expect(listed.length).toBeGreaterThan(0);
+    expect(new Set(listed).size).toBe(listed.length);
+    expect(listed.filter((file) => !fs.existsSync(path.join(REPO_ROOT, file)))).toEqual([]);
+    expect(listed).toContain('packages/cli/test/cross-platform-portability.test.ts');
   });
 
   test('failure path: rejects workflow containing npx, npm, or node CLI invocations', () => {
@@ -264,5 +327,30 @@ describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => 
     const coeRes = validateCiWorkflowYaml(withContinueOnError);
     expect(coeRes.valid).toBe(false);
     expect(coeRes.errors.some((e) => e.includes('continue-on-error'))).toBe(true);
+  });
+
+  test('failure path: rejects missing windows-latest tier, simctl on Windows, or Cloudflare secrets on Windows', () => {
+    const baseYaml = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
+
+    const withoutWindows = baseYaml.replace('runs-on: windows-latest', 'runs-on: macos-14');
+    const noWinRes = validateCiWorkflowYaml(withoutWindows);
+    expect(noWinRes.valid).toBe(false);
+    expect(noWinRes.errors.some((e) => e.includes('windows-latest'))).toBe(true);
+
+    const winWithSimctl = baseYaml.replace(
+      'pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Check',
+      'xcrun simctl list devices\n          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Check'
+    );
+    const winSimctlRes = validateCiWorkflowYaml(winWithSimctl);
+    expect(winSimctlRes.valid).toBe(false);
+    expect(winSimctlRes.errors.some((e) => e.includes('windows-latest') && e.includes('simctl'))).toBe(true);
+
+    const winWithCf = baseYaml.replace(
+      'pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Check',
+      'Write-Host "${{ secrets.CLOUDFLARE_API_TOKEN }}"\n          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Check'
+    );
+    const winCfRes = validateCiWorkflowYaml(winWithCf);
+    expect(winCfRes.valid).toBe(false);
+    expect(winCfRes.errors.some((e) => e.includes('windows-latest') && e.includes('Cloudflare'))).toBe(true);
   });
 });

@@ -1125,11 +1125,78 @@ export async function runReactNativeApp(
     ? writeExpoRouterAppEntry(routerManifest, expoRouterInitialUrl(routerManifest, options.entryPath))
     : path.resolve(options.entryPath ?? resolvedProject?.entryPath ?? defaultEntry);
 
-  // 1. Compile and load real C native module from source via clang + bun:ffi
-  const nativeModule = compileAndLoadDeviceModule({
-    sourcePath: options.nativeModuleSourcePath,
-    forceRebuild: options.forceRebuildNativeModule,
-  });
+  // 1. Compile and load real C native module from source via clang/gcc + bun:ffi,
+  //    falling back to an in-process JS device module on hosts without a C compiler (e.g. stock Windows).
+  let nativeModule: LoadedNativeModule<OpenPeachDeviceNativeModule>;
+  try {
+    nativeModule = compileAndLoadDeviceModule({
+      sourcePath: options.nativeModuleSourcePath,
+      forceRebuild: options.forceRebuildNativeModule,
+    });
+  } catch (err) {
+    if (options.nativeModuleSourcePath || options.forceRebuildNativeModule) {
+      throw err;
+    }
+    const callbacks: Array<{ handleId: number; name: string; invocations: number; lastArg: number }> = [];
+    const fallbackImpl: OpenPeachDeviceNativeModule = {
+      getDeviceInfo: () => ({
+        moduleName: 'OpenPeachDeviceModule',
+        model: 'iPhone 17',
+        osName: 'iOS',
+        osVersion: '27.2',
+        abiVersion: 1,
+      }),
+      getScreenMetrics: () => ({
+        width: 402,
+        height: 874,
+        scale: 3,
+        pixelWidth: 1206,
+        pixelHeight: 2622,
+      }),
+      registerCallbackHandle: (name: string) => {
+        if (!name) return -1;
+        const existing = callbacks.find((c) => c.name === name);
+        if (existing) return existing.handleId;
+        const handleId = callbacks.length + 1;
+        callbacks.push({ handleId, name, invocations: 0, lastArg: 0 });
+        return handleId;
+      },
+      invokeCallbackHandle: (handleId: number, arg = 0) => {
+        const entry = callbacks[handleId - 1];
+        if (!entry) return -1;
+        entry.invocations += 1;
+        entry.lastArg = arg;
+        return entry.invocations;
+      },
+      getCallbackInvocations: (handleId: number) => callbacks[handleId - 1]?.invocations ?? -1,
+      getCallbackLastArg: (handleId: number) => callbacks[handleId - 1]?.lastArg ?? -1,
+      getCallbackCount: () => callbacks.length,
+      resetCallbacks: () => {
+        callbacks.length = 0;
+      },
+      getAbiVersion: () => 1,
+    };
+    const record = registerNativeModule('OpenPeachDeviceModule', fallbackImpl, {
+      architecture: 'turbomodule',
+      version: '1.0.0',
+    });
+    nativeModule = {
+      compiled: {
+        sourcePath: '',
+        dylibPath: '',
+        language: 'c',
+        compiler: 'js-fallback',
+        compileArgs: [],
+        rebuilt: false,
+        compileDurationMs: 0,
+        dylibSizeBytes: 0,
+      },
+      record,
+      module: fallbackImpl,
+      symbolsLoaded: [],
+      close: () => {},
+    };
+  }
   const screenMetrics = nativeModule.module.getScreenMetrics();
 
   const logicalWidth = options.width ?? screenMetrics.width;

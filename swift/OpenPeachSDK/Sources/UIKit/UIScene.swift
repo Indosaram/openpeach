@@ -1,8 +1,8 @@
 import CoreGraphics
 import Foundation
 
-#if !canImport(Darwin)
-/// Clean-room NSCoder placeholder for non-Darwin targets (e.g. WASI) so
+#if os(WASI)
+/// Clean-room NSCoder placeholder for WASI targets (where Foundation omits NSCoder) so
 /// `required init?(coder: NSCoder)` compiles unmodified in UIKit view controllers.
 open class NSCoder {
     public init() {}

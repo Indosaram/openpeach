@@ -217,10 +217,8 @@ export function parseKotlincDiagnostics(rawOutput: string): KotlincDiagnostic[] 
 function assertOutsideProjectDir(targetDir: string, projectDir: string): void {
   const resolvedTarget = path.resolve(targetDir);
   const resolvedProject = path.resolve(projectDir);
-  if (
-    resolvedTarget === resolvedProject ||
-    resolvedTarget.startsWith(resolvedProject + path.sep)
-  ) {
+  const rel = path.relative(resolvedProject, resolvedTarget);
+  if (rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel))) {
     throw new Error(
       `Refusing to write Android build cache inside user project directory: ${resolvedTarget}`
     );
@@ -259,7 +257,20 @@ export async function terminateProcessGroup(
     });
 
   const signalGroup = (signal: NodeJS.Signals) => {
-    if (pid !== undefined && process.platform !== 'win32') {
+    if (pid !== undefined && process.platform === 'win32') {
+      // On Windows, `child.kill('SIGTERM')` hard-kills ONLY the root process (`cmd.exe`) via
+      // TerminateProcess, leaving child `java.exe` orphaned before SIGKILL is ever reached.
+      // Terminate the entire process tree immediately via `taskkill /t /f`.
+      try {
+        const res = Bun.spawnSync(['taskkill', '/pid', String(pid), '/t', '/f'], {
+          stdout: 'ignore',
+          stderr: 'ignore',
+        });
+        if (res.exitCode === 0) return;
+      } catch {
+        // Fall through to child.kill
+      }
+    } else if (pid !== undefined) {
       try {
         process.kill(-pid, signal);
         return;
@@ -282,6 +293,39 @@ export async function terminateProcessGroup(
   }
 }
 
+function quoteWinCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) {
+    throw new Error('Invalid control character in command argument');
+  }
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^;=%]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+function resolveWindowsBatchSpawn(
+  bin: string,
+  args: string[]
+): { bin: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  if (process.platform !== 'win32') {
+    return { bin, args };
+  }
+  const resolved =
+    (typeof Bun !== 'undefined' ? Bun.which(bin) : null) ??
+    (typeof Bun !== 'undefined' && !/\.(?:exe|bat|cmd)$/i.test(bin)
+      ? Bun.which(`${bin}.bat`) ?? Bun.which(`${bin}.cmd`)
+      : null);
+  const target = resolved ?? bin;
+  if (/\.(?:bat|cmd)$/i.test(target)) {
+    const cmdLine = `"${[quoteWinCmdArg(target), ...args.map(quoteWinCmdArg)].join(' ')}"`;
+    return {
+      bin: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', cmdLine],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { bin: target, args };
+}
+
 /**
  * Spawns a short-lived command (such as `kotlinc`) in its own POSIX process group
  * with bounded timeout and clean group termination on timeout.
@@ -292,8 +336,11 @@ async function runCommandAsync(
   timeoutMs: number
 ): Promise<SpawnOutput> {
   return new Promise<SpawnOutput>((resolve, reject) => {
-    const child = spawn(bin, args, {
+    const resolvedCmd = resolveWindowsBatchSpawn(bin, args);
+    const child = spawn(resolvedCmd.bin, resolvedCmd.args, {
       detached: process.platform !== 'win32',
+      windowsHide: true,
+      ...(resolvedCmd.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -396,7 +443,25 @@ export async function ensureRuntimeHostJar(
       const output = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
       throw new Error(`Failed to compile OpenPeach Kotlin runtime host (exit ${res.exitCode}):\n${output}`);
     }
-    fs.renameSync(tmpJar, jarPath);
+    try {
+      fs.renameSync(tmpJar, jarPath);
+    } catch (renameErr) {
+      const code = (renameErr as NodeJS.ErrnoException)?.code;
+      if (
+        process.platform === 'win32' &&
+        (code === 'EPERM' || code === 'EACCES' || code === 'EEXIST') &&
+        fs.existsSync(jarPath) &&
+        fs.statSync(jarPath).size > 0
+      ) {
+        try {
+          fs.unlinkSync(tmpJar);
+        } catch {
+          // ignore
+        }
+      } else {
+        throw renameErr;
+      }
+    }
     return { jarPath, hash, cached: false, compileMs };
   } catch (err) {
     try {

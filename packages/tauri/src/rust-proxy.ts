@@ -178,16 +178,18 @@ function canonicalizePath(targetPath: string): string {
  * Ensures a cache directory is strictly outside the user's project directory.
  */
 function assertOutsideProjectDir(targetDir: string, projectDir: string): void {
+  const isInsideOrSame = (child: string, parent: string): boolean => {
+    const rel = path.relative(parent, child);
+    return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+  };
   const resolvedTarget = path.resolve(targetDir);
   const resolvedProject = path.resolve(projectDir);
   const canonicalTarget = canonicalizePath(resolvedTarget);
   const canonicalProject = canonicalizePath(resolvedProject);
 
   if (
-    resolvedTarget === resolvedProject ||
-    resolvedTarget.startsWith(resolvedProject + path.sep) ||
-    canonicalTarget === canonicalProject ||
-    canonicalTarget.startsWith(canonicalProject + path.sep)
+    isInsideOrSame(resolvedTarget, resolvedProject) ||
+    isInsideOrSame(canonicalTarget, canonicalProject)
   ) {
     throw new Error(
       `Refusing to write Tauri build cache inside user project directory: ${resolvedTarget}`
@@ -1271,7 +1273,9 @@ export function extractCargoDiagnostics(
   let combined = errors.length > 0 ? errors.join('\n\n') : stderr.trim() || 'cargo build failed';
   if (scratchSrcDir) {
     const normalizedScratch = scratchSrcDir.replace(/\\/g, '/');
-    combined = combined.replaceAll(normalizedScratch, 'src-tauri/src');
+    combined = combined
+      .replaceAll(scratchSrcDir, 'src-tauri/src')
+      .replaceAll(normalizedScratch, 'src-tauri/src');
   }
   return combined;
 }
@@ -1537,11 +1541,13 @@ export class TauriRustProxy {
       path.isAbsolute(cargoBin)
     ) {
       const cargoDir = path.dirname(cargoBin);
-      const currentPath = process.env.PATH ?? '';
+      const pathKey =
+        Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+      const currentPath = process.env[pathKey] ?? '';
       const sep = process.platform === 'win32' ? ';' : ':';
       const parts = currentPath ? currentPath.split(sep) : [];
       if (parts[0] !== cargoDir) {
-        buildEnv.PATH = currentPath ? `${cargoDir}${sep}${currentPath}` : cargoDir;
+        buildEnv[pathKey] = currentPath ? `${cargoDir}${sep}${currentPath}` : cargoDir;
       }
     }
     const child = spawnProcessGroup(
@@ -1778,28 +1784,103 @@ export class TauriRustProxy {
       }, this.debounceMs);
     };
 
+    const ignoredRustDirs = new Set(['target', '.git', 'node_modules', 'gen']);
+    const dirWatchers = new Map<string, { watcher: fs.FSWatcher; ino: number }>();
+    const evictDirTree = (dirAbs: string): void => {
+      const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
+      for (const [k, entry] of Array.from(dirWatchers.entries())) {
+        if (k === dirAbs || k.startsWith(prefix)) {
+          try {
+            entry.watcher.close();
+          } catch {
+            // ignore
+          }
+          dirWatchers.delete(k);
+        }
+      }
+    };
+    const attachNonRecursiveTree = (rootDir: string, prefix: string): void => {
+      if (this.stopped) return;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(rootDir);
+      } catch {
+        return;
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      const existing = dirWatchers.get(rootDir);
+      if (existing) {
+        if (existing.ino === st.ino) return;
+        evictDirTree(rootDir);
+      }
+      try {
+        const w = fs.watch(rootDir, { recursive: false }, (_eventType, filename) => {
+          if (this.stopped || !filename) return;
+          const name = String(filename);
+          if (ignoredRustDirs.has(name)) return;
+          const full = path.join(rootDir, name);
+          try {
+            const cst = fs.lstatSync(full);
+            if (cst.isDirectory() && !cst.isSymbolicLink()) {
+              attachNonRecursiveTree(full, `${prefix}${name}/`);
+            }
+          } catch {
+            evictDirTree(full);
+          }
+          handleChange(`${prefix}${name}`);
+        });
+        w.on('error', () => {
+          dirWatchers.delete(rootDir);
+        });
+        dirWatchers.set(rootDir, { watcher: w, ino: st.ino });
+        this.watchers.push(w);
+      } catch {
+        return;
+      }
+      try {
+        for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          if (ignoredRustDirs.has(entry.name)) continue;
+          attachNonRecursiveTree(path.join(rootDir, entry.name), `${prefix}${entry.name}/`);
+        }
+      } catch {
+        // ignore unreadable dir
+      }
+    };
+
+    const attachFallbackWatchers = (): void => {
+      const srcDir = path.join(tauriDir, 'src');
+      try {
+        const topWatcher = fs.watch(tauriDir, { recursive: false }, (_eventType, filename) => {
+          if (this.stopped) return;
+          if (filename && String(filename) === 'src') {
+            attachNonRecursiveTree(srcDir, 'src/');
+          }
+          handleChange(filename);
+        });
+        topWatcher.on('error', () => {});
+        this.watchers.push(topWatcher);
+      } catch {
+        // ignore
+      }
+      if (fs.existsSync(srcDir)) {
+        attachNonRecursiveTree(srcDir, 'src/');
+      }
+    };
+
+    if (process.platform === 'linux') {
+      attachFallbackWatchers();
+      return;
+    }
+
     try {
       const watcher = fs.watch(tauriDir, { recursive: true }, (_eventType, filename) => {
         handleChange(filename);
       });
+      watcher.on('error', () => {});
       this.watchers.push(watcher);
     } catch {
-      // Fallback: watch src-tauri/src and src-tauri non-recursively if recursive watch is unsupported
-      const srcDir = path.join(tauriDir, 'src');
-      for (const dir of [tauriDir, srcDir]) {
-        if (fs.existsSync(dir)) {
-          try {
-            const w = fs.watch(dir, (_eventType, filename) => {
-              if (!filename) return;
-              const prefix = dir === srcDir ? 'src/' : '';
-              handleChange(`${prefix}${String(filename)}`);
-            });
-            this.watchers.push(w);
-          } catch {
-            // Ignore watcher init failure on non-existent dir
-          }
-        }
-      }
+      attachFallbackWatchers();
     }
   }
 
