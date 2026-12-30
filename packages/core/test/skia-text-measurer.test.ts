@@ -56,6 +56,24 @@ describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)',
     }
   });
 
+  test('with CoreText off, the box measured on a Mac holds the text the browser draws in it', async () => {
+    const saved = process.env.OPENPEACH_DISABLE_CORETEXT;
+    process.env.OPENPEACH_DISABLE_CORETEXT = '1';
+    const restore = await installSkiaTextMeasurer();
+    try {
+      const ck = await getCanvasKit();
+      const browser = createSkiaTextMeasurer(ck, getSkiaFontProvider(ck).fontProvider);
+      for (const text of ['Save changes', 'System', 'Usage']) {
+        const box = getTextMeasurer()!(text, { fontSize: 15 }, Infinity)!;
+        expect(browser(text, { fontSize: 15 }, box.width)!.lines).toEqual([text]);
+      }
+    } finally {
+      restore();
+      if (saved === undefined) delete process.env.OPENPEACH_DISABLE_CORETEXT;
+      else process.env.OPENPEACH_DISABLE_CORETEXT = saved;
+    }
+  });
+
   test('computeLayout sizes Text to the Skia longest line and wraps on word boundaries like the painter', async () => {
     const restore = await installSkiaTextMeasurer();
     try {
@@ -84,6 +102,19 @@ describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)',
       expect(wide.width).toBeGreaterThan(narrow.width * 3);
     } finally {
       restore();
+    }
+  });
+
+  test('a one-line label laid out at its own fractional width keeps every letter', async () => {
+    const ck = await getCanvasKit();
+    const measurer = createSkiaTextMeasurer(ck, getSkiaFontProvider(ck).fontProvider);
+    for (const text of ['System', 'Usage', 'Today', 'Voice', 'Type']) {
+      for (const fontSize of [12, 13, 14, 15, 17]) {
+        const style = { fontSize, maxLines: 1, ellipsis: '\u2026' };
+        const natural = measurer(text, style, Infinity)!;
+        const fitted = measurer(text, style, natural.width)!;
+        expect(fitted.lineMetrics![0]!.width).toBeCloseTo(natural.lineMetrics![0]!.width, 3);
+      }
     }
   });
 

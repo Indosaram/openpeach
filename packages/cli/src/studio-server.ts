@@ -1895,7 +1895,7 @@ async function readBoundedJson(req: Request, maxBytes: number): Promise<Record<s
   return parsed as Record<string, unknown>;
 }
 
-function checkSameOriginForMutation(req: Request, url: URL): Response | null {
+export function checkSameOriginForMutation(req: Request, url: URL): Response | null {
   const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
   if (secFetchSite === 'cross-site') {
     return failure(403, 'forbidden', 'Cross-site mutating requests are not allowed');

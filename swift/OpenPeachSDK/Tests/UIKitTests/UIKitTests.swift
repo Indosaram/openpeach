@@ -650,6 +650,35 @@ final class UIKitTests: XCTestCase {
         ])
     }
 
+    func testCatalogImageFollowsTheTraits() {
+        var images = UIKitTestHostState.shared.images
+        images["logo"] = (id: 11, width: 24, height: 24, scale: 3)
+        images["logo\u{1f}dark"] = (id: 12, width: 24, height: 24, scale: 3)
+        images["photo"] = (id: 21, width: 24, height: 24, scale: 3)
+        images["photo\u{1f}dark\u{1f}pad"] = (id: 22, width: 24, height: 24, scale: 2)
+        UIKitTestHostState.shared.images = images
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        let pad = UITraitCollection(userInterfaceIdiom: .pad)
+
+        XCTAssertEqual(UIImage(named: "logo", in: nil, compatibleWith: nil)?.openPeachImageId, 11)
+        XCTAssertEqual(UIImage(named: "logo", in: nil, compatibleWith: dark)?.openPeachImageId, 12)
+        XCTAssertEqual(UIImage(named: "photo", in: nil, compatibleWith: dark)?.openPeachImageId, 21)
+        XCTAssertEqual(
+            UIImage(named: "photo", in: nil, compatibleWith: UITraitCollection(traitsFrom: [dark, pad]))?.openPeachImageId, 22)
+
+        // An image view shows the variant for its own appearance, also after that changes.
+        let view = UIImageView(image: UIImage(named: "logo")?.withRenderingMode(.alwaysTemplate))
+        func shownImage() -> UInt32? {
+            guard case .image(let id, _, _) = view.layer.openPeachContent else { return nil }
+            return id
+        }
+        XCTAssertEqual(shownImage(), 11)
+        view.overrideUserInterfaceStyle = .dark
+        XCTAssertEqual(shownImage(), 12)
+        view.overrideUserInterfaceStyle = .light
+        XCTAssertEqual(shownImage(), 11)
+    }
+
     // MARK: - 7. Fixture App End-to-End Commit Tree
 
     func testFixtureAppCommitsExpectedLayerTree() {

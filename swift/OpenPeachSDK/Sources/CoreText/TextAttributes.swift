@@ -35,19 +35,46 @@ public struct NSUnderlineStyle: OptionSet, Sendable {
     public static let byWord = NSUnderlineStyle(rawValue: 0x8000)
 }
 
-struct _ParagraphStyleStorage {
+public final class NSTextTab: NSObject, @unchecked Sendable {
+    public let alignment: NSTextAlignment
+    public let location: CGFloat
+
+    public init(textAlignment alignment: NSTextAlignment, location: CGFloat) {
+        (self.alignment, self.location) = (alignment, location)
+        super.init()
+    }
+
+    public override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? NSTextTab else { return false }
+        return alignment == other.alignment && location == other.location
+    }
+    public override var hash: Int { location.hashValue }
+}
+
+/// Twelve left tabs 28 pt apart (NSParagraphStyle.h, `tabStops`).
+private let _defaultTabStops = (1...12).map { NSTextTab(textAlignment: .left, location: CGFloat($0) * 28) }
+
+struct _ParagraphStyleStorage: Equatable {
     var alignment: NSTextAlignment = .natural
     var lineBreakMode: NSLineBreakMode = .byWordWrapping
     var lineSpacing: CGFloat = 0
     var minimumLineHeight: CGFloat = 0
     var maximumLineHeight: CGFloat = 0
     var lineHeightMultiple: CGFloat = 0
+    var firstLineHeadIndent: CGFloat = 0
+    var headIndent: CGFloat = 0
+    var tailIndent: CGFloat = 0
+    var paragraphSpacing: CGFloat = 0
+    var paragraphSpacingBefore: CGFloat = 0
+    var tabStops: [NSTextTab] = _defaultTabStops
+    var defaultTabInterval: CGFloat = 0
+    var hyphenationFactor: Float = 0
 }
 
-open class NSParagraphStyle: @unchecked Sendable {
+open class NSParagraphStyle: NSObject, NSCopying, NSMutableCopying, @unchecked Sendable {
     var _storage = _ParagraphStyleStorage()
 
-    public init() {}
+    public override init() { super.init() }
 
     public static let `default` = NSParagraphStyle()
 
@@ -57,11 +84,34 @@ open class NSParagraphStyle: @unchecked Sendable {
     open var minimumLineHeight: CGFloat { _storage.minimumLineHeight }
     open var maximumLineHeight: CGFloat { _storage.maximumLineHeight }
     open var lineHeightMultiple: CGFloat { _storage.lineHeightMultiple }
+    open var firstLineHeadIndent: CGFloat { _storage.firstLineHeadIndent }
+    open var headIndent: CGFloat { _storage.headIndent }
+    open var tailIndent: CGFloat { _storage.tailIndent }
+    open var paragraphSpacing: CGFloat { _storage.paragraphSpacing }
+    open var paragraphSpacingBefore: CGFloat { _storage.paragraphSpacingBefore }
+    open var tabStops: [NSTextTab] { _storage.tabStops }
+    open var defaultTabInterval: CGFloat { _storage.defaultTabInterval }
+    open var hyphenationFactor: Float { _storage.hyphenationFactor }
 
-    open func mutableCopy() -> NSMutableParagraphStyle {
+    open func copy(with zone: NSZone? = nil) -> Any {
+        let copy = NSParagraphStyle()
+        copy._storage = _storage
+        return copy
+    }
+
+    open func mutableCopy(with zone: NSZone? = nil) -> Any {
         let copy = NSMutableParagraphStyle()
         copy._storage = _storage
         return copy
+    }
+
+    open override func isEqual(_ object: Any?) -> Bool { (object as? NSParagraphStyle)?._storage == _storage }
+    open override var hash: Int {
+        var hasher = Hasher()
+        hasher.combine(_storage.firstLineHeadIndent)
+        hasher.combine(_storage.headIndent)
+        hasher.combine(_storage.lineSpacing)
+        return hasher.finalize()
     }
 }
 
@@ -90,6 +140,40 @@ open class NSMutableParagraphStyle: NSParagraphStyle, @unchecked Sendable {
         get { _storage.lineHeightMultiple }
         set { _storage.lineHeightMultiple = newValue }
     }
+    open override var firstLineHeadIndent: CGFloat {
+        get { _storage.firstLineHeadIndent }
+        set { _storage.firstLineHeadIndent = newValue }
+    }
+    open override var headIndent: CGFloat {
+        get { _storage.headIndent }
+        set { _storage.headIndent = newValue }
+    }
+    open override var tailIndent: CGFloat {
+        get { _storage.tailIndent }
+        set { _storage.tailIndent = newValue }
+    }
+    open override var paragraphSpacing: CGFloat {
+        get { _storage.paragraphSpacing }
+        set { _storage.paragraphSpacing = newValue }
+    }
+    open override var paragraphSpacingBefore: CGFloat {
+        get { _storage.paragraphSpacingBefore }
+        set { _storage.paragraphSpacingBefore = newValue }
+    }
+    open override var tabStops: [NSTextTab] {
+        get { _storage.tabStops }
+        set { _storage.tabStops = newValue }
+    }
+    open override var defaultTabInterval: CGFloat {
+        get { _storage.defaultTabInterval }
+        set { _storage.defaultTabInterval = newValue }
+    }
+    open override var hyphenationFactor: Float {
+        get { _storage.hyphenationFactor }
+        set { _storage.hyphenationFactor = newValue }
+    }
+
+    open func setParagraphStyle(_ obj: NSParagraphStyle) { _storage = obj._storage }
 }
 
 extension NSAttributedString.Key {
@@ -100,6 +184,7 @@ extension NSAttributedString.Key {
     public static let underlineStyle = NSAttributedString.Key("NSUnderline")
     public static let strikethroughStyle = NSAttributedString.Key("NSStrikethrough")
     public static let baselineOffset = NSAttributedString.Key("NSBaselineOffset")
+    public static let backgroundColor = NSAttributedString.Key("NSBackgroundColor")
 }
 
 /// A color value CoreText can read from `.foregroundColor`: extended sRGB components with any

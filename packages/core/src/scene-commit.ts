@@ -63,6 +63,7 @@ import {
   type Quad,
   type Rgba,
 } from './scene-commit-format.ts';
+import { runFont } from './swift-host-text.ts';
 import type { SpringConfig } from './ffi.ts';
 import { VECTOR_PATH_VERB } from './scene.ts';
 import type {
@@ -235,6 +236,8 @@ export class SceneCommitApplier {
   private readonly resolveImage: SceneCommitApplierOptions['resolveImage'];
   private lastSequence = 0;
   private lastBuildPresented: boolean | null = null;
+  /** The node that holds several windows, kept while none of them changes. */
+  private screen: SceneNodeInput | null = null;
 
   constructor(options: SceneCommitApplierOptions = {}) {
     this.resolveImage = options.resolveImage;
@@ -731,15 +734,18 @@ export class SceneCommitApplier {
 
   /** Id of the first created ROOT layer without a superlayer. */
   rootId(): number | null {
-    for (const layer of this.layers.values()) {
-      if (layer.kind === OP_KIND.ROOT && !layer.parent && !layer.maskHost) return layer.id;
-    }
-    return null;
+    return this.windows()[0]?.id ?? null;
+  }
+
+  /** ROOT layers without a superlayer, one for each window, in the order they were created. */
+  private windows(): LayerState[] {
+    return [...this.layers.values()].filter((layer) => layer.kind === OP_KIND.ROOT && !layer.parent && !layer.maskHost);
   }
 
   /**
    * The layer tree as scene input. Unchanged subtrees keep their node objects between calls, so
    * consumers can diff by identity; a changed layer gets a new node and so do its ancestors.
+   * Without a `rootId`, visible windows made after the first one lie over it by their z position.
    */
   toSceneInput(options: SceneInputOptions = {}): SceneNodeInput | null {
     const rootId = options.rootId ?? this.rootId();
@@ -754,7 +760,20 @@ export class SceneCommitApplier {
     // Animated layers change every frame. Sublayers of a layer whose bounds origin moved are
     // re-positioned by buildNode's origin check.
     for (const layer of this.animating) markSelf(layer);
-    return this.buildNode(root, 0, 0, options.time);
+    const first = this.buildNode(root, 0, 0, options.time);
+    const others = options.rootId === undefined
+      ? this.windows().filter((window) => window !== root && window.model[S_HIDDEN] === 0)
+      : [];
+    if (others.length === 0) return first;
+    const children = [root, ...others]
+      .sort((a, b) => a.model[S_Z]! - b.model[S_Z]!)
+      .map((window) => this.buildNode(window, 0, 0, options.time));
+    const shown = this.screen?.children;
+    if (!shown || shown.length !== children.length || children.some((window, index) => window !== shown[index])) {
+      const { position, left, top, width, height } = first.style ?? {};
+      this.screen = { type: 'View', key: 'screen', style: { position, left, top, width, height }, children };
+    }
+    return this.screen;
   }
 
   private buildNode(layer: LayerState, originX: number, originY: number, time: number | undefined): SceneNodeInput {
@@ -871,9 +890,18 @@ export class SceneCommitApplier {
       case OP_CONTENT.VECTOR:
         node.vectorDrawList = { ops: content.shapes.map((shape) => shapeOp(shape, v)) };
         return;
-      case OP_CONTENT.CANVAS:
+      case OP_CONTENT.CANVAS: {
         node.vectorDrawList = { ops: canvasCommandsToVectorOps(content.commands, v) };
+        // The compositor has no SVG decoder, so the page rasterizes these (svg-rasterizer.ts).
+        const canvasSvgImages: Record<number, string> = {};
+        for (const command of content.commands) {
+          if (command.op !== OP_VCMD.DRAW_IMAGE) continue;
+          const source = this.resolveImage?.(command.imageId)?.imageBase64;
+          if (source?.startsWith('data:image/svg+xml')) canvasSvgImages[command.imageId] = source;
+        }
+        if (Object.keys(canvasSvgImages).length > 0) node.props = { ...node.props, canvasSvgImages };
         return;
+      }
     }
   }
 }
@@ -1540,7 +1568,7 @@ function canvasCommandsToVectorOps(commands: CommitVectorCommand[], v: Float64Ar
           y: cmd.rect[1] - oy + (firstRun.fontSize || 17),
           text: fullText,
           fontSize: firstRun.fontSize || 17,
-          ...(firstRun.fontFamily ? { fontFamily: firstRun.fontFamily } : {}),
+          ...runFont(firstRun),
           textAnchor:
             cmd.text.alignment === OP_TEXT_ALIGN.CENTER
               ? 'middle'
@@ -1580,30 +1608,7 @@ function canvasCommandsToVectorOps(commands: CommitVectorCommand[], v: Float64Ar
   return root.ops;
 }
 
-/**
- * UIFont.Weight raw values (UIKit UIFontDescriptor.h: ultraLight -0.8, thin -0.6, light -0.4,
- * regular 0, medium 0.23, semibold 0.3, bold 0.4, heavy 0.56, black 0.62) and the CSS weights the
- * renderer's font stack uses for the same faces.
- */
-const UI_FONT_WEIGHTS: ReadonlyArray<readonly [number, number]> = [
-  [-0.8, 100],
-  [-0.6, 200],
-  [-0.4, 300],
-  [0, 400],
-  [0.23, 500],
-  [0.3, 600],
-  [0.4, 700],
-  [0.56, 800],
-  [0.62, 900],
-];
-
-export function cssFontWeight(uiFontWeight: number): number {
-  let best = UI_FONT_WEIGHTS[0]!;
-  for (const entry of UI_FONT_WEIGHTS) {
-    if (Math.abs(entry[0] - uiFontWeight) < Math.abs(best[0] - uiFontWeight)) best = entry;
-  }
-  return best[1];
-}
+export { cssWeightFromUIFontWeight as cssFontWeight } from './swift-host-text.ts';
 
 const TEXT_ALIGN: Readonly<Record<number, NonNullable<NodeStyle['textAlign']>>> = {
   [OP_TEXT_ALIGN.LEFT]: 'left',
@@ -1618,9 +1623,8 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
   node.text = text.runs.map((run) => run.text).join('');
   const first = text.runs[0];
   if (first) {
-    if (first.fontFamily !== '') style.fontFamily = first.fontFamily;
+    Object.assign(style, runFont(first));
     style.fontSize = first.fontSize;
-    style.fontWeight = cssFontWeight(first.fontWeight);
     style.color = cssColor(first.color);
     if (first.kern !== 0) style.letterSpacing = first.kern;
     if (first.fontTraits !== 0) style.fontTraits = first.fontTraits;
@@ -1665,10 +1669,9 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
         const mapped: NonNullable<NodeStyle['textRuns']>[number] = {
           text: run.text,
           fontSize: run.fontSize,
-          fontWeight: cssFontWeight(run.fontWeight),
+          ...runFont(run),
           color: cssColor(run.color),
         };
-        if (run.fontFamily !== '') mapped.fontFamily = run.fontFamily;
         if (run.kern !== 0) mapped.letterSpacing = run.kern;
         if (run.fontTraits !== 0) mapped.fontTraits = run.fontTraits;
         if (run.underlineStyle !== 0) mapped.underlineStyle = run.underlineStyle;
@@ -1681,9 +1684,8 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
         key: `run:${index}`,
         text: run.text,
         style: {
-          ...(run.fontFamily !== '' ? { fontFamily: run.fontFamily } : {}),
+          ...runFont(run),
           fontSize: run.fontSize,
-          fontWeight: cssFontWeight(run.fontWeight),
           color: cssColor(run.color),
           ...(run.kern !== 0 ? { letterSpacing: run.kern } : {}),
         },

@@ -10,11 +10,13 @@
 import type { NodeStyle, TextMeasurer, TextMetrics, TextRunStyle } from './scene.ts';
 import { getTextMeasurer } from './scene.ts';
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS } from './ios-system-font.ts';
+import { projectFontLineHeightRatio, resolveProjectFont } from './project-fonts.ts';
 import {
   CommitFormatError,
   type CommitText,
   type Rgba,
   decodeCommitText,
+  OP_FONT_TRAIT,
   OP_LINE_BREAK,
   OP_STATUS,
   OP_TEXT_ALIGN,
@@ -67,8 +69,15 @@ function textAlign(alignment: number): NodeStyle['textAlign'] {
   }
 }
 
-/** `UIFont.lineHeight` of the system font: (ascender + descender) / unitsPerEm per point. */
-function systemFontLineHeight(fontSize: number): number {
+/**
+ * `UIFont.lineHeight` of the system font ((ascender + descender) / unitsPerEm per point) or of a font
+ * the app bundles; undefined for any other family.
+ */
+function naturalLineHeight(fontSize: number, family: string | undefined): number | undefined {
+  if (family !== undefined) {
+    const ratio = projectFontLineHeightRatio(family);
+    return ratio === null ? undefined : fontSize * ratio;
+  }
   const { ascender, descender, unitsPerEm } = IOS_SYSTEM_FONT_VERTICAL_METRICS;
   return (fontSize * (ascender + descender)) / unitsPerEm;
 }
@@ -76,14 +85,15 @@ function systemFontLineHeight(fontSize: number): number {
 /**
  * NSParagraphStyle line height: the natural line height times `lineHeightMultiple`, clamped to
  * `minimumLineHeight`/`maximumLineHeight` (0 = no bound). Returns undefined when the natural
- * line box applies. The natural height is known for the system font only; a custom family is
- * pinned only by equal minimum and maximum line heights.
+ * line box applies. A family whose natural height is unknown is pinned only by equal minimum and
+ * maximum line heights.
  */
-function paragraphLineHeight(text: CommitText, fontSize: number, systemFont: boolean): number | undefined {
+function paragraphLineHeight(text: CommitText, fontSize: number, family: string | undefined): number | undefined {
   const { minimumLineHeight: min, maximumLineHeight: max, lineHeightMultiple: multiple } = text;
   if (min > 0 && min === max) return min;
-  if (!systemFont || (min <= 0 && max <= 0 && multiple <= 0)) return undefined;
-  const natural = systemFontLineHeight(fontSize);
+  if (min <= 0 && max <= 0 && multiple <= 0) return undefined;
+  const natural = naturalLineHeight(fontSize, family);
+  if (natural === undefined) return undefined;
   let height = multiple > 0 ? natural * multiple : natural;
   if (max > 0) height = Math.min(height, max);
   if (min > 0) height = Math.max(height, min);
@@ -120,6 +130,14 @@ function runHasRichDifference(
   );
 }
 
+/** The font a run is measured and drawn with. The scene carries this name, so both use one face. */
+export function runFont(run: CommitText['runs'][number]): { fontFamily?: string; fontWeight: number } {
+  const fontWeight = cssWeightFromUIFontWeight(run.fontWeight);
+  if (run.fontFamily === '') return { fontWeight };
+  const face = resolveProjectFont(run.fontFamily, fontWeight, (run.fontTraits & OP_FONT_TRAIT.ITALIC) !== 0);
+  return face ? { fontFamily: face.family, fontWeight: face.weight } : { fontFamily: run.fontFamily, fontWeight };
+}
+
 /**
  * Maps a commit `text` onto the scene IR's text string, base style, and per-run rich styles.
  * Multi-run `CommitText` preserves each run's font family, size, weight, color, kern, and
@@ -134,10 +152,9 @@ export function commitTextToSceneText(text: CommitText): SceneText {
     const mapped: SceneTextRun = {
       text: run.text,
       fontSize: run.fontSize,
-      fontWeight: cssWeightFromUIFontWeight(run.fontWeight),
+      ...runFont(run),
       color: cssColor(run.color),
     };
-    if (run.fontFamily.length > 0) mapped.fontFamily = run.fontFamily;
     if (run.kern !== 0) mapped.letterSpacing = run.kern;
     if (run.fontTraits !== 0) mapped.fontTraits = run.fontTraits;
     if (run.underlineStyle !== 0) mapped.underlineStyle = run.underlineStyle;
@@ -156,7 +173,7 @@ export function commitTextToSceneText(text: CommitText): SceneText {
     if (firstMapped.fontFamily !== undefined) style.fontFamily = firstMapped.fontFamily;
     if (firstMapped.letterSpacing !== undefined) style.letterSpacing = firstMapped.letterSpacing;
     if (firstMapped.fontTraits !== undefined) style.fontTraits = firstMapped.fontTraits;
-    const lineHeight = paragraphLineHeight(text, first.fontSize, first.fontFamily.length === 0);
+    const lineHeight = paragraphLineHeight(text, first.fontSize, firstMapped.fontFamily);
     if (lineHeight !== undefined) style.lineHeight = lineHeight;
     if (text.lineSpacing > 0 && Number.isFinite(text.lineSpacing)) {
       style.lineSpacing = text.lineSpacing;

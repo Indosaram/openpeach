@@ -151,6 +151,7 @@ internal struct _SubtreeFootprint {
     var matchedGeometryKeys: Set<_MatchedGeometryKey> = []
     var phaseDriverKeys: Set<String> = []
     var keyframeDriverKeys: Set<String> = []
+    var lifecycleKeys: Set<String> = []
     var observationIDs: Set<StructuralID> = []
     var cachedSubtreeIDs: Set<StructuralID> = []
 
@@ -164,6 +165,7 @@ internal struct _SubtreeFootprint {
         matchedGeometryKeys.formUnion(other.matchedGeometryKeys)
         phaseDriverKeys.formUnion(other.phaseDriverKeys)
         keyframeDriverKeys.formUnion(other.keyframeDriverKeys)
+        lifecycleKeys.formUnion(other.lifecycleKeys)
         observationIDs.formUnion(other.observationIDs)
         cachedSubtreeIDs.formUnion(other.cachedSubtreeIDs)
     }
@@ -173,6 +175,7 @@ internal struct _SubtreeFootprint {
 internal struct _CachedSubtreeEntry {
     let viewType: ObjectIdentifier
     let proposedSize: CGSize
+    let isFlattened: Bool
     let node: _RenderedNode
     let footprint: _SubtreeFootprint
 }
@@ -186,6 +189,10 @@ internal final class _OpenPeachStateStore {
     private var cachedSubtrees: [StructuralID: _CachedSubtreeEntry] = [:]
     internal var layerSnapshots: [String: _LayerAnimSnapshot] = [:]
     internal var animationValues: [String: Any] = [:]
+    /// By how much each view last grew beyond the safe area, to start from.
+    internal var safeAreaRoom: [String: EdgeInsets] = [:]
+    /// How high the page of each navigation stack was last.
+    internal var pageHeights: [String: CGFloat] = [:]
     internal var mountedTransitions: [String: _MountedTransitionRecord] = [:]
     internal var exitingTransitions: [String: _ExitingTransitionRecord] = [:]
     internal var timelineDrivers: [String: _TimelineViewDriver] = [:]
@@ -194,8 +201,12 @@ internal final class _OpenPeachStateStore {
     internal var phaseAnimatorDrivers: [String: _PhaseAnimatorDriver] = [:]
     internal var keyframeAnimatorDrivers: [String: _KeyframeAnimatorDriver] = [:]
     internal var openPickerMenuKeys: Set<String> = []
+    private var lifecycles: [String: _LifecycleRecord] = [:]
+    private var activeLifecycleKeys: Set<String> = []
+    private var pendingLifecycleActions: [() -> Void] = []
 
     private var isTrackingRenderPass: Bool = false
+    private var isMeasuring = false
     private var activeBoxKeys: Set<String> = []
     private var activeSubscriptionKeys: Set<String> = []
     private var activeLayerSnapshotKeys: Set<String> = []
@@ -253,6 +264,7 @@ internal final class _OpenPeachStateStore {
             activeMatchedGeometryKeys.formUnion(footprint.matchedGeometryKeys)
             activePhaseDriverKeys.formUnion(footprint.phaseDriverKeys)
             activeKeyframeDriverKeys.formUnion(footprint.keyframeDriverKeys)
+            activeLifecycleKeys.formUnion(footprint.lifecycleKeys)
             activeObservationIDs.formUnion(footprint.observationIDs)
             activeObservationIDs.insert(rootID)
             activeCachedSubtreeIDs.formUnion(footprint.cachedSubtreeIDs)
@@ -281,7 +293,16 @@ internal final class _OpenPeachStateStore {
         return token
     }
 
-    func cacheSubtree(_ entry: _CachedSubtreeEntry, for id: StructuralID) {
+    /// Renders views only to learn their size: none of them appears by it, and no later render reuses the result.
+    func measuring<Result>(_ render: () -> Result) -> Result {
+        let wasMeasuring = isMeasuring
+        isMeasuring = true
+        defer { isMeasuring = wasMeasuring }
+        return render()
+    }
+
+    func cacheSubtree(_ entry: _CachedSubtreeEntry?, for id: StructuralID) {
+        guard !isMeasuring else { return }
         cachedSubtrees[id] = entry
         if isTrackingRenderPass {
             activeCachedSubtreeIDs.insert(id)
@@ -292,7 +313,7 @@ internal final class _OpenPeachStateStore {
     }
 
     func cachedSubtree(for id: StructuralID) -> _CachedSubtreeEntry? {
-        cachedSubtrees[id]
+        isMeasuring ? nil : cachedSubtrees[id]
     }
 
     func beginRenderPass() {
@@ -306,6 +327,7 @@ internal final class _OpenPeachStateStore {
         activeMatchedGeometryKeys.removeAll(keepingCapacity: true)
         activePhaseDriverKeys.removeAll(keepingCapacity: true)
         activeKeyframeDriverKeys.removeAll(keepingCapacity: true)
+        activeLifecycleKeys.removeAll(keepingCapacity: true)
         activeObservationIDs.removeAll(keepingCapacity: true)
         activeCachedSubtreeIDs.removeAll(keepingCapacity: true)
         footprintStack.removeAll(keepingCapacity: true)
@@ -367,8 +389,51 @@ internal final class _OpenPeachStateStore {
             keyframeAnimatorDrivers.removeValue(forKey: key)?.invalidate()
         }
 
+        for key in Array(lifecycles.keys) where !activeLifecycleKeys.contains(key) {
+            guard let record = lifecycles.removeValue(forKey: key) else { continue }
+            pendingLifecycleActions.append { record.disappear() }
+        }
+
         footprintStack.removeAll(keepingCapacity: true)
         return (evictedBoxes, cancelledSubscriptions, cancelledObservations)
+    }
+
+    /// Updates the lifecycle record of a modifier drawn in this pass. `update` returns the action to
+    /// run once the pass is complete. Measuring passes do not reach the screen and record nothing.
+    func recordLifecycle(forKey key: String, update: (_LifecycleRecord, _ isNew: Bool) -> (() -> Void)?) {
+        guard isTrackingRenderPass, !isMeasuring else { return }
+        activeLifecycleKeys.insert(key)
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].lifecycleKeys.insert(key)
+        }
+        let existing = lifecycles[key]
+        let record = existing ?? _LifecycleRecord()
+        lifecycles[key] = record
+        if let action = update(record, existing == nil) {
+            pendingLifecycleActions.append(action)
+        }
+    }
+
+    /// Runs the actions collected during the last pass. State they change schedules another pass.
+    func runLifecycleActions() {
+        let actions = pendingLifecycleActions
+        pendingLifecycleActions.removeAll()
+        for action in actions { action() }
+        runLayoutChecks()
+    }
+
+    /// Runs the checks that depend on where views ended up, in a stable order.
+    func runLayoutChecks() {
+        for key in lifecycles.filter({ $0.value.afterLayout != nil }).keys.sorted() {
+            lifecycles[key]?.afterLayout?()
+        }
+    }
+
+    /// Ends every lifecycle because the hosting view left its window.
+    func endAllLifecycles() {
+        let ending = lifecycles.values
+        lifecycles.removeAll()
+        for record in ending { record.disappear() }
     }
 
     func recordLayerSnapshot(_ snapshot: _LayerAnimSnapshot, forKey key: String) {
@@ -1534,27 +1599,36 @@ public typealias EnvironmentObject<ObjectType: ObservableObject> = _OpenPeachEnv
 
 @propertyWrapper
 public struct FocusState<Value: Hashable>: _OpenPeachDynamicProperty {
+    @propertyWrapper
     public struct Binding {
-        fileprivate let ref: _StateStorageRef<Value>
+        fileprivate let state: FocusState<Value>
         public var wrappedValue: Value {
-            get { ref.box.value }
-            nonmutating set { ref.box.value = newValue }
+            get { state.wrappedValue }
+            nonmutating set { state.wrappedValue = newValue }
         }
+        public var projectedValue: FocusState<Value>.Binding { self }
+
+        /// Says that nothing is focused.
+        internal func reset() { state.wrappedValue = state.unfocused }
     }
 
     private let _ref: _StateStorageRef<Value>
+    private let unfocused: Value
 
     public init() where Value == Bool {
         self._ref = _StateStorageRef(initialValue: false)
+        self.unfocused = false
     }
 
     public init<T: Hashable>() where Value == T? {
         self._ref = _StateStorageRef(initialValue: nil)
+        self.unfocused = nil
     }
 
     public var wrappedValue: Value {
         get { _ref.box.value }
         nonmutating set {
+            guard _ref.box.value != newValue else { return }
             _ref.box.value = newValue
             if let invalidate = _ref.box.onInvalidate {
                 MainActor.assumeIsolated { invalidate() }
@@ -1563,7 +1637,7 @@ public struct FocusState<Value: Hashable>: _OpenPeachDynamicProperty {
     }
 
     public var projectedValue: Binding {
-        Binding(ref: _ref)
+        Binding(state: self)
     }
 
     @MainActor
@@ -1578,31 +1652,11 @@ public struct FocusState<Value: Hashable>: _OpenPeachDynamicProperty {
     }
 }
 
-@propertyWrapper
-public struct ScaledMetric<Value: BinaryFloatingPoint>: Sendable where Value: Sendable {
-    public let wrappedValue: Value
-
-    public init(wrappedValue: Value, relativeTo textStyle: Font.TextStyle = .body) {
-        _ = textStyle
-        self.wrappedValue = wrappedValue
-    }
-}
-
 public extension View {
     func environmentObject<T: ObservableObject>(_ object: T) -> _ContextModifierView<Self> {
         _ContextModifierView(content: self) { ctx in
             ctx.environment.setEnvironmentObject(object)
         }
-    }
-
-    func focused(_ condition: FocusState<Bool>.Binding) -> Self {
-        _ = condition
-        return self
-    }
-
-    func focused<Value: Hashable>(_ binding: FocusState<Value>.Binding, equals value: Value) -> Self {
-        _ = (binding, value)
-        return self
     }
 }
 

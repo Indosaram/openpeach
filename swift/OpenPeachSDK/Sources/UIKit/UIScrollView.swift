@@ -323,6 +323,13 @@ public protocol UIScrollViewDelegate: AnyObject {
     func scrollViewWillBeginDecelerating(_ scrollView: UIScrollView)
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView)
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView)
+    func viewForZooming(in scrollView: UIScrollView) -> UIView?
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?)
+    func scrollViewDidZoom(_ scrollView: UIScrollView)
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat)
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool
+    func scrollViewDidScrollToTop(_ scrollView: UIScrollView)
+    func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView)
 }
 
 @MainActor
@@ -338,6 +345,13 @@ public extension UIScrollViewDelegate {
     func scrollViewWillBeginDecelerating(_ scrollView: UIScrollView) {}
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {}
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {}
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { nil }
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {}
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {}
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {}
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool { true }
+    func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {}
+    func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView) {}
 }
 
 // MARK: - UIScrollView
@@ -362,6 +376,21 @@ open class UIScrollView: UIView {
         case scrollableAxes = 1
         case never = 2
         case always = 3
+    }
+
+    /// UIScrollView.h
+    public enum KeyboardDismissMode: Int, Sendable {
+        case none = 0
+        case onDrag
+        case interactive
+        case onDragWithAccessory
+        case interactiveWithAccessory
+    }
+
+    public enum IndicatorStyle: Int, Sendable {
+        case `default` = 0
+        case black
+        case white
     }
 
     // MARK: - Public Properties
@@ -424,6 +453,126 @@ open class UIScrollView: UIView {
     open var decelerationRate: DecelerationRate = .normal
     open var showsVerticalScrollIndicator: Bool = true
     open var showsHorizontalScrollIndicator: Bool = true
+    open var indicatorStyle: IndicatorStyle = .default
+    open var keyboardDismissMode: KeyboardDismissMode = .none
+    open var isDirectionalLockEnabled = false
+    open var scrollsToTop = true
+    open var delaysContentTouches = true
+    open var canCancelContentTouches = true
+    open var verticalScrollIndicatorInsets = UIEdgeInsets.zero
+    open var horizontalScrollIndicatorInsets = UIEdgeInsets.zero
+    open var scrollIndicatorInsets: UIEdgeInsets {
+        get { verticalScrollIndicatorInsets }
+        set { (verticalScrollIndicatorInsets, horizontalScrollIndicatorInsets) = (newValue, newValue) }
+    }
+
+    // MARK: - Zooming
+
+    open var minimumZoomScale: CGFloat = 1 { didSet { updatePinch() } }
+    open var maximumZoomScale: CGFloat = 1 { didSet { updatePinch() } }
+    open var bouncesZoom = true
+    public private(set) var isZooming = false
+    public private(set) var isZoomBouncing = false
+    private var _zoomScale: CGFloat = 1
+    private var _pinch: UIPinchGestureRecognizer?
+    private var pinchStart: CGFloat = 1
+
+    /// Nil until the scales leave room to zoom.
+    open var pinchGestureRecognizer: UIPinchGestureRecognizer? { _pinch }
+
+    private func updatePinch() {
+        guard minimumZoomScale < maximumZoomScale else {
+            if let _pinch { removeGestureRecognizer(_pinch) }
+            _pinch = nil
+            return
+        }
+        guard _pinch == nil else { return }
+        let pinch = UIPinchGestureRecognizer { [weak self] recognizer in
+            if let pinch = recognizer as? UIPinchGestureRecognizer { self?.pinched(pinch) }
+        }
+        pinch._companion = panGestureRecognizer
+        _pinch = pinch
+        addGestureRecognizer(pinch)
+    }
+
+    open var zoomScale: CGFloat {
+        get { _zoomScale }
+        set { setZoomScale(newValue, animated: false) }
+    }
+
+    open func setZoomScale(_ scale: CGFloat, animated: Bool) {
+        let middle = CGPoint(x: bounds.midX, y: bounds.midY)
+        let limited = min(max(scale, minimumZoomScale), maximumZoomScale)
+        animated ? UIView.animate(withDuration: 0.3) { zoom(to: limited, keeping: middle) } : zoom(to: limited, keeping: middle)
+    }
+
+    /// Shows `rect`, given in the zoomed view's coordinates, as large as it fits.
+    open func zoom(to rect: CGRect, animated: Bool) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        let scale = min(max(min(bounds.width / rect.width, bounds.height / rect.height), minimumZoomScale), maximumZoomScale)
+        func change() {
+            zoom(to: scale, keeping: contentOffset)
+            contentOffset = limited(CGPoint(x: rect.midX * scale - bounds.width / 2, y: rect.midY * scale - bounds.height / 2))
+        }
+        animated ? UIView.animate(withDuration: 0.3) { change() } : change()
+    }
+
+    private func limited(_ offset: CGPoint) -> CGPoint {
+        let (least, most) = (minimumContentOffset, maximumContentOffset)
+        return CGPoint(x: min(max(offset.x, least.x), most.x), y: min(max(offset.y, least.y), most.y))
+    }
+
+    /// Scales the delegate's view and the content with it. `point` of the content stays where it shows.
+    private func zoom(to scale: CGFloat, keeping point: CGPoint) {
+        guard scale > 0, scale != _zoomScale, let view = delegate?.viewForZooming(in: self) else { return }
+        let ratio = scale / _zoomScale
+        _zoomScale = scale
+        let origin = view.frame.origin
+        view.transform = CGAffineTransform(scaleX: scale, y: scale)
+        let frame = view.frame
+        view.center = CGPoint(
+            x: view.center.x + origin.x * ratio - frame.origin.x, y: view.center.y + origin.y * ratio - frame.origin.y)
+        contentSize = CGSize(width: contentSize.width * ratio, height: contentSize.height * ratio)
+        contentOffset = limited(CGPoint(
+            x: point.x * ratio - (point.x - contentOffset.x), y: point.y * ratio - (point.y - contentOffset.y)))
+        delegate?.scrollViewDidZoom(self)
+    }
+
+    private func pinched(_ pinch: UIPinchGestureRecognizer) {
+        switch pinch.state {
+        case .began:
+            pinchStart = _zoomScale
+            isZooming = true
+            delegate?.scrollViewWillBeginZooming(self, with: delegate?.viewForZooming(in: self))
+        case .changed:
+            var scale = pinchStart * pinch.scale
+            let nearest = min(max(scale, minimumZoomScale), maximumZoomScale)
+            if scale != nearest {
+                // Past a limit the content follows the way an overscrolled one does.
+                let past = Double(scale / nearest - 1)
+                scale = bouncesZoom
+                    ? nearest * (1 + CGFloat(OpenPeachScrollPhysics.applyRubberBand(overscroll: past, dimension: 1))) : nearest
+            }
+            zoom(to: scale, keeping: pinch.location(in: self))
+        case .ended, .cancelled:
+            isZooming = false
+            let nearest = min(max(_zoomScale, minimumZoomScale), maximumZoomScale)
+            if nearest != _zoomScale {
+                isZoomBouncing = true
+                setZoomScale(nearest, animated: true)
+                isZoomBouncing = false
+            }
+            delegate?.scrollViewDidEndZooming(self, with: delegate?.viewForZooming(in: self), atScale: _zoomScale)
+        default: break
+        }
+    }
+
+    // MARK: - Layout guides
+
+    /// The content: constraints to it decide `contentSize`.
+    public private(set) lazy var contentLayoutGuide = UILayoutGuide(.scrollContent, of: self)
+    /// The part that shows, which does not move with the content.
+    public private(set) lazy var frameLayoutGuide = UILayoutGuide(.scrollFrame, of: self)
 
     public private(set) var isTracking: Bool = false
     public private(set) var isDragging: Bool = false
@@ -462,6 +611,37 @@ open class UIScrollView: UIView {
             self._handlePan(pan)
         }
         self.addGestureRecognizer(self.panGestureRecognizer)
+    }
+
+    /// A drag along an axis that does not scroll is left to the views around this one.
+    open override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === panGestureRecognizer else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+        let moved = panGestureRecognizer.translation(in: self)
+        return abs(moved.x) > abs(moved.y)
+            ? _canScrollHorizontally || _canBounceHorizontally : _canScrollVertically || _canBounceVertically
+    }
+
+    open func scrollRectToVisible(_ rect: CGRect, animated: Bool) {
+        let around = adjustedContentInset
+        let seen = bounds.inset(by: around)
+        var offset = contentOffset
+        if rect.maxX > seen.maxX { offset.x += rect.maxX - seen.maxX }
+        if rect.minX < seen.minX { offset.x += rect.minX - seen.minX }
+        if rect.maxY > seen.maxY { offset.y += rect.maxY - seen.maxY }
+        if rect.minY < seen.minY { offset.y += rect.minY - seen.minY }
+        setContentOffset(limited(offset), animated: animated)
+    }
+
+    private func dismissesKeyboard(at point: CGPoint?) {
+        let keyboard = UIKeyboardState.shared
+        guard keyboard.isVisible else { return }
+        switch keyboardDismissMode {
+        case .none: return
+        case .onDrag, .onDragWithAccessory: if point != nil { return }
+        // The keyboard goes once the finger reaches it.
+        case .interactive, .interactiveWithAccessory: guard let point, point.y >= keyboard.keyboardFrame.minY else { return }
+        }
+        _ = keyboard.activeResponder?.resignFirstResponder()
     }
 
     // MARK: - Scroll Bounds
@@ -716,9 +896,11 @@ open class UIScrollView: UIView {
             isTracking = true
             isDragging = true
             delegate?.scrollViewWillBeginDragging(self)
+            dismissesKeyboard(at: nil)
             _applyPanDelta(pan)
 
         case .changed:
+            dismissesKeyboard(at: pan.location(in: nil))
             _applyPanDelta(pan)
 
         case .ended, .cancelled:

@@ -508,7 +508,7 @@ final class CanvasRenderingTests: XCTestCase {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
         let host = _UIHostingView(rootView: Color.blue.gesture(
             DragGesture(minimumDistance: 0).onChanged { changes.append($0) }.onEnded { ends.append($0) }
-        ))
+        ).ignoresSafeArea())
         host.frame = window.bounds
         window.addSubview(host)
         window.makeKeyAndVisible()
@@ -536,7 +536,7 @@ final class CanvasRenderingTests: XCTestCase {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
         let host = _UIHostingView(rootView: Color.blue.gesture(
             DragGesture(minimumDistance: 20).onChanged { _ in changes += 1 }.onEnded { _ in ends += 1 }
-        ))
+        ).ignoresSafeArea())
         host.frame = window.bounds
         window.addSubview(host)
         window.makeKeyAndVisible()
@@ -730,16 +730,19 @@ final class CanvasRenderingTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(glassLayers.count, 3, "Expected .regular, .clear, and tinted .glassEffect layers")
         let hasRegularGlass = glassLayers.contains { layer in
-            abs(Double(layer.backdropBlurSigma) - 12.0) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.42) < 1e-4
+            abs(Double(layer.backdropBlurSigma) - 16.5) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.42) < 1e-4
         }
         let hasClearGlass = glassLayers.contains { layer in
-            abs(Double(layer.backdropBlurSigma) - 6.0) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.30) < 1e-4
+            abs(Double(layer.backdropBlurSigma) - 0.5) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.30) < 1e-4
         }
         XCTAssertTrue(hasRegularGlass)
         XCTAssertTrue(hasClearGlass)
         XCTAssertGreaterThanOrEqual(materialLayers.count, 6, "Expected all 6 Material styles to emit backdrop blur + tint")
-        let materialSigmas = Set(materialLayers.map { Int($0.backdropBlurSigma.rounded()) })
-        for expectedSigma in [12, 24, 26, 28, 30] {
+        let sigmas = materialLayers.map { Int($0.backdropBlurSigma.rounded()) }
+        let materialSigmas = Set(sigmas)
+        // Regular, thick and ultra thick share a blur.
+        XCTAssertGreaterThanOrEqual(sigmas.filter { $0 == 30 }.count, 3)
+        for expectedSigma in [12, 22, 28, 30] {
             XCTAssertTrue(materialSigmas.contains(expectedSigma), "Missing Material sigma \(expectedSigma)")
         }
         XCTAssertGreaterThanOrEqual(blurOnlyLayers.count, 1, "Expected .blur(radius: 14) to emit backdropBlurSigma = 14")

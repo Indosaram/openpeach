@@ -35,6 +35,7 @@ import {
   type DevicePreset,
 } from '../../../core/src/index.ts';
 import { encodeSceneDiff } from '../../../streaming/src/index.ts';
+import { refuseForeignRequest } from '../request-guard.ts';
 
 const VALID_MODES = new Set<RequestedIpaMode>([
   'auto',
@@ -436,6 +437,8 @@ export async function runIpaLiveServer(
     port: options.port,
     hostname: '127.0.0.1',
     fetch(req, srv) {
+      const refusal = refuseForeignRequest(req, { port: srv.port ?? options.port, bindHost: '127.0.0.1' });
+      if (refusal) return refusal;
       const url = new URL(req.url);
       if (url.pathname === '/ws') {
         if (srv.upgrade(req)) return undefined;

@@ -33,71 +33,6 @@ public func freeaddrinfo(_ res: UnsafeMutablePointer<addrinfo>?) {
 #endif
 #if canImport(Dispatch)
 import Dispatch
-#elseif os(WASI)
-public struct DispatchQoS: Equatable, Sendable {
-    public static let background = DispatchQoS()
-    public static let utility = DispatchQoS()
-    public static let `default` = DispatchQoS()
-    public static let userInitiated = DispatchQoS()
-    public static let userInteractive = DispatchQoS()
-    public static let unspecified = DispatchQoS()
-    public init() {}
-}
-
-public enum DispatchTimeInterval: Equatable, Sendable {
-    case seconds(Int)
-    case milliseconds(Int)
-    case microseconds(Int)
-    case nanoseconds(Int)
-    case never
-}
-
-public struct DispatchTime: Equatable, Sendable {
-    public let uptimeNanoseconds: UInt64
-    public init(uptimeNanoseconds: UInt64) { self.uptimeNanoseconds = uptimeNanoseconds }
-    public static func now() -> DispatchTime { DispatchTime(uptimeNanoseconds: 0) }
-    public static func + (lhs: DispatchTime, rhs: Double) -> DispatchTime {
-        DispatchTime(uptimeNanoseconds: lhs.uptimeNanoseconds + UInt64(max(0, rhs) * 1_000_000_000))
-    }
-    public static func + (lhs: DispatchTime, rhs: DispatchTimeInterval) -> DispatchTime {
-        lhs
-    }
-}
-
-public final class DispatchQueue: @unchecked Sendable {
-    public static let main = DispatchQueue(label: "com.openpeach.main")
-    public let label: String
-    public init(label: String = "com.openpeach.queue", qos: DispatchQoS = .default) {
-        self.label = label
-        _ = qos
-    }
-    public func async(execute work: @escaping () -> Void) {
-        work()
-    }
-    public func asyncAfter(deadline: DispatchTime, execute work: @escaping () -> Void) {
-        _ = deadline
-        _ = work
-    }
-}
-
-public final class DispatchSourceTimer: @unchecked Sendable {
-    private var handler: (() -> Void)?
-    public func schedule(deadline: DispatchTime, repeating: Double = 0, leeway: DispatchTimeInterval = .nanoseconds(0)) {
-        _ = (deadline, repeating, leeway)
-    }
-    public func setEventHandler(handler: (() -> Void)?) {
-        self.handler = handler
-    }
-    public func resume() {}
-    public func cancel() { handler = nil }
-}
-
-public enum DispatchSource {
-    public static func makeTimerSource(queue: DispatchQueue? = nil) -> DispatchSourceTimer {
-        _ = queue
-        return DispatchSourceTimer()
-    }
-}
 #endif
 
 // MARK: - NWError
@@ -201,7 +136,9 @@ public struct NWInterface: Equatable, Hashable, Sendable {
 }
 
 public enum NWEndpoint: Equatable, Hashable, Sendable {
-    public enum Host: Equatable, Hashable, Sendable {
+    public enum Host: Equatable, Hashable, Sendable, ExpressibleByStringLiteral {
+        public init(stringLiteral value: String) { self.init(value) }
+
         case name(String, NWInterface?)
         case ipv4(IPv4Address)
         case ipv6(IPv6Address)
@@ -294,8 +231,10 @@ public final class NWPathMonitor: @unchecked Sendable {
 
     public func start(queue: DispatchQueue) {
         self.queue = queue
-        let path = currentPath
-        pathUpdateHandler?(path)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pathUpdateHandler?(self.currentPath)
+        }
     }
 
     public func cancel() {
@@ -462,4 +401,20 @@ public final class NWListener: @unchecked Sendable {
         state = .cancelled
         stateUpdateHandler?(.cancelled)
     }
+}
+
+// MARK: - Proxies
+
+/// What an app asks for. A browser does not let a page choose a proxy: a URLSession cannot use one
+/// here, and a web view with one loads nothing but the app's own schemes.
+public struct ProxyConfiguration: CustomDebugStringConvertible, Sendable {
+    public enum _Kind: Sendable { case socksv5(NWEndpoint), httpCONNECT(NWEndpoint) }
+    public let _kind: _Kind
+    public var allowFailover = false
+    public var matchDomains: [String] = []
+    public var excludedDomains: [String] = []
+
+    public init(socksv5Proxy: NWEndpoint) { _kind = .socksv5(socksv5Proxy) }
+    public init(httpCONNECTProxy: NWEndpoint, tlsOptions: NWProtocolTLS.Options? = nil) { _kind = .httpCONNECT(httpCONNECTProxy) }
+    public var debugDescription: String { "ProxyConfiguration(\(_kind))" }
 }

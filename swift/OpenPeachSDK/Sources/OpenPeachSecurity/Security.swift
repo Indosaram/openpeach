@@ -1,6 +1,7 @@
 // Clean-room Swift 6 implementation of Apple Security / Keychain & SecKey APIs
-// with per-app Keychain persistence, LAContext authentication enforcement, and
-// simulated Secure Enclave integration backed by OpenPeach CryptoKit.
+// with per-app Keychain persistence, LAContext authentication enforcement,
+// simulated Secure Enclave integration backed by OpenPeach CryptoKit, and
+// Apple-compatible CFDictionary / CFString Keychain & SecRandom APIs.
 //
 // Module naming note: This target is named `OpenPeachSecurity` (mirroring
 // `OpenPeachFoundation` and `OpenPeachObservation`) because on macOS Darwin hosts,
@@ -9,14 +10,13 @@
 // during `swift test` and introduces a dependency cycle with `LocalAuthentication`.
 
 import CryptoKit
-import Foundation
 import LocalAuthentication
-
-#if !canImport(Darwin)
-public typealias OSStatus = Int32
+import OpenPeachFoundation
+#if canImport(Darwin)
+import Darwin
 #endif
 
-// MARK: - OSStatus Error Codes
+// MARK: - OSStatus Error Codes (SecBase.h)
 
 public let errSecSuccess: OSStatus = 0
 public let errSecUnimplemented: OSStatus = -4
@@ -29,60 +29,141 @@ public let errSecDuplicateItem: OSStatus = -25299
 public let errSecItemNotFound: OSStatus = -25300
 public let errSecInteractionNotAllowed: OSStatus = -25308
 public let errSecDecode: OSStatus = -26275
+public let errSecMissingEntitlement: OSStatus = -34018
 
-// MARK: - Keychain Constants
+// MARK: - Keychain Constants (Apple Security CFString values)
 
-public let kSecClass: String = "class"
-public let kSecClassGenericPassword: String = "genp"
-public let kSecClassInternetPassword: String = "inet"
-public let kSecClassKey: String = "keys"
-public let kSecClassCertificate: String = "cert"
-public let kSecClassIdentity: String = "idnt"
+public var kSecAttrAccessControl: CFString { "accc" as CFString }
+public var kSecAttrAccessGroup: CFString { "agrp" as CFString }
+public var kSecAttrAccessible: CFString { "pdmn" as CFString }
+public var kSecAttrAccessibleAfterFirstUnlock: CFString { "ck" as CFString }
+public var kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFString { "cku" as CFString }
+public var kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly: CFString { "akpu" as CFString }
+public var kSecAttrAccessibleWhenUnlocked: CFString { "ak" as CFString }
+public var kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CFString { "aku" as CFString }
+public var kSecAttrAccount: CFString { "acct" as CFString }
+public var kSecAttrApplicationLabel: CFString { "klbl" as CFString }
+public var kSecAttrApplicationTag: CFString { "atag" as CFString }
+public var kSecAttrComment: CFString { "icmt" as CFString }
+public var kSecAttrCreationDate: CFString { "cdat" as CFString }
+public var kSecAttrCreator: CFString { "crtr" as CFString }
+public var kSecAttrDescription: CFString { "desc" as CFString }
+public var kSecAttrGeneric: CFString { "gena" as CFString }
+public var kSecAttrIsInvisible: CFString { "invi" as CFString }
+public var kSecAttrIsNegative: CFString { "nega" as CFString }
+public var kSecAttrIsPermanent: CFString { "perm" as CFString }
+public var kSecAttrKeyClass: CFString { "kcls" as CFString }
+public var kSecAttrKeyClassPrivate: CFString { "1" as CFString }
+public var kSecAttrKeyClassPublic: CFString { "0" as CFString }
+public var kSecAttrKeyClassSymmetric: CFString { "2" as CFString }
+public var kSecAttrKeySizeInBits: CFString { "bsiz" as CFString }
+public var kSecAttrKeyType: CFString { "type" as CFString }
+public var kSecAttrKeyTypeEC: CFString { "73" as CFString }
+public var kSecAttrKeyTypeECDSA: CFString { "73" as CFString }
+public var kSecAttrKeyTypeECSECPrimeRandom: CFString { "73" as CFString }
+public var kSecAttrKeyTypeRSA: CFString { "42" as CFString }
+public var kSecAttrLabel: CFString { "labl" as CFString }
+public var kSecAttrModificationDate: CFString { "mdat" as CFString }
+public var kSecAttrPath: CFString { "path" as CFString }
+public var kSecAttrPort: CFString { "port" as CFString }
+public var kSecAttrProtocol: CFString { "ptcl" as CFString }
+public var kSecAttrServer: CFString { "srvr" as CFString }
+public var kSecAttrService: CFString { "svce" as CFString }
+public var kSecAttrSynchronizable: CFString { "sync" as CFString }
+public var kSecAttrSynchronizableAny: CFString { "syna" as CFString }
+public var kSecAttrTokenID: CFString { "tkid" as CFString }
+public var kSecAttrTokenIDSecureEnclave: CFString { "com.apple.setoken" as CFString }
+public var kSecAttrType: CFString { "type" as CFString }
 
-public let kSecAttrService: String = "svce"
-public let kSecAttrAccount: String = "acct"
-public let kSecAttrLabel: String = "labl"
-public let kSecAttrServer: String = "srvr"
-public let kSecAttrAccessGroup: String = "agrp"
-public let kSecAttrAccessible: String = "pdmn"
-public let kSecAttrAccessibleWhenUnlocked: String = "ak"
-public let kSecAttrAccessibleAfterFirstUnlock: String = "ck"
-public let kSecAttrAccessibleWhenUnlockedThisDeviceOnly: String = "aku"
-public let kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: String = "cku"
-public let kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly: String = "akpu"
-public let kSecAttrSynchronizable: String = "sync"
-public let kSecAttrAccessControl: String = "accc"
+public var kSecClass: CFString { "class" as CFString }
+public var kSecClassCertificate: CFString { "cert" as CFString }
+public var kSecClassGenericPassword: CFString { "genp" as CFString }
+public var kSecClassIdentity: CFString { "idnt" as CFString }
+public var kSecClassInternetPassword: CFString { "inet" as CFString }
+public var kSecClassKey: CFString { "keys" as CFString }
 
-public let kSecAttrTokenID: String = "tkid"
-public let kSecAttrTokenIDSecureEnclave: String = "com.apple.setoken"
+public var kSecPrivateKeyAttrs: CFString { "private" as CFString }
+public var kSecPublicKeyAttrs: CFString { "public" as CFString }
 
-public let kSecAttrKeyType: String = "type"
-public let kSecAttrKeyTypeECSECPrimeRandom: String = "73"
-public let kSecAttrKeyTypeEC: String = "73"
-public let kSecAttrKeyTypeRSA: String = "42"
-public let kSecAttrKeySizeInBits: String = "bsiz"
-public let kSecAttrKeyClass: String = "kcls"
-public let kSecAttrKeyClassPublic: String = "0"
-public let kSecAttrKeyClassPrivate: String = "1"
-public let kSecAttrIsPermanent: String = "perm"
-public let kSecAttrApplicationTag: String = "atag"
+public var kSecMatchCaseInsensitive: CFString { "m_CaseInsensitive" as CFString }
+public var kSecMatchDiacriticInsensitive: CFString { "m_DiacriticInsensitive" as CFString }
+public var kSecMatchEmailAddressIfPresent: CFString { "m_EmailAddressIfPresent" as CFString }
+public var kSecMatchHostOrSubdomainOfHost: CFString { "m_HostOrSubdomainOfHost" as CFString }
+public var kSecMatchIssuers: CFString { "m_Issuers" as CFString }
+public var kSecMatchItemList: CFString { "m_ItemList" as CFString }
+public var kSecMatchLimit: CFString { "m_Limit" as CFString }
+public var kSecMatchLimitAll: CFString { "m_LimitAll" as CFString }
+public var kSecMatchLimitOne: CFString { "m_LimitOne" as CFString }
+public var kSecMatchPolicy: CFString { "m_Policy" as CFString }
+public var kSecMatchSearchList: CFString { "m_SearchList" as CFString }
+public var kSecMatchSubjectContains: CFString { "m_SubjectContains" as CFString }
+public var kSecMatchSubjectEndsWith: CFString { "m_SubjectEndsWith" as CFString }
+public var kSecMatchSubjectStartsWith: CFString { "m_SubjectStartsWith" as CFString }
+public var kSecMatchSubjectWholeString: CFString { "m_SubjectWholeString" as CFString }
+public var kSecMatchTrustedOnly: CFString { "m_TrustedOnly" as CFString }
+public var kSecMatchValidOnDate: CFString { "m_ValidOnDate" as CFString }
+public var kSecMatchWidthInsensitive: CFString { "m_WidthInsensitive" as CFString }
 
-public let kSecPrivateKeyAttrs: String = "private"
-public let kSecPublicKeyAttrs: String = "public"
+public var kSecReturnAttributes: CFString { "r_Attributes" as CFString }
+public var kSecReturnData: CFString { "r_Data" as CFString }
+public var kSecReturnPersistentRef: CFString { "r_PersistentRef" as CFString }
+public var kSecReturnRef: CFString { "r_Ref" as CFString }
 
-public let kSecValueData: String = "v_Data"
-public let kSecValueRef: String = "v_Ref"
+public var kSecUseAuthenticationContext: CFString { "u_AuthCtx" as CFString }
+public var kSecUseAuthenticationUI: CFString { "u_AuthUI" as CFString }
+public var kSecUseAuthenticationUIAllow: CFString { "u_AuthUIA" as CFString }
+public var kSecUseAuthenticationUIFail: CFString { "u_AuthUIF" as CFString }
+public var kSecUseAuthenticationUISkip: CFString { "u_AuthUIS" as CFString }
+public var kSecUseDataProtectionKeychain: CFString { "nleg" as CFString }
+public var kSecUseOperationPrompt: CFString { "u_OpPrompt" as CFString }
 
-public let kSecReturnData: String = "r_Data"
-public let kSecReturnAttributes: String = "r_Attributes"
-public let kSecReturnRef: String = "r_Ref"
+public var kSecValueData: CFString { "v_Data" as CFString }
+public var kSecValuePersistentRef: CFString { "v_PersistentRef" as CFString }
+public var kSecValueRef: CFString { "v_Ref" as CFString }
 
-public let kSecMatchLimit: String = "m_Limit"
-public let kSecMatchLimitOne: String = "m_LimitOne"
-public let kSecMatchLimitAll: String = "m_LimitAll"
-
-public let kSecUseAuthenticationContext: String = "u_AuthCtx"
-public let kSecUseOperationPrompt: String = "u_OpPrompt"
+// Internal String aliases for dictionary keying across macOS and WASI
+private let sClass = kSecClass as String
+private let sClassGenericPassword = kSecClassGenericPassword as String
+private let sClassInternetPassword = kSecClassInternetPassword as String
+private let sClassKey = kSecClassKey as String
+private let sAttrService = kSecAttrService as String
+private let sAttrAccount = kSecAttrAccount as String
+private let sAttrLabel = kSecAttrLabel as String
+private let sAttrServer = kSecAttrServer as String
+private let sAttrProtocol = kSecAttrProtocol as String
+private let sAttrPort = kSecAttrPort as String
+private let sAttrPath = kSecAttrPath as String
+private let sAttrAccessGroup = kSecAttrAccessGroup as String
+private let sAttrAccessible = kSecAttrAccessible as String
+private let sAttrSynchronizable = kSecAttrSynchronizable as String
+private let sAttrSynchronizableAny = kSecAttrSynchronizableAny as String
+private let sAttrAccessControl = kSecAttrAccessControl as String
+private let sAttrTokenID = kSecAttrTokenID as String
+private let sAttrTokenIDSecureEnclave = kSecAttrTokenIDSecureEnclave as String
+private let sAttrKeyType = kSecAttrKeyType as String
+private let sAttrKeyTypeECSECPrimeRandom = kSecAttrKeyTypeECSECPrimeRandom as String
+private let sAttrKeySizeInBits = kSecAttrKeySizeInBits as String
+private let sAttrKeyClass = kSecAttrKeyClass as String
+private let sAttrKeyClassPublic = kSecAttrKeyClassPublic as String
+private let sAttrKeyClassPrivate = kSecAttrKeyClassPrivate as String
+private let sAttrIsPermanent = kSecAttrIsPermanent as String
+private let sAttrApplicationLabel = kSecAttrApplicationLabel as String
+private let sAttrApplicationTag = kSecAttrApplicationTag as String
+private let sAttrCreationDate = kSecAttrCreationDate as String
+private let sAttrModificationDate = kSecAttrModificationDate as String
+private let sPrivateKeyAttrs = kSecPrivateKeyAttrs as String
+private let sValueData = kSecValueData as String
+private let sValueRef = kSecValueRef as String
+private let sReturnData = kSecReturnData as String
+private let sReturnAttributes = kSecReturnAttributes as String
+private let sReturnRef = kSecReturnRef as String
+private let sReturnPersistentRef = kSecReturnPersistentRef as String
+private let sMatchLimit = kSecMatchLimit as String
+private let sMatchLimitAll = kSecMatchLimitAll as String
+private let sUseAuthenticationContext = kSecUseAuthenticationContext as String
+private let sUseAuthenticationUI = kSecUseAuthenticationUI as String
+private let sUseDataProtectionKeychain = kSecUseDataProtectionKeychain as String
+private let sUseOperationPrompt = kSecUseOperationPrompt as String
 
 // MARK: - SecAccessControl
 
@@ -91,12 +172,13 @@ public typealias SecAccessControl = OpenPeachAccessControl
 
 public func SecAccessControlCreateWithFlags(
     _ allocator: Any?,
-    _ protection: String,
+    _ protection: CFString,
     _ flags: SecAccessControlCreateFlags,
     _ error: UnsafeMutablePointer<NSError?>?
 ) -> SecAccessControl? {
     _ = allocator
-    guard !protection.isEmpty else {
+    let protectionStr = protection as String
+    guard !protectionStr.isEmpty else {
         error?.pointee = NSError(
             domain: "NSOSStatusErrorDomain",
             code: Int(errSecParam),
@@ -104,8 +186,20 @@ public func SecAccessControlCreateWithFlags(
         )
         return nil
     }
-    return OpenPeachAccessControl(protection: protection, flags: flags)
+    return OpenPeachAccessControl(protection: protectionStr, flags: flags)
 }
+
+#if !os(WASI)
+@_disfavoredOverload
+public func SecAccessControlCreateWithFlags(
+    _ allocator: Any?,
+    _ protection: String,
+    _ flags: SecAccessControlCreateFlags,
+    _ error: UnsafeMutablePointer<NSError?>?
+) -> SecAccessControl? {
+    SecAccessControlCreateWithFlags(allocator, protection as CFString, flags, error)
+}
+#endif
 
 // MARK: - SecKey & SecKeyAlgorithm
 
@@ -201,30 +295,30 @@ public func SecKeyCreateRandomKey(
     _ parameters: [String: Any],
     _ error: UnsafeMutablePointer<NSError?>?
 ) -> SecKey? {
-    let privateAttrs = (parameters[kSecPrivateKeyAttrs] as? [String: Any]) ?? [:]
-    let tokenID = (parameters[kSecAttrTokenID] as? String) ?? (privateAttrs[kSecAttrTokenID] as? String)
-    let isSE = (tokenID == kSecAttrTokenIDSecureEnclave)
+    let privateAttrs = (parameters[sPrivateKeyAttrs] as? [String: Any]) ?? [:]
+    let tokenID = (parameters[sAttrTokenID] as? String) ?? (privateAttrs[sAttrTokenID] as? String)
+    let isSE = (tokenID == sAttrTokenIDSecureEnclave)
 
-    guard let keyType = parameters[kSecAttrKeyType] as? String else {
+    guard let keyType = parameters[sAttrKeyType] as? String else {
         error?.pointee = makeSecError(errSecParam, "Missing kSecAttrKeyType.")
         return nil
     }
-    guard let keySize = parameters[kSecAttrKeySizeInBits] as? Int else {
+    guard let keySize = parameters[sAttrKeySizeInBits] as? Int else {
         error?.pointee = makeSecError(errSecParam, "Missing kSecAttrKeySizeInBits.")
         return nil
     }
 
-    let accessControl = (privateAttrs[kSecAttrAccessControl] as? SecAccessControl)
-        ?? (parameters[kSecAttrAccessControl] as? SecAccessControl)
-    let authContext = (privateAttrs[kSecUseAuthenticationContext] as? LAContext)
-        ?? (parameters[kSecUseAuthenticationContext] as? LAContext)
-    let isPermanent = (privateAttrs[kSecAttrIsPermanent] as? Bool)
-        ?? (parameters[kSecAttrIsPermanent] as? Bool)
+    let accessControl = (privateAttrs[sAttrAccessControl] as? SecAccessControl)
+        ?? (parameters[sAttrAccessControl] as? SecAccessControl)
+    let authContext = (privateAttrs[sUseAuthenticationContext] as? LAContext)
+        ?? (parameters[sUseAuthenticationContext] as? LAContext)
+    let isPermanent = (privateAttrs[sAttrIsPermanent] as? Bool)
+        ?? (parameters[sAttrIsPermanent] as? Bool)
         ?? false
-    let appTag = extractApplicationTag(privateAttrs[kSecAttrApplicationTag] ?? parameters[kSecAttrApplicationTag])
-    let label = (privateAttrs[kSecAttrLabel] as? String) ?? (parameters[kSecAttrLabel] as? String)
-    let accessGroup = (privateAttrs[kSecAttrAccessGroup] as? String) ?? (parameters[kSecAttrAccessGroup] as? String)
-    let accessible = (privateAttrs[kSecAttrAccessible] as? String) ?? (parameters[kSecAttrAccessible] as? String)
+    let appTag = extractApplicationTag(privateAttrs[sAttrApplicationTag] ?? parameters[sAttrApplicationTag])
+    let label = (privateAttrs[sAttrLabel] as? String) ?? (parameters[sAttrLabel] as? String)
+    let accessGroup = (privateAttrs[sAttrAccessGroup] as? String) ?? (parameters[sAttrAccessGroup] as? String)
+    let accessible = (privateAttrs[sAttrAccessible] as? String) ?? (parameters[sAttrAccessible] as? String)
 
     if isSE {
         guard OpenPeachSecureEnclaveRuntime.snapshot().isAvailable else {
@@ -234,7 +328,7 @@ public func SecKeyCreateRandomKey(
             )
             return nil
         }
-        guard keyType == kSecAttrKeyTypeECSECPrimeRandom else {
+        guard keyType == sAttrKeyTypeECSECPrimeRandom else {
             error?.pointee = makeSecError(
                 errSecParam,
                 "Secure Enclave only supports kSecAttrKeyTypeECSECPrimeRandom (P-256); RSA and other key types are rejected."
@@ -271,20 +365,20 @@ public func SecKeyCreateRandomKey(
             )
             if isPermanent {
                 var itemAttrs: [String: Any] = [
-                    kSecClass: kSecClassKey,
-                    kSecAttrKeyType: keyType,
-                    kSecAttrKeySizeInBits: 256,
-                    kSecAttrKeyClass: kSecAttrKeyClassPrivate,
-                    kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
-                    kSecAttrAccessControl: effectiveAC,
-                    kSecValueRef: secKey,
+                    sClass: sClassKey,
+                    sAttrKeyType: keyType,
+                    sAttrKeySizeInBits: 256,
+                    sAttrKeyClass: sAttrKeyClassPrivate,
+                    sAttrTokenID: sAttrTokenIDSecureEnclave,
+                    sAttrAccessControl: effectiveAC,
+                    sValueRef: secKey,
                 ]
-                if let appTag { itemAttrs[kSecAttrApplicationTag] = appTag }
-                if let label { itemAttrs[kSecAttrLabel] = label }
-                if let accessGroup { itemAttrs[kSecAttrAccessGroup] = accessGroup }
-                if let accessible { itemAttrs[kSecAttrAccessible] = accessible }
-                if let authContext { itemAttrs[kSecUseAuthenticationContext] = authContext }
-                let status = SecItemAdd(itemAttrs, nil)
+                if let appTag { itemAttrs[sAttrApplicationTag] = appTag }
+                if let label { itemAttrs[sAttrLabel] = label }
+                if let accessGroup { itemAttrs[sAttrAccessGroup] = accessGroup }
+                if let accessible { itemAttrs[sAttrAccessible] = accessible }
+                if let authContext { itemAttrs[sUseAuthenticationContext] = authContext }
+                let status = OpenPeachKeychainStore.add(itemAttrs, result: nil)
                 if status != errSecSuccess {
                     error?.pointee = makeSecError(status, "Failed to persist Secure Enclave key in Keychain (status \(status)).")
                     return nil
@@ -302,7 +396,7 @@ public func SecKeyCreateRandomKey(
     }
 
     // Software key generation (EC P-256)
-    guard keyType == kSecAttrKeyTypeECSECPrimeRandom, keySize == 256 else {
+    guard keyType == sAttrKeyTypeECSECPrimeRandom, keySize == 256 else {
         error?.pointee = makeSecError(
             errSecParam,
             "Unsupported software key parameters (keyType=\(keyType), keySize=\(keySize)); expected EC P-256."
@@ -327,19 +421,19 @@ public func SecKeyCreateRandomKey(
     )
     if isPermanent {
         var itemAttrs: [String: Any] = [
-            kSecClass: kSecClassKey,
-            kSecAttrKeyType: keyType,
-            kSecAttrKeySizeInBits: 256,
-            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
-            kSecValueRef: secKey,
+            sClass: sClassKey,
+            sAttrKeyType: keyType,
+            sAttrKeySizeInBits: 256,
+            sAttrKeyClass: sAttrKeyClassPrivate,
+            sValueRef: secKey,
         ]
-        if let appTag { itemAttrs[kSecAttrApplicationTag] = appTag }
-        if let label { itemAttrs[kSecAttrLabel] = label }
-        if let accessGroup { itemAttrs[kSecAttrAccessGroup] = accessGroup }
-        if let accessible { itemAttrs[kSecAttrAccessible] = accessible }
-        if let accessControl { itemAttrs[kSecAttrAccessControl] = accessControl }
-        if let authContext { itemAttrs[kSecUseAuthenticationContext] = authContext }
-        let status = SecItemAdd(itemAttrs, nil)
+        if let appTag { itemAttrs[sAttrApplicationTag] = appTag }
+        if let label { itemAttrs[sAttrLabel] = label }
+        if let accessGroup { itemAttrs[sAttrAccessGroup] = accessGroup }
+        if let accessible { itemAttrs[sAttrAccessible] = accessible }
+        if let accessControl { itemAttrs[sAttrAccessControl] = accessControl }
+        if let authContext { itemAttrs[sUseAuthenticationContext] = authContext }
+        let status = OpenPeachKeychainStore.add(itemAttrs, result: nil)
         if status != errSecSuccess {
             error?.pointee = makeSecError(status, "Failed to persist software key in Keychain (status \(status)).")
             return nil
@@ -367,6 +461,36 @@ public func SecKeyGeneratePair(
     publicKey?.pointee = pub
     return errSecSuccess
 }
+
+#if !os(WASI)
+private func normalizeSecDictionary(_ raw: [CFString: Any]) -> [String: Any] {
+    var out: [String: Any] = [:]
+    out.reserveCapacity(raw.count)
+    for (k, v) in raw {
+        if let nested = v as? [CFString: Any] {
+            out[k as String] = normalizeSecDictionary(nested)
+        } else {
+            out[k as String] = v
+        }
+    }
+    return out
+}
+
+public func SecKeyCreateRandomKey(
+    _ parameters: [CFString: Any],
+    _ error: UnsafeMutablePointer<NSError?>?
+) -> SecKey? {
+    SecKeyCreateRandomKey(normalizeSecDictionary(parameters), error)
+}
+
+public func SecKeyGeneratePair(
+    _ parameters: [CFString: Any],
+    _ publicKey: UnsafeMutablePointer<SecKey?>?,
+    _ privateKey: UnsafeMutablePointer<SecKey?>?
+) -> OSStatus {
+    SecKeyGeneratePair(normalizeSecDictionary(parameters), publicKey, privateKey)
+}
+#endif
 
 public func SecKeyCopyPublicKey(_ key: SecKey) -> SecKey? {
     let pubKey: P256.Signing.PublicKey
@@ -413,18 +537,18 @@ public func SecKeyCopyExternalRepresentation(
 
 public func SecKeyCopyAttributes(_ key: SecKey) -> [String: Any] {
     var attrs: [String: Any] = [
-        kSecAttrKeyType: key.keyType,
-        kSecAttrKeySizeInBits: key.keySizeInBits,
-        kSecAttrKeyClass: key.isPrivate ? kSecAttrKeyClassPrivate : kSecAttrKeyClassPublic,
+        sAttrKeyType: key.keyType,
+        sAttrKeySizeInBits: key.keySizeInBits,
+        sAttrKeyClass: key.isPrivate ? sAttrKeyClassPrivate : sAttrKeyClassPublic,
     ]
     if key.isSecureEnclave {
-        attrs[kSecAttrTokenID] = kSecAttrTokenIDSecureEnclave
+        attrs[sAttrTokenID] = sAttrTokenIDSecureEnclave
     }
     if let tag = key.applicationTag {
-        attrs[kSecAttrApplicationTag] = tag
+        attrs[sAttrApplicationTag] = tag
     }
     if let label = key.label {
-        attrs[kSecAttrLabel] = label
+        attrs[sAttrLabel] = label
     }
     return attrs
 }
@@ -629,13 +753,12 @@ public func SecKeyVerifySignature(
     }
 }
 
-private struct RawDigest32: Digest, Sendable {
+private struct RawDigest32: Digest, Hashable, Sendable {
     static let byteCount: Int = 32
     let bytes: [UInt8]
     func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
         try bytes.withUnsafeBytes(body)
     }
-    func makeIterator() -> IndexingIterator<[UInt8]> { bytes.makeIterator() }
     var description: String {
         bytes.map { String(format: "%02x", $0) }.joined()
     }
@@ -723,7 +846,8 @@ public enum OpenPeachKeychainStore {
 
     private static func persistenceFileURL(dir: URL, appId: String) -> URL {
         let digest = SHA256.hash(data: Data(appId.utf8))
-        return dir.appendingPathComponent("keychain-\(digest.description).json")
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("keychain-\(hex).json")
     }
 
     private struct ExtractedKeyStorage {
@@ -822,7 +946,7 @@ public enum OpenPeachKeychainStore {
         let snap = OpenPeachSecureEnclaveRuntime.snapshot()
         var loaded: [KeychainRecord] = []
         for entry in entries {
-            var attrs: [String: Any] = [kSecClass: entry.secClass]
+            var attrs: [String: Any] = [sClass: entry.secClass]
             for (k, v) in entry.stringAttrs { attrs[k] = v }
             for (k, v) in entry.intAttrs { attrs[k] = v }
             for (k, v) in entry.boolAttrs { attrs[k] = v }
@@ -832,7 +956,7 @@ public enum OpenPeachKeychainStore {
             let ac: SecAccessControl?
             if let prot = entry.accessControlProtection, let flagsRaw = entry.accessControlFlags {
                 ac = OpenPeachAccessControl(protection: prot, flags: OpenPeachAccessControlFlags(rawValue: flagsRaw))
-                attrs[kSecAttrAccessControl] = ac
+                attrs[sAttrAccessControl] = ac
             } else {
                 ac = nil
             }
@@ -851,12 +975,12 @@ public enum OpenPeachKeychainStore {
             {
                 keyRef = SecKey(
                     storage: .softwarePrivateP256(swPriv),
-                    keyType: entry.keyType ?? kSecAttrKeyTypeECSECPrimeRandom,
+                    keyType: entry.keyType ?? sAttrKeyTypeECSECPrimeRandom,
                     keySizeInBits: entry.keySizeInBits ?? 256,
                     isSecureEnclave: false,
                     isPrivate: true,
-                    applicationTag: attrs[kSecAttrApplicationTag] as? Data,
-                    label: attrs[kSecAttrLabel] as? String,
+                    applicationTag: attrs[sAttrApplicationTag] as? Data,
+                    label: attrs[sAttrLabel] as? String,
                     accessControl: ac,
                     boundAuthContext: nil,
                     appId: appId,
@@ -867,12 +991,12 @@ public enum OpenPeachKeychainStore {
             {
                 keyRef = SecKey(
                     storage: .publicP256(pubKey),
-                    keyType: entry.keyType ?? kSecAttrKeyTypeECSECPrimeRandom,
+                    keyType: entry.keyType ?? sAttrKeyTypeECSECPrimeRandom,
                     keySizeInBits: entry.keySizeInBits ?? 256,
                     isSecureEnclave: entry.keyIsSecureEnclave ?? false,
                     isPrivate: false,
-                    applicationTag: attrs[kSecAttrApplicationTag] as? Data,
-                    label: attrs[kSecAttrLabel] as? String,
+                    applicationTag: attrs[sAttrApplicationTag] as? Data,
+                    label: attrs[sAttrLabel] as? String,
                     accessControl: nil,
                     boundAuthContext: nil,
                     appId: appId,
@@ -909,7 +1033,7 @@ public enum OpenPeachKeychainStore {
             var boolAttrs: [String: Bool] = [:]
             var dataAttrsBase64: [String: String] = [:]
             for (k, v) in rec.attributes {
-                if k == kSecClass || k == kSecValueData || k == kSecValueRef || k == kSecAttrAccessControl || k == kSecUseAuthenticationContext {
+                if k == sClass || k == sValueData || k == sValueRef || k == sAttrAccessControl || k == sUseAuthenticationContext {
                     continue
                 }
                 if let s = v as? String { stringAttrs[k] = s }
@@ -959,40 +1083,49 @@ public enum OpenPeachKeychainStore {
     }
 
     private static let queryControlKeys: Set<String> = [
-        kSecReturnData,
-        kSecReturnAttributes,
-        kSecReturnRef,
-        kSecMatchLimit,
-        kSecUseAuthenticationContext,
-        kSecUseOperationPrompt,
+        sReturnData,
+        sReturnAttributes,
+        sReturnRef,
+        sReturnPersistentRef,
+        sMatchLimit,
+        sUseAuthenticationContext,
+        sUseAuthenticationUI,
+        sUseDataProtectionKeychain,
+        sUseOperationPrompt,
     ]
 
     private static func valuesEqual(_ a: Any?, _ b: Any?) -> Bool {
+        if a == nil && b == nil { return true }
         if let sa = a as? String, let sb = b as? String { return sa == sb }
         if let da = a as? Data, let db = b as? Data { return da == db }
         if let ba = a as? Bool, let bb = b as? Bool { return ba == bb }
         if let ia = a as? Int, let ib = b as? Int { return ia == ib }
+        if let na = a as? NSObject, let nb = b as? NSObject { return na.isEqual(nb) }
         return false
     }
 
     private static func uniqueKeys(for secClass: String) -> [String] {
         switch secClass {
-        case kSecClassGenericPassword:
-            return [kSecAttrService, kSecAttrAccount, kSecAttrAccessGroup]
-        case kSecClassInternetPassword:
-            return [kSecAttrServer, kSecAttrAccount, kSecAttrAccessGroup]
-        case kSecClassKey:
-            return [kSecAttrApplicationTag, kSecAttrKeyClass, kSecAttrLabel, kSecAttrAccessGroup]
+        case sClassGenericPassword:
+            return [sAttrService, sAttrAccount, sAttrAccessGroup, sAttrSynchronizable]
+        case sClassInternetPassword:
+            return [sAttrServer, sAttrAccount, sAttrProtocol, sAttrPort, sAttrPath, sAttrAccessGroup, sAttrSynchronizable]
+        case sClassKey:
+            return [sAttrApplicationLabel, sAttrApplicationTag, sAttrKeyClass, sAttrLabel, sAttrAccessGroup, sAttrSynchronizable]
         default:
-            return [kSecAttrLabel, kSecAttrAccount, kSecAttrAccessGroup]
+            return [sAttrLabel, sAttrAccount, sAttrAccessGroup, sAttrSynchronizable]
         }
+    }
+
+    private static func missingValue(for key: String) -> Any? {
+        key == sAttrSynchronizable ? false : nil
     }
 
     private static func isDuplicate(_ a: KeychainRecord, _ b: KeychainRecord) -> Bool {
         guard a.secClass == b.secClass else { return false }
         for key in uniqueKeys(for: a.secClass) {
-            let va = a.attributes[key]
-            let vb = b.attributes[key]
+            let va = a.attributes[key] ?? missingValue(for: key)
+            let vb = b.attributes[key] ?? missingValue(for: key)
             if va == nil && vb == nil { continue }
             if !valuesEqual(va, vb) { return false }
         }
@@ -1001,13 +1134,24 @@ public enum OpenPeachKeychainStore {
 
     private static func recordMatches(_ record: KeychainRecord, query: [String: Any]) -> Bool {
         for (k, v) in query {
-            if queryControlKeys.contains(k) { continue }
-            if k == kSecClass {
+            if queryControlKeys.contains(k) || k == sValueData { continue }
+            if k == sClass {
                 guard let cls = v as? String, cls == record.secClass else { return false }
+                continue
+            }
+            if k == sAttrSynchronizable {
+                if (v as? String) == sAttrSynchronizableAny { continue }
+                let wanted = (v as? Bool) ?? false
+                let existing = (record.attributes[k] as? Bool) ?? false
+                if wanted != existing { return false }
                 continue
             }
             guard let existing = record.attributes[k] else { return false }
             if !valuesEqual(existing, v) { return false }
+        }
+        // Without kSecAttrSynchronizable a search only sees non-synchronizable items.
+        if query[sAttrSynchronizable] == nil && (record.attributes[sAttrSynchronizable] as? Bool ?? false) {
+            return false
         }
         return true
     }
@@ -1019,7 +1163,7 @@ public enum OpenPeachKeychainStore {
         guard let ac = record.accessControl, ac.requiresAuthentication else {
             return errSecSuccess
         }
-        let ctx = (query[kSecUseAuthenticationContext] as? LAContext) ?? LAContext()
+        let ctx = (query[sUseAuthenticationContext] as? LAContext) ?? LAContext()
         if ctx.openPeachAuthorize(requiresAuthentication: true) {
             return errSecSuccess
         }
@@ -1045,12 +1189,12 @@ public enum OpenPeachKeychainStore {
                 )
                 updated.secKey = SecKey(
                     storage: .secureEnclavePrivateP256(rebound),
-                    keyType: rec.keyType ?? kSecAttrKeyTypeECSECPrimeRandom,
+                    keyType: rec.keyType ?? sAttrKeyTypeECSECPrimeRandom,
                     keySizeInBits: rec.keySizeInBits ?? 256,
                     isSecureEnclave: true,
                     isPrivate: true,
-                    applicationTag: rec.attributes[kSecAttrApplicationTag] as? Data,
-                    label: rec.attributes[kSecAttrLabel] as? String,
+                    applicationTag: rec.attributes[sAttrApplicationTag] as? Data,
+                    label: rec.attributes[sAttrLabel] as? String,
                     accessControl: rec.accessControl,
                     boundAuthContext: authCtx,
                     appId: rebound.boundAppId,
@@ -1124,12 +1268,12 @@ public enum OpenPeachKeychainStore {
             let snap = OpenPeachSecureEnclaveRuntime.snapshot()
             updated.secKey = SecKey(
                 storage: .softwarePrivateP256(swPriv),
-                keyType: rec.keyType ?? kSecAttrKeyTypeECSECPrimeRandom,
+                keyType: rec.keyType ?? sAttrKeyTypeECSECPrimeRandom,
                 keySizeInBits: rec.keySizeInBits ?? 256,
                 isSecureEnclave: false,
                 isPrivate: true,
-                applicationTag: rec.attributes[kSecAttrApplicationTag] as? Data,
-                label: rec.attributes[kSecAttrLabel] as? String,
+                applicationTag: rec.attributes[sAttrApplicationTag] as? Data,
+                label: rec.attributes[sAttrLabel] as? String,
                 accessControl: rec.accessControl,
                 boundAuthContext: authCtx,
                 appId: appId,
@@ -1141,12 +1285,12 @@ public enum OpenPeachKeychainStore {
             let snap = OpenPeachSecureEnclaveRuntime.snapshot()
             updated.secKey = SecKey(
                 storage: .publicP256(pubKey),
-                keyType: rec.keyType ?? kSecAttrKeyTypeECSECPrimeRandom,
+                keyType: rec.keyType ?? sAttrKeyTypeECSECPrimeRandom,
                 keySizeInBits: rec.keySizeInBits ?? 256,
                 isSecureEnclave: rec.keyIsSecureEnclave ?? false,
                 isPrivate: false,
-                applicationTag: rec.attributes[kSecAttrApplicationTag] as? Data,
-                label: rec.attributes[kSecAttrLabel] as? String,
+                applicationTag: rec.attributes[sAttrApplicationTag] as? Data,
+                label: rec.attributes[sAttrLabel] as? String,
                 accessControl: nil,
                 boundAuthContext: nil,
                 appId: appId,
@@ -1162,24 +1306,25 @@ public enum OpenPeachKeychainStore {
     }
 
     internal static func add(_ attributes: [String: Any], result: UnsafeMutablePointer<Any?>?) -> OSStatus {
-        guard let secClass = attributes[kSecClass] as? String else {
+        guard let secClass = attributes[sClass] as? String else {
             return errSecParam
         }
         let appId = OpenPeachSecureEnclaveRuntime.snapshot().appId
         var storedAttrs = attributes
-        storedAttrs.removeValue(forKey: kSecValueData)
-        storedAttrs.removeValue(forKey: kSecValueRef)
-        storedAttrs.removeValue(forKey: kSecUseAuthenticationContext)
-        storedAttrs.removeValue(forKey: kSecUseOperationPrompt)
-        storedAttrs.removeValue(forKey: kSecReturnData)
-        storedAttrs.removeValue(forKey: kSecReturnAttributes)
-        storedAttrs.removeValue(forKey: kSecReturnRef)
+        for key in queryControlKeys {
+            storedAttrs.removeValue(forKey: key)
+        }
+        storedAttrs.removeValue(forKey: sValueData)
+        storedAttrs.removeValue(forKey: sValueRef)
+        let now = Date()
+        storedAttrs[sAttrCreationDate] = now
+        storedAttrs[sAttrModificationDate] = now
 
-        let extractedKey = (attributes[kSecValueRef] as? SecKey).map { extractKeyForStorage($0) }
+        let extractedKey = (attributes[sValueRef] as? SecKey).map { extractKeyForStorage($0) }
         let record = KeychainRecord(
             secClass: secClass,
             attributes: storedAttrs,
-            data: attributes[kSecValueData] as? Data,
+            data: attributes[sValueData] as? Data,
             secKey: extractedKey?.secKey,
             seKeyBlob: extractedKey?.seKeyBlob,
             swKeyRaw: extractedKey?.swKeyRaw,
@@ -1188,7 +1333,7 @@ public enum OpenPeachKeychainStore {
             keySizeInBits: extractedKey?.keySizeInBits,
             keyIsPrivate: extractedKey?.keyIsPrivate,
             keyIsSecureEnclave: extractedKey?.keyIsSecureEnclave,
-            accessControl: attributes[kSecAttrAccessControl] as? SecAccessControl
+            accessControl: attributes[sAttrAccessControl] as? SecAccessControl
         )
 
         store.lock.lock()
@@ -1203,11 +1348,11 @@ public enum OpenPeachKeychainStore {
         store.lock.unlock()
 
         if let result {
-            let returnRef = (attributes[kSecReturnRef] as? Bool) ?? false
-            let returnData = (attributes[kSecReturnData] as? Bool) ?? false
-            let returnAttrs = (attributes[kSecReturnAttributes] as? Bool) ?? false
+            let returnRef = (attributes[sReturnRef] as? Bool) ?? false
+            let returnData = (attributes[sReturnData] as? Bool) ?? false
+            let returnAttrs = (attributes[sReturnAttributes] as? Bool) ?? false
             let needsRef = returnRef || (!returnData && !returnAttrs && record.data == nil && (record.seKeyBlob != nil || record.secKey != nil))
-            let authCtx = attributes[kSecUseAuthenticationContext] as? LAContext
+            let authCtx = attributes[sUseAuthenticationContext] as? LAContext
             switch rebindKeyAuth(record, appId: appId, authCtx: authCtx, needsRef: needsRef) {
             case .success(let bound):
                 result.pointee = formatResult(record: bound, query: attributes)
@@ -1219,17 +1364,17 @@ public enum OpenPeachKeychainStore {
     }
 
     private static func formatResult(record: KeychainRecord, query: [String: Any]) -> Any? {
-        let returnData = (query[kSecReturnData] as? Bool) ?? false
-        let returnAttrs = (query[kSecReturnAttributes] as? Bool) ?? false
-        let returnRef = (query[kSecReturnRef] as? Bool) ?? false
+        let returnData = (query[sReturnData] as? Bool) ?? false
+        let returnAttrs = (query[sReturnAttributes] as? Bool) ?? false
+        let returnRef = (query[sReturnRef] as? Bool) ?? false
 
         if returnAttrs {
             var dict = record.attributes
             if returnData, let data = record.data {
-                dict[kSecValueData] = data
+                dict[sValueData] = data
             }
             if returnRef, let key = record.secKey {
-                dict[kSecValueRef] = key
+                dict[sValueRef] = key
             }
             return dict
         }
@@ -1243,11 +1388,11 @@ public enum OpenPeachKeychainStore {
     }
 
     internal static func copyMatching(_ query: [String: Any], result: UnsafeMutablePointer<Any?>?) -> OSStatus {
-        guard query[kSecClass] is String else {
+        guard query[sClass] is String else {
             return errSecParam
         }
         let appId = OpenPeachSecureEnclaveRuntime.snapshot().appId
-        let authCtx = query[kSecUseAuthenticationContext] as? LAContext
+        let authCtx = query[sUseAuthenticationContext] as? LAContext
 
         store.lock.lock()
         let records = loadRecordsLocked(appId: appId)
@@ -1258,7 +1403,7 @@ public enum OpenPeachKeychainStore {
             return errSecItemNotFound
         }
 
-        let limitAll = (query[kSecMatchLimit] as? String) == kSecMatchLimitAll
+        let limitAll = (query[sMatchLimit] as? String) == sMatchLimitAll
         let targetMatches = limitAll ? matches : [matches[0]]
 
         for rec in targetMatches {
@@ -1268,9 +1413,9 @@ public enum OpenPeachKeychainStore {
             }
         }
 
-        let returnData = (query[kSecReturnData] as? Bool) ?? false
-        let returnAttrs = (query[kSecReturnAttributes] as? Bool) ?? false
-        let returnRef = (query[kSecReturnRef] as? Bool) ?? false
+        let returnData = (query[sReturnData] as? Bool) ?? false
+        let returnAttrs = (query[sReturnAttributes] as? Bool) ?? false
+        let returnRef = (query[sReturnRef] as? Bool) ?? false
 
         var reboundMatches: [KeychainRecord] = []
         reboundMatches.reserveCapacity(targetMatches.count)
@@ -1295,7 +1440,7 @@ public enum OpenPeachKeychainStore {
     }
 
     internal static func update(_ query: [String: Any], attributesToUpdate: [String: Any]) -> OSStatus {
-        guard query[kSecClass] is String else {
+        guard query[sClass] is String else {
             return errSecParam
         }
         let appId = OpenPeachSecureEnclaveRuntime.snapshot().appId
@@ -1319,18 +1464,19 @@ public enum OpenPeachKeychainStore {
             }
         }
         var updatedRecords = records
+        let now = Date()
         for idx in matchedIndices {
             var rec = updatedRecords[idx]
             for (k, v) in attributesToUpdate {
                 if queryControlKeys.contains(k) {
                     continue
                 }
-                if k == kSecClass, let newClass = v as? String {
+                if k == sClass, let newClass = v as? String {
                     rec.secClass = newClass
                     rec.attributes[k] = newClass
-                } else if k == kSecValueData {
+                } else if k == sValueData {
                     rec.data = v as? Data
-                } else if k == kSecValueRef {
+                } else if k == sValueRef {
                     if let newKey = v as? SecKey {
                         let extracted = extractKeyForStorage(newKey)
                         rec.secKey = extracted.secKey
@@ -1347,13 +1493,14 @@ public enum OpenPeachKeychainStore {
                         rec.swKeyRaw = nil
                         rec.publicKeyX963 = nil
                     }
-                } else if k == kSecAttrAccessControl {
+                } else if k == sAttrAccessControl {
                     rec.accessControl = v as? SecAccessControl
                     rec.attributes[k] = v
                 } else {
                     rec.attributes[k] = v
                 }
             }
+            rec.attributes[sAttrModificationDate] = now
             updatedRecords[idx] = rec
         }
         for idx in matchedIndices {
@@ -1369,7 +1516,7 @@ public enum OpenPeachKeychainStore {
     }
 
     internal static func delete(_ query: [String: Any]) -> OSStatus {
-        guard query[kSecClass] is String else {
+        guard query[sClass] is String else {
             return errSecParam
         }
         let appId = OpenPeachSecureEnclaveRuntime.snapshot().appId
@@ -1390,6 +1537,35 @@ public enum OpenPeachKeychainStore {
 
 // MARK: - Keychain C-Style Entry Points
 
+@discardableResult
+public func SecItemAdd(
+    _ attributes: CFDictionary,
+    _ result: UnsafeMutablePointer<CFTypeRef?>?
+) -> OSStatus {
+    guard let dict = attributes as? [String: Any] else { return errSecParam }
+    if let result {
+        var rawOut: Any? = nil
+        let status = OpenPeachKeychainStore.add(dict, result: &rawOut)
+        if status == errSecSuccess {
+            result.pointee = rawOut.map { $0 as AnyObject }
+        }
+        return status
+    }
+    return OpenPeachKeychainStore.add(dict, result: nil)
+}
+
+#if !os(WASI)
+@discardableResult
+public func SecItemAdd(
+    _ attributes: [CFString: Any],
+    _ result: UnsafeMutablePointer<Any?>?
+) -> OSStatus {
+    OpenPeachKeychainStore.add(normalizeSecDictionary(attributes), result: result)
+}
+#endif
+
+@discardableResult
+@_disfavoredOverload
 public func SecItemAdd(
     _ attributes: [String: Any],
     _ result: UnsafeMutablePointer<Any?>?
@@ -1397,6 +1573,35 @@ public func SecItemAdd(
     OpenPeachKeychainStore.add(attributes, result: result)
 }
 
+@discardableResult
+public func SecItemCopyMatching(
+    _ query: CFDictionary,
+    _ result: UnsafeMutablePointer<CFTypeRef?>?
+) -> OSStatus {
+    guard let dict = query as? [String: Any] else { return errSecParam }
+    if let result {
+        var rawOut: Any? = nil
+        let status = OpenPeachKeychainStore.copyMatching(dict, result: &rawOut)
+        if status == errSecSuccess {
+            result.pointee = rawOut.map { $0 as AnyObject }
+        }
+        return status
+    }
+    return OpenPeachKeychainStore.copyMatching(dict, result: nil)
+}
+
+#if !os(WASI)
+@discardableResult
+public func SecItemCopyMatching(
+    _ query: [CFString: Any],
+    _ result: UnsafeMutablePointer<Any?>?
+) -> OSStatus {
+    OpenPeachKeychainStore.copyMatching(normalizeSecDictionary(query), result: result)
+}
+#endif
+
+@discardableResult
+@_disfavoredOverload
 public func SecItemCopyMatching(
     _ query: [String: Any],
     _ result: UnsafeMutablePointer<Any?>?
@@ -1404,13 +1609,77 @@ public func SecItemCopyMatching(
     OpenPeachKeychainStore.copyMatching(query, result: result)
 }
 
+@discardableResult
+public func SecItemUpdate(
+    _ query: CFDictionary,
+    _ attributesToUpdate: CFDictionary
+) -> OSStatus {
+    guard let q = query as? [String: Any], let updates = attributesToUpdate as? [String: Any] else {
+        return errSecParam
+    }
+    return OpenPeachKeychainStore.update(q, attributesToUpdate: updates)
+}
+
+#if !os(WASI)
+@discardableResult
+public func SecItemUpdate(
+    _ query: [CFString: Any],
+    _ attributesToUpdate: [CFString: Any]
+) -> OSStatus {
+    OpenPeachKeychainStore.update(normalizeSecDictionary(query), attributesToUpdate: normalizeSecDictionary(attributesToUpdate))
+}
+
+@discardableResult
+@_disfavoredOverload
 public func SecItemUpdate(
     _ query: [String: Any],
     _ attributesToUpdate: [String: Any]
 ) -> OSStatus {
     OpenPeachKeychainStore.update(query, attributesToUpdate: attributesToUpdate)
 }
+#endif
 
+@discardableResult
+public func SecItemDelete(_ query: CFDictionary) -> OSStatus {
+    guard let dict = query as? [String: Any] else { return errSecParam }
+    return OpenPeachKeychainStore.delete(dict)
+}
+
+#if !os(WASI)
+@discardableResult
+public func SecItemDelete(_ query: [CFString: Any]) -> OSStatus {
+    OpenPeachKeychainStore.delete(normalizeSecDictionary(query))
+}
+
+@discardableResult
+@_disfavoredOverload
 public func SecItemDelete(_ query: [String: Any]) -> OSStatus {
     OpenPeachKeychainStore.delete(query)
+}
+#endif
+
+public func SecCopyErrorMessageString(_ status: OSStatus, _ reserved: UnsafeMutableRawPointer?) -> CFString? {
+    _ = reserved
+    switch status {
+    case errSecSuccess: return "No error." as CFString
+    case errSecDuplicateItem: return "The specified item already exists in the keychain." as CFString
+    case errSecItemNotFound: return "The specified item could not be found in the keychain." as CFString
+    case errSecParam: return "One or more parameters passed to a function were not valid." as CFString
+    default: return "OSStatus \(status)" as CFString
+    }
+}
+
+public final class SecRandom: Sendable { fileprivate init() {} }
+public typealias SecRandomRef = SecRandom
+public let kSecRandomDefault: SecRandomRef? = nil
+
+/// Bytes of the system generator, which is cryptographically secure on every platform Swift supports.
+@discardableResult
+public func SecRandomCopyBytes(_ rnd: SecRandomRef?, _ count: Int, _ bytes: UnsafeMutableRawPointer) -> Int32 {
+    _ = rnd
+    var generator = SystemRandomNumberGenerator()
+    for index in 0..<count {
+        bytes.storeBytes(of: UInt8.random(in: .min ... .max, using: &generator), toByteOffset: index, as: UInt8.self)
+    }
+    return errSecSuccess
 }

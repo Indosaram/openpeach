@@ -618,3 +618,23 @@ describe('Percentage sizes on flex and absolute children resolve against the con
     expect(root.children[1]!.modelRect).toEqual({ x: 90, y: 300, width: 100, height: 100 });
   });
 });
+
+test('contents that scroll and come back lie where they lay before', () => {
+  const viewport = { x: 0, y: 0, width: 390, height: 844 };
+  const row: SceneNodeInput = {
+    type: 'View',
+    style: { position: 'absolute', left: 0, top: 0, width: 390, height: 60 },
+    children: [{ type: 'View', style: { height: 20 } }],
+  };
+  const at = (top: number) =>
+    computeLayout(
+      { type: 'View', style: { width: 390, height: 844 }, children: [{ type: 'View', style: { position: 'absolute', left: 0, top, width: 390, height: 844 }, children: [row] }] },
+      viewport
+    ).children[0]!.children[0]!;
+  const before = at(160);
+  // The scroll physics gives offsets in thousandths of a point, a finger any fraction.
+  for (const offset of [0.004, 0.008, 0.012]) at(160 + offset);
+  const after = at(160);
+  expect(after.modelRect).toEqual(before.modelRect);
+  expect(after.children[0]!.presentationRect).toEqual(before.children[0]!.presentationRect);
+});

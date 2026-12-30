@@ -64,7 +64,7 @@ open class UIImageView: UIView {
     }
 
     private var activeImage: UIImage? {
-        (isHighlighted ? highlightedImage : nil) ?? image
+        ((isHighlighted ? highlightedImage : nil) ?? image)?.openPeachVariant(for: traitCollection)
     }
 
     private func updateImageContent() {

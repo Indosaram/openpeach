@@ -91,12 +91,16 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
     open var isUserInteractionEnabled: Bool = true
     open var isOpaque: Bool = true
     open var tag: Int = 0
-    open var accessibilityIdentifier: String?
-    open var accessibilityLabel: String?
+    open var isExclusiveTouch = false
+    open var isMultipleTouchEnabled = false
+    open var semanticContentAttribute: UISemanticContentAttribute = .unspecified
+    open var layoutMargins = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
 
     open var autoresizesSubviews: Bool = true
     open var autoresizingMask: AutoresizingMask = []
-    open var translatesAutoresizingMaskIntoConstraints: Bool = true
+    open var translatesAutoresizingMaskIntoConstraints: Bool = true {
+        didSet { if translatesAutoresizingMaskIntoConstraints != oldValue { superview?.setNeedsLayout() } }
+    }
     open var tintAdjustmentMode: TintAdjustmentMode = .automatic
 
     open var contentMode: ContentMode = .scaleToFill {
@@ -116,7 +120,9 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         }
     }
 
-    private var _cachedTraitCollection: UITraitCollection = UIScreen.main.traitCollection
+    private(set) var _cachedTraitCollection: UITraitCollection = UIScreen.main.traitCollection
+    /// Set once `draw(_:)` was run for the layer.
+    private var hasDrawn = false
 
     // MARK: - Initialization
 
@@ -134,6 +140,47 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
     public convenience override init() {
         self.init(frame: .zero)
     }
+
+    // MARK: - Constraints
+
+    private var hugging: [NSLayoutConstraint.Axis: UILayoutPriority] = [:]
+    private var resistance: [NSLayoutConstraint.Axis: UILayoutPriority] = [:]
+
+    /// The defaults, printed from Apple's UIKit for a plain view, a label and an image view, are the same.
+    open func contentHuggingPriority(for axis: NSLayoutConstraint.Axis) -> UILayoutPriority { hugging[axis] ?? .defaultLow }
+    open func setContentHuggingPriority(_ priority: UILayoutPriority, for axis: NSLayoutConstraint.Axis) {
+        hugging[axis] = priority
+        _constraintsChanged()
+    }
+    open func contentCompressionResistancePriority(for axis: NSLayoutConstraint.Axis) -> UILayoutPriority {
+        resistance[axis] ?? .defaultHigh
+    }
+    open func setContentCompressionResistancePriority(_ priority: UILayoutPriority, for axis: NSLayoutConstraint.Axis) {
+        resistance[axis] = priority
+        _constraintsChanged()
+    }
+
+    /// Constraints are solved by the closest view above that is placed without them.
+    func _constraintsChanged() {
+        var view: UIView? = self
+        while let current = view {
+            current.setNeedsLayout()
+            if current.superview == nil || current.translatesAutoresizingMaskIntoConstraints && current !== self { return }
+            view = current.superview
+        }
+    }
+
+    open func setNeedsUpdateConstraints() { _constraintsChanged() }
+    open func updateConstraints() {}
+    open func updateConstraintsIfNeeded() {}
+
+    open func addConstraint(_ constraint: NSLayoutConstraint) { constraint.isActive = true }
+    open func addConstraints(_ constraints: [NSLayoutConstraint]) { NSLayoutConstraint.activate(constraints) }
+    open func removeConstraint(_ constraint: NSLayoutConstraint) { constraint.isActive = false }
+    open func removeConstraints(_ constraints: [NSLayoutConstraint]) { NSLayoutConstraint.deactivate(constraints) }
+
+    public static let layoutFittingCompressedSize = CGSize.zero
+    public static let layoutFittingExpandedSize = CGSize(width: 10_000, height: 10_000)
 
     // MARK: - Geometry
 
@@ -384,11 +431,13 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
     internal func _performLayoutFromLayer() {
         traitCollection.performAsCurrent {
             _viewController?.viewWillLayoutSubviews()
+            _LayoutSolver.layOut(self)
             layoutSubviews()
             _viewController?.viewDidLayoutSubviews()
         }
     }
 
+    /// Constraints are solved just before this runs.
     open func layoutSubviews() {}
 
     open func resizeSubviews(withOldSize oldSize: CGSize) {
@@ -538,6 +587,9 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
                 traitCollectionDidChange(previous)
                 _viewController?.traitCollectionDidChange(previous)
             }
+            // UIKit notes which traits these read and runs them again when one changes.
+            setNeedsLayout()
+            if hasDrawn { setNeedsDisplay() }
         }
         for child in subviews {
             child._propagateTraitCollectionChange(previous: child._cachedTraitCollection)
@@ -550,13 +602,48 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
     }
 
+    /// Makes this view or one inside it give up being first responder.
     @discardableResult
     open func endEditing(_ force: Bool) -> Bool {
-        _ = force
-        return true
+        guard let first = UIKeyboardState.shared.firstResponder as? UIView, first.isDescendant(of: self) else { return true }
+        return first.resignFirstResponder() || force
     }
 
-    open func invalidateIntrinsicContentSize() {}
+    open func invalidateIntrinsicContentSize() {
+        if !translatesAutoresizingMaskIntoConstraints { _constraintsChanged() }
+    }
+
+    /// Asked before a recognizer of this view begins.
+    open func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+    /// A copy of what the view shows now, or nil when part of it is drawn outside the layers, as a web page is.
+    open func snapshotView(afterScreenUpdates afterUpdates: Bool) -> UIView? {
+        if afterUpdates { layoutIfNeeded() }
+        guard !_containsForeignContent else { return nil }
+        let copy = layer._openPeachStillCopy()
+        let view = UIView(frame: bounds)
+        view.layer.addSublayer(copy)
+        copy.frame = view.bounds
+        return view
+    }
+
+    /// False for a view that only holds others, which leaves touches between them to what is behind it.
+    open var _takesTouchesItself: Bool { true }
+
+    /// True for a view that something other than the layers draws.
+    open var _drawsOutsideLayers: Bool { false }
+    private var _containsForeignContent: Bool { _drawsOutsideLayers || subviews.contains(where: \._containsForeignContent) }
+
+    /// Pixels are made by the engine and cannot be read back here, so this reports that it drew nothing.
+    @discardableResult
+    open func drawHierarchy(in rect: CGRect, afterScreenUpdates afterUpdates: Bool) -> Bool { false }
+
+    // MARK: - Accessibility
+
+    open override var accessibilityFrame: CGRect {
+        get { _accessibility?.frame ?? UIAccessibility.convertToScreenCoordinates(bounds, in: self) }
+        set { super.accessibilityFrame = newValue }
+    }
 
     open func sizeThatFits(_ size: CGSize) -> CGSize {
         bounds.size
@@ -569,20 +656,22 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
 
     // MARK: - Coordinate Conversion
 
+    // Without a view these convert to and from the window.
+
     open func convert(_ point: CGPoint, to view: UIView?) -> CGPoint {
-        layer.convert(point, to: view?.layer)
+        layer.convert(point, to: (view ?? window)?.layer)
     }
 
     open func convert(_ point: CGPoint, from view: UIView?) -> CGPoint {
-        layer.convert(point, from: view?.layer)
+        layer.convert(point, from: (view ?? window)?.layer)
     }
 
     open func convert(_ rect: CGRect, to view: UIView?) -> CGRect {
-        layer.convert(rect, to: view?.layer)
+        layer.convert(rect, to: (view ?? window)?.layer)
     }
 
     open func convert(_ rect: CGRect, from view: UIView?) -> CGRect {
-        layer.convert(rect, from: view?.layer)
+        layer.convert(rect, from: (view ?? window)?.layer)
     }
 
     // MARK: - Hit Testing (hooks for T5; `event` is `Any?` until T5 adds `UIEvent`)
@@ -600,7 +689,7 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
                 return hit
             }
         }
-        return self
+        return _takesTouchesItself ? self : nil
     }
 
     // MARK: - Drawing & CALayerDelegate
@@ -617,6 +706,7 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         MainActor.assumeIsolated {
             UIGraphicsPushContext(unsafeCtx)
             defer { UIGraphicsPopContext() }
+            self.hasDrawn = true
             self.traitCollection.performAsCurrent {
                 self.draw(drawBounds)
             }

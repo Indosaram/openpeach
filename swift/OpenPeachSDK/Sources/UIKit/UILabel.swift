@@ -299,34 +299,6 @@ open class UILabel: UIView {
             layer.openPeachContent = .none
             return
         }
-        let commitRuns = paragraph.runs.map { run in
-            OPCommitTextRun(
-                text: run.text,
-                fontFamily: run.fontFamily,
-                fontSize: run.fontSize,
-                fontWeight: run.fontWeight,
-                fontTraits: run.fontTraits,
-                color: (
-                    run.color.count > 0 ? run.color[0] : 0,
-                    run.color.count > 1 ? run.color[1] : 0,
-                    run.color.count > 2 ? run.color[2] : 0,
-                    run.color.count > 3 ? run.color[3] : 1
-                ),
-                kern: run.kern,
-                underlineStyle: run.underlineStyle,
-                strikethroughStyle: run.strikethroughStyle,
-                baselineOffset: run.baselineOffset
-            )
-        }
-        layer.openPeachContent = .text(OPCommitText(
-            alignment: UInt32(paragraph.alignment.rawValue),
-            lineBreakMode: UInt32(paragraph.lineBreakMode.rawValue),
-            numberOfLines: UInt32(max(0, paragraph.numberOfLines)),
-            lineSpacing: paragraph.lineSpacing,
-            minimumLineHeight: paragraph.minimumLineHeight,
-            maximumLineHeight: paragraph.maximumLineHeight,
-            lineHeightMultiple: paragraph.lineHeightMultiple,
-            runs: commitRuns
-        ))
+        layer.openPeachContent = .text(OPCommitText(paragraph))
     }
 }

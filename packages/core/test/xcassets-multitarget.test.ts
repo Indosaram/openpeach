@@ -1,22 +1,32 @@
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, spyOn, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  catalogImageFiles,
   generateAssetSymbolsSwift,
+  isTemplateImageset,
   parseColorset,
+  pickCatalogVariant,
+  readCatalogImage,
   sanitizeSwiftAssetIdentifier,
   sanitizeSwiftNamespaceIdentifier,
+  svgProblem,
+  svgWithIntrinsicSize,
 } from '../src/xcassets-codegen.ts';
 import {
   classifyNonAppMainEntryFile,
   parsePbxprojTargets,
 } from '../src/xcode-targets.ts';
+import { encodeRgbaToPng } from '../src/skia-renderer.ts';
 import {
+  scanAssetCatalog,
   scanSwiftUIProject,
+  type ScannedAssetImageset,
 } from '../src/swiftui-project-scanner.ts';
 import { buildSwiftWasmProject } from '../src/swiftwasm-builder.ts';
 import { createBrowserFrameworkRuntime } from '../../web/src/browser-runtime.ts';
+import measured from './fixtures/uikit-catalog-variants.json';
 import { SWIFTWASM_COLD_COMPILE_TIMEOUT_MS } from './swiftwasm-compile-timeout.ts';
 
 // Minimal valid 1x1 RGBA PNG
@@ -190,6 +200,197 @@ describe('xcassets identifier sanitization and colorset parsing', () => {
     // AccentColor is generated on ColorResource, but skipped on SwiftUI.Color to avoid shadowing built-in Color.accentColor
     expect(swift!).toContain('public static let accentColor: ColorResource');
     expect(swift!).not.toContain('public static var accentColor: SwiftUI.Color');
+  });
+});
+
+describe('catalog vector and template images', () => {
+  test('an SVG without an absolute size takes its viewBox size, as Xcode gives it', () => {
+    const xmlns = 'xmlns="http://www.w3.org/2000/svg"';
+    expect(svgWithIntrinsicSize(`<svg ${xmlns} viewBox="0 0 24 12"><g/></svg>`)).toBe(
+      `<svg width="24" height="12" ${xmlns} viewBox="0 0 24 12"><g/></svg>`
+    );
+    expect(svgWithIntrinsicSize(`<svg ${xmlns} width="100%" height="100%" viewBox="0,0,8,9"/>`)).toBe(
+      `<svg width="8" height="9" ${xmlns} viewBox="0,0,8,9"/>`
+    );
+    const sized = `<svg ${xmlns} width="40" height="24px" viewBox="0 0 80 48"/>`;
+    expect(svgWithIntrinsicSize(sized)).toBe(sized);
+  });
+
+  test('an SVG a browser refuses is served as an empty image, and the catalog scan names it', () => {
+    const xmlns = 'xmlns="http://www.w3.org/2000/svg"';
+    const illustrator =
+      '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "a" "b" [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]><svg xmlns="&ns_svg;" id="a>b"><style>.a > b{}</style></svg>';
+    for (const good of [illustrator, `\uFEFF<svg ${xmlns}/>`, '<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:g/></s:svg>']) {
+      expect(svgProblem(good)).toBeNull();
+    }
+    // Chrome's Image.decode() rejects each of these.
+    const broken = [
+      '', '<svg width="4"/>', `<svg ${xmlns}><g></svg>`, `<svg ${xmlns}><path d="M0`, `<svg ${xmlns}><text>a & b</text></svg>`,
+      `<svg ${xmlns}><text>&nbsp;</text></svg>`, `<svg ${xmlns}><use xlink:href="#a"/></svg>`, `<svg ${xmlns} id="a" id="b"/>`,
+      `<svg ${xmlns}/><svg ${xmlns}/>`, `\n<?xml version="1.0"?><svg ${xmlns}/>`,
+    ];
+    for (const svg of broken) {
+      expect(svgProblem(svg)).not.toBeNull();
+      expect(svgProblem(svgWithIntrinsicSize(svg))).toBeNull();
+    }
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-broken-svg-'));
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      fs.mkdirSync(path.join(dir, 'Bad.imageset'));
+      fs.writeFileSync(path.join(dir, 'Bad.imageset/bad.svg'), '');
+      const images: ScannedAssetImageset[] = [];
+      scanAssetCatalog(dir, dir, images, []);
+      expect(images.map((image) => image.name)).toEqual(['Bad']);
+      expect(warn.mock.calls.flat().join()).toContain(path.join(dir, 'Bad.imageset/bad.svg'));
+    } finally {
+      warn.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('the variant without a dark appearance is chosen, whatever the files are called and at any scale', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-appearance-'));
+    try {
+      const dark = [{ appearance: 'luminosity', value: 'dark' }];
+      const set = (name: string, entries: unknown[]) => {
+        fs.mkdirSync(path.join(dir, `${name}.imageset`));
+        fs.writeFileSync(path.join(dir, `${name}.imageset/Contents.json`), JSON.stringify({ images: entries }));
+        for (const file of ['a.png', 'b.png']) fs.writeFileSync(path.join(dir, `${name}.imageset/${file}`), '');
+      };
+      set('Any', [{ filename: 'a.png', scale: '3x', appearances: dark }, { filename: 'b.png', scale: '2x' }]);
+      set('Light', [
+        { filename: 'a.png', scale: '1x', appearances: dark },
+        { filename: 'b.png', scale: '1x', appearances: [{ appearance: 'luminosity', value: 'light' }] },
+      ]);
+      const images: ScannedAssetImageset[] = [];
+      scanAssetCatalog(dir, dir, images, []);
+      expect(images.map((image) => path.basename(image.resolvedPath))).toEqual(['b.png', 'b.png']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('images and colours are chosen among their variants as UIKit chooses them', () => {
+    const idioms = { U: 'universal', P: 'iphone', T: 'ipad' } as Record<string, string>;
+    const looks = { '-': 'any', l: 'light', d: 'dark' } as const;
+    const requests = (['iphone', 'ipad'] as const).flatMap((idiom) =>
+      ([2, 3] as const).flatMap((scale) =>
+        (['light', 'dark'] as const).flatMap((style) =>
+          [false, true].map((highContrast) => ({ idiom, scale, style, highContrast }))
+        )
+      )
+    );
+    const wrong: string[] = [];
+    for (const [set, images, colors] of measured.sets as Array<[string, string, string]>) {
+      const variants = set.split(' ').map((code) => ({
+        idiom: idioms[code[0]!]!,
+        scale: `${code[1]}x`,
+        appearance: looks[code[2] as keyof typeof looks],
+        highContrast: code[3] === 'H',
+      }));
+      const slots = variants.map(({ scale: _, ...slot }) => slot);
+      const answers = (pick: (request: (typeof requests)[number]) => number) => requests.map(pick).join(' ');
+      const image = answers((request) => variants.indexOf(pickCatalogVariant(variants, request)!));
+      const color = answers((request) => slots.indexOf(pickCatalogVariant(slots, request, { needsAny: true })!));
+      if (image !== images) wrong.push(`image ${set}: ${image}, UIKit ${images}`);
+      if (color !== colors) wrong.push(`color ${set}: ${color}, UIKit ${colors}`);
+    }
+    expect(measured.sets.length).toBe(80);
+    expect(wrong).toEqual([]);
+  });
+
+  test('each image is served once, plus once for every device or appearance that shows another file', () => {
+    const dir = makeTempDir('openpeach-variants-');
+    const dark = [{ appearance: 'luminosity', value: 'dark' }];
+    const set = (name: string, entries: Array<{ filename: string; idiom?: string; scale?: string; appearances?: unknown }>) => {
+      writeFile(path.join(dir, `${name}.imageset/Contents.json`), JSON.stringify({ images: entries }));
+      for (const { filename } of entries) writeFile(path.join(dir, `${name}.imageset`, filename), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+    };
+    set('One', [{ filename: 'one@2x.png', scale: '2x' }]);
+    set('Dark', [
+      { filename: 'day.svg', idiom: 'universal' },
+      { filename: 'night.svg', idiom: 'universal', appearances: dark },
+    ]);
+    set('Scales', [
+      { filename: 'x2.png', scale: '2x' },
+      { filename: 'x3.png', scale: '3x' },
+    ]);
+    set('Pad', [
+      { filename: 'phone.png', idiom: 'iphone', scale: '3x' },
+      { filename: 'pad.png', idiom: 'ipad', scale: '2x' },
+      { filename: 'pad-night.png', idiom: 'ipad', scale: '2x', appearances: dark },
+    ]);
+    const images: ScannedAssetImageset[] = [];
+    scanAssetCatalog(dir, dir, images, []);
+    expect(catalogImageFiles(images).map((file) => [file.name, path.basename(file.path), file.scale])).toEqual([
+      ['Dark', 'day.svg', 1],
+      ['Dark\u001fdark', 'night.svg', 1],
+      ['One', 'one@2x.png', 2],
+      ['Pad', 'phone.png', 3],
+      ['Pad\u001flight\u001fpad', 'pad.png', 2],
+      ['Pad\u001fdark\u001fpad', 'pad-night.png', 2],
+      ['Scales', 'x3.png', 3],
+      ['Scales\u001f2x', 'x2.png', 2],
+    ]);
+  });
+
+  test('a colour that differs by device or appearance is generated with all its values', () => {
+    const dir = makeTempDir('openpeach-pad-color-');
+    const color = (red: string, idiom: string, value?: string) => ({
+      idiom,
+      ...(value ? { appearances: [{ appearance: 'luminosity', value }] } : {}),
+      color: { 'color-space': 'srgb', components: { red, green: '0.0', blue: '0.0', alpha: '1.0' } },
+    });
+    const generated = (colors: unknown[]) => {
+      writeFile(path.join(dir, 'Tint.colorset/Contents.json'), JSON.stringify({ colors }));
+      const swift = generateAssetSymbolsSwift({ assetColorsets: [parseColorset(path.join(dir, 'Tint.colorset'), dir)!], assetImagesets: [] })!;
+      // The app never names the generated catalog, so its start-up section has to call it.
+      expect(swift).toMatch(/@section\("\.init_array"\)\n\s*let \w+: @convention\(c\) \(\) -> Void = \{ _OpenPeachGeneratedColorCatalog\.registerAll\(\) \}/);
+      return /_openPeachRegisterNamedColor\("Tint", color: (.*)\)$/m.exec(swift)![1]!;
+    };
+    // A light value never stands in for a missing dark one: dark falls back to the value for any appearance.
+    expect(generated([color('0.1', 'universal'), color('0.2', 'universal', 'light')])).toMatch(/== \.dark \? UIColor\(red: 0\.1.* : UIColor\(red: 0\.2/);
+    // The device's own value goes before the universal one.
+    expect(generated([color('0.1', 'universal'), color('0.3', 'iphone')])).toMatch(/== \.pad \? UIColor\(red: 0\.1.* : UIColor\(red: 0\.3/);
+    // UIKit finds no colour in a set without a value for any appearance.
+    expect(generated([color('0.4', 'universal', 'dark')])).toBe('UIColor.clear');
+  });
+
+  test('an image file no decoder can read is served as an empty image, with one warning that names it', async () => {
+    const dir = makeTempDir('openpeach-corrupt-');
+    const png = Buffer.from(await encodeRgbaToPng(new Uint8Array(16).fill(255), 2, 2));
+    const files = { 'good.png': png, 'cut.png': png.subarray(0, 33), 'text.png': Buffer.from('not an image'), 'empty.jpg': Buffer.alloc(0) };
+    for (const [name, bytes] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), bytes);
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await readCatalogImage(path.join(dir, 'good.png'))).toEqual({ body: new Uint8Array(png), contentType: 'image/png' });
+      expect(warn).not.toHaveBeenCalled();
+      for (const name of ['cut.png', 'text.png', 'empty.jpg']) {
+        warn.mockClear();
+        const served = await readCatalogImage(path.join(dir, name));
+        await readCatalogImage(path.join(dir, name));
+        expect(served.contentType).toBe('image/svg+xml');
+        expect(svgProblem(String(served.body))).toBeNull();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0])).toContain(path.join(dir, name));
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('template-rendering-intent marks an imageset as a template', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-template-'));
+    try {
+      expect(isTemplateImageset(dir)).toBe(false);
+      fs.writeFileSync(path.join(dir, 'Contents.json'), '{"images":[],"properties":{"template-rendering-intent":"template"}}');
+      expect(isTemplateImageset(dir)).toBe(true);
+      fs.writeFileSync(path.join(dir, 'Contents.json'), '{"images":[],"properties":{"template-rendering-intent":"original"}}');
+      expect(isTemplateImageset(dir)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

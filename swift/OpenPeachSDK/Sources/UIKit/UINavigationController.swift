@@ -81,6 +81,10 @@ open class UINavigationController: UIViewController {
 
     open weak var delegate: (any UINavigationControllerDelegate)?
 
+    private let edgePan = UIScreenEdgePanGestureRecognizer()
+    /// Goes back when a drag from the left edge ends past the middle or still moving that way.
+    open var interactivePopGestureRecognizer: UIGestureRecognizer? { edgePan }
+
     private var _viewControllers: [UIViewController] = []
     private let _contentContainerView = UIView()
 
@@ -137,8 +141,20 @@ open class UINavigationController: UIViewController {
         view.addSubview(_contentContainerView)
         navigationBar.isHidden = isNavigationBarHidden
         view.addSubview(navigationBar)
+        edgePan.edges = .left
+        edgePan.addTarget(self) { [weak self] _ in self?._edgePanned() }
+        view.addGestureRecognizer(edgePan)
         _mountActiveControllerIfNeeded()
         _layoutNavigationHierarchy()
+    }
+
+    private func _edgePanned() {
+        guard edgePan.state == .ended, let view = viewIfLoaded else { return }
+        let (moved, speed) = (edgePan.translation(in: view).x, edgePan.velocity(in: view).x)
+        // Where the finger would come to rest decides, as it does for a scroll view's page.
+        let rate = Double(UIScrollView.DecelerationRate.fast.rawValue)
+        let projected = Double(moved) + Double(speed) * -1 / (1000 * log(rate))
+        if projected > Double(view.bounds.width) / 2 { popViewController(animated: true) }
     }
 
     open override func viewDidLayoutSubviews() {

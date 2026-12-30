@@ -13,6 +13,17 @@ public enum UIModalPresentationStyle: Int, Equatable, Hashable, Sendable {
     case automatic = -2
 }
 
+public enum UIModalTransitionStyle: Int, Sendable {
+    case coverVertical = 0, flipHorizontal, crossDissolve, partialCurl
+}
+
+@MainActor
+public protocol UIViewControllerTransitionCoordinator: AnyObject {
+    var isAnimated: Bool { get }
+    var isInteractive: Bool { get }
+    var transitionDuration: TimeInterval { get }
+}
+
 /// Clean-room UIViewController with lazy view loading, lifecycle callbacks, and child containment.
 @MainActor
 open class UIViewController: UIResponder, UITraitEnvironment {
@@ -23,6 +34,25 @@ open class UIViewController: UIResponder, UITraitEnvironment {
     public private(set) var children: [UIViewController] = []
 
     open var title: String?
+    open var preferredContentSize = CGSize.zero
+    open var modalTransitionStyle: UIModalTransitionStyle = .coverVertical
+    open var isModalInPresentation = false
+    public private(set) var isBeingPresented = false
+    public private(set) var isBeingDismissed = false
+    open var isMovingToParent: Bool { false }
+    open var isMovingFromParent: Bool { false }
+    /// Transitions here finish within the call that starts them, so none is ever running.
+    open var transitionCoordinator: (any UIViewControllerTransitionCoordinator)? { nil }
+    open var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+    open var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
+    /// The device's orientation is the person's to choose in the preview, so nothing turns by itself.
+    open func setNeedsUpdateOfSupportedInterfaceOrientations() {}
+    open var prefersStatusBarHidden: Bool { false }
+    open func setNeedsStatusBarAppearanceUpdate() {}
+    open var prefersHomeIndicatorAutoHidden: Bool { false }
+    open func setNeedsUpdateOfHomeIndicatorAutoHidden() {}
     open var modalPresentationStyle: UIModalPresentationStyle = .automatic
 
     open var additionalSafeAreaInsets: UIEdgeInsets = .zero {
@@ -155,15 +185,40 @@ open class UIViewController: UIResponder, UITraitEnvironment {
         animated flag: Bool,
         completion: (() -> Void)? = nil
     ) {
-        _ = flag
+        guard presentedViewController == nil else { return }
         presentedViewController = viewControllerToPresent
         viewControllerToPresent.presentingViewController = self
+        if let window = viewIfLoaded?.window {
+            // Over the whole window in every style: a sheet's inset and corners are SwiftUI's to draw here.
+            let shown = viewControllerToPresent.view!
+            shown.frame = window.bounds
+            shown.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            viewControllerToPresent.isBeingPresented = true
+            viewControllerToPresent._notifyWillAppear(flag)
+            window.addSubview(shown)
+            viewControllerToPresent._notifyDidAppear(flag)
+            viewControllerToPresent.isBeingPresented = false
+        }
         completion?()
     }
 
     open func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {
-        _ = flag
-        presentedViewController?.presentingViewController = nil
+        // Asked of the presented one itself, whoever presented it takes it away.
+        guard let shown = presentedViewController else {
+            if let presentingViewController {
+                presentingViewController.dismiss(animated: flag, completion: completion)
+            } else {
+                completion?()
+            }
+            return
+        }
+        shown.isBeingDismissed = true
+        let isOnScreen = shown.viewIfLoaded?.superview != nil
+        if isOnScreen { shown._notifyWillDisappear(flag) }
+        shown.viewIfLoaded?.removeFromSuperview()
+        if isOnScreen { shown._notifyDidDisappear(flag) }
+        shown.isBeingDismissed = false
+        shown.presentingViewController = nil
         presentedViewController = nil
         completion?()
     }

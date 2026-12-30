@@ -378,6 +378,59 @@ private func expandPredicateMacro(_ rawSource: String) -> String {
     return "SwiftData.Predicate\(genericClause)(evaluate: \(closureBody), sourceExpression: \"\(escapedExpr)\")"
 }
 
+// MARK: - @Entry
+
+/// The name, the type annotation if there is one, and the default value of `@Entry var name: Type = value`.
+private func parseEntryDeclaration(_ source: String) -> (name: String, type: String?, value: String)? {
+    guard let keyword = source.range(of: #"\bvar\s+"#, options: .regularExpression) else { return nil }
+    let declaration = Array(source[keyword.upperBound...])
+    var depth = 0
+    var inString = false
+    var colon: Int?
+    var equals: Int?
+    for (index, character) in declaration.enumerated() {
+        if character == "\"", index == 0 || declaration[index - 1] != "\\" { inString.toggle() }
+        if inString { continue }
+        switch character {
+        case "(", "[", "{", "<": depth += 1
+        case ")", "]", "}": depth -= 1
+        case ">" where declaration[index - 1] != "-": depth -= 1
+        case ":" where depth == 0 && colon == nil: colon = index
+        case "=" where depth == 0: equals = index
+        default: break
+        }
+        if equals != nil { break }
+    }
+    func text(_ range: Range<Int>) -> String {
+        String(declaration[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let end = equals ?? declaration.count
+    let type = colon.map { text(($0 + 1)..<end) }
+    let name = text(0..<(colon ?? end))
+    if let equals { return (name, type, text((equals + 1)..<declaration.count)) }
+    // Without a value only an optional has a default.
+    return type?.hasSuffix("?") == true ? (name, type, "nil") : nil
+}
+
+private func expandEntryMacro(_ source: String, role: String) -> String {
+    guard let entry = parseEntryDeclaration(source) else { return "" }
+    let key = "__Key_" + entry.name
+    if role == "accessor" {
+        return """
+        {
+            get { self[\(key).self] }
+            set { self[\(key).self] = newValue }
+        }
+        """
+    }
+    let annotation = entry.type.map { ": " + $0 } ?? ""
+    return """
+    private struct \(key): SwiftUI.EnvironmentKey {
+        nonisolated(unsafe) static let defaultValue\(annotation) = \(entry.value)
+    }
+    """
+}
+
 configureBinaryStdio()
 
 while let header = readExact(8) {
@@ -445,6 +498,13 @@ while let header = readExact(8) {
             writeMessage([
                 "expandMacroResult": [
                     "expandedSource": expanded,
+                    "diagnostics": []
+                ]
+            ])
+        } else if moduleName == "OpenPeachPreviewMacros" && typeName == "EntryMacro" {
+            writeMessage([
+                "expandMacroResult": [
+                    "expandedSource": expandEntryMacro(declSource, role: role),
                     "diagnostics": []
                 ]
             ])

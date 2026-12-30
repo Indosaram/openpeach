@@ -140,6 +140,29 @@ final class ObservationTrackingTests: XCTestCase {
         XCTAssertEqual(collectLabels(in: host).compactMap(\.text), ["A: 2", "B: 200"])
     }
 
+    func testClosuresCalledWhileDrawingAreObserved() {
+        struct Rows: View {
+            let model: DualCounterModel
+            var body: some View {
+                VStack {
+                    ForEach([1, 2], id: \.self) { row in
+                        if row == 1 { Text("A: \(model.propertyA)") } else { Text("row") }
+                    }
+                    GeometryReader { _ in Text("B: \(model.propertyB)") }
+                }
+            }
+        }
+        let model = DualCounterModel(propertyA: 1, propertyB: 100)
+        let host = _UIHostingView(rootView: Rows(model: model))
+        host.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        host.renderNow(flush: true)
+        for expected in [("A: 2", "B: 100"), ("A: 2", "B: 200"), ("A: 3", "B: 200")] {
+            if expected.0 != "A: \(model.propertyA)" { model.propertyA += 1 } else { model.propertyB += 100 }
+            host.layoutIfNeeded()
+            XCTAssertEqual(collectLabels(in: host).compactMap(\.text), [expected.0, "row", expected.1])
+        }
+    }
+
     func testObservableUnmountCleansUpDanglingObservers() {
         let model = DualCounterModel(propertyA: 10, propertyB: 20)
         let controller = VisibilityController()

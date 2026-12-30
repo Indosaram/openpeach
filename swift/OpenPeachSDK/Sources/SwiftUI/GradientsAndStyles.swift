@@ -273,57 +273,32 @@ public struct _OpenPeachMaterial: ShapeStyle, Equatable, Hashable, Sendable {
         backdropTintColor
     }
 
-    /// Calibrated Gaussian backdrop blur sigma (points) matching iOS 27.2 system materials.
+    /// Gaussian blur in points that turns a black and white edge into the ramp an iOS 27.2 simulator shows
+    /// behind the material. `thick` lets too little through to measure and takes `regular`'s.
     public var backdropBlurSigma: CGFloat {
         switch kind {
-        case .ultraThin: return 12
-        case .thin: return 28
-        case .regular: return 24
-        case .thick: return 26
-        case .ultraThick: return 30
-        case .bar: return 24
+        case .ultraThin: return 22
+        case .thin: return 27.5
+        case .regular, .thick, .ultraThick: return 30
+        case .bar: return 12
         }
     }
 
-    /// Adaptive backdrop tint overlay color matching iOS 27.2 light/dark appearance.
+    /// The straight line closest to what the material makes of 17 greys, read from the screen of an iOS 27.2
+    /// simulator. The painters know the measured curves behind these tints: `backdrop-materials.ts` has a row for each.
     internal var backdropTintColor: UIColor {
+        let light: (level: CGFloat, alpha: CGFloat)
+        let dark: (level: CGFloat, alpha: CGFloat)
         switch kind {
-        case .ultraThin:
-            return UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 66.0 / 255.0, green: 66.0 / 255.0, blue: 70.0 / 255.0, alpha: 0.50)
-                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.24)
-            }
-        case .thin:
-            return UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 54.0 / 255.0, alpha: 0.60)
-                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.38)
-            }
-        case .regular:
-            return UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 46.0 / 255.0, green: 46.0 / 255.0, blue: 52.0 / 255.0, alpha: 0.77)
-                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.54)
-            }
-        case .thick:
-            return UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 33.0 / 255.0, alpha: 0.85)
-                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.70)
-            }
-        case .ultraThick:
-            return UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 34.0 / 255.0, green: 34.0 / 255.0, blue: 36.0 / 255.0, alpha: 0.87)
-                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.84)
-            }
-        case .bar:
-            return UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 32.0 / 255.0, green: 32.0 / 255.0, blue: 38.0 / 255.0, alpha: 0.78)
-                    : UIColor(red: 248.0 / 255.0, green: 248.0 / 255.0, blue: 248.0 / 255.0, alpha: 0.78)
-            }
+        case .ultraThin: (light, dark) = ((235, 0.38), (66, 0.43))
+        case .thin: (light, dark) = ((243, 0.61), (48, 0.64))
+        case .regular: (light, dark) = ((248, 0.79), (47, 0.82))
+        case .thick, .ultraThick: (light, dark) = ((247, 0.94), (37, 0.98))
+        case .bar: (light, dark) = ((255, 0.8), (49, 0.78))
+        }
+        return UIColor { traits in
+            let tint = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(white: tint.level / 255, alpha: tint.alpha)
         }
     }
 
@@ -364,8 +339,11 @@ public extension ShapeStyle where Self == Material {
 }
 
 public extension ShapeStyle where Self == HierarchicalShapeStyle {
+    static var primary: HierarchicalShapeStyle { .primary }
+    static var secondary: HierarchicalShapeStyle { .secondary }
     static var tertiary: HierarchicalShapeStyle { .tertiary }
     static var quaternary: HierarchicalShapeStyle { .quaternary }
+    static var quinary: HierarchicalShapeStyle { HierarchicalShapeStyle(level: 4) }
 }
 
 public extension ShapeStyle where Self == BackgroundStyle {
@@ -495,16 +473,18 @@ public struct _OpenPeachGlass: Equatable, Hashable, Sendable {
         return copy
     }
 
-    /// Calibrated Gaussian backdrop blur sigma (points) matching iOS 27.2 Liquid Glass.
+    /// Gaussian blur in points closest to the ramp a black and white edge makes behind the glass, on the screen of
+    /// an iOS 27.2 simulator. Clear glass keeps the edge sharp.
     public var backdropBlurSigma: CGFloat {
         switch variant {
-        case .regular: return 12
-        case .clear: return 6
+        case .regular: return 16.5
+        case .clear: return 0.5
         case .identity: return 0
         }
     }
 
-    /// Calibrated top specular sheen opacity (0..1) matching iOS 27.2 Liquid Glass.
+    /// Tells the painters that a surface is glass, not a material. They have the measured light on its edge; a painter
+    /// without it draws a sheen of this opacity.
     public var glassSpecularOpacity: CGFloat {
         switch variant {
         case .regular: return 0.42
@@ -513,13 +493,31 @@ public struct _OpenPeachGlass: Equatable, Hashable, Sendable {
         }
     }
 
+    /// Makes `layer` this glass, or no glass for `identity`.
+    @MainActor
+    internal func _apply(to layer: CALayer, colorScheme: ColorScheme) {
+        let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+        let tint = resolvedBackdropTintColor?.resolvedColor(with: traits).cgColor
+        // Setting a field sends it again, also when it is the same.
+        if layer.backdropBlurSigma != backdropBlurSigma { layer.backdropBlurSigma = backdropBlurSigma }
+        if layer.backdropTint != tint { layer.backdropTint = tint }
+        if layer.glassSpecularOpacity != glassSpecularOpacity { layer.glassSpecularOpacity = glassSpecularOpacity }
+    }
+
+    /// The glass of a sheet of half height: in light mode black, 102 and 204 behind it become 133, 183 and 231 in an
+    /// iOS 27.2 simulator, where `regular` of that size makes 136, 190 and 237.
+    @MainActor
+    internal static func _applySheet(to layer: CALayer, colorScheme: ColorScheme) {
+        regular._apply(to: layer, colorScheme: colorScheme)
+        if colorScheme != .dark { layer.backdropTint = UIColor(white: 1, alpha: 0.52).cgColor }
+    }
+
     /// Resolved backdrop tint color for this Liquid Glass configuration.
     internal var resolvedBackdropTintColor: UIColor? {
         switch variant {
         case .identity:
             return nil
         case .regular, .clear:
-            let defaultAlpha: CGFloat = (variant == .regular) ? 0.90 : 0.45
             if let tint = tintColor {
                 let ui = tint.uiColor
                 return UIColor { traits in
@@ -528,26 +526,21 @@ public struct _OpenPeachGlass: Equatable, Hashable, Sendable {
                     if existingAlpha < 0.99 {
                         return resolved
                     }
-                    if traits.userInterfaceStyle == .dark && variant == .regular {
-                        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-                        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
-                        return UIColor(
-                            red: min(1.0, r + 8.0 / 255.0),
-                            green: min(1.0, g + 9.0 / 255.0),
-                            blue: min(1.0, b + 4.0 / 255.0),
-                            alpha: defaultAlpha
-                        )
-                    }
-                    return resolved.withAlphaComponent(defaultAlpha)
+                    // Clear glass with the system blue or red over black, grey and white, in the same simulator.
+                    guard variant == .regular else { return resolved.withAlphaComponent(0.77) }
+                    // What is left of a black and white ground behind blue glass in an iOS 27.2 simulator is a tenth
+                    // in light mode and a twentieth in dark mode.
+                    return resolved.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.95 : 0.9)
                 }
             }
+            // The straight lines closest to 17 greys behind the glass, as for materials.
             if variant == .clear {
-                return UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.105)
+                return UIColor(white: 1, alpha: 0.2)
             }
             return UIColor { traits in
                 traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 120.0 / 255.0, alpha: 0.40)
-                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.35)
+                    ? UIColor(white: 119 / 255, alpha: 0.4)
+                    : UIColor(white: 254 / 255, alpha: 0.53)
             }
         }
     }

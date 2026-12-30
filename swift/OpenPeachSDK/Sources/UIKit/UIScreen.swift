@@ -79,7 +79,9 @@ public final class UIScreen: UITraitEnvironment {
                 level: .base,
                 scale: scale,
                 horizontal: horizontal,
-                vertical: vertical
+                vertical: vertical,
+                // The host has no setting for it.
+                contrast: .normal
             )
         } else {
             // Host-test fallback matching iPhone 17 Pro (402x874 @3x).
@@ -97,7 +99,8 @@ public final class UIScreen: UITraitEnvironment {
                 level: .base,
                 scale: 3,
                 horizontal: .compact,
-                vertical: .regular
+                vertical: .regular,
+                contrast: .normal
             )
         }
 

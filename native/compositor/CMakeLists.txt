@@ -118,6 +118,7 @@ endforeach()
 
 set(OP_COMPOSITOR_SOURCES
   op_compositor.h
+  op_backdrop_materials.h
   op_backend.h
   op_compositor.cpp
   op_backend_cpu.cpp

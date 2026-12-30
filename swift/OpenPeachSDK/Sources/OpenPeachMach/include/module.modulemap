@@ -1,0 +1,4 @@
+module OpenPeachMach {
+    header "mach/mach.h"
+    export *
+}

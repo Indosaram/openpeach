@@ -323,7 +323,10 @@ final class ParityContainersPresentationsSafeAreaTests: XCTestCase {
             return Text("top:\(Int(proxy.safeAreaInsets.top)) bottom:\(Int(proxy.safeAreaInsets.bottom))")
         }
         let hostStandard = UIHostingController(rootView: standardView)
-        hostStandard.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = hostStandard
+        window.makeKeyAndVisible()
+        hostStandard.view.frame = window.bounds
         hostStandard.view.layoutIfNeeded()
 
         XCTAssertEqual(capture.standardTop, 62, accuracy: 0.5)
@@ -371,7 +374,10 @@ final class ParityContainersPresentationsSafeAreaTests: XCTestCase {
         }
 
         let host = UIHostingController(rootView: view)
-        host.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
         host.view.layoutIfNeeded()
 
         let labels = findAllSubviews(ofType: UILabel.self, in: host.view)

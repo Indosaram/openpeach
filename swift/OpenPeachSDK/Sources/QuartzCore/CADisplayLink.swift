@@ -75,6 +75,15 @@ open class CADisplayLink: @unchecked Sendable {
         }
         self.retainedTarget = obj
     }
+    #else
+    /// Target/selector initializer. The link retains its target until `invalidate()`.
+    @MainActor
+    public convenience init(target: Any, selector sel: Selector) {
+        self.init(target: target as AnyObject) { target, link in
+            nonisolated(unsafe) let (receiver, sender) = (target, link)
+            MainActor.assumeIsolated { _ = sel.send(to: receiver, with: sender) }
+        }
+    }
     #endif
 
     // MARK: RunLoop Registration

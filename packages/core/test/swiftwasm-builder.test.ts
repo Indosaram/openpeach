@@ -198,7 +198,7 @@ struct BadgeView: View {
       expect(result.buildKey).toBe(firstSyntheticBuild!.buildKey);
       expect(result.wasmPath).toBe(firstSyntheticBuild!.wasmPath);
       const wasmBytes = new Uint8Array(fs.readFileSync(result.wasmPath));
-      expect(Array.from(wasmBytes.subarray(0, 4))).toEqual([0x00, 0x61, 0x73, 0x6d]);
+      expect(WebAssembly.validate(wasmBytes)).toBe(true);
       expect(fs.existsSync(path.join(sharedCacheDir, '.build.lock'))).toBe(false);
     },
     COMPILE_TIMEOUT_MS
@@ -415,6 +415,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
       'QuartzCore',
       'CoreText',
       'UIKit',
+      'UniformTypeIdentifiers',
+      'ImageIO',
     ];
     expect(prepared.linkedSdkProducts).toEqual(expectedUiKitClosure);
     for (const product of expectedUiKitClosure) {
@@ -759,9 +761,11 @@ struct ContentView: View {
       'CoreGraphics',
       'QuartzCore',
       'CoreText',
-      'Combine',
       'UIKit',
       'SwiftUI',
+      'UniformTypeIdentifiers',
+      'Combine',
+      'ImageIO',
     ]);
     expect(swiftUiOnly.length).toBeLessThan(OPENPEACH_SDK_PRODUCTS.length);
 
@@ -840,7 +844,7 @@ struct PhaseAApp: App {
 
       expect(cold.pipeline).toBe('framework');
       expect(cold.linkMode).toBe('direct-manifest');
-      expect(cold.linkedSdkProducts?.length).toBe(9);
+      expect(cold.linkedSdkProducts?.length).toBe(11);
       expect(cold.wasmBytesSize).toBeLessThanOrEqual(22 * 1024 * 1024);
       const coldGzBytes = gzipSync(fs.readFileSync(cold.wasmPath)).byteLength;
       expect(coldGzBytes).toBeLessThanOrEqual(7 * 1024 * 1024);
@@ -881,6 +885,7 @@ struct PhaseAApp: App {
         expect(result.linkMode).toBe('direct-manifest');
         expect(result.contentHash).not.toBe(cold.contentHash);
         expect(result.wasmBytesSize).toBeLessThanOrEqual(22 * 1024 * 1024);
+        expect(WebAssembly.validate(fs.readFileSync(result.wasmPath))).toBe(true);
       }
       expect(warm2.result.contentHash).not.toBe(warm1.result.contentHash);
       expect(Math.min(warm1.elapsedMs, warm2.elapsedMs)).toBeLessThan(1000);
@@ -916,7 +921,7 @@ struct PhaseAApp: App {
       expect(withMap.contentHash).not.toBe(warm.contentHash);
       expect(withMap.linkedSdkProducts).toContain('MapKit');
       expect(withMap.linkedSdkProducts).toContain('CoreLocation');
-      expect(fs.existsSync(withMap.wasmPath)).toBe(true);
+      expect(WebAssembly.validate(fs.readFileSync(withMap.wasmPath))).toBe(true);
     },
     COMPILE_TIMEOUT_MS
   );
@@ -1077,6 +1082,7 @@ struct LandmarkDetailView: View {
         expect(result.linkMode).toBe('direct-manifest');
         expect(result.contentHash).not.toBe(cold.contentHash);
         expect(result.wasmBytesSize).toBeLessThanOrEqual(22 * 1024 * 1024);
+        expect(WebAssembly.validate(fs.readFileSync(result.wasmPath))).toBe(true);
       }
       expect(warm2.result.contentHash).not.toBe(warm1.result.contentHash);
       expect(Math.min(warm1.elapsedMs, warm2.elapsedMs)).toBeLessThan(1000);

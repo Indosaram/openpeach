@@ -76,13 +76,19 @@ public struct ViewSpacing: Equatable, Hashable, Sendable {
 public struct ViewDimensions: Equatable, Sendable {
     public let width: CGFloat
     public let height: CGFloat
+    internal var guides = _AlignmentGuides()
 
     public init(width: CGFloat, height: CGFloat) {
         self.width = width
         self.height = height
     }
 
+    /// The position a view set for the guide itself, or nil if it has the guide's default.
+    public subscript(explicit guide: HorizontalAlignment) -> CGFloat? { guides.horizontal[guide] }
+    public subscript(explicit guide: VerticalAlignment) -> CGFloat? { guides.vertical[guide] }
+
     public subscript(guide: HorizontalAlignment) -> CGFloat {
+        if let explicit = guides.horizontal[guide] { return explicit }
         switch guide {
         case .leading: return 0
         case .center: return width / 2
@@ -91,6 +97,7 @@ public struct ViewDimensions: Equatable, Sendable {
     }
 
     public subscript(guide: VerticalAlignment) -> CGFloat {
+        if let explicit = guides.vertical[guide] { return explicit }
         switch guide {
         case .top: return 0
         case .center: return height / 2
@@ -106,6 +113,8 @@ internal final class _LayoutSubviewProxy {
     var spacing: ViewSpacing
     var layoutValues: [ObjectIdentifier: Any]
     private let renderForProposal: @MainActor (ProposedViewSize) -> _RenderedNode
+    /// What the modifiers around the child do each time it is drawn.
+    var beforeRender: [@MainActor () -> Void] = []
     private var lastNode: _RenderedNode?
     private var lastProposal: ProposedViewSize?
     internal private(set) var wasPlaced: Bool = false
@@ -140,6 +149,7 @@ internal final class _LayoutSubviewProxy {
     }
 
     func renderNode(_ proposal: ProposedViewSize) -> _RenderedNode {
+        for action in beforeRender { action() }
         let node = renderForProposal(proposal)
         lastNode = node
         lastProposal = proposal
@@ -152,9 +162,7 @@ internal final class _LayoutSubviewProxy {
     }
 
     func renderNode(for proposal: ProposedViewSize) -> _RenderedNode {
-        let node = renderForProposal(proposal)
-        lastNode = node
-        lastProposal = proposal
+        let node = renderNode(proposal)
         priority = node.layoutPriority
         spacing = node.viewSpacing
         layoutValues = node.layoutValues

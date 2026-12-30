@@ -28,14 +28,14 @@ final class CryptoKitSecurityTests: XCTestCase {
         let empty = SHA256.hash(data: Data())
         XCTAssertEqual(
             empty.description,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            "SHA256 digest: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         )
 
         // NIST FIPS 180-4 "abc"
         let abc = SHA256.hash(data: Data("abc".utf8))
         XCTAssertEqual(
             abc.description,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            "SHA256 digest: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         )
 
         // NIST FIPS 180-4 two-block message
@@ -43,7 +43,7 @@ final class CryptoKitSecurityTests: XCTestCase {
         let twoBlockDigest = SHA256.hash(data: Data(twoBlock.utf8))
         XCTAssertEqual(
             twoBlockDigest.description,
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+            "SHA256 digest: 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         )
 
         // Streaming update matches one-shot
@@ -57,19 +57,19 @@ final class CryptoKitSecurityTests: XCTestCase {
         let sha384Abc = SHA384.hash(data: Data("abc".utf8))
         XCTAssertEqual(
             sha384Abc.description,
-            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+            "SHA384 digest: cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
         )
 
         let sha512Abc = SHA512.hash(data: Data("abc".utf8))
         XCTAssertEqual(
             sha512Abc.description,
-            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+            "SHA512 digest: ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         )
 
         let sha512Empty = SHA512.hash(data: Data())
         XCTAssertEqual(
             sha512Empty.description,
-            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+            "SHA512 digest: cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
         )
     }
 
@@ -82,7 +82,7 @@ final class CryptoKitSecurityTests: XCTestCase {
         let mac = HMAC<SHA256>.authenticationCode(for: data, using: key)
         XCTAssertEqual(
             mac.description,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+            "HMAC with SHA256: 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         )
         XCTAssertTrue(HMAC<SHA256>.isValidAuthenticationCode(mac, authenticating: data, using: key))
         XCTAssertFalse(HMAC<SHA256>.isValidAuthenticationCode(mac, authenticating: Data("tampered".utf8), using: key))
@@ -306,7 +306,7 @@ final class CryptoKitSecurityTests: XCTestCase {
         OpenPeachSecureEnclaveRuntime.configure(isAvailable: true, appId: "com.openpeach.wallet", simulatorId: "sim-kc")
 
         let secretV1 = Data("token-v1".utf8)
-        let addQuery: [String: Any] = [
+        let addQuery: [CFString: Any] = [
             OpenPeachSecurity.kSecClass: OpenPeachSecurity.kSecClassGenericPassword,
             OpenPeachSecurity.kSecAttrService: "auth",
             OpenPeachSecurity.kSecAttrAccount: "alice",
@@ -317,7 +317,7 @@ final class CryptoKitSecurityTests: XCTestCase {
         XCTAssertEqual(OpenPeachSecurity.SecItemAdd(addQuery, nil), OpenPeachSecurity.errSecDuplicateItem)
 
         // Read back
-        let fetchQuery: [String: Any] = [
+        let fetchQuery: [CFString: Any] = [
             OpenPeachSecurity.kSecClass: OpenPeachSecurity.kSecClassGenericPassword,
             OpenPeachSecurity.kSecAttrService: "auth",
             OpenPeachSecurity.kSecAttrAccount: "alice",
@@ -329,7 +329,7 @@ final class CryptoKitSecurityTests: XCTestCase {
 
         // Update
         let secretV2 = Data("token-v2".utf8)
-        let matchQuery: [String: Any] = [
+        let matchQuery: [CFString: Any] = [
             OpenPeachSecurity.kSecClass: OpenPeachSecurity.kSecClassGenericPassword,
             OpenPeachSecurity.kSecAttrService: "auth",
             OpenPeachSecurity.kSecAttrAccount: "alice",
@@ -638,8 +638,8 @@ final class CryptoKitSecurityTests: XCTestCase {
             OpenPeachSecurity.errSecSuccess
         )
         let attrDict = try XCTUnwrap(attrOut as? [String: Any])
-        XCTAssertEqual(attrDict[OpenPeachSecurity.kSecAttrAccessGroup] as? String, "group.openpeach.shared")
-        XCTAssertEqual(attrDict[OpenPeachSecurity.kSecAttrAccessible] as? String, OpenPeachSecurity.kSecAttrAccessibleAfterFirstUnlock)
+        XCTAssertEqual(attrDict[OpenPeachSecurity.kSecAttrAccessGroup as String] as? String, "group.openpeach.shared")
+        XCTAssertEqual(attrDict[OpenPeachSecurity.kSecAttrAccessible as String] as? String, OpenPeachSecurity.kSecAttrAccessibleAfterFirstUnlock as String)
 
         // Disable SE, reload from disk, and write an unrelated Keychain item (forcing persistRecordsLocked)
         OpenPeachSecureEnclaveRuntime.isAvailable = false

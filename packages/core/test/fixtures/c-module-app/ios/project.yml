@@ -1,0 +1,12 @@
+name: TallyApp
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_INCLUDE_PATHS: $(SRCROOT)/Bridge
+    LIBRARY_SEARCH_PATHS: $(TALLY_LIBRARY)
+    OTHER_LDFLAGS: -ltally -lc++
+targets:
+  TallyApp:
+    type: application
+    platform: iOS
+    sources: [App]

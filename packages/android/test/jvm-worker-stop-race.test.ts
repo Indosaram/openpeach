@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { AndroidJvmWorker } from '../src/jvm-worker.ts';
+import { AndroidJvmWorker, runCommandAsync } from '../src/jvm-worker.ts';
 
 const tempDirs: string[] = [];
 const spawnedPids: number[] = [];
@@ -153,4 +153,25 @@ describe('AndroidJvmWorker stop() lifecycle invariants', () => {
       await worker.stop();
     }
   });
+});
+
+test.skipIf(process.platform === 'win32')('a stopped command ends with every process it started, also one that ignores the first signal', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-group-'));
+  const started = Promise.withResolvers<void>();
+  const watcher = fs.watch(dir, () => { if (fs.existsSync(path.join(dir, 'pid'))) started.resolve(); });
+  const stop = new AbortController();
+  // The first process leaves at once, and the one it started holds none of its pipes.
+  const stubborn = "trap '' TERM; echo $$ > pid.part; mv pid.part pid; exec sleep 600";
+  const script = "trap 'exit 0' TERM; sh -c \"$0\" >/dev/null 2>&1 & wait";
+  const done = runCommandAsync('sh', ['-c', script, stubborn], 60_000, { cwd: dir, signal: stop.signal });
+  await started.promise;
+  watcher.close();
+  const pid = Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8'));
+  stop.abort();
+  await done;
+  const state = (await Bun.$`ps -o stat= -p ${pid}`.nothrow().text()).trim();
+  if (state !== '') process.kill(pid, 'SIGKILL');
+  fs.rmSync(dir, { recursive: true, force: true });
+  // Z is a process that ended and that its parent hasn't asked about yet.
+  expect(state.replace(/^Z.*/, '')).toBe('');
 });

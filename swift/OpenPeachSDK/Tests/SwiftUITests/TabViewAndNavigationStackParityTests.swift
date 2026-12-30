@@ -18,6 +18,25 @@ final class TabViewAndNavigationStackParityTests: XCTestCase {
         return result
     }
 
+    func testAStackWithAHiddenBarStartsAtTheSafeArea() throws {
+        struct Page: View {
+            var body: some View {
+                NavigationStack {
+                    VStack(spacing: 0) {
+                        Color.red.frame(height: 20)
+                        Spacer(minLength: 0)
+                    }
+                    .toolbar(.hidden, for: .navigationBar)
+                }
+            }
+        }
+        let host = _UIHostingView(rootView: Page())
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        host.renderNow(flush: true)
+        let strip = try XCTUnwrap(findAllSubviews(ofType: UIView.self, in: host).first { $0.bounds.height == 20 })
+        XCTAssertEqual(strip.convert(CGPoint.zero, to: host).y, UIScreen.main.safeAreaInsets.top)
+    }
+
     // MARK: - 1. TabView Extraction & iOS 27.2 Liquid Glass Pill Geometry
 
     func testTabViewExtractsTabItemsAndTabStructWithLiquidGlassPillGeometry() {
@@ -54,17 +73,17 @@ final class TabViewAndNavigationStackParityTests: XCTestCase {
         XCTAssertEqual(bar.activeIndex, 0)
 
         // Verify iOS 27.2 Liquid Glass pill geometry
-        XCTAssertEqual(bar.platterView.frame.height, 63.33, accuracy: 0.5)
-        XCTAssertEqual(bar.platterView.layer.cornerRadius, 31.665, accuracy: 0.5)
+        XCTAssertEqual(bar.platterView.frame.height, 62, accuracy: 0.5)
+        XCTAssertEqual(bar.platterView.layer.cornerRadius, 31, accuracy: 0.5)
         XCTAssertEqual(bar.platterView.layer.cornerCurve, .continuous)
-        XCTAssertEqual(bar.platterView.backdropBlurSigma, 18.0, accuracy: 0.01)
-        XCTAssertGreaterThan(bar.platterView.glassSpecularOpacity, 0.2)
-        // Bottom gap above home indicator (874 - 20.33 - 63.33 = 790.34)
-        XCTAssertEqual(bar.frame.origin.y, 874 - 20.33 - 63.33, accuracy: 0.5)
+        XCTAssertEqual(bar.platterView.layer.backdropBlurSigma, Glass.regular.backdropBlurSigma, accuracy: 0.01)
+        XCTAssertGreaterThan(bar.platterView.layer.glassSpecularOpacity, 0.2)
+        // Bottom gap above home indicator (874 - 21 - 62 = 791)
+        XCTAssertEqual(bar.frame.origin.y, 874 - 21 - 62, accuracy: 0.5)
 
         // Active selection capsule highlight geometry
-        XCTAssertEqual(bar.selectionCapsuleView.frame.height, 55.33, accuracy: 0.5)
-        XCTAssertEqual(bar.selectionCapsuleView.layer.cornerRadius, 27.665, accuracy: 0.5)
+        XCTAssertEqual(bar.selectionCapsuleView.frame.height, 54, accuracy: 0.5)
+        XCTAssertEqual(bar.selectionCapsuleView.layer.cornerRadius, 27, accuracy: 0.5)
         XCTAssertEqual(bar.selectionCapsuleView.frame.origin.x, 4, accuracy: 0.5)
 
         // Verify 2-tab exact measured platter width (188pt) & Tab(...) struct extraction
@@ -368,7 +387,7 @@ final class TabViewAndNavigationStackParityTests: XCTestCase {
         XCTAssertNotNil(leftGlass)
         XCTAssertNotNil(rightGlass)
         XCTAssertEqual(leftGlass?.layer.cornerRadius, 22)
-        XCTAssertEqual(leftGlass?.backdropBlurSigma, 18.0)
+        XCTAssertEqual(leftGlass?.layer.backdropBlurSigma, Glass.regular.backdropBlurSigma)
 
         // Verify .searchable Liquid Glass bar node emission
         guard let searchBar = navContainer.searchBarView else {
@@ -378,7 +397,7 @@ final class TabViewAndNavigationStackParityTests: XCTestCase {
         XCTAssertEqual(searchBar.prompt, "Search components")
         XCTAssertEqual(searchBar.textLabel.text, "Search components")
         XCTAssertEqual(searchBar.pillView.layer.cornerRadius, 24, accuracy: 0.5)
-        XCTAssertEqual(searchBar.pillView.backdropBlurSigma, 18.0, accuracy: 0.01)
+        XCTAssertEqual(searchBar.pillView.layer.backdropBlurSigma, Glass.regular.backdropBlurSigma, accuracy: 0.01)
         XCTAssertGreaterThan(searchBar.frame.origin.y, 700, "Automatic iOS 27.2 searchable bar floats near bottom")
 
         // Typing into search bar updates Binding<String>
@@ -401,7 +420,7 @@ final class TabViewAndNavigationStackParityTests: XCTestCase {
         scrollViews[0].contentOffset = CGPoint(x: 0, y: 30)
         navContainer.updateScrollEdgeTransition(for: scrollViews[0], barHeight: UINavigationBar.largeTitleTotalHeight, colorScheme: .light)
         XCTAssertEqual(navContainer.scrollEdgeBlurProgress, 1.0, accuracy: 0.001)
-        XCTAssertEqual(navContainer.scrollEdgeBackdropView.backdropBlurSigma, 18.0, accuracy: 0.01)
+        XCTAssertEqual(navContainer.scrollEdgeBackdropView.layer.backdropBlurSigma, Material.bar.backdropBlurSigma, accuracy: 0.01)
         XCTAssertEqual(navContainer.scrollEdgeBackdropView.alpha, 1.0, accuracy: 0.001)
 
         // Verify .navigationBarDrawer placement positions search bar below nav bar

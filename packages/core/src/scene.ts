@@ -1974,6 +1974,12 @@ const EMPTY_LAYOUT_CHILDREN: LayoutNode[] = [];
 let shiftCloneExact = true;
 
 /**
+ * Where a moved result was laid out at first. Rects are rounded to hundredths, so moving the last result again
+ * at every frame of a scroll would add up those roundings and leave the contents beside their place.
+ */
+const firstPlace = new WeakMap<LayoutNode, { result: LayoutNode; x: number; y: number }>();
+
+/**
  * If `node` was produced by shifting another `LayoutNode` subtree by an exact `(dx, dy)`
  * without changing any other property, returns that source node and shift.
  */
@@ -2230,7 +2236,9 @@ function layoutCached(
             reusableLayoutNodes.add(hitResult);
             return hitResult;
           }
-          const shifted = cloneLayoutShifted(hitResult, dx, dy, true);
+          const first = firstPlace.get(hitResult) ?? { result: hitResult, x: hitX, y: hitY };
+          const shifted = cloneLayoutShifted(first.result, available.x - first.x, available.y - first.y, true);
+          firstPlace.set(shifted, first);
           // Re-anchor cached entry at the latest origin so subsequent frames at this origin
           // become 0-shift reference hits.
           if (hitSlotIndex === 0) {

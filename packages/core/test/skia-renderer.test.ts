@@ -671,3 +671,58 @@ describe('SF Symbol OS-independent sizing and placement', () => {
     expect(osA.finalInkBox.height).toBeCloseTo(osB.finalInkBox.height, 9);
   });
 });
+
+describe('exact lineHeight smaller than natural font height', () => {
+  test('pins baseline to lineHeight - descent so descenders stay inside the line box', async () => {
+    const prev = process.env.OPENPEACH_DISABLE_CORETEXT;
+    process.env.OPENPEACH_DISABLE_CORETEXT = '1';
+    try {
+      const boxTop = 40;
+      const lineH = 36;
+      const scene = computeLayout(
+        {
+          type: 'View',
+          style: { width: 160, height: 120, backgroundColor: '#FFFFFF' },
+          children: [
+            {
+              type: 'Text',
+              text: 'Hgy',
+              style: {
+                position: 'absolute',
+                top: boxTop,
+                left: 10,
+                width: 140,
+                height: lineH,
+                fontSize: 40,
+                lineHeight: lineH,
+                color: '#000000',
+              },
+            },
+          ],
+        },
+        { x: 0, y: 0, width: 160, height: 120 }
+      );
+      const res = await renderSceneWithSkia(scene, {
+        width: 160,
+        height: 120,
+        scale: 2,
+        backgroundColor: '#FFFFFF',
+      });
+      // Find lowest y (in logical pt) with dark glyph ink.
+      const pw = 160 * 2;
+      const ph = 120 * 2;
+      let maxInkY = -1;
+      for (let y = 0; y < ph; y++) {
+        for (let x = 0; x < pw; x++) {
+          if (res.rgba[(y * pw + x) * 4]! < 200) maxInkY = y / 2;
+        }
+      }
+      // With Apple TextKit negative leading (baseline = lineHeight - descent), descenders end at or above boxTop + lineH.
+      expect(maxInkY).toBeGreaterThan(boxTop);
+      expect(maxInkY).toBeLessThanOrEqual(boxTop + lineH);
+    } finally {
+      if (prev === undefined) delete process.env.OPENPEACH_DISABLE_CORETEXT;
+      else process.env.OPENPEACH_DISABLE_CORETEXT = prev;
+    }
+  });
+});

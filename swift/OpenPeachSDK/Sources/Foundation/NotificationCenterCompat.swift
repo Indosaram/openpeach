@@ -6,6 +6,23 @@ private final class _OpenPeachNotificationObserver: NSObject, @unchecked Sendabl
     let name: Notification.Name?
     let objectID: ObjectIdentifier?
     let block: @Sendable (Notification) -> Void
+    /// Set for target/selector registrations, which are not retained and are removed by target.
+    weak var target: AnyObject?
+    let hasTarget: Bool
+
+    init(target: AnyObject, selector: Selector, name: Notification.Name?, object: Any?) {
+        self.name = name
+        self.objectID = (object as AnyObject?).map(ObjectIdentifier.init)
+        self.target = target
+        self.hasTarget = true
+        nonisolated(unsafe) weak let weakTarget = target
+        self.block = { note in
+            guard let target = weakTarget else { return }
+            nonisolated(unsafe) let (receiver, sent) = (target, note)
+            MainActor.assumeIsolated { _ = selector.send(to: receiver, with: sent) }
+        }
+        super.init()
+    }
 
     init(
         name: Notification.Name?,
@@ -19,6 +36,7 @@ private final class _OpenPeachNotificationObserver: NSObject, @unchecked Sendabl
             self.objectID = nil
         }
         self.block = block
+        self.hasTarget = false
         super.init()
     }
 }
@@ -47,7 +65,23 @@ public final class OpenPeachTimer: @unchecked Sendable {
         block: @escaping @Sendable (OpenPeachTimer) -> Void
     ) {
         self.timeInterval = interval
-        _ = (repeats, block)
+        self.repeats = repeats
+        self.block = block
+    }
+
+    private let repeats: Bool
+    private let block: @Sendable (OpenPeachTimer) -> Void
+    private var scheduled: OpenPeachRunLoop.Timer?
+
+    fileprivate func schedule() {
+        guard isValid, scheduled == nil else { return }
+        // NSTimer replaces a zero interval with 0.1 ms (Timer.timeInterval documentation).
+        let every = max(timeInterval, 0.0001)
+        let timer = OpenPeachRunLoop.Timer(
+            fireTime: OpenPeachRunLoop.main.currentTime + every, interval: repeats ? every : 0
+        ) { [self] _ in fire() }
+        scheduled = timer
+        OpenPeachRunLoop.main.add(timer)
     }
 
     @discardableResult
@@ -56,14 +90,22 @@ public final class OpenPeachTimer: @unchecked Sendable {
         repeats: Bool,
         block: @escaping @Sendable (OpenPeachTimer) -> Void
     ) -> OpenPeachTimer {
-        OpenPeachTimer(timeInterval: interval, repeats: repeats, block: block)
+        let timer = OpenPeachTimer(timeInterval: interval, repeats: repeats, block: block)
+        timer.schedule()
+        return timer
     }
 
     public func invalidate() {
         isValid = false
+        scheduled?.invalidate()
+        scheduled = nil
     }
 
-    public func fire() {}
+    public func fire() {
+        guard isValid else { return }
+        block(self)
+        if !repeats { invalidate() }
+    }
 }
 
 public final class OpenPeachByteCountFormatter: @unchecked Sendable {
@@ -148,8 +190,24 @@ public extension NotificationCenter {
         return token
     }
 
+    /// Target/selector registration. The observer is not retained, as in Foundation.
+    func addObserver(_ observer: Any, selector aSelector: Selector, name aName: Notification.Name?, object anObject: Any?) {
+        let entry = _OpenPeachNotificationObserver(
+            target: observer as AnyObject, selector: aSelector, name: aName, object: anObject)
+        _OpenPeachNotificationStorage.observers[ObjectIdentifier(self), default: []].append(entry)
+    }
+
+    private func removeTargets(_ observer: Any, where matches: (_OpenPeachNotificationObserver) -> Bool) {
+        let target = observer as AnyObject
+        _OpenPeachNotificationStorage.observers[ObjectIdentifier(self)]?.removeAll { entry in
+            entry.hasTarget && (entry.target == nil || (entry.target === target && matches(entry)))
+        }
+    }
+
     func removeObserver(_ observer: Any) {
-        guard let token = observer as? _OpenPeachNotificationObserver else { return }
+        guard let token = observer as? _OpenPeachNotificationObserver else {
+            return removeTargets(observer) { _ in true }
+        }
         let centerID = ObjectIdentifier(self)
         _OpenPeachNotificationStorage.observers[centerID]?.removeAll { $0 === token }
     }
@@ -159,7 +217,12 @@ public extension NotificationCenter {
         name aName: Notification.Name?,
         object anObject: Any?
     ) {
-        guard let token = observer as? _OpenPeachNotificationObserver else { return }
+        guard let token = observer as? _OpenPeachNotificationObserver else {
+            let objectID = (anObject as AnyObject?).map(ObjectIdentifier.init)
+            return removeTargets(observer) { entry in
+                (aName == nil || entry.name == aName) && (objectID == nil || entry.objectID == objectID)
+            }
+        }
         let centerID = ObjectIdentifier(self)
         let targetObjectID = (anObject as AnyObject?).map(ObjectIdentifier.init)
         _OpenPeachNotificationStorage.observers[centerID]?.removeAll { entry in
@@ -198,7 +261,8 @@ public extension NotificationCenter {
 
 public extension RunLoop {
     func add(_ timer: OpenPeachTimer, forMode mode: RunLoop.Mode) {
-        _ = (timer, mode)
+        _ = mode
+        timer.schedule()
     }
 }
 

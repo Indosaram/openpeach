@@ -57,6 +57,34 @@ public struct UIRectEdge: OptionSet, Equatable, Hashable, Sendable {
     public static let all: UIRectEdge = [.top, .left, .bottom, .right]
 }
 
+/// NSDirectionalRectEdge in UIGeometry.h
+public struct NSDirectionalRectEdge: OptionSet, Hashable, Sendable {
+    public let rawValue: UInt
+    public init(rawValue: UInt) { self.rawValue = rawValue }
+    public static let top = NSDirectionalRectEdge(rawValue: 1 << 0)
+    public static let leading = NSDirectionalRectEdge(rawValue: 1 << 1)
+    public static let bottom = NSDirectionalRectEdge(rawValue: 1 << 2)
+    public static let trailing = NSDirectionalRectEdge(rawValue: 1 << 3)
+    public static let all: NSDirectionalRectEdge = [.top, .leading, .bottom, .trailing]
+}
+
+public enum UISemanticContentAttribute: Int, Sendable {
+    case unspecified = 0, playback, spatial, forceLeftToRight, forceRightToLeft
+}
+
+/// UIInterfaceOrientationMask in UIOrientation.h
+public struct UIInterfaceOrientationMask: OptionSet, Hashable, Sendable {
+    public let rawValue: UInt
+    public init(rawValue: UInt) { self.rawValue = rawValue }
+    public static let portrait = UIInterfaceOrientationMask(rawValue: 1 << 1)
+    public static let portraitUpsideDown = UIInterfaceOrientationMask(rawValue: 1 << 2)
+    public static let landscapeRight = UIInterfaceOrientationMask(rawValue: 1 << 3)
+    public static let landscapeLeft = UIInterfaceOrientationMask(rawValue: 1 << 4)
+    public static let landscape: UIInterfaceOrientationMask = [.landscapeLeft, .landscapeRight]
+    public static let all: UIInterfaceOrientationMask = [.portrait, .landscape, .portraitUpsideDown]
+    public static let allButUpsideDown: UIInterfaceOrientationMask = [.portrait, .landscape]
+}
+
 public enum UIInterfaceOrientation: Int, Equatable, Hashable, Sendable {
     case unknown = 0
     case portrait = 1
@@ -71,23 +99,6 @@ public enum UIInterfaceOrientation: Int, Equatable, Hashable, Sendable {
     public var isLandscape: Bool {
         self == .landscapeLeft || self == .landscapeRight
     }
-}
-
-// MARK: - UIResponder
-
-@MainActor
-open class UIResponder {
-    public init() {}
-
-    open var next: UIResponder? { nil }
-    open var canBecomeFirstResponder: Bool { false }
-    open var isFirstResponder: Bool { false }
-
-    @discardableResult
-    open func becomeFirstResponder() -> Bool { false }
-
-    @discardableResult
-    open func resignFirstResponder() -> Bool { true }
 }
 
 // MARK: - Graphics Context Stack

@@ -1,0 +1,86 @@
+// Gradle init script OpenPeach passes to a project's own wrapper. It changes no project file: it moves
+// build output to OpenPeach's cache, adds OpenPeach's host to the unit-test source set (the classpath the
+// Android Gradle plugin itself prepares for running an app's classes on a JVM), and exports that classpath.
+def outRoot = new File(System.getProperty('openpeach.buildRoot'))
+def hostSources = new File(System.getProperty('openpeach.hostSources'))
+def exportFile = new File(System.getProperty('openpeach.exportFile'))
+def robolectric = System.getProperty('openpeach.robolectric')
+def wantedModule = System.getProperty('openpeach.module')
+
+def exported = false
+
+gradle.beforeProject { project ->
+    def name = project.path == ':' ? 'root' : project.path.substring(1).replace(':', '/')
+    project.layout.buildDirectory.set(new File(outRoot, name))
+
+    project.plugins.withId('com.android.application') {
+        if (exported || (wantedModule != null && wantedModule != project.path)) return
+        exported = true
+        def android = project.extensions.getByName('android')
+        android.testOptions.unitTests.includeAndroidResources = true
+        // Only the host is compiled here, not the project's own unit tests.
+        android.sourceSets.getByName('test').java.setSrcDirs([hostSources])
+        android.sourceSets.getByName('test').resources.setSrcDirs([])
+        def kotlinDirs = android.sourceSets.getByName('test')
+        if (kotlinDirs.hasProperty('kotlin')) kotlinDirs.kotlin.setSrcDirs([])
+        project.dependencies.add('testImplementation', "org.robolectric:robolectric:${robolectric}")
+        project.dependencies.add('testImplementation', 'junit:junit:4.13.2')
+        // Google's own decoder, which reads the WOFF2 fonts of web pages.
+        project.dependencies.add('testImplementation', 'org.brotli:dec:0.1.2')
+        // FreeType, which hints the letters of web pages as on Android.
+        def system = System.getProperty('os.name').startsWith('Mac') ? 'macos' : 'linux'
+        def arm = System.getProperty('os.arch') == 'aarch64' ? '-arm64' : ''
+        ['lwjgl', 'lwjgl-freetype'].each { part ->
+            project.dependencies.add('testImplementation', "org.lwjgl:${part}:3.3.6")
+            project.dependencies.add('testRuntimeOnly', "org.lwjgl:${part}:3.3.6:natives-${system}${arm}")
+        }
+
+        project.tasks.register('openpeachExport') { task ->
+            def unitTests = project.tasks.withType(Test).matching { it.name ==~ /test.*DebugUnitTest/ }
+            task.dependsOn(project.provider { unitTests.take(1).collect { it.classpath } })
+            task.outputs.upToDateWhen { false }
+            task.doLast {
+                if (unitTests.isEmpty()) throw new GradleException("${project.path} has no debug variant to run")
+                def test = unitTests.first()
+                def cmake = android.externalNativeBuild.cmake
+                def ndkBuild = android.externalNativeBuild.ndkBuild
+                def options = android.defaultConfig.externalNativeBuild.cmake
+                // Folders outside this build whose files its tasks read, such as a web page or a Rust crate beside the app.
+                def above = project.rootDir
+                while (above != null && !new File(above, '.git').exists()) above = above.parentFile
+                def outside = new TreeSet()
+                if (above != null) {
+                    def inside = { file, dir -> file.path == dir.path || file.path.startsWith(dir.path + File.separator) }
+                    project.gradle.taskGraph.allTasks.each { read ->
+                        read.inputs.files.each { file ->
+                            if (inside(file, above) && !inside(file, project.rootDir) && !inside(file, outRoot)) outside << (file.isDirectory() ? file : file.parentFile).path
+                        }
+                    }
+                }
+                exportFile.parentFile.mkdirs()
+                exportFile.text = groovy.json.JsonOutput.toJson([
+                    module: project.path,
+                    moduleDir: project.projectDir.absolutePath,
+                    namespace: android.namespace,
+                    classpath: test.classpath.files.findAll { it.exists() }.collect { it.absolutePath },
+                    minSdk: android.defaultConfig.minSdkVersion?.apiLevel,
+                    targetSdk: android.defaultConfig.targetSdkVersion?.apiLevel,
+                    sdkDir: android.sdkDirectory.absolutePath,
+                    cmake: cmake.path == null ? null : [
+                        path: cmake.path.absolutePath,
+                        arguments: options.arguments.collect { it.toString() },
+                        cFlags: options.cFlags.collect { it.toString() },
+                        cppFlags: options.cppFlags.collect { it.toString() },
+                        targets: options.targets.collect { it.toString() },
+                    ],
+                    ndkBuild: ndkBuild.path?.absolutePath,
+                    sourceDirs: outside,
+                ])
+            }
+        }
+    }
+}
+
+gradle.projectsEvaluated {
+    if (!exported) throw new GradleException('OpenPeach found no com.android.application module in this build')
+}

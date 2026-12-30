@@ -26,7 +26,8 @@ internal struct _PreferenceEntry {
 
 @MainActor
 internal final class _PreferenceRenderSink {
-    internal var entries: [ObjectIdentifier: _PreferenceEntry] = [:]
+    internal private(set) var reports = 0
+    internal var entries: [ObjectIdentifier: _PreferenceEntry] = [:] { didSet { reports += 1 } }
 
     internal init() {}
 
@@ -480,8 +481,8 @@ extension _BackgroundPreferenceValueView: _OpenPeachPrimitiveRenderable {
         let resolved = childSink.value(for: Key.self)
         context.preferenceSink?.merge(from: childSink)
 
-        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
-            let v = UIView(frame: CGRect(origin: .zero, size: child.size))
+        let (container, reused) = context.reuseOrCreateView(as: _LayoutView.self) {
+            let v = _LayoutView(frame: CGRect(origin: .zero, size: child.size))
             v.backgroundColor = .clear
             return v
         }
@@ -522,8 +523,8 @@ extension _OverlayPreferenceValueView: _OpenPeachPrimitiveRenderable {
         let resolved = childSink.value(for: Key.self)
         context.preferenceSink?.merge(from: childSink)
 
-        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
-            let v = UIView(frame: CGRect(origin: .zero, size: child.size))
+        let (container, reused) = context.reuseOrCreateView(as: _LayoutView.self) {
+            let v = _LayoutView(frame: CGRect(origin: .zero, size: child.size))
             v.backgroundColor = .clear
             return v
         }

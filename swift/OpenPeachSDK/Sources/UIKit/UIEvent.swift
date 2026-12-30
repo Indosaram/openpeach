@@ -108,7 +108,7 @@ open class UIEvent {
                         return true
                     }
                     guard let grView = gr.view else { return false }
-                    return !arrestedScrollViews.contains(where: { _isDescendant(grView, of: $0) })
+                    return !arrestedScrollViews.contains(where: { grView.isDescendant(of: $0) })
                 }
             }
             for gr in recognizers {
@@ -129,6 +129,12 @@ open class UIEvent {
             )
             touch.gestureRecognizers = recognizers
             _activeTouches[touchId] = touch
+            for gr in recognizers {
+                // Another finger may bring recognizers the first one did not reach.
+                gr._competitors.append(contentsOf: recognizers.filter { other in
+                    other !== gr && !gr._competitors.contains { $0 === other }
+                })
+            }
 
             let event = UIEvent(
                 type: .touches,
@@ -140,6 +146,9 @@ open class UIEvent {
             var cancelledViewTouches = didArrestScroll
             for gr in recognizers where gr.isEnabled {
                 gr._deliverTouchesBegan(touchSet, with: event)
+            }
+            _retryHeld(recognizers)
+            for gr in recognizers where gr.isEnabled {
                 if gr.cancelsTouchesInView && (gr.state == .began || gr.state == .ended) {
                     cancelledViewTouches = true
                 }
@@ -173,9 +182,10 @@ open class UIEvent {
             if phase == .moved, let recognizers = touch.gestureRecognizers {
                 for gr in recognizers where gr.isEnabled && !gr._isTerminalState {
                     gr._deliverTouchesMoved(touchSet, with: event)
-                    if gr.cancelsTouchesInView && (gr.state == .began || gr.state == .changed || gr.state == .ended) {
-                        shouldCancelInView = true
-                    }
+                }
+                _retryHeld(recognizers)
+                for gr in recognizers where gr.isEnabled && gr.cancelsTouchesInView {
+                    if gr.state == .began || gr.state == .changed || gr.state == .ended { shouldCancelInView = true }
                 }
             }
 
@@ -212,9 +222,10 @@ open class UIEvent {
                     } else {
                         gr._deliverTouchesCancelled(touchSet, with: event)
                     }
-                    if gr.cancelsTouchesInView && (gr.state == .ended || gr.state == .began || gr.state == .changed) {
-                        shouldCancelInView = true
-                    }
+                }
+                _retryHeld(recognizers)
+                for gr in recognizers where gr.isEnabled && gr.cancelsTouchesInView {
+                    if gr.state == .ended || gr.state == .began || gr.state == .changed { shouldCancelInView = true }
                 }
             }
 
@@ -229,9 +240,16 @@ open class UIEvent {
                 }
             }
 
+            // Also from those that failed on the way, which would never be reset otherwise.
+            for gr in touch.gestureRecognizers ?? [] { gr._trackedTouches.removeAll { $0 === touch } }
             _activeTouches.removeValue(forKey: touchId)
             return touch.view != nil
         }
+    }
+
+    /// Gestures that waited for others to fail go on once those have.
+    private static func _retryHeld(_ recognizers: [UIGestureRecognizer]) {
+        for gr in recognizers where gr._isHeld { gr._retryHeld() }
     }
 
     private static func _targetWindow() -> UIWindow? {
@@ -246,7 +264,7 @@ open class UIEvent {
         // Highest windowLevel wins; ties break toward most recently registered window.
         var best = visible[0]
         for candidate in visible.dropFirst() {
-            if candidate.windowLevel >= best.windowLevel {
+            if candidate.windowLevel.rawValue >= best.windowLevel.rawValue {
                 best = candidate
             }
         }
@@ -263,17 +281,6 @@ open class UIEvent {
             cursor = current.superview
         }
         return arrested
-    }
-
-    private static func _isDescendant(_ view: UIView, of ancestor: UIView) -> Bool {
-        var cursor: UIView? = view
-        while let current = cursor {
-            if current === ancestor {
-                return true
-            }
-            cursor = current.superview
-        }
-        return false
     }
 
     private static func _collectGestureRecognizers(from view: UIView) -> [UIGestureRecognizer] {
@@ -542,7 +549,7 @@ public extension UIView {
                 return hit
             }
         }
-        return self
+        return _takesTouchesItself ? self : nil
     }
 }
 
@@ -583,56 +590,3 @@ internal enum _UIViewTouchSideTable {
     }
 }
 
-@MainActor
-public extension UIResponder {
-    func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if let handler = _UIViewTouchSideTable.handlers(for: self)?.onBegan {
-            handler(touches, event)
-        } else {
-            next?.touchesBegan(touches, with: event)
-        }
-    }
-
-    func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if let handler = _UIViewTouchSideTable.handlers(for: self)?.onMoved {
-            handler(touches, event)
-        } else {
-            next?.touchesMoved(touches, with: event)
-        }
-    }
-
-    func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if let handler = _UIViewTouchSideTable.handlers(for: self)?.onEnded {
-            handler(touches, event)
-        } else {
-            next?.touchesEnded(touches, with: event)
-        }
-    }
-
-    func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if let handler = _UIViewTouchSideTable.handlers(for: self)?.onCancelled {
-            handler(touches, event)
-        } else {
-            next?.touchesCancelled(touches, with: event)
-        }
-    }
-
-    /// Registers closure-based touch callbacks on a responder without requiring subclass overrides
-    /// on `UIResponder` (which lives in `UIKit.swift`).
-    func setTouchHandlers(
-        began: ((Set<UITouch>, UIEvent?) -> Void)? = nil,
-        moved: ((Set<UITouch>, UIEvent?) -> Void)? = nil,
-        ended: ((Set<UITouch>, UIEvent?) -> Void)? = nil,
-        cancelled: ((Set<UITouch>, UIEvent?) -> Void)? = nil
-    ) {
-        _UIViewTouchSideTable.setHandlers(
-            _UIViewTouchSideTable.Handlers(
-                onBegan: began,
-                onMoved: moved,
-                onEnded: ended,
-                onCancelled: cancelled
-            ),
-            for: self
-        )
-    }
-}

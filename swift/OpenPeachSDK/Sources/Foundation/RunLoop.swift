@@ -117,6 +117,16 @@ public final class OpenPeachRunLoop: @unchecked Sendable {
         blocks.removeAll()
         observerSequence = 0
         hasEntered = false
+        currentTime = 0
+    }
+
+    /// Host time of the turn being run, or of the last one. Delays are measured from it so that a
+    /// driven clock (tests, frame capture) also drives them.
+    public private(set) var currentTime: Double = 0
+
+    /// Runs `block` once, in the first turn at or after host time `time`.
+    public func perform(at time: Double, _ block: @escaping () -> Void) {
+        add(Timer(fireTime: time, interval: 0) { _ in block() })
     }
 
     /// CFRunLoopPerformBlock: runs `block` at the next block-draining point of a turn.
@@ -137,6 +147,7 @@ public final class OpenPeachRunLoop: @unchecked Sendable {
     @discardableResult
     public func runTurn(now: Double, sources: () -> Bool = { false }) -> Bool {
         var handled = false
+        currentTime = now
         if hasEntered {
             notify(.afterWaiting)
         } else {

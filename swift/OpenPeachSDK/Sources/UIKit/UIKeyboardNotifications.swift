@@ -10,6 +10,9 @@ public extension UIResponder {
     nonisolated static let keyboardWillHideNotification = Notification.Name("UIKeyboardWillHideNotification")
     nonisolated static let keyboardDidHideNotification = Notification.Name("UIKeyboardDidHideNotification")
 
+    nonisolated static let keyboardWillChangeFrameNotification = Notification.Name("UIKeyboardWillChangeFrameNotification")
+    nonisolated static let keyboardDidChangeFrameNotification = Notification.Name("UIKeyboardDidChangeFrameNotification")
+
     nonisolated static let keyboardFrameBeginUserInfoKey = "UIKeyboardFrameBeginUserInfoKey"
     nonisolated static let keyboardFrameEndUserInfoKey = "UIKeyboardFrameEndUserInfoKey"
     nonisolated static let keyboardAnimationDurationUserInfoKey = "UIKeyboardAnimationDurationUserInfoKey"
@@ -29,7 +32,29 @@ public final class UIKeyboardState {
 
     public private(set) var isVisible: Bool = false
     public private(set) var keyboardFrame: CGRect = .zero
+    /// The text input the keyboard types into.
     public weak var activeResponder: UIResponder? = nil
+    /// A first responder that takes keys but no text, so no keyboard is up for it.
+    private weak var silentResponder: UIResponder?
+    public var firstResponder: UIResponder? { silentResponder ?? activeResponder }
+
+    func makeFirst(_ responder: UIResponder) -> Bool {
+        let previous = firstResponder
+        let types = responder.showsKeyboard
+        // Taking the keyboard over first keeps it up while the other input lets go of it.
+        if types { activeResponder = responder }
+        if let previous, previous !== responder, !previous.resignFirstResponder() {
+            if types { activeResponder = previous }
+            return false
+        }
+        if types { show(for: responder) } else { silentResponder = responder }
+        return true
+    }
+
+    func clearFirst(_ responder: UIResponder) {
+        if silentResponder === responder { silentResponder = nil }
+        if activeResponder === responder { hide() }
+    }
 
     public var keyboardHeight: CGFloat {
         isVisible ? keyboardFrame.height : 0
@@ -73,6 +98,7 @@ public final class UIKeyboardState {
         keyboardFrame = isVisible ? endFrame : .zero
         if let responder {
             activeResponder = responder
+            silentResponder = nil
         }
 
         guard !wasVisible || abs(previousHeight - kbHeight) > 0.5 else { return }
@@ -87,6 +113,9 @@ public final class UIKeyboardState {
             object: responder,
             userInfo: userInfo
         )
+        for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification] {
+            NotificationCenter.default.post(name: name, object: responder, userInfo: userInfo)
+        }
         NotificationCenter.default.post(
             name: UIResponder.keyboardDidShowNotification,
             object: responder,
@@ -126,6 +155,9 @@ public final class UIKeyboardState {
             object: prevResponder,
             userInfo: userInfo
         )
+        for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification] {
+            NotificationCenter.default.post(name: name, object: prevResponder, userInfo: userInfo)
+        }
         NotificationCenter.default.post(
             name: UIResponder.keyboardDidHideNotification,
             object: prevResponder,
@@ -133,89 +165,12 @@ public final class UIKeyboardState {
         )
     }
 
-    /// Transfers first-responder ownership to a new responder without hiding/re-showing the keyboard
-    /// when switching directly between two text inputs (matching real iOS UIKit behavior).
-    internal func prepareResponderTransfer(to responder: UIResponder) {
-        activeResponder = responder
-    }
-
     /// Resets keyboard state silently without posting notifications (for test teardown).
     public func reset() {
+        silentResponder = nil
         isVisible = false
         keyboardFrame = .zero
         activeResponder = nil
     }
 }
 
-// MARK: - UITextField & UITextView First-Responder Keyboard Integration
-
-@MainActor
-open class UITextField: UIView {
-    public var text: String? = ""
-    public var placeholder: String? = nil
-    private var _isFirstResponder: Bool = false
-
-    public override init(frame: CGRect = .zero) {
-        super.init(frame: frame)
-    }
-
-    open override var canBecomeFirstResponder: Bool { true }
-    open override var isFirstResponder: Bool { _isFirstResponder }
-
-    @discardableResult
-    open override func becomeFirstResponder() -> Bool {
-        if let previous = UIKeyboardState.shared.activeResponder, previous !== self {
-            UIKeyboardState.shared.prepareResponderTransfer(to: self)
-            _ = previous.resignFirstResponder()
-        }
-        _isFirstResponder = true
-        UIKeyboardState.shared.show(for: self)
-        return true
-    }
-
-    @discardableResult
-    open override func resignFirstResponder() -> Bool {
-        guard _isFirstResponder else { return true }
-        _isFirstResponder = false
-        if UIKeyboardState.shared.activeResponder === self {
-            UIKeyboardState.shared.hide()
-        }
-        return true
-    }
-}
-
-@MainActor
-open class UITextView: UIScrollView {
-    public var text: String = ""
-    public var isEditable: Bool = true
-    private var _isFirstResponder: Bool = false
-
-    public override init(frame: CGRect = .zero) {
-        super.init(frame: frame)
-    }
-
-    open override var canBecomeFirstResponder: Bool { isEditable }
-    open override var isFirstResponder: Bool { _isFirstResponder }
-
-    @discardableResult
-    open override func becomeFirstResponder() -> Bool {
-        guard canBecomeFirstResponder else { return false }
-        if let previous = UIKeyboardState.shared.activeResponder, previous !== self {
-            UIKeyboardState.shared.prepareResponderTransfer(to: self)
-            _ = previous.resignFirstResponder()
-        }
-        _isFirstResponder = true
-        UIKeyboardState.shared.show(for: self)
-        return true
-    }
-
-    @discardableResult
-    open override func resignFirstResponder() -> Bool {
-        guard _isFirstResponder else { return true }
-        _isFirstResponder = false
-        if UIKeyboardState.shared.activeResponder === self {
-            UIKeyboardState.shared.hide()
-        }
-        return true
-    }
-}

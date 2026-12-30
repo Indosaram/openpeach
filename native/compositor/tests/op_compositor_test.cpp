@@ -558,6 +558,65 @@ void testLiquidGlassWireFieldsAndEdgeCases() {
   op_comp_destroy(comp);
 }
 
+// Glass and materials whose tint the engine knows look as they do on the screen of an iOS 27.2 simulator.
+void testMeasuredBackdropMaterials() {
+  struct Case {
+    const char* name;
+    double ground, tint, alpha, specular, sigma, height;
+    double middle;  // read from the simulator, 0..255
+  };
+  const Case cases[] = {
+      {"dark glass", 128, 119, 0.4, 0.42, 16.5, 44, 134},
+      {"clear glass", 128, 255, 0.2, 0.28, 0.5, 44, 154},
+      {"dark regular material", 255, 47, 0.82, 0.0, 28, 44, 83},
+      {"light regular material", 0, 248, 0.79, 0.0, 28, 44, 197},
+      {"large dark glass", 128, 119, 0.4, 0.42, 16.5, 180, 116},
+  };
+  for (const Case& c : cases) {
+    int32_t st = OP_COMP_OK;
+    op_comp_handle_t comp = op_comp_create(240, 300, 1.0f, OP_COMP_BACKEND_CPU, &st);
+    CHECK(comp != nullptr && st == OP_COMP_OK, c.name);
+    if (!comp) return;
+    const double ground = c.ground / 255.0;
+    const double tint = c.tint / 255.0;
+    CommitBuilder cb(1);
+    cb.addCreate(1, OP_KIND_ROOT);
+    cb.addSetRectLayer(1, 0, 0, 240, 300, ground, ground, ground, 1.0, 0.0);
+    cb.addCreate(2, OP_KIND_LAYER);
+    cb.addSetRectLayer(2, 20, 40, 200, c.height, 0.0, 0.0, 0.0, 0.0, 22.0);
+    cb.beginRecord(OP_CODE_SET_LAYER);
+    cb.appendU32(2);
+    cb.appendU32(3);
+    cb.appendU16(OP_FIELD_BACKDROP_BLUR_SIGMA);
+    cb.appendU8(OP_VT_F64);
+    cb.appendU8(0);
+    cb.appendF64(c.sigma);
+    cb.appendU16(OP_FIELD_BACKDROP_TINT);
+    cb.appendU8(OP_VT_COLOR);
+    cb.appendU8(0);
+    cb.appendF64(tint); cb.appendF64(tint); cb.appendF64(tint); cb.appendF64(c.alpha);
+    cb.appendU16(OP_FIELD_GLASS_SPECULAR_OPACITY);
+    cb.appendU8(OP_VT_F64);
+    cb.appendU8(0);
+    cb.appendF64(c.specular);
+    cb.endRecord();
+    cb.addInsert(1, 2, 0);
+    auto buf = cb.finish();
+    CHECK(op_comp_commit_and_render(comp, buf.data(), buf.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK, c.name);
+    std::vector<uint8_t> px(240u * 300u * 4u, 0);
+    CHECK(op_comp_read_pixels(comp, px.data(), px.size()) == OP_COMP_OK, c.name);
+    const auto at = [&](int x, int y) { return static_cast<double>(px[(static_cast<size_t>(y) * 240u + x) * 4u + 1u]); };
+    const int middle = 40 + static_cast<int>(c.height) / 2;
+    CHECK(std::fabs(at(120, middle) - c.middle) <= 2.0, c.name);
+    CHECK(at(120, 4) == c.ground, "The ground away from a surface keeps its color");
+    if (std::strcmp(c.name, "dark glass") == 0) CHECK(at(120, 40) > 145.0, "Glass is lit along its top");
+    if (c.height > 62.0) {
+      CHECK(at(120, 40 + static_cast<int>(c.height) + 6) < c.ground - 5.0, "Large glass casts a shadow");
+    }
+    op_comp_destroy(comp);
+  }
+}
+
 void testTypographyWeightsTrackingEllipsis() {
   auto renderSingleWeight = [&](double uiFontWeight, const std::string& text, uint32_t lineBreak, uint32_t maxLines) {
     int32_t st = 0;
@@ -767,6 +826,7 @@ int main() {
   testEdgeCasesAndCpuDeterminism();
   testCanvasOpcmRenderingAndEdgeCases();
   testLiquidGlassWireFieldsAndEdgeCases();
+  testMeasuredBackdropMaterials();
   testTypographyWeightsTrackingEllipsis();
   testSemanticsRoundTripAndVersionMismatch();
   if (g_failures != 0) {

@@ -11,24 +11,31 @@ public struct Text: View {
         var content: String
         var fontOverride: Font?
         var foregroundColorOverride: UIColor?
-        var isBold: Bool = false
+        var weight: Font.Weight?
         var isItalic: Bool = false
         var isMonospacedDigit: Bool = false
         var tracking: CGFloat?
+        var isUnderlined: Bool = false
+        var isStruckThrough: Bool = false
     }
     public let content: String
     internal var fontOverride: Font?
     internal var foregroundColorOverride: UIColor?
-    internal var isBold: Bool = false
+    internal var weight: Font.Weight?
     internal var isItalic: Bool = false
     internal var isMonospacedDigit: Bool = false
     internal var trackingValue: CGFloat?
+    internal var isUnderlined: Bool = false
+    internal var isStruckThrough: Bool = false
     internal var runs: [_Run]?
 
+    // A literal is a localized key, whose interpolation takes other texts with their styles.
+    @_disfavoredOverload
     public init(_ content: String) {
         self.content = content
     }
 
+    @_disfavoredOverload
     public init<S: StringProtocol>(_ content: S) {
         self.content = String(content)
     }
@@ -45,6 +52,7 @@ public struct Text: View {
     ) {
         _ = (tableName, bundle, comment)
         self.content = key.key
+        if let pieces = key.pieces { runs = pieces.texts.flatMap { $0._resolvedRuns() } }
     }
 
     public init(_ attributedString: AttributedString) {
@@ -107,7 +115,13 @@ public struct Text: View {
 
     public func bold() -> Text {
         var copy = self
-        copy.isBold = true
+        copy.weight = .bold
+        return copy
+    }
+
+    public func fontWeight(_ weight: Font.Weight?) -> Text {
+        var copy = self
+        copy.weight = weight
         return copy
     }
 
@@ -135,14 +149,20 @@ public struct Text: View {
         return copy
     }
 
+    /// The line has the text's color: the scene format carries no color of its own for it.
     public func underline(_ active: Bool = true, color: Color? = nil) -> Text {
-        _ = (active, color)
-        return self
+        _ = color
+        var copy = self
+        copy.isUnderlined = active
+        return copy
     }
 
+    /// The line has the text's color, as in `underline`.
     public func strikethrough(_ active: Bool = true, color: Color? = nil) -> Text {
-        _ = (active, color)
-        return self
+        _ = color
+        var copy = self
+        copy.isStruckThrough = active
+        return copy
     }
 
     internal func _resolvedRuns() -> [_Run] {
@@ -151,10 +171,12 @@ public struct Text: View {
                 var r = run
                 if r.fontOverride == nil { r.fontOverride = fontOverride }
                 if r.foregroundColorOverride == nil { r.foregroundColorOverride = foregroundColorOverride }
-                if isBold { r.isBold = true }
+                if r.weight == nil { r.weight = weight }
                 if isItalic { r.isItalic = true }
                 if isMonospacedDigit { r.isMonospacedDigit = true }
                 if r.tracking == nil { r.tracking = trackingValue }
+                if isUnderlined { r.isUnderlined = true }
+                if isStruckThrough { r.isStruckThrough = true }
                 return r
             }
         }
@@ -162,10 +184,12 @@ public struct Text: View {
             content: content,
             fontOverride: fontOverride,
             foregroundColorOverride: foregroundColorOverride,
-            isBold: isBold,
+            weight: weight,
             isItalic: isItalic,
             isMonospacedDigit: isMonospacedDigit,
-            tracking: trackingValue
+            tracking: trackingValue,
+            isUnderlined: isUnderlined,
+            isStruckThrough: isStruckThrough
         )]
     }
 
@@ -279,9 +303,14 @@ public struct Image: View {
         return copy
     }
 
-    public func renderingMode(_ mode: UIImage.RenderingMode?) -> Image {
+    public enum TemplateRenderingMode: Equatable, Hashable, Sendable {
+        case template
+        case original
+    }
+
+    public func renderingMode(_ mode: TemplateRenderingMode?) -> Image {
         var copy = self
-        copy.renderingMode = mode
+        copy.renderingMode = mode.map { $0 == .template ? .alwaysTemplate : .alwaysOriginal }
         return copy
     }
 
@@ -687,6 +716,10 @@ public struct NavigationPath: Equatable {
     internal var _elements: [AnyHashable] = []
 
     public init() {}
+
+    public init<S: Sequence>(_ elements: S) where S.Element: Hashable {
+        _elements = elements.map { AnyHashable($0) }
+    }
 
     public var count: Int { _elements.count }
     public var isEmpty: Bool { _elements.isEmpty }
@@ -1183,10 +1216,25 @@ public struct TextField: View {
     public typealias Body = Never
     public let placeholder: String
     public let text: Binding<String>
+    /// The prompt, with the color and font that the app gave it.
+    internal var prompt: Text?
+    /// Whether the field grows downward with its text instead of scrolling sideways.
+    internal var axis: Axis = .horizontal
 
     public init(_ title: String, text: Binding<String>, prompt: Text? = nil) {
         self.placeholder = prompt?.content ?? title
+        self.prompt = prompt
         self.text = text
+    }
+
+    public init<S: StringProtocol>(_ title: S, text: Binding<String>, prompt: Text? = nil, axis: Axis) {
+        self.init(String(title), text: text, prompt: prompt)
+        self.axis = axis
+    }
+
+    public init(_ titleKey: LocalizedStringKey, text: Binding<String>, prompt: Text? = nil, axis: Axis) {
+        self.init(titleKey, text: text, prompt: prompt)
+        self.axis = axis
     }
 
     public init(
@@ -1202,12 +1250,14 @@ public struct TextField: View {
 
     public init(_ titleKey: LocalizedStringKey, text: Binding<String>, prompt: Text? = nil) {
         self.placeholder = prompt?.content ?? titleKey.key
+        self.prompt = prompt
         self.text = text
     }
 
     public init(text: Binding<String>, prompt: Text? = nil, @ViewBuilder label: () -> some View) {
         _ = label()
         self.placeholder = prompt?.content ?? ""
+        self.prompt = prompt
         self.text = text
     }
 
@@ -1218,6 +1268,7 @@ public struct TextField: View {
         prompt: Text? = nil
     ) where F.FormatOutput == String {
         self.placeholder = prompt?.content ?? title
+        self.prompt = prompt
         self.text = Binding<String>(
             get: { format.format(value.wrappedValue) },
             set: { newValue in
@@ -1235,6 +1286,7 @@ public struct TextField: View {
         prompt: Text? = nil
     ) where F.FormatOutput == String {
         self.placeholder = prompt?.content ?? titleKey.key
+        self.prompt = prompt
         self.text = Binding<String>(
             get: { format.format(value.wrappedValue) },
             set: { newValue in
@@ -1252,6 +1304,7 @@ public struct TextField: View {
         prompt: Text? = nil
     ) where F.FormatOutput == String {
         self.placeholder = prompt?.content ?? title
+        self.prompt = prompt
         self.text = Binding<String>(
             get: { format.format(value.wrappedValue) },
             set: { _ in }
@@ -1265,6 +1318,7 @@ public struct TextField: View {
         prompt: Text? = nil
     ) where F.FormatOutput == String {
         self.placeholder = prompt?.content ?? titleKey.key
+        self.prompt = prompt
         self.text = Binding<String>(
             get: { format.format(value.wrappedValue) },
             set: { _ in }
@@ -1492,20 +1546,96 @@ public extension View {
 public struct GeometryProxy: Sendable {
     public let size: CGSize
     public let safeAreaInsets: EdgeInsets
+    internal let _source: _GeometrySource
 
     public init(size: CGSize, safeAreaInsets: EdgeInsets = EdgeInsets()) {
+        self.init(size: size, safeAreaInsets: safeAreaInsets, view: nil)
+    }
+
+    internal init(size: CGSize, safeAreaInsets: EdgeInsets, view: UIView?) {
         self.size = size
         self.safeAreaInsets = safeAreaInsets
+        self._source = _GeometrySource(view)
     }
 
     public func frame(in coordinateSpace: CoordinateSpace) -> CGRect {
-        _ = coordinateSpace
-        return CGRect(origin: .zero, size: size)
+        guard coordinateSpace != .local, _source.view != nil else { return CGRect(origin: .zero, size: size) }
+        let (source, size) = (_source, size)
+        return MainActor.assumeIsolated { source.frame(in: coordinateSpace, size: size) }
     }
 
+    /// The bounds of a named coordinate space in this view's coordinates.
     public func bounds(of coordinateSpace: CoordinateSpace) -> CGRect? {
-        _ = coordinateSpace
-        return CGRect(origin: .zero, size: size)
+        guard coordinateSpace != .local, _source.view != nil else { return CGRect(origin: .zero, size: size) }
+        let source = _source
+        return MainActor.assumeIsolated { source.view.flatMap { coordinateSpace._bounds(from: $0) } }
+    }
+}
+
+/// A part of the screen that content should keep clear of, such as the crease of a folding phone.
+public struct ReservedRegion: Equatable, Hashable, Identifiable, Sendable {
+    public struct ID: Hashable, Sendable {
+        fileprivate let kind: Kind
+        fileprivate let index: Int
+    }
+
+    public struct Kind: Hashable, Sendable {
+        private enum Value { case occlusion, division }
+        private let value: Value
+        /// Something covers this part of the screen.
+        public static let occlusion = Kind(value: .occlusion)
+        /// This part of the screen divides the rest in two.
+        public static let division = Kind(value: .division)
+    }
+
+    public struct QueryOptions: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+    }
+
+    public let id: ID
+    public let kind: Kind
+    public let frame: CGRect
+    public let margins: EdgeInsets
+    public let isActive: Bool
+
+    public static func == (a: ReservedRegion, b: ReservedRegion) -> Bool {
+        a.id == b.id && a.frame == b.frame && a.margins == b.margins && a.isActive == b.isActive
+    }
+
+    public func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+public extension GeometryProxy {
+    /// The simulated screens have no crease and no cutout that a safe area does not already cover.
+    func reservedRegions(kind: ReservedRegion.Kind, options: ReservedRegion.QueryOptions = []) -> [ReservedRegion] { [] }
+}
+
+/// The view behind a geometry proxy, with the frames that were read from it.
+internal final class _GeometrySource: @unchecked Sendable {
+    private(set) weak var view: UIView?
+    @MainActor private var readFrames: [CoordinateSpace: CGRect] = [:]
+
+    init(_ view: UIView?) { self.view = view }
+
+    @MainActor
+    func frame(in space: CoordinateSpace, size: CGSize) -> CGRect {
+        guard let view else { return CGRect(origin: .zero, size: size) }
+        let frame = space._convert(CGRect(origin: view.bounds.origin, size: size), from: view)
+        readFrames[space] = frame
+        return frame
+    }
+
+    /// Whether layout moved the view since its frames were read.
+    @MainActor
+    func hasMoved() -> Bool {
+        guard let view else { return false }
+        return readFrames.contains { space, frame in
+            let now = space._convert(view.bounds, from: view)
+            // Half a device pixel: smaller differences are rounding.
+            return abs(now.minX - frame.minX) > 0.5 / UIScreen.main.scale
+                || abs(now.minY - frame.minY) > 0.5 / UIScreen.main.scale
+        }
     }
 }
 

@@ -1,14 +1,6 @@
 import CoreGraphics
 import Foundation
 
-#if os(WASI)
-/// Clean-room NSCoder placeholder for WASI targets (where Foundation omits NSCoder) so
-/// `required init?(coder: NSCoder)` compiles unmodified in UIKit view controllers.
-open class NSCoder {
-    public init() {}
-}
-#endif
-
 // MARK: - UISceneSession
 
 @MainActor
@@ -52,7 +44,14 @@ open class UISceneConfiguration {
 // MARK: - UIScene & UIWindowScene
 
 @MainActor
-open class UIScene: UIResponder, Hashable {
+open class UIScene: UIResponder {
+    public nonisolated static let willConnectNotification = Notification.Name("UISceneWillConnectNotification")
+    public nonisolated static let didDisconnectNotification = Notification.Name("UISceneDidDisconnectNotification")
+    public nonisolated static let didActivateNotification = Notification.Name("UISceneDidActivateNotification")
+    public nonisolated static let willDeactivateNotification = Notification.Name("UISceneWillDeactivateNotification")
+    public nonisolated static let willEnterForegroundNotification = Notification.Name("UISceneWillEnterForegroundNotification")
+    public nonisolated static let didEnterBackgroundNotification = Notification.Name("UISceneDidEnterBackgroundNotification")
+
     public enum ActivationState: Int, Sendable {
         case unattached = -1
         case foregroundActive = 0
@@ -73,13 +72,6 @@ open class UIScene: UIResponder, Hashable {
         super.init()
     }
 
-    nonisolated public static func == (lhs: UIScene, rhs: UIScene) -> Bool {
-        lhs === rhs
-    }
-
-    nonisolated public func hash(into hasher: inout Hasher) {
-        hasher.combine(ObjectIdentifier(self))
-    }
 }
 
 @MainActor
@@ -90,6 +82,10 @@ open class UIWindowScene: UIScene {
             UIApplication.shared.windows.filter { $0.windowScene === self }
         }
     }
+
+    open var keyWindow: UIWindow? { windows.first(where: \.isKeyWindow) }
+    open var interfaceOrientation: UIInterfaceOrientation { screen.bounds.width > screen.bounds.height ? .landscapeLeft : .portrait }
+    open var traitCollection: UITraitCollection { screen.traitCollection }
 
     public override init(session: UISceneSession, connectionOptions: ConnectionOptions) {
         super.init(session: session, connectionOptions: connectionOptions)

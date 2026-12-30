@@ -3,23 +3,38 @@
  *
  * Discovers Swift app sources, `@main` `App` entry point & root view,
  * `Assets.xcassets` imagesets (with `@3x` -> `@2x` -> `@1x` resolution),
- * and JSON bundle resources across both Xcode (`.xcodeproj`) and SwiftPM
- * (`Package.swift`) repositories without modifying the target project.
+ * JSON bundle resources and imported C modules across Xcode (`.xcodeproj`), XcodeGen
+ * (`project.yml`) and SwiftPM (`Package.swift`) repositories. It changes nothing in the project itself;
+ * only when something `project.yml` lists is missing does it run the commands `project.yml` declares to make it.
  */
 
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  catalogImageFiles,
+  parseCatalogAppearances,
   parseColorset,
   readCatalogProvidesNamespace,
+  svgProblem,
+  type CatalogVariant,
   type ScannedAssetColorset,
 } from './xcassets-codegen.ts';
 export type { ScannedAssetColorset };
 import {
   classifyNonAppMainEntryFile,
   parsePbxprojTargets,
+  expandBuildSetting,
+  parseXcodeGenPackages,
+  parseXcodeGenTargets,
+  type ParsedXcodeTarget,
+  type ParsedXcodeTargetsResult,
+  type XcodeBuildSettings,
 } from './xcode-targets.ts';
+import { makeInfoPlist } from './info-plist.ts';
+import type { DiscoveredLocalSwiftPackageTarget } from './swiftwasm-builder.ts';
+import { cModuleFiles, discoverCModules, type ScannedCModules } from './c-module-discovery.ts';
 
 export type SwiftProjectType = 'xcodeproj' | 'swiftpm' | 'swift-directory';
 export type SwiftAppFramework = 'swiftui' | 'uikit' | 'mixed' | 'unknown';
@@ -59,11 +74,10 @@ export function resolveOpenPeachPipeline(
   return { pipeline: 'framework', reason: 'default:framework' };
 }
 
-export interface ScannedAssetVariant {
+export interface ScannedAssetVariant extends CatalogVariant {
   filename: string;
   path: string;
   scale: string | null;
-  idiom: string | null;
 }
 
 export interface ScannedAssetImageset {
@@ -85,10 +99,11 @@ export interface ScannedAssetImageset {
   variants: ScannedAssetVariant[];
 }
 
+/** A JSON file of the project, or any file its app target lists as a resource. */
 export interface ScannedJsonResource {
   /** Base filename (e.g., `"landmarkData.json"`). */
   name: string;
-  /** Absolute path to the JSON resource file. */
+  /** Absolute path to the resource file. */
   path: string;
   /** POSIX-normalized relative path from `rootDir`. */
   relativePath: string;
@@ -134,13 +149,15 @@ export interface ScannedSwiftPackageDependency {
   /** Explicit package name if declared (e.g. `.package(name: "Foo", ...)`). */
   name?: string;
   /** Manifest source where this dependency was declared. */
-  source: 'Package.swift' | 'project.pbxproj' | 'Package.resolved';
+  source: 'Package.swift' | 'project.pbxproj' | 'project.yml' | 'Package.resolved';
   /** Version/branch/revision requirement declared in the manifest. */
   requirement: SwiftPackageRequirement;
   /** Target product names referencing this package (e.g. `["OrderedCollections"]`). */
   products: string[];
   /** Matching pinned resolution from `Package.resolved` (v1/v2/v3), when present. */
   resolvedPin?: SwiftPackageResolvedPin;
+  /** Traits the project asks for, instead of the package's default ones. */
+  traits?: string[];
   /** True when the dependency is a binary target (`.binaryTarget` / `.xcframework`). */
   isBinaryTarget?: boolean;
 }
@@ -150,10 +167,12 @@ export type SwiftPackageDiagnosticCode =
   | 'MALFORMED_PACKAGE_SWIFT'
   | 'MALFORMED_PBXPROJ'
   | 'UNSUPPORTED_BINARY_TARGET'
+  | 'PACKAGE_INTERFACE_ONLY'
   | 'APPLE_ONLY_PACKAGE_SKIPPED'
   | 'APPLE_ONLY_PACKAGE_SHIMMED'
   | 'LOCAL_PACKAGE_OUTSIDE_ROOT'
-  | 'UNRESOLVED_PRODUCT_DEPENDENCY';
+  | 'UNRESOLVED_PRODUCT_DEPENDENCY'
+  | 'MISSING_PROJECT_FILE';
 
 export interface SwiftPackageDiagnostic {
   code: SwiftPackageDiagnosticCode;
@@ -194,6 +213,8 @@ export interface ScannedSwiftUIProject {
   assetImagesets: ScannedAssetImageset[];
   assetColorsets: ScannedAssetColorset[];
   jsonResources: ScannedJsonResource[];
+  /** Info.plist of the app target, as an XML property list with its build settings filled in. */
+  infoPlist?: string;
   /** External SwiftPM dependencies parsed read-only from `Package.swift`, `Package.resolved`, and `.xcodeproj/project.pbxproj`. */
   swiftPackageDependencies: ScannedSwiftPackageDependency[];
   /** Pinned resolutions parsed read-only from `Package.resolved` (v1/v2/v3). */
@@ -202,6 +223,16 @@ export interface ScannedSwiftUIProject {
   packageResolvedPath: string | null;
   /** Structured non-fatal diagnostics encountered while scanning SwiftPM/Xcode manifests. */
   packageDiagnostics: SwiftPackageDiagnostic[];
+  /** Targets of Swift packages that are compiled with the app, set while the build prepares them. */
+  packageTargets?: DiscoveredLocalSwiftPackageTarget[];
+  /** `SWIFT_VERSION` of the primary Xcode/XcodeGen target. */
+  swiftVersion?: string;
+  /** `SWIFT_ACTIVE_COMPILATION_CONDITIONS` of the Debug configuration, which Xcode runs an app in. */
+  compilationConditions?: string[];
+  /** False when the target turns `ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS` off. */
+  declaresAssetSymbols?: boolean;
+  /** C modules the primary Xcode/XcodeGen target imports through its header search paths. */
+  cModules: ScannedCModules | null;
   sourceSha256: string;
 }
 
@@ -648,7 +679,12 @@ function resolveImageset(
   if (fs.existsSync(contentsPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(contentsPath, 'utf8')) as {
-        images?: Array<{ filename?: string; scale?: string; idiom?: string }>;
+        images?: Array<{
+          filename?: string;
+          scale?: string;
+          idiom?: string;
+          appearances?: Array<{ appearance?: string; value?: string }>;
+        }>;
       };
       for (const entry of parsed.images ?? []) {
         if (typeof entry.filename !== 'string' || entry.filename.length === 0) continue;
@@ -659,6 +695,7 @@ function resolveImageset(
           path: fullPath,
           scale: typeof entry.scale === 'string' ? entry.scale : null,
           idiom: typeof entry.idiom === 'string' ? entry.idiom : null,
+          ...parseCatalogAppearances(entry),
         });
       }
     } catch {
@@ -678,19 +715,24 @@ function resolveImageset(
         path: fullPath,
         scale: scaleMatch ? scaleMatch[1]!.toLowerCase() : null,
         idiom: null,
+        appearance: 'any',
+        highContrast: false,
       });
     }
   }
 
   if (variants.length === 0) return null;
 
-  const ranked = [...variants].sort((a, b) => {
-    const diff = scaleScore(b.scale) - scaleScore(a.scale);
-    if (diff !== 0) return diff;
-    return a.filename.localeCompare(b.filename);
-  });
-
-  const best = ranked[0]!;
+  const ranked = [...variants].sort(
+    (a, b) => scaleScore(b.scale) - scaleScore(a.scale) || a.filename.localeCompare(b.filename)
+  );
+  const files = catalogImageFiles([{ name, resolvedPath: ranked[0]!.path, scale: ranked[0]!.scale, variants: ranked }]);
+  for (const file of new Set(files.map((served) => served.path))) {
+    const problem = /\.svg$/i.test(file) ? svgProblem(fs.readFileSync(file, 'utf8')) : null;
+    if (problem) console.warn(`[openpeach] image "${name}" stays blank, because "${file}" is not a valid SVG: ${problem}`);
+  }
+  // A set for another device only, or for high contrast only, is in the scan but never served.
+  const best = ranked.find((variant) => variant.path === files[0]?.path) ?? ranked[0]!;
   return {
     name,
     baseName,
@@ -1429,6 +1471,38 @@ export function parsePbxprojSwiftPackages(
  * Discovers and merges external SwiftPM dependencies across `Package.swift`,
  * `.xcodeproj/project.pbxproj`, and `Package.resolved` (v1/v2/v3) in strictly read-only mode.
  */
+/** The packages of an XcodeGen `project.yml` that its app target links. */
+export function parseXcodeGenSwiftPackages(projectYaml: string, rootDir: string): ScannedSwiftPackageDependency[] {
+  const linked = parseXcodeGenTargets(projectYaml, rootDir).primaryAppTarget?.packageProducts ?? [];
+  return parseXcodeGenPackages(projectYaml).flatMap(({ name, url, path: folder, traits, fields }) => {
+    const products = linked.filter((dependency) => dependency.package === name).map(({ product }) => product);
+    const location = url ?? folder;
+    if (products.length === 0 || location === undefined) return [];
+    return [
+      {
+        identity: deriveSwiftPackageIdentity(location),
+        url: location,
+        name,
+        source: 'project.yml' as const,
+        requirement: url === undefined ? { kind: 'localPath' as const, path: folder } : xcodeGenRequirement(fields),
+        products,
+        ...(traits ? { traits } : {}),
+      },
+    ];
+  });
+}
+
+function xcodeGenRequirement(fields: Record<string, string>): SwiftPackageRequirement {
+  const { exactVersion, version, from, majorVersion, minorVersion, minVersion, maxVersion, branch, revision } = fields;
+  const exact = exactVersion ?? version;
+  if (exact) return { kind: 'exactVersion', version: exact };
+  if (minorVersion) return { kind: 'upToNextMinorVersion', minimumVersion: minorVersion };
+  if (minVersion && maxVersion) return { kind: 'versionRange', minimumVersion: minVersion, maximumVersion: maxVersion };
+  if (branch) return { kind: 'branch', branch };
+  if (revision) return { kind: 'revision', revision };
+  return { kind: 'upToNextMajorVersion', minimumVersion: from ?? majorVersion };
+}
+
 export function scanSwiftPackageDependencies(
   rootDir: string,
   projectType: SwiftProjectType,
@@ -1459,6 +1533,11 @@ export function scanSwiftPackageDependencies(
       existing.isBinaryTarget = true;
     }
   };
+
+  const xcodeGenPath = path.join(rootDir, 'project.yml');
+  if (projectType === 'swift-directory' && fs.existsSync(xcodeGenPath)) {
+    parseXcodeGenSwiftPackages(fs.readFileSync(xcodeGenPath, 'utf8'), rootDir).forEach(mergeDep);
+  }
 
   // 1. Parse .xcodeproj/project.pbxproj if present
   if (projectType === 'xcodeproj' && projectFile) {
@@ -1575,10 +1654,15 @@ function computeSourceSha256(
   jsonResources: ScannedJsonResource[],
   assetImagesets: ScannedAssetImageset[],
   assetColorsets: ScannedAssetColorset[],
-  packageResolvedPath: string | null
+  packageResolvedPath: string | null,
+  cModules: ScannedCModules | null,
+  declaresAssetSymbols: boolean,
+  compilationConditions: string[]
 ): string {
   const hash = createHash('sha256');
   hash.update(`projectType:${projectType}\n`);
+  if (!declaresAssetSymbols) hash.update('assetSymbols:off\n');
+  if (compilationConditions.length > 0) hash.update(`conditions:${compilationConditions.join(' ')}\n`);
   if (projectFile) {
     hash.update(`projectFile:${toPosixRelative(rootDir, projectFile)}\n`);
     if (projectType === 'xcodeproj') {
@@ -1628,7 +1712,50 @@ function computeSourceSha256(
     hash.update('\n');
   }
 
+  for (const file of cModules ? cModuleFiles(cModules) : []) {
+    hash.update(`cModule:${toPosixRelative(rootDir, file)}\n`);
+    hash.update(fs.readFileSync(file));
+    hash.update('\n');
+  }
+
   return hash.digest('hex');
+}
+
+/** Commands already run in this process, so a project that still lacks a file doesn't run them on every scan. */
+const ranPrebuildCommands = new Set<string>();
+
+/**
+ * What the app target lists in `project.yml` and isn't there, after the project's own commands had a chance to
+ * make it. XcodeGen itself refuses to generate a project that lacks a listed path.
+ */
+function makeMissingSources(target: ParsedXcodeTarget, rootDir: string): SwiftPackageDiagnostic[] {
+  const missing = () =>
+    (target.listedSources ?? []).filter((source) => !source.isOptional && !fs.existsSync(source.path));
+  const failures: string[] = [];
+  for (const { shell, script } of missing().length > 0 ? (target.prebuildCommands ?? []) : []) {
+    const key = `${rootDir}\0${script}`;
+    if (ranPrebuildCommands.has(key)) continue;
+    ranPrebuildCommands.add(key);
+    // Xcode's names for the folder and the target, which build scripts start from.
+    const env = { ...process.env, SRCROOT: rootDir, PROJECT_DIR: rootDir, TARGET_NAME: target.name };
+    const [program = '/bin/sh', ...words] = shell.split(' ');
+    const { status, stderr, error } = spawnSync(program, [...words, '-c', script], { cwd: rootDir, env, encoding: 'utf8' });
+    if (status !== 0) failures.push(error?.message ?? stderr.trim().split('\n').at(-1) ?? '');
+  }
+  return missing().map(({ name, path: file }) => {
+    const why =
+      failures.length > 0
+        ? `the command project.yml declares to make it failed: ${failures.join('; ')}`
+        : (target.prebuildCommands ?? []).length > 0
+          ? "the commands project.yml declares didn't make it"
+          : 'project.yml declares no command that makes it, so run the step of the project that does';
+    return {
+      code: 'MISSING_PROJECT_FILE' as const,
+      severity: 'warning' as const,
+      message: `${name} is listed in project.yml but missing, and the app runs without it. Looked for ${file}; ${why}`,
+      sourceFile: path.join(rootDir, 'project.yml'),
+    };
+  });
 }
 
 /**
@@ -1653,24 +1780,39 @@ export function scanSwiftUIProject(
   let excludedTargetNames: string[] = [];
   let pbxExcludedSourcePaths = new Set<string>();
   let pbxPrimarySourcePaths = new Set<string>();
+  let primaryBuildSettings: XcodeBuildSettings = {};
+  let primaryLinkedFiles: string[] = [];
+  let primaryTarget = null as ParsedXcodeTarget | null;
+
+  const usePrimaryTarget = (parsedTargets: ParsedXcodeTargetsResult): void => {
+    if (!parsedTargets.primaryAppTarget) return;
+    primaryTarget = parsedTargets.primaryAppTarget;
+    primaryTargetName = parsedTargets.primaryAppTarget.name;
+    excludedTargetNames = parsedTargets.excludedTargets
+      .map((t) => t.name)
+      .sort((a, b) => a.localeCompare(b));
+    pbxExcludedSourcePaths = parsedTargets.excludedSourcePaths;
+    pbxPrimarySourcePaths = parsedTargets.primarySourcePaths;
+    primaryBuildSettings = parsedTargets.primaryAppTarget.buildSettings;
+    primaryLinkedFiles = parsedTargets.primaryAppTarget.linkedFiles;
+  };
 
   if (projectType === 'xcodeproj' && projectFile) {
     const pbxprojPath = path.join(projectFile, 'project.pbxproj');
     if (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile()) {
       try {
-        const pbxContent = fs.readFileSync(pbxprojPath, 'utf8');
-        const parsedTargets = parsePbxprojTargets(pbxContent, rootDir);
-        if (parsedTargets.primaryAppTarget) {
-          primaryTargetName = parsedTargets.primaryAppTarget.name;
-          excludedTargetNames = parsedTargets.excludedTargets
-            .map((t) => t.name)
-            .sort((a, b) => a.localeCompare(b));
-          pbxExcludedSourcePaths = parsedTargets.excludedSourcePaths;
-          pbxPrimarySourcePaths = parsedTargets.primarySourcePaths;
-        }
+        usePrimaryTarget(parsePbxprojTargets(fs.readFileSync(pbxprojPath, 'utf8'), rootDir));
       } catch {
         // Malformed pbxproj diagnostics are already reported by scanSwiftPackageDependencies
       }
+    }
+  }
+  const xcodeGenPath = path.join(rootDir, 'project.yml');
+  if (projectType === 'swift-directory' && fs.existsSync(xcodeGenPath)) {
+    try {
+      usePrimaryTarget(parseXcodeGenTargets(fs.readFileSync(xcodeGenPath, 'utf8'), rootDir));
+    } catch (error) {
+      throw new Error(`Couldn't read ${xcodeGenPath}`, { cause: error });
     }
   }
 
@@ -1730,7 +1872,24 @@ export function scanSwiftUIProject(
     }
   }
 
+  const missingFiles = primaryTarget ? makeMissingSources(primaryTarget, rootDir) : [];
   walk(rootDir);
+
+  // A target can also list what lies outside the project's folder, such as something another tool generates.
+  for (const { path: listed, isResource } of primaryTarget?.listedSources ?? []) {
+    if (!isResource || !fs.existsSync(listed)) continue;
+    if (listed.endsWith('.xcassets')) {
+      if (assetCatalogs.includes(listed)) continue;
+      assetCatalogs.push(listed);
+      scanAssetCatalog(listed, rootDir, assetImagesets, assetColorsets);
+    } else if (
+      fs.statSync(listed).isFile() &&
+      !/\.(?:ttf|otf|ttc)$/i.test(listed) &&
+      !jsonResources.some((known) => known.path === listed)
+    ) {
+      jsonResources.push({ name: path.basename(listed), path: listed, relativePath: toPosixRelative(rootDir, listed) });
+    }
+  }
 
   // Exclude orphaned duplicate `.swift` files on disk when `project.pbxproj`
   // explicitly includes another file with the exact same basename in the
@@ -1793,6 +1952,26 @@ export function scanSwiftUIProject(
     packageDiagnostics,
   } = scanSwiftPackageDependencies(rootDir, projectType, projectFile);
 
+  const cModules = discoverCModules(primaryBuildSettings, rootDir, swiftSources, options.env, primaryLinkedFiles);
+  const [swiftVersion] = expandBuildSetting(primaryBuildSettings, 'SWIFT_VERSION', rootDir, options.env ?? process.env);
+
+  const [assetSymbols = 'YES'] = expandBuildSetting(
+    primaryBuildSettings,
+    'ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS',
+    rootDir,
+    options.env ?? process.env
+  );
+  const declaresAssetSymbols = !/^(?:no|false|0)$/i.test(assetSymbols);
+
+  const compilationConditions = expandBuildSetting(
+    primaryBuildSettings,
+    'SWIFT_ACTIVE_COMPILATION_CONDITIONS',
+    rootDir,
+    options.env ?? process.env
+  );
+
+  const infoPlist = primaryTarget && makeInfoPlist(primaryTarget, rootDir, options.env ?? process.env);
+
   const sourceSha256 = computeSourceSha256(
     rootDir,
     projectType,
@@ -1801,7 +1980,10 @@ export function scanSwiftUIProject(
     jsonResources,
     assetImagesets,
     assetColorsets,
-    packageResolvedPath
+    packageResolvedPath,
+    cModules,
+    declaresAssetSymbols,
+    compilationConditions
   );
 
   return {
@@ -1824,10 +2006,15 @@ export function scanSwiftUIProject(
     assetImagesets,
     assetColorsets,
     jsonResources,
+    ...(infoPlist ? { infoPlist } : {}),
     swiftPackageDependencies,
     resolvedPins,
     packageResolvedPath,
-    packageDiagnostics,
+    packageDiagnostics: [...packageDiagnostics, ...missingFiles],
+    cModules,
+    ...(compilationConditions.length > 0 ? { compilationConditions } : {}),
+    ...(declaresAssetSymbols ? {} : { declaresAssetSymbols }),
+    ...(swiftVersion ? { swiftVersion } : {}),
     sourceSha256,
   };
 }

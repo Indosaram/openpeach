@@ -24,6 +24,16 @@ import {
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
 import { createSkiaTextMeasurer } from '../../core/src/skia-text-measurer.ts';
+import { setProjectFonts, type ProjectFontFace } from '../../core/src/project-fonts.ts';
+import { encodedImageSize } from '../../core/src/encoded-image-size.ts';
+import { launchCModules } from './c-module-launch.ts';
+import { base64ToBytes, bytesToDataUrl } from './base64.ts';
+import { attachHardwareKeys } from './hardware-keys.ts';
+import { attachWheel } from './wheel-scroll.ts';
+import { loadPageImages, pageCanvas, pageCompositor, pageOrientation, requestPageFrame, showPageProblem, type ServedProjectManifest } from './served-page.ts';
+import { SvgRasterizer } from './svg-rasterizer.ts';
+import { isWebViewApp, WebViewHost, type WebViewAppHandle } from './web-view-host.ts';
+import { WebViewStage } from './web-view-stage.ts';
 import {
   buildCaptureFilename,
   DESKTOP_TOOLBAR_PRESETS,
@@ -511,49 +521,6 @@ function extractFirstText(node: any): string | null {
   return null;
 }
 
-function readImageDimensionsFromBytes(bytes: Uint8Array): { width: number; height: number } | null {
-  if (bytes.length < 24) return null;
-  // PNG signature
-  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
-  }
-  // JPEG SOF0/SOF1/SOF2 marker scan
-  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    let offset = 2;
-    while (offset + 9 < bytes.length) {
-      if (bytes[offset] !== 0xff) {
-        offset += 1;
-        continue;
-      }
-      const marker = bytes[offset + 1]!;
-      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-        const height = (bytes[offset + 5]! << 8) | bytes[offset + 6]!;
-        const width = (bytes[offset + 7]! << 8) | bytes[offset + 8]!;
-        return { width, height };
-      }
-      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
-        offset += 2;
-      } else {
-        const segLen = (bytes[offset + 2]! << 8) | bytes[offset + 3]!;
-        if (segLen < 2) break;
-        offset += 2 + segLen;
-      }
-    }
-  }
-  return null;
-}
-
-function bytesToBase64DataUrl(bytes: Uint8Array, mimeType: string): string {
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const sub = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
-    binary += String.fromCharCode(...sub);
-  }
-  return `data:${mimeType};base64,${btoa(binary)}`;
-}
-
 async function fetchImageAssetWithDimensions(
   url: string
 ): Promise<{ dataUrl: string; width: number; height: number } | null> {
@@ -563,8 +530,8 @@ async function fetchImageAssetWithDimensions(
     const buf = await resp.arrayBuffer();
     const bytes = new Uint8Array(buf);
     const mimeType = resp.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
-    const dims = readImageDimensionsFromBytes(bytes);
-    const dataUrl = bytesToBase64DataUrl(bytes, mimeType);
+    const dims = encodedImageSize(bytes);
+    const dataUrl = bytesToDataUrl(bytes, mimeType);
     return {
       dataUrl,
       width: dims?.width ?? 0,
@@ -773,6 +740,11 @@ function toDevicePreset(device?: DevicePresetId | DevicePreset): DevicePreset {
   return typeof device === 'object' ? device : resolveDevicePreset(device);
 }
 
+/** Takes the last framework app's web views and keyboard off the page, which shows one app at a time. */
+let leaveFrameworkPage = () => {};
+/** Sets the wheel's finger apart from the pointers of the browser, which the page hands on by their ids. */
+const WHEEL_TOUCH_ID = 900_000;
+
 export async function createBrowserLandmarksRuntime(options?: {
   device?: DevicePresetId | DevicePreset;
   width?: number;
@@ -785,6 +757,7 @@ export async function createBrowserLandmarksRuntime(options?: {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
 }) {
+  leaveFrameworkPage();
   const bootStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
@@ -1565,6 +1538,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
 }) {
+  leaveFrameworkPage();
   let activePreset = toDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
@@ -2298,6 +2272,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
 }) {
+  leaveFrameworkPage();
   await ensureBrowserSkiaTextMeasurer();
   let activePreset = toDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
@@ -3799,6 +3774,7 @@ export async function createBrowserC3DemoRuntime(options?: {
   tileProxyBaseUrl?: string;
   onRender?: (result: BrowserRenderResult) => void;
 }) {
+  leaveFrameworkPage();
   await ensureBrowserSkiaTextMeasurer();
   let activePreset = toDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
@@ -5363,6 +5339,15 @@ const BROWSER_FONT_GROUPS: Array<{ files: string[]; families: string[] }> = [
   },
 ];
 
+const TEMPLATE_IMAGES_FILE = 'OpenPeachTemplateImages.txt';
+
+/** The project `openpeach run` serves; null when no such server is behind the page. */
+async function fetchProjectManifest(): Promise<ServedProjectManifest | null> {
+  if (typeof document === 'undefined' || (window as any).__OPENPEACH_STATIC_CONFIG__?.mode === 'static') return null;
+  const resp = await fetch(new URL('/assets/project/manifest.json', location.href).href);
+  return resp.ok ? ((await resp.json()) as ServedProjectManifest) : null;
+}
+
 let browserTextMeasurerReady: Promise<void> | null = null;
 
 /**
@@ -5436,6 +5421,19 @@ async function installBrowserSkiaTextMeasurer(): Promise<void> {
     provider.delete();
     throw new Error('no fonts could be loaded from /fonts/');
   }
+  // compositor-worker.js registers the same files under the same names.
+  const projectFonts: ProjectFontFace[] = [];
+  for (const font of (await fetchProjectManifest())?.fonts ?? []) {
+    const resp = await fetch(new URL(font.url, location.href).href);
+    if (!resp.ok) {
+      console.warn(`[OpenPeach] project font ${font.url} failed to load (HTTP ${resp.status})`);
+      continue;
+    }
+    const buf = await resp.arrayBuffer();
+    for (const name of font.names) provider.registerFont(buf, name);
+    projectFonts.push(font);
+  }
+  setProjectFonts(projectFonts);
   setTextMeasurer(createSkiaTextMeasurer(ck, provider));
 }
 
@@ -5534,6 +5532,8 @@ export interface BrowserReactNativeAppRuntimeOptions {
 export async function createBrowserReactNativeAppRuntime(
   options: BrowserReactNativeAppRuntimeOptions = {}
 ) {
+  leaveFrameworkPage();
+  await ensureBrowserSkiaTextMeasurer();
   registerBrowserHostModules();
 
   const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
@@ -6055,6 +6055,8 @@ export interface BrowserFrameworkRuntimeOptions {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
   files?: Record<string, string | Uint8Array>;
+  /** Arguments the app starts with (`ProcessInfo.arguments`); default: the server's command line after `--`. */
+  launchArguments?: readonly string[];
   expectedEtag?: string | null;
   expectedSha256?: string | null;
   revalidateEtag?: boolean;
@@ -6074,6 +6076,11 @@ export interface BrowserFrameworkRuntimeOptions {
   audioEngine?: OpenPeachWebAudioEngine;
   /** `openpeach_host` bridge imports merged over the runtime's own (e.g. `createStaticSwiftWasmHostImports`). */
   hostImports?: Partial<OpenPeachHostImports>;
+  /**
+   * Restarts the page's `tick` loop after `needsFrame()` turned true between two ticks. The default is
+   * the loop of the page the dev server serves.
+   */
+  requestFrame?: () => void;
 }
 
 // ============================================================================
@@ -6536,6 +6543,38 @@ export function createWebAudioEngine(): OpenPeachWebAudioEngine {
   };
 }
 
+/** A module with nothing but its memory, which stands in for an app that can't start. */
+// prettier-ignore
+const EMPTY_APP_WASM = Uint8Array.of(
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version 1
+  0x05, 0x03, 0x01, 0x00, 0x00, // memory section: one memory of 0 pages
+  0x07, 0x0a, 0x01, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, // export section: "memory"
+);
+
+/** `UIView.layoutMargins` of a view controller's root view in compact width, in points. */
+const REFUSAL_MARGIN = 16;
+/** `UIFont.labelFontSize`, in points. */
+const REFUSAL_FONT_SIZE = 17;
+
+/** Fills the app's screen with the reason it isn't running. */
+function refusalScene(refusal: string, colorScheme: ColorScheme, width: number, height: number): SceneNodeInput {
+  const tokens = getThemeTokens(colorScheme);
+  return {
+    type: 'View',
+    key: 'app-refusal',
+    accessibilityRole: 'alert',
+    style: { width, height, justifyContent: 'center', padding: REFUSAL_MARGIN, backgroundColor: tokens.systemBackground },
+    children: [
+      {
+        type: 'Text',
+        key: 'app-refusal-text',
+        text: refusal,
+        style: { color: tokens.label, fontSize: REFUSAL_FONT_SIZE, textAlign: 'center' },
+      },
+    ],
+  };
+}
+
 /**
  * Framework-pipeline browser runtime (Track T7): instantiates an OpenPeachSDK Wasm app
  * via `instantiateSwiftWasmApp`, applies binary `CATransaction.commit()` buffers into
@@ -6545,6 +6584,7 @@ export function createWebAudioEngine(): OpenPeachWebAudioEngine {
 export async function createBrowserFrameworkRuntime(
   options: BrowserFrameworkRuntimeOptions
 ) {
+  leaveFrameworkPage();
   const bootStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
@@ -6560,11 +6600,20 @@ export async function createBrowserFrameworkRuntime(
     dynamicTypeScale: options.dynamicTypeScale,
   });
 
-  const commitApplier =
-    options.commitApplier ??
-    new SceneCommitApplier({
-      resolveImage: options.resolveImage,
-    });
+  let { resolveImageInfo } = options;
+  // Read for every boot, so a reload and an HMR restart start the app like the first run did.
+  const project = await fetchProjectManifest();
+  if (project?.problem) showPageProblem(project.problem);
+  const imageScales = project?.imageScales ?? {};
+  // The page lists the project's images once, so it lacks those added while the app runs.
+  if (Object.keys(imageScales).some((name) => !resolveImageInfo?.(name))) {
+    const images = await loadPageImages(Object.keys(imageScales));
+    if (images) resolveImageInfo = (name) => images.get(name);
+  }
+  const svgRasterizer = new SvgRasterizer();
+  if (resolveImageInfo) {
+    await Promise.all(Object.keys(imageScales).map((name) => svgRasterizer.load(resolveImageInfo(name)?.imageBase64)));
+  }
 
   const deferredPackLoader =
     options.deferredPackLoader ??
@@ -6589,11 +6638,20 @@ export async function createBrowserFrameworkRuntime(
     (window as any).__openpeachAudio = audioEngine;
   }
 
+  const cModules = project?.hostsCModules ? await launchCModules() : null;
+  const refusal = cModules && 'refusal' in cModules ? cModules.refusal : null;
+  const requestFrame = options.requestFrame ?? requestPageFrame;
+  let lastTickNeedsFrame = false;
+  const wake = () => {
+    lastTickNeedsFrame = true;
+    requestFrame();
+  };
+
   // Overlap Skia text measurer load/compile with SwiftWasm fetch/compile when loading by URL;
   // join both strictly before instantiation so every op_text_measure sees the Skia measurer.
   let preloadedWasmModule = options.wasmModule;
   let preloadedWasmBytes = options.wasmBytes;
-  if (!preloadedWasmModule && !preloadedWasmBytes && options.wasmUrl) {
+  if (refusal === null && !preloadedWasmModule && !preloadedWasmBytes && options.wasmUrl) {
     const [, loaded] = await Promise.all([
       ensureBrowserSkiaTextMeasurer(),
       loadSwiftWasmWithCache({
@@ -6614,21 +6672,33 @@ export async function createBrowserFrameworkRuntime(
   }
 
   const wasmHandle = await instantiateSwiftWasmApp({
-    wasmModule: preloadedWasmModule,
-    wasmBytes: preloadedWasmBytes,
-    url: options.wasmUrl,
+    ...(refusal === null
+      ? { wasmModule: preloadedWasmModule, wasmBytes: preloadedWasmBytes, url: options.wasmUrl }
+      : { wasmBytes: EMPTY_APP_WASM }),
+    cModuleTransport: cModules && 'transport' in cModules ? cModules.transport : undefined,
+    onCModuleCallback: wake,
     previewId: sanitizedPreviewId,
     expectedEtag: options.expectedEtag,
     expectedSha256: options.expectedSha256,
     revalidateEtag: options.revalidateEtag,
     cache: options.cache,
-    files: options.files ?? {},
-    commitApplier,
+    // UIImage(named:) reads which catalog images are templates from this file.
+    files: { ...options.files, [TEMPLATE_IMAGES_FILE]: (project?.templateImages ?? []).join('\n') },
+    // Without a resolver of the caller's own, the app's runtime maps the image ids it handed out.
+    commitApplier:
+      options.commitApplier ??
+      (options.resolveImage ? new SceneCommitApplier({ resolveImage: options.resolveImage }) : undefined),
     device: activePreset,
     orientation,
     colorScheme: theme.colorScheme,
     clockNow: options.clockNow,
-    resolveImageInfo: options.resolveImageInfo,
+    resolveImageInfo:
+      resolveImageInfo &&
+      ((name) => {
+        const info = resolveImageInfo(name);
+        const scale = imageScales[name] ?? 1;
+        return info && scale !== 1 ? { ...info, width: info.width / scale, height: info.height / scale, scale } : info;
+      }),
     registerFont: options.registerFont,
     deferredPackLoader,
     hostImports: options.hostImports,
@@ -6657,15 +6727,68 @@ export async function createBrowserFrameworkRuntime(
     ...({
       onAudioCommand: (cmd: string | Record<string, unknown>) => audioEngine.handleCommand(cmd),
     } as Record<string, unknown>),
+    launchArguments: options.launchArguments ?? project?.launchArguments ?? [],
   });
+
+  const commitApplier = wasmHandle.getCommitApplier();
+  const canvas = pageCanvas();
+  const webViews = canvas && isWebViewApp(wasmHandle) ? hostWebViews(canvas, wasmHandle) : null;
+  if (canvas) {
+    const detachKeys = attachHardwareKeys(canvas, {
+      key(phase, usage, modifiers, timestamp) {
+        const isHandled = wasmHandle.dispatchKey(phase, usage, modifiers, timestamp) !== 0;
+        wake();
+        return isHandled;
+      },
+      insertText(text) {
+        wasmHandle.insertText(text);
+        wake();
+      },
+      deleteBackward() {
+        wasmHandle.deleteBackward();
+        wake();
+      },
+    });
+    const detachWheel = attachWheel(
+      canvas,
+      () => ({ width, height }),
+      (phase, x, y) => {
+        const phases = { began: OP_TOUCH_PHASE.BEGAN, moved: OP_TOUCH_PHASE.MOVED, cancelled: OP_TOUCH_PHASE.CANCELLED };
+        wasmHandle.dispatchTouch(phases[phase], x, y, clockNow(), WHEEL_TOUCH_ID);
+        wake();
+      }
+    );
+    leaveFrameworkPage = () => {
+      detachKeys();
+      detachWheel();
+      webViews?.close();
+      leaveFrameworkPage = () => {};
+    };
+  }
+
+  function hostWebViews(canvas: HTMLCanvasElement, app: WebViewAppHandle): WebViewHost {
+    return new WebViewHost({
+      app: { poll: () => app.pollWebViews(), deliver: (events) => app.deliverWebViews(events), wake },
+      preview: sanitizedPreviewId,
+      colorScheme: theme.colorScheme,
+      makeStage(picture) {
+        const images = new Map<number, Uint8Array>();
+        for (const name of Object.keys(imageScales)) {
+          const info = resolveImageInfo?.(name);
+          if (info?.id && info.imageBase64) images.set(info.id, base64ToBytes(info.imageBase64.replace(/^data:[^,]*,/, '')));
+        }
+        return new WebViewStage({ canvas, size: { width, height }, compositor: pageCompositor(), images, picture });
+      },
+    });
+  }
 
   let frameNumber = 0;
   let lastLayoutTree: any = null;
-  let lastTickNeedsFrame = false;
 
   function runTick(frameClock?: Parameters<typeof wasmHandle.runLoopTick>[0]): boolean {
     const tickBits = Number(wasmHandle.runLoopTick(frameClock) ?? 0);
     lastTickNeedsFrame = (tickBits & OP_TICK.NEEDS_FRAME) !== 0;
+    webViews?.pump();
     return lastTickNeedsFrame;
   }
 
@@ -6697,11 +6820,13 @@ export async function createBrowserFrameworkRuntime(
         width,
         height,
       },
-      children: [],
+      children: refusal === null ? [] : [refusalScene(refusal, theme.colorScheme, width, height)],
     };
     const laidOut = computeLayout(sceneInput, { x: 0, y: 0, width, height }, { theme });
+    svgRasterizer.rasterizeScene(laidOut, Math.max(activePreset.scale, globalThis.devicePixelRatio ?? 1));
     lastLayoutTree = laidOut;
     const accessibilityTree = buildAccessibilityTree(laidOut);
+    if (webViews) accessibilityTree?.children.push(...webViews.accessibility());
     const sceneHash = hashString(
       JSON.stringify({
         frameNumber,
@@ -6719,7 +6844,7 @@ export async function createBrowserFrameworkRuntime(
     return {
       target: 'swiftwasm-framework',
       screen: options.appName || 'framework',
-      scene: laidOut,
+      scene: webViews?.part(laidOut) ?? laidOut,
       accessibilityTree,
       frameNumber,
       sceneHash,
@@ -6825,12 +6950,21 @@ export async function createBrowserFrameworkRuntime(
     },
     setDevice(
       nextDevice: DevicePresetId | DevicePreset,
-      nextOrientation: ScreenOrientation = orientation
+      nextOrientation?: ScreenOrientation
     ): BrowserRenderResult {
       activePreset = toDevicePreset(nextDevice);
-      orientation = nextOrientation;
+      if (nextOrientation !== undefined) {
+        orientation = nextOrientation;
+      } else {
+        // The page's button for turning the device sets the device again and says only in its own state how it is held.
+        const held = pageOrientation();
+        if (held && (held === 'landscape') !== (orientation !== 'portrait')) {
+          orientation = held === 'landscape' ? 'landscapeRight' : 'portrait';
+        }
+      }
       width = orientation === 'portrait' ? activePreset.width : activePreset.height;
       height = orientation === 'portrait' ? activePreset.height : activePreset.width;
+      webViews?.forStage((stage) => stage.setSize(width, height));
       wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
       const needs = runTick();
       return buildFrame(undefined, needs);
@@ -6839,6 +6973,7 @@ export async function createBrowserFrameworkRuntime(
       orientation = nextOrientation;
       width = orientation === 'portrait' ? activePreset.width : activePreset.height;
       height = orientation === 'portrait' ? activePreset.height : activePreset.width;
+      webViews?.forStage((stage) => stage.setSize(width, height));
       wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
       const needs = runTick();
       return buildFrame(undefined, needs);
@@ -6848,6 +6983,7 @@ export async function createBrowserFrameworkRuntime(
         colorScheme: patch.colorScheme ?? theme.colorScheme,
         dynamicTypeScale: patch.dynamicTypeScale ?? theme.dynamicTypeScale,
       });
+      webViews?.setColorScheme(theme.colorScheme);
       wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
       const needs = runTick();
       return buildFrame(undefined, needs);
@@ -7140,7 +7276,7 @@ if (typeof window !== 'undefined') {
     LatestFrameQueue,
     SceneDeltaEncoder,
     compactDamageRects,
-    readImageDimensionsFromBytes,
+    readImageDimensionsFromBytes: encodedImageSize,
     encodePreviewImage,
     GPS_PRESETS,
     NETWORK_PRESETS,

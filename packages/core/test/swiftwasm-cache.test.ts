@@ -247,6 +247,22 @@ describe('SwiftWasm Streaming Compilation & IndexedDB Byte Cache (Unit)', () => 
     expect(instResult.instance).toBeInstanceOf(WebAssembly.Instance);
   });
 
+  it("compiles what streaming can't, and says why a module is invalid", async () => {
+    const serve = (bytes: Uint8Array, type: string) =>
+      loadSwiftWasmWithCache({
+        url: '/app.wasm',
+        fetchFn: (async () => new Response(bytes.slice(), { headers: { 'Content-Type': type } })) as unknown as typeof fetch,
+      });
+    const { module, telemetry } = await serve(MINIMAL_WASM_V2, 'text/plain');
+    expect(module).toBeInstanceOf(WebAssembly.Module);
+    expect(telemetry.streamingCompiled).toBe(false);
+
+    // A type section that is longer than the module.
+    const invalid = new Uint8Array([...MINIMAL_WASM_V1, 0x01, 0x05]);
+    const reason = await WebAssembly.compile(invalid).then(() => 'valid', (error: Error) => error.message);
+    await expect(serve(invalid, 'application/wasm')).rejects.toThrow(reason);
+  });
+
   it('invalidates stale cache entry and re-fetches fresh .wasm on ETag or SHA-256 mismatch', async () => {
     const cache = new MemoryWasmByteCache();
     let currentVersion: 1 | 2 = 1;

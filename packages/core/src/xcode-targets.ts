@@ -7,6 +7,9 @@
  * projects (iOS App + WidgetBundle / AppIntents / WatchApp / Test targets)
  * compile only the primary iOS application target's sources and `@main` entry
  * point without duplicate `@main` symbol collisions.
+ *
+ * XcodeGen projects that keep only `project.yml` in the repository are read into
+ * the same result, so callers don't need the generated `.xcodeproj`.
  */
 
 import fs from 'node:fs';
@@ -33,7 +36,38 @@ export interface ParsedXcodeTarget {
   sourceFiles: string[];
   /** Resolved absolute paths of synchronized root directories (Xcode 16 `PBXFileSystemSynchronizedRootGroup`). */
   synchronizedDirs: string[];
+  /** Build settings of the target on top of the project's, as written (see {@link expandBuildSetting}). */
+  buildSettings: XcodeBuildSettings;
+  /** Libraries and frameworks the target links by file, as absolute paths that may not exist. */
+  linkedFiles: string[];
+  /** Products of Swift packages the target links, by the package's name in an XcodeGen project. */
+  packageProducts?: Array<{ package: string; product: string }>;
+  /** Files and folders an XcodeGen project names for the target. */
+  listedSources?: ListedSource[];
+  /** Info.plist that XcodeGen writes for the target. */
+  infoProperties?: Record<string, unknown>;
+  /** Commands an XcodeGen project runs before it is generated and before the target is compiled, in order. */
+  prebuildCommands?: PrebuildCommand[];
 }
+
+export interface ListedSource {
+  /** As the project writes it. */
+  name: string;
+  /** Absolute path, which may not exist. */
+  path: string;
+  /** Copied into the app as it is. */
+  isResource: boolean;
+  /** The project says it may be missing. */
+  isOptional: boolean;
+}
+
+export interface PrebuildCommand {
+  shell: string;
+  script: string;
+}
+
+/** Setting name to its list of values; `$(inherited)` is already resolved. */
+export type XcodeBuildSettings = Record<string, string[]>;
 
 export interface ParsedXcodeTargetsResult {
   targets: ParsedXcodeTarget[];
@@ -298,21 +332,43 @@ export function parsePbxprojTargets(
     }
   }
 
-  // Map XCConfigurationList ID -> SDKROOT values from its XCBuildConfiguration children
+  const readConfiguration = (config: RawPbxObject): XcodeBuildSettings[] => {
+    const relativePath = extractPbxStringField(config.body, 'baseConfigurationReferenceRelativePath');
+    const anchorDir = syncGroupDirById.get(extractPbxStringField(config.body, 'baseConfigurationReferenceAnchor') ?? '');
+    const configFile =
+      relativePath && anchorDir
+        ? path.join(anchorDir, relativePath)
+        : fileRefPathById.get(extractPbxStringField(config.body, 'baseConfigurationReference') ?? '');
+    return [...(configFile ? [readXcconfig(configFile)] : []), parsePbxBuildSettings(config.body)];
+  };
+
+  // Map XCConfigurationList ID -> build settings and SDKROOT values from its XCBuildConfiguration children
   const sdkRootsByConfigList = new Map<string, string[]>();
+  const settingsByConfigList = new Map<string, XcodeBuildSettings[]>();
   for (const obj of objects.values()) {
     if (obj.isa === 'XCConfigurationList') {
       const configIds = extractPbxIdList(obj.body, 'buildConfigurations');
       const sdks: string[] = [];
-      for (const cfgId of configIds) {
-        const cfgObj = objects.get(cfgId);
-        if (!cfgObj || cfgObj.isa !== 'XCBuildConfiguration') continue;
+      const configs = configIds
+        .map((cfgId) => objects.get(cfgId))
+        .filter((cfg): cfg is RawPbxObject => cfg?.isa === 'XCBuildConfiguration');
+      for (const cfgObj of configs) {
         const sdkRoot = extractPbxStringField(cfgObj.body, 'SDKROOT');
         if (sdkRoot) sdks.push(sdkRoot);
       }
       sdkRootsByConfigList.set(obj.id, sdks);
+      // Xcode's Run action builds Debug unless the scheme says otherwise.
+      const runConfig =
+        configs.find((cfg) => extractPbxStringField(cfg.body, 'name') === 'Debug') ?? configs[0];
+      if (runConfig) settingsByConfigList.set(obj.id, readConfiguration(runConfig));
     }
   }
+
+  const project = Array.from(objects.values()).find((obj) => obj.isa === 'PBXProject');
+  const projectConfigListId = project
+    ? extractPbxStringField(project.body, 'buildConfigurationList')
+    : null;
+  const projectSettings = settingsByConfigList.get(projectConfigListId ?? '') ?? [];
 
   const targets: ParsedXcodeTarget[] = [];
   for (const obj of objects.values()) {
@@ -326,17 +382,18 @@ export function parsePbxprojTargets(
 
     const sourceFileSet = new Set<string>();
     const synchronizedDirs: string[] = [];
+    const linkedFiles: string[] = [];
 
     for (const phaseId of extractPbxIdList(obj.body, 'buildPhases')) {
       const phaseObj = objects.get(phaseId);
-      if (!phaseObj || phaseObj.isa !== 'PBXSourcesBuildPhase') continue;
+      if (phaseObj?.isa !== 'PBXSourcesBuildPhase' && phaseObj?.isa !== 'PBXFrameworksBuildPhase') continue;
       for (const buildFileId of extractPbxIdList(phaseObj.body, 'files')) {
         const fileRefId = buildFileRefById.get(buildFileId);
         if (!fileRefId) continue;
         const absPath = fileRefPathById.get(fileRefId);
-        if (absPath && absPath.endsWith('.swift')) {
-          sourceFileSet.add(absPath);
-        }
+        if (!absPath) continue;
+        if (phaseObj.isa === 'PBXFrameworksBuildPhase') linkedFiles.push(absPath);
+        else if (absPath.endsWith('.swift')) sourceFileSet.add(absPath);
       }
     }
 
@@ -357,9 +414,18 @@ export function parsePbxprojTargets(
       kind,
       sourceFiles: Array.from(sourceFileSet).sort((a, b) => a.localeCompare(b)),
       synchronizedDirs,
+      linkedFiles,
+      buildSettings: [...projectSettings, ...(settingsByConfigList.get(configListId ?? '') ?? [])].reduce(
+        mergeBuildSettings,
+        {}
+      ),
     });
   }
 
+  return separatePrimaryAppTarget(targets);
+}
+
+function separatePrimaryAppTarget(targets: ParsedXcodeTarget[]): ParsedXcodeTargetsResult {
   // Pick primary iOS application target (prefer ios-app, then any other application target)
   const primaryAppTarget =
     targets.find((t) => t.kind === 'ios-app') ??
@@ -387,6 +453,300 @@ export function parsePbxprojTargets(
     primarySourcePaths,
     excludedSourcePaths,
   };
+}
+
+/** Reads `buildSettings = { KEY = value; KEY = (a, b); "KEY[sdk=iphoneos*]" = value; }`. */
+function parsePbxBuildSettings(configBody: string): XcodeBuildSettings {
+  const start = /\bbuildSettings\s*=\s*\{/.exec(configBody);
+  if (!start) return {};
+  const open = start.index + start[0].length - 1;
+  const body = configBody.slice(open + 1, findMatchingBrace(configBody, open));
+  const entries: Array<[string, string[]]> = [];
+  const entryRe = /("(?:[^"\\]|\\.)*"|[A-Za-z_][\w.]*)\s*=\s*(\((?:[^()"]|"(?:[^"\\]|\\.)*")*\)|"(?:[^"\\]|\\.)*"|[^;"(]+)\s*;/g;
+  for (const [, key, raw] of body.matchAll(entryRe)) {
+    const elements = raw!.startsWith('(')
+      ? Array.from(raw!.slice(1, -1).matchAll(/"(?:[^"\\]|\\.)*"|[^\s,]+/g), ([element]) => element)
+      : [raw!];
+    entries.push([unquotePbxValue(key!), elements.flatMap((element) => splitBuildSettingList(unquotePbxValue(element)))]);
+  }
+  return applyConditions(entries);
+}
+
+/** Reads `KEY = value` and `#include "other.xcconfig"` lines of a file, which may not exist. */
+function readXcconfig(filePath: string, readers: readonly string[] = []): XcodeBuildSettings {
+  if (readers.includes(filePath) || !fs.existsSync(filePath)) return {};
+  let included: XcodeBuildSettings = {};
+  const entries: Array<[string, string[]]> = [];
+  for (const line of fs.readFileSync(filePath, 'utf8').split('\n')) {
+    // Everything behind // is a comment, also in quotes: that's why URLs in these files need a trick.
+    const text = line.replace(/\/\/.*/, '').trim();
+    const include = /^#include\??\s*"([^"]+)"/.exec(text)?.[1];
+    if (include) {
+      const file = path.resolve(path.dirname(filePath), include);
+      included = { ...included, ...readXcconfig(file, [...readers, filePath]) };
+      continue;
+    }
+    const [, key, value] = /^([A-Za-z_]\w*(?:\[[^\]]*\])*)\s*=\s*(.*?);?$/.exec(text) ?? [];
+    if (key) entries.push([key, splitBuildSettingList(value!)]);
+  }
+  return mergeBuildSettings(included, applyConditions(entries));
+}
+
+/** OpenPeach stands in for the simulator that Xcode's Run action uses, with the names Xcode gives it. */
+const RUN_DESTINATION = { sdk: 'iphonesimulator', arch: 'arm64', config: 'Debug' } as const;
+
+/** `KEY[sdk=iphonesimulator*]` replaces `KEY` where the condition holds, and may name it as `$(inherited)`. */
+function applyConditions(entries: ReadonlyArray<readonly [string, string[]]>): XcodeBuildSettings {
+  const settings: XcodeBuildSettings = {};
+  const conditional: XcodeBuildSettings = {};
+  for (const [key, values] of entries) {
+    const [name, ...conditions] = key.split('[');
+    if (conditions.length === 0) settings[name!] = values;
+    else if (conditions.join(',').replace(/\]/g, '').split(',').every(isMetByRunDestination)) conditional[name!] = values;
+  }
+  for (const [name, values] of Object.entries(conditional)) {
+    settings[name] = values.flatMap((value) => (isInherited(value) ? (settings[name] ?? [value]) : [value]));
+  }
+  return settings;
+}
+
+function isMetByRunDestination(condition: string): boolean {
+  const [name, pattern = ''] = condition.split('=').map((part) => part.trim());
+  const actual = Object.entries(RUN_DESTINATION).find(([key]) => key === name)?.[1];
+  return actual !== undefined && new Bun.Glob(pattern).match(actual);
+}
+
+function isInherited(value: string): boolean {
+  return /^\$[({]inherited[)}]$/.test(value);
+}
+
+/** Splits a setting at spaces the way Xcode does: quotes group words, a backslash keeps the next character. */
+function splitBuildSettingList(value: string): string[] {
+  return Array.from(value.matchAll(/(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+/g), ([word]) =>
+    word.replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g, (_, double?: string, single?: string) => double ?? single ?? '')
+      .replace(/\\(.)/g, '$1')
+  );
+}
+
+function mergeBuildSettings(base: XcodeBuildSettings, own: XcodeBuildSettings): XcodeBuildSettings {
+  const merged: XcodeBuildSettings = { ...base };
+  for (const [key, values] of Object.entries(own)) {
+    merged[key] = values.flatMap((value) => (isInherited(value) ? (base[key] ?? []) : [value]));
+  }
+  return merged;
+}
+
+/**
+ * Values of a build setting with `$(NAME)` and `${NAME}` replaced by the project directory, other
+ * settings, or the environment. Values that name something nobody defines are left out.
+ */
+export function expandBuildSetting(
+  settings: XcodeBuildSettings,
+  name: string,
+  projectRootDir: string,
+  env: Record<string, string | undefined> = process.env,
+  resolving: ReadonlySet<string> = new Set()
+): string[] {
+  const rootDir = path.resolve(projectRootDir);
+  const lookUp = (variable: string): string | null => {
+    if (variable === 'SRCROOT' || variable === 'PROJECT_DIR' || variable === 'SOURCE_ROOT') return rootDir;
+    if (variable === 'PLATFORM_NAME') return RUN_DESTINATION.sdk;
+    if (variable === 'EFFECTIVE_PLATFORM_NAME') return `-${RUN_DESTINATION.sdk}`;
+    if (variable === 'CONFIGURATION') return RUN_DESTINATION.config;
+    if (resolving.has(variable)) return null;
+    if (settings[variable]) {
+      const nested = new Set([...resolving, variable]);
+      return expandBuildSetting(settings, variable, rootDir, env, nested).join(' ');
+    }
+    return env[variable] ?? null;
+  };
+  return (settings[name] ?? []).flatMap((value) => {
+    let isKnown = true;
+    const expanded = value.replace(/\$(?:\((\w+)\)|\{(\w+)\})/g, (_, round?: string, curly?: string) => {
+      const replacement = lookUp(round ?? curly ?? '');
+      if (replacement === null) isKnown = false;
+      return replacement ?? '';
+    });
+    return isKnown && expanded.length > 0 ? [expanded] : [];
+  });
+}
+
+type YamlMap = Record<string, unknown>;
+
+function asMap(value: unknown): YamlMap {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as YamlMap) : {};
+}
+
+function asList(value: unknown): unknown[] {
+  if (value === undefined || value === null) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+/** XcodeGen puts a target on top of its templates: maps merge, lists append, the rest is replaced. */
+function mergeYaml(base: unknown, own: unknown): unknown {
+  if (Array.isArray(base) && Array.isArray(own)) return [...base, ...own];
+  if (Array.isArray(own) || typeof own !== 'object' || own === null) return own ?? base;
+  const merged: YamlMap = { ...asMap(base) };
+  for (const [key, value] of Object.entries(own)) merged[key] = mergeYaml(merged[key], value);
+  return merged;
+}
+
+/**
+ * XcodeGen's `settings`: either plain settings, or `groups`, `base` and `configs`, where a later one
+ * replaces an earlier. `$(inherited)` stays, since it means the level above in the Xcode project.
+ */
+function readXcodeGenSettings(spec: YamlMap, value: unknown): XcodeBuildSettings {
+  const settings = asMap(value);
+  const isPlain = !('base' in settings || 'configs' in settings || 'groups' in settings);
+  const plain = isPlain ? settings : asMap(settings.base);
+  const configs = asMap(settings.configs);
+  const debug = Object.entries(configs).find(([name]) => name.toLowerCase() === 'debug')?.[1];
+  const entries: Array<[string, string[]]> = [];
+  for (const group of asList(settings.groups)) {
+    entries.push(...Object.entries(readXcodeGenSettings(spec, asMap(spec.settingGroups)[String(group)])));
+  }
+  for (const [key, raw] of [...Object.entries(plain), ...Object.entries(isPlain ? {} : asMap(debug))]) {
+    entries.push([key, asList(raw).flatMap((item) => splitBuildSettingList(String(item)))]);
+  }
+  return applyConditions(entries);
+}
+
+/** XcodeGen's `configFiles`: the .xcconfig file below the settings, for each configuration. */
+function readXcodeGenConfigFile(value: unknown, rootDir: string): XcodeBuildSettings {
+  const file = Object.entries(asMap(value)).find(([name]) => name.toLowerCase() === 'debug')?.[1];
+  return typeof file === 'string' ? readXcconfig(path.resolve(rootDir, file)) : {};
+}
+
+/** `SDKROOT` that Xcode gives each XcodeGen platform. */
+const XCODEGEN_PLATFORM_SDKS: Readonly<Record<string, string>> = {
+  iOS: 'iphoneos',
+  macOS: 'macosx',
+  tvOS: 'appletvos',
+  watchOS: 'watchos',
+  visionOS: 'xros',
+};
+
+/** What XcodeGen's SettingPresets/Configs/debug.yml says about the code that is compiled. */
+const XCODEGEN_DEBUG_PRESET: XcodeBuildSettings = { SWIFT_ACTIVE_COMPILATION_CONDITIONS: ['DEBUG'] };
+
+/** Properties that XcodeGen's InfoPlistGenerator writes for an app before the project's own. */
+const XCODEGEN_INFO_DEFAULTS: Readonly<Record<string, string>> = {
+  CFBundleIdentifier: '$(PRODUCT_BUNDLE_IDENTIFIER)',
+  CFBundleInfoDictionaryVersion: '6.0',
+  CFBundleName: '$(PRODUCT_NAME)',
+  CFBundleExecutable: '$(EXECUTABLE_NAME)',
+  CFBundleDevelopmentRegion: '$(DEVELOPMENT_LANGUAGE)',
+  CFBundleShortVersionString: '1.0',
+  CFBundleVersion: '1',
+  CFBundlePackageType: 'APPL',
+};
+
+/** XcodeGen's `preGenCommand` and `preBuildScripts`, the only commands a project declares for every build. */
+function readPrebuildCommands(spec: YamlMap, target: YamlMap, rootDir: string): PrebuildCommand[] {
+  const { preGenCommand } = asMap(spec.options);
+  const scripts = asList(target.preBuildScripts ?? target.prebuildScripts).flatMap((one): PrebuildCommand[] => {
+    const { path: file, script, shell } = asMap(one);
+    const said = typeof file === 'string' ? fs.existsSync(path.resolve(rootDir, file)) && fs.readFileSync(path.resolve(rootDir, file), 'utf8') : script;
+    return typeof said === 'string' ? [{ shell: typeof shell === 'string' ? shell : '/bin/sh', script: said }] : [];
+  });
+  return typeof preGenCommand === 'string' ? [{ shell: '/bin/sh', script: preGenCommand }, ...scripts] : scripts;
+}
+
+/**
+ * Parses the targets of an XcodeGen `project.yml` (strictly read-only). `include` files aren't followed.
+ */
+export function parseXcodeGenTargets(
+  projectYaml: string,
+  projectRootDir: string
+): ParsedXcodeTargetsResult {
+  const rootDir = path.resolve(projectRootDir);
+  const spec = asMap(Bun.YAML.parse(projectYaml));
+  const templates = asMap(spec.targetTemplates);
+  const withTemplates = (value: unknown): YamlMap =>
+    asMap(
+      asList(asMap(value).templates).reduceRight(
+        (merged, name) => mergeYaml(withTemplates(templates[String(name)]), merged),
+        value
+      )
+    );
+
+  const { settingPresets = 'all' } = asMap(spec.options);
+  const projectSettings = [
+    readXcodeGenConfigFile(spec.configFiles, rootDir),
+    readXcodeGenSettings(spec, spec.settings),
+  ].reduce(mergeBuildSettings, settingPresets === 'all' || settingPresets === 'project' ? XCODEGEN_DEBUG_PRESET : {});
+  const targets = Object.entries(asMap(spec.targets)).map(([name, value]): ParsedXcodeTarget => {
+    const target = withTemplates(value);
+    const productType = `com.apple.product-type.${String(target.type ?? '')}`;
+    const sdkRoots = asList(target.platform).flatMap(
+      (platform) => XCODEGEN_PLATFORM_SDKS[String(platform)] ?? []
+    );
+    const sourceFiles = asList(target.sources).flatMap((source) => {
+      const { path: sourcePath, excludes } =
+        typeof source === 'string' ? { path: source, excludes: [] } : asMap(source);
+      if (typeof sourcePath !== 'string') return [];
+      const fullPath = path.resolve(rootDir, sourcePath);
+      if (fullPath.endsWith('.swift')) return fs.existsSync(fullPath) ? [fullPath] : [];
+      const excluded = asList(excludes).map((pattern) => new Bun.Glob(String(pattern)));
+      return collectSwiftFilesInDir(fullPath).filter((file) => {
+        const relative = path.relative(fullPath, file);
+        return !excluded.some((glob) => glob.match(relative));
+      });
+    });
+    const listedSources = asList(target.sources).flatMap((source): ListedSource[] => {
+      const { path: name, buildPhase, optional } = typeof source === 'string' ? asMap({ path: source }) : asMap(source);
+      if (typeof name !== 'string') return [];
+      const isResource = buildPhase === 'resources' || (buildPhase === undefined && name.endsWith('.xcassets'));
+      return [{ name, path: path.resolve(rootDir, name), isResource, isOptional: optional === true }];
+    });
+    return {
+      id: name,
+      name,
+      productName: name,
+      productType,
+      listedSources,
+      prebuildCommands: readPrebuildCommands(spec, target, rootDir),
+      ...(target.info ? { infoProperties: { ...XCODEGEN_INFO_DEFAULTS, ...asMap(asMap(target.info).properties) } } : {}),
+      kind: classifyXcodeTarget(productType, name, sdkRoots),
+      sourceFiles: Array.from(new Set(sourceFiles)).sort((a, b) => a.localeCompare(b)),
+      synchronizedDirs: [],
+      buildSettings: [
+        readXcodeGenConfigFile(target.configFiles, rootDir),
+        readXcodeGenSettings(spec, target.settings),
+      ].reduce(mergeBuildSettings, projectSettings),
+      linkedFiles: asList(target.dependencies).flatMap((dependency) => {
+        const { framework } = asMap(dependency);
+        return typeof framework === 'string' ? [path.resolve(rootDir, framework)] : [];
+      }),
+      packageProducts: asList(target.dependencies).flatMap((dependency) => {
+        const { package: name, product, products } = asMap(dependency);
+        if (typeof name !== 'string') return [];
+        const named = asList(products ?? product);
+        return (named.length > 0 ? named : [name]).map((one) => ({ package: name, product: String(one) }));
+      }),
+    };
+  });
+  return separatePrimaryAppTarget(targets);
+}
+
+/** A package of an XcodeGen `project.yml`, with its fields as written. */
+export interface XcodeGenPackage {
+  name: string;
+  /** Address of a remote package. */
+  url?: string;
+  /** Folder of a local package. */
+  path?: string;
+  traits?: string[];
+  fields: Record<string, string>;
+}
+
+export function parseXcodeGenPackages(projectYaml: string): XcodeGenPackage[] {
+  return Object.entries(asMap(asMap(Bun.YAML.parse(projectYaml)).packages)).map(([name, value]) => {
+    const { traits, ...rest } = asMap(value);
+    const fields = Object.fromEntries(Object.entries(rest).map(([key, field]) => [key, String(field)]));
+    const url = fields.url ?? (fields.github ? `https://github.com/${fields.github}` : undefined);
+    return { name, url, path: fields.path, traits: traits === undefined ? undefined : asList(traits).map(String), fields };
+  });
 }
 
 const NON_APP_MAIN_CONFORMANCE_RE =
