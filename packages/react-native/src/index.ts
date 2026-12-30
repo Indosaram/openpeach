@@ -1932,6 +1932,8 @@ class ExpoGlobalSharedRef extends ExpoGlobalSharedObject {
   nativeRefType = 'unknown';
 }
 
+/** Modules `createDefaultExpoNativeModule` gives real values. Any other name gets a stand-in with no-op methods. */
+const IMPLEMENTED_EXPO_MODULES = new Set(['ExpoLinking', 'ExpoLocalization']);
 const expoDefaultModuleCache = new Map<string, Record<string, unknown>>();
 
 function createDefaultExpoNativeModule(moduleName: string): Record<string, unknown> {
@@ -1983,7 +1985,7 @@ const expoModulesProxy = new Proxy(
       return NativeModules[prop] ?? createDefaultExpoNativeModule(prop);
     },
     has(_target, prop) {
-      return typeof prop === 'string';
+      return typeof prop === 'string' && (NativeModules[prop] !== undefined || IMPLEMENTED_EXPO_MODULES.has(prop));
     },
   },
 );
