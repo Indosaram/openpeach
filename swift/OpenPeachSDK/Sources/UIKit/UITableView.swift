@@ -96,6 +96,9 @@ open class UITableViewCell: UIView {
 
     private let _accessoryLabel = UILabel()
     private var _defaultBackgroundColor: UIColor?
+    internal weak var _owningTableView: UITableView?
+    internal var _tableRowTapRecognizer: UITapGestureRecognizer?
+    internal var _tableRowIndexPath: IndexPath?
 
     public required init(style: CellStyle, reuseIdentifier: String?) {
         self.style = style
@@ -179,6 +182,7 @@ open class UITableViewCell: UIView {
         imageView?.image = nil
         accessoryType = .none
         accessoryView = nil
+        separatorInset = nil
     }
 
     private func _updateAccessoryIndicator() {
@@ -474,17 +478,60 @@ open class UITableView: UIScrollView {
 
     // MARK: - Internal State
 
+    private struct _RowLayout {
+        let section: Int
+        let row: Int
+        let minY: CGFloat
+        let maxY: CGFloat
+        let localY: CGFloat
+        let x: CGFloat
+        let width: CGFloat
+        let height: CGFloat
+        let hasSeparator: Bool
+    }
+
     private var _registeredClasses: [String: UITableViewCell.Type] = [:]
     private var _reusePool: [String: [UITableViewCell]] = [:]
 
     private var _sectionRowCounts: [Int] = []
+    private var _sectionRowStartIndex: [Int] = []
     private var _sectionRects: [CGRect] = []
-    private var _rowRects: [IndexPath: CGRect] = [:]
+    private var _sectionCardContainers: [UIView?] = []
+    private var _rowLayouts: [_RowLayout] = []
+    private var _mountedRowRange: Range<Int> = 0..<0
     private var _cellsByIndexPath: [IndexPath: UITableViewCell] = [:]
+    private var _separatorsByIndexPath: [IndexPath: UIView] = [:]
+    private var _separatorReusePool: [UIView] = []
     private var _orderedIndexPaths: [IndexPath] = []
     private var _decorationViews: [UIView] = []
     private var _selectedIndexPaths: [IndexPath] = []
     private var _needsReload: Bool = true
+    private var _isSyncingVisibleCells: Bool = false
+
+    // MARK: - Bounds & Frame Observation
+
+    open override var bounds: CGRect {
+        get { super.bounds }
+        set {
+            let oldBounds = super.bounds
+            super.bounds = newValue
+            guard !_needsReload, !_rowLayouts.isEmpty else { return }
+            if newValue.size != oldBounds.size || newValue.origin.y != oldBounds.origin.y {
+                _syncVisibleCells()
+            }
+        }
+    }
+
+    open override var frame: CGRect {
+        get { super.frame }
+        set {
+            let oldSize = super.bounds.size
+            super.frame = newValue
+            let newSize = super.bounds.size
+            guard !_needsReload, !_rowLayouts.isEmpty, newSize.height != oldSize.height else { return }
+            _syncVisibleCells()
+        }
+    }
 
     // MARK: - Initialization
 
@@ -566,6 +613,9 @@ open class UITableView: UIScrollView {
     }
 
     open func indexPath(for cell: UITableViewCell) -> IndexPath? {
+        if cell._owningTableView === self, let ip = cell._tableRowIndexPath, _cellsByIndexPath[ip] === cell {
+            return ip
+        }
         for (ip, candidate) in _cellsByIndexPath where candidate === cell {
             return ip
         }
@@ -578,13 +628,50 @@ open class UITableView: UIScrollView {
     }
 
     open func rectForRow(at indexPath: IndexPath) -> CGRect {
-        _rowRects[indexPath] ?? .zero
+        guard let flatIndex = _flatIndex(for: indexPath) else { return .zero }
+        let entry = _rowLayouts[flatIndex]
+        return CGRect(x: entry.x, y: entry.minY, width: entry.width, height: entry.height)
+    }
+
+    open func scrollToRow(at indexPath: IndexPath, at scrollPosition: ScrollPosition, animated: Bool) {
+        guard let flatIndex = _flatIndex(for: indexPath) else { return }
+        let entry = _rowLayouts[flatIndex]
+        let viewH = bounds.height
+        let targetY: CGFloat
+        switch scrollPosition {
+        case .top:
+            targetY = entry.minY
+        case .middle:
+            targetY = (entry.minY + entry.maxY) * 0.5 - viewH * 0.5
+        case .bottom:
+            targetY = entry.maxY - viewH
+        case .none:
+            if entry.minY < contentOffset.y {
+                targetY = entry.minY
+            } else if entry.maxY > contentOffset.y + viewH {
+                targetY = entry.maxY - viewH
+            } else {
+                targetY = contentOffset.y
+            }
+        }
+        let minY = minimumContentOffset.y
+        let maxY = maximumContentOffset.y
+        let clampedY = min(max(targetY, minY), maxY)
+        setContentOffset(CGPoint(x: contentOffset.x, y: clampedY), animated: animated)
+    }
+
+    private func _flatIndex(for indexPath: IndexPath) -> Int? {
+        let s = indexPath.section
+        let r = indexPath.row
+        guard s >= 0 && s < _sectionRowCounts.count && r >= 0 && r < _sectionRowCounts[s] else {
+            return nil
+        }
+        return _sectionRowStartIndex[s] + r
     }
 
     // MARK: - Selection
 
     open func selectRow(at indexPath: IndexPath?, animated: Bool, scrollPosition: ScrollPosition) {
-        _ = scrollPosition
         guard allowsSelection, let indexPath else { return }
         if !allowsMultipleSelection {
             for prev in _selectedIndexPaths where prev != indexPath {
@@ -596,6 +683,9 @@ open class UITableView: UIScrollView {
             _selectedIndexPaths.append(indexPath)
         }
         _cellsByIndexPath[indexPath]?.setSelected(true, animated: animated)
+        if scrollPosition != .none {
+            scrollToRow(at: indexPath, at: scrollPosition, animated: animated)
+        }
     }
 
     open func deselectRow(at indexPath: IndexPath, animated: Bool) {
@@ -605,7 +695,7 @@ open class UITableView: UIScrollView {
 
     /// Programmatically simulates tapping a row (selects it and notifies `tableView(_:didSelectRowAt:)`).
     public func triggerRowTap(at indexPath: IndexPath) {
-        guard allowsSelection, _cellsByIndexPath[indexPath] != nil else { return }
+        guard allowsSelection, _flatIndex(for: indexPath) != nil else { return }
         selectRow(at: indexPath, animated: false, scrollPosition: .none)
         _activeTableDelegate?.tableView(self, didSelectRowAt: indexPath)
     }
@@ -629,19 +719,28 @@ open class UITableView: UIScrollView {
 
     private func _clearRenderedViews() {
         for cell in _cellsByIndexPath.values {
+            cell._tableRowIndexPath = nil
             cell.removeFromSuperview()
             if let id = cell.reuseIdentifier {
                 _reusePool[id, default: []].append(cell)
             }
         }
-        _cellsByIndexPath.removeAll()
-        _orderedIndexPaths.removeAll()
-        _rowRects.removeAll()
-        _sectionRects.removeAll()
+        _cellsByIndexPath.removeAll(keepingCapacity: true)
+        for sep in _separatorsByIndexPath.values {
+            sep.removeFromSuperview()
+            _separatorReusePool.append(sep)
+        }
+        _separatorsByIndexPath.removeAll(keepingCapacity: true)
+        _orderedIndexPaths.removeAll(keepingCapacity: true)
+        _rowLayouts.removeAll(keepingCapacity: true)
+        _sectionRowStartIndex.removeAll(keepingCapacity: true)
+        _sectionRects.removeAll(keepingCapacity: true)
+        _sectionCardContainers.removeAll(keepingCapacity: true)
+        _mountedRowRange = 0..<0
         for v in _decorationViews {
             v.removeFromSuperview()
         }
-        _decorationViews.removeAll()
+        _decorationViews.removeAll(keepingCapacity: true)
     }
 
     private func _rebuildTable() {
@@ -656,10 +755,28 @@ open class UITableView: UIScrollView {
         let sections = max(0, ds.numberOfSections(in: self))
         _sectionRowCounts = (0..<sections).map { max(0, ds.tableView(self, numberOfRowsInSection: $0)) }
 
+        var totalRows = 0
+        _sectionRowStartIndex.reserveCapacity(sections)
+        for count in _sectionRowCounts {
+            _sectionRowStartIndex.append(totalRows)
+            totalRows += count
+        }
+        _rowLayouts.reserveCapacity(totalRows)
+        _sectionRects.reserveCapacity(sections)
+        _sectionCardContainers.reserveCapacity(sections)
+
         let width = bounds.width > 0 ? bounds.width : UIScreen.main.bounds.width
         let horizontalMargin: CGFloat = (style == .insetGrouped) ? 16 : 0
         let contentWidth = max(0, width - horizontalMargin * 2)
         let sectionGap: CGFloat = (style == .plain) ? 0 : sectionSpacing
+        let delegate = _activeTableDelegate
+        let defaultRowH: CGFloat = (rowHeight != UITableView.automaticDimension && rowHeight > 0)
+            ? rowHeight
+            : estimatedRowHeight
+        let singleLineSep = (separatorStyle == .singleLine)
+        let isPlain = (style == .plain)
+        let isInsetGrouped = (style == .insetGrouped)
+        let sepFlowH = separatorFlowHeight
 
         var cursorY: CGFloat = 0
 
@@ -672,11 +789,11 @@ open class UITableView: UIScrollView {
 
         var prevSectionHadFooter = false
         for section in 0..<sections {
-            let customHeader = _activeTableDelegate?.tableView(self, viewForHeaderInSection: section)
+            let customHeader = delegate?.tableView(self, viewForHeaderInSection: section)
             let headerTitle = ds.tableView(self, titleForHeaderInSection: section)
             let hasHeader = (customHeader != nil) || (headerTitle != nil && !(headerTitle!.isEmpty))
 
-            if style != .plain {
+            if !isPlain {
                 if section == 0 && cursorY == 0 {
                     cursorY += firstSectionTopInset
                 } else if section > 0 && !prevSectionHadFooter {
@@ -687,22 +804,22 @@ open class UITableView: UIScrollView {
 
             // Section Header
             if let customHeader {
-                let delegateH = _activeTableDelegate?.tableView(self, heightForHeaderInSection: section) ?? UITableView.automaticDimension
+                let delegateH = delegate?.tableView(self, heightForHeaderInSection: section) ?? UITableView.automaticDimension
                 let h = delegateH != UITableView.automaticDimension ? delegateH : max(sectionHeaderHeight, customHeader.frame.height)
                 customHeader.frame = CGRect(x: horizontalMargin, y: cursorY, width: contentWidth, height: h)
                 addSubview(customHeader)
                 _decorationViews.append(customHeader)
                 cursorY += h
             } else if let headerTitle, !headerTitle.isEmpty {
-                let delegateH = _activeTableDelegate?.tableView(self, heightForHeaderInSection: section) ?? UITableView.automaticDimension
+                let delegateH = delegate?.tableView(self, heightForHeaderInSection: section) ?? UITableView.automaticDimension
                 let h = delegateH != UITableView.automaticDimension ? delegateH : max(28, sectionHeaderHeight)
                 let headerView = UIView(frame: CGRect(x: horizontalMargin, y: cursorY, width: contentWidth, height: h))
-                headerView.backgroundColor = (style == .plain) ? .secondarySystemBackground : .clear
-                let lblY: CGFloat = (style != .plain && !uppercasesSectionHeaders) ? max(0, h - sectionHeaderTitleBottomOffset) : 0
-                let lblH: CGFloat = (style != .plain && !uppercasesSectionHeaders) ? min(20, h) : h
+                headerView.backgroundColor = isPlain ? .secondarySystemBackground : .clear
+                let lblY: CGFloat = (!isPlain && !uppercasesSectionHeaders) ? max(0, h - sectionHeaderTitleBottomOffset) : 0
+                let lblH: CGFloat = (!isPlain && !uppercasesSectionHeaders) ? min(20, h) : h
                 let lbl = UILabel(frame: CGRect(x: 20, y: lblY, width: max(0, contentWidth - 40), height: lblH))
-                lbl.text = (style == .plain || !uppercasesSectionHeaders) ? headerTitle : headerTitle.uppercased()
-                lbl.font = sectionHeaderFont ?? .systemFont(ofSize: 13, weight: style == .plain ? .semibold : .regular)
+                lbl.text = (isPlain || !uppercasesSectionHeaders) ? headerTitle : headerTitle.uppercased()
+                lbl.font = sectionHeaderFont ?? .systemFont(ofSize: 13, weight: isPlain ? .semibold : .regular)
                 lbl.textColor = .secondaryLabel
                 headerView.addSubview(lbl)
                 addSubview(headerView)
@@ -713,7 +830,7 @@ open class UITableView: UIScrollView {
             let rows = _sectionRowCounts[section]
             let cardStartY = cursorY
             var sectionCardContainer: UIView?
-            if style == .insetGrouped && rows > 0 {
+            if isInsetGrouped && rows > 0 {
                 let card = UIView()
                 card.backgroundColor = .secondarySystemGroupedBackground
                 card.layer.cornerRadius = sectionCardCornerRadius
@@ -722,63 +839,34 @@ open class UITableView: UIScrollView {
                 _decorationViews.append(card)
                 sectionCardContainer = card
             }
+            _sectionCardContainers.append(sectionCardContainer)
 
+            // Fast geometry pass: compute every row's exact frame without instantiating cells.
             var localY: CGFloat = 0
             for row in 0..<rows {
-                let ip = IndexPath(row: row, section: section)
-                let delegateH = _activeTableDelegate?.tableView(self, heightForRowAt: ip) ?? UITableView.automaticDimension
                 let cellH: CGFloat
-                if delegateH != UITableView.automaticDimension && delegateH > 0 {
-                    cellH = delegateH
-                } else if rowHeight != UITableView.automaticDimension && rowHeight > 0 {
-                    cellH = rowHeight
+                if let delegate {
+                    let delegateH = delegate.tableView(self, heightForRowAt: IndexPath(row: row, section: section))
+                    cellH = (delegateH != UITableView.automaticDimension && delegateH > 0) ? delegateH : defaultRowH
                 } else {
-                    cellH = estimatedRowHeight
+                    cellH = defaultRowH
                 }
 
-                let cell = ds.tableView(self, cellForRowAt: ip)
-                let globalRect = CGRect(x: horizontalMargin, y: cursorY, width: contentWidth, height: cellH)
-                _rowRects[ip] = globalRect
-                _cellsByIndexPath[ip] = cell
-                _orderedIndexPaths.append(ip)
+                let hasSep = singleLineSep && (isPlain || row < rows - 1)
+                _rowLayouts.append(_RowLayout(
+                    section: section,
+                    row: row,
+                    minY: cursorY,
+                    maxY: cursorY + cellH,
+                    localY: localY,
+                    x: horizontalMargin,
+                    width: contentWidth,
+                    height: cellH,
+                    hasSeparator: hasSep
+                ))
 
-                if let card = sectionCardContainer {
-                    cell.frame = CGRect(x: 0, y: localY, width: contentWidth, height: cellH)
-                    card.addSubview(cell)
-                } else {
-                    cell.frame = globalRect
-                    addSubview(cell)
-                }
-
-                cell.setSelected(_selectedIndexPaths.contains(ip), animated: false)
-                cell.layoutIfNeeded()
-
-                let tap = UITapGestureRecognizer { [weak self] _ in
-                    self?.triggerRowTap(at: ip)
-                }
-                cell.addGestureRecognizer(tap)
-
-                // Hairline separator between rows
-                let hasSep = separatorStyle == .singleLine && (style == .plain || row < rows - 1)
-                if hasSep {
-                    let effectiveSepInset = cell.separatorInset ?? separatorInset
-                    let sepH: CGFloat = separatorFlowHeight > 0 ? separatorFlowHeight : 0.5
-                    let sepY = (sectionCardContainer != nil ? localY : cursorY) + cellH - (separatorFlowHeight > 0 ? 0 : 0.5)
-                    let sepX = (sectionCardContainer != nil ? 0 : horizontalMargin) + effectiveSepInset.left
-                    let sepW = max(0, contentWidth - effectiveSepInset.left - effectiveSepInset.right)
-                    let sep = UIView(frame: CGRect(x: sepX, y: sepY, width: sepW, height: sepH))
-                    sep.backgroundColor = separatorColor ?? .separator
-                    sep.isUserInteractionEnabled = false
-                    if let card = sectionCardContainer {
-                        card.addSubview(sep)
-                    } else {
-                        addSubview(sep)
-                        _decorationViews.append(sep)
-                    }
-                }
-
-                let extraSep: CGFloat = (hasSep && separatorFlowHeight > 0) ? separatorFlowHeight : 0
-                let lastRowExtra: CGFloat = (!hasSep && style == .insetGrouped && separatorFlowHeight > 0 && (cellH <= 51.5 || cellH >= 65)) ? separatorFlowHeight : 0
+                let extraSep: CGFloat = (hasSep && sepFlowH > 0) ? sepFlowH : 0
+                let lastRowExtra: CGFloat = (!hasSep && isInsetGrouped && sepFlowH > 0 && (cellH <= 51.5 || cellH >= 65)) ? sepFlowH : 0
                 cursorY += cellH + extraSep + lastRowExtra
                 localY += cellH + extraSep + lastRowExtra
             }
@@ -788,17 +876,17 @@ open class UITableView: UIScrollView {
             }
 
             // Section Footer
-            let customFooter = _activeTableDelegate?.tableView(self, viewForFooterInSection: section)
+            let customFooter = delegate?.tableView(self, viewForFooterInSection: section)
             let footerTitle = ds.tableView(self, titleForFooterInSection: section)
             if let customFooter {
-                let delegateH = _activeTableDelegate?.tableView(self, heightForFooterInSection: section) ?? UITableView.automaticDimension
+                let delegateH = delegate?.tableView(self, heightForFooterInSection: section) ?? UITableView.automaticDimension
                 let h = delegateH != UITableView.automaticDimension ? delegateH : max(sectionFooterHeight, customFooter.frame.height)
                 customFooter.frame = CGRect(x: horizontalMargin, y: cursorY, width: contentWidth, height: h)
                 addSubview(customFooter)
                 _decorationViews.append(customFooter)
                 cursorY += h
             } else if let footerTitle, !footerTitle.isEmpty {
-                let delegateH = _activeTableDelegate?.tableView(self, heightForFooterInSection: section) ?? UITableView.automaticDimension
+                let delegateH = delegate?.tableView(self, heightForFooterInSection: section) ?? UITableView.automaticDimension
                 let labelW = max(0, contentWidth - 40)
                 let lbl = UILabel(frame: CGRect(x: 20, y: 11, width: labelW, height: 18))
                 lbl.text = footerTitle
@@ -835,9 +923,191 @@ open class UITableView: UIScrollView {
         }
 
         contentSize = CGSize(width: width, height: cursorY)
+        _syncVisibleCells()
+    }
+
+    private func _visibleRowRange() -> Range<Int> {
+        let total = _rowLayouts.count
+        guard total > 0 else { return 0..<0 }
+
+        let visibleHeight = bounds.height
+        // Unframed tables (e.g. `UITableView()` in unit tests) have no viewport height to clip against.
+        guard visibleHeight > 0 else { return 0..<total }
+
+        let baseRowH = (rowHeight != UITableView.automaticDimension && rowHeight > 0) ? rowHeight : estimatedRowHeight
+        let overscan = max(baseRowH * 2, 120)
+        let visMinY = bounds.origin.y - overscan
+        let visMaxY = bounds.origin.y + visibleHeight + overscan
+
+        // Binary search for the first row whose bottom edge exceeds visMinY.
+        var lo = 0
+        var hi = total
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if _rowLayouts[mid].maxY <= visMinY {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let firstIdx = lo
+
+        // Binary search for the first row at or after firstIdx whose top edge reaches visMaxY.
+        lo = firstIdx
+        hi = total
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if _rowLayouts[mid].minY < visMaxY {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let endIdx = lo
+
+        return firstIdx..<endIdx
+    }
+
+    private func _recycleRow(at flatIndex: Int) {
+        let entry = _rowLayouts[flatIndex]
+        let ip = IndexPath(row: entry.row, section: entry.section)
+        if let cell = _cellsByIndexPath.removeValue(forKey: ip) {
+            cell._tableRowIndexPath = nil
+            cell.removeFromSuperview()
+            if let id = cell.reuseIdentifier {
+                _reusePool[id, default: []].append(cell)
+            }
+        }
+        if let sep = _separatorsByIndexPath.removeValue(forKey: ip) {
+            sep.removeFromSuperview()
+            _separatorReusePool.append(sep)
+        }
+    }
+
+    private func _mountRow(at flatIndex: Int, dataSource ds: any UITableViewDataSource) {
+        let entry = _rowLayouts[flatIndex]
+        let ip = IndexPath(row: entry.row, section: entry.section)
+        guard _cellsByIndexPath[ip] == nil else { return }
+
+        let cell = ds.tableView(self, cellForRowAt: ip)
+        _cellsByIndexPath[ip] = cell
+
+        let card = (entry.section < _sectionCardContainers.count) ? _sectionCardContainers[entry.section] : nil
+        if let card {
+            cell.frame = CGRect(x: 0, y: entry.localY, width: entry.width, height: entry.height)
+            card.addSubview(cell)
+        } else {
+            cell.frame = CGRect(x: entry.x, y: entry.minY, width: entry.width, height: entry.height)
+            addSubview(cell)
+        }
+
+        cell.setSelected(_selectedIndexPaths.contains(ip), animated: false)
+        cell.layoutIfNeeded()
+
+        cell._tableRowIndexPath = ip
+        if cell._owningTableView !== self || cell._tableRowTapRecognizer == nil {
+            if let oldTap = cell._tableRowTapRecognizer {
+                cell.removeGestureRecognizer(oldTap)
+            }
+            let tap = UITapGestureRecognizer { [weak self, weak cell] _ in
+                guard let self, let cell, let rowIP = cell._tableRowIndexPath else { return }
+                self.triggerRowTap(at: rowIP)
+            }
+            cell._tableRowTapRecognizer = tap
+            cell._owningTableView = self
+            cell.addGestureRecognizer(tap)
+        }
+
+        if entry.hasSeparator {
+            let effectiveSepInset = cell.separatorInset ?? separatorInset
+            let sepH: CGFloat = separatorFlowHeight > 0 ? separatorFlowHeight : 0.5
+            let sepY = (card != nil ? entry.localY : entry.minY) + entry.height - (separatorFlowHeight > 0 ? 0 : 0.5)
+            let sepX = (card != nil ? 0 : entry.x) + effectiveSepInset.left
+            let sepW = max(0, entry.width - effectiveSepInset.left - effectiveSepInset.right)
+            let sep = _separatorReusePool.popLast() ?? UIView()
+            sep.frame = CGRect(x: sepX, y: sepY, width: sepW, height: sepH)
+            sep.backgroundColor = separatorColor ?? .separator
+            sep.isUserInteractionEnabled = false
+            if let card {
+                card.addSubview(sep)
+            } else {
+                addSubview(sep)
+            }
+            _separatorsByIndexPath[ip] = sep
+        }
+    }
+
+    private func _syncVisibleCells() {
+        guard !_isSyncingVisibleCells else { return }
+        guard let ds = dataSource, !_rowLayouts.isEmpty else { return }
+
+        _isSyncingVisibleCells = true
+        defer { _isSyncingVisibleCells = false }
+
+        let desiredRange = _visibleRowRange()
+        let oldRange = _mountedRowRange
+
+        if desiredRange == oldRange && _cellsByIndexPath.count == desiredRange.count {
+            return
+        }
+
+        // 1. Recycle rows leaving the visible+overscan window first so entering rows reuse them immediately.
+        if !oldRange.isEmpty {
+            if desiredRange.isEmpty {
+                for i in oldRange {
+                    _recycleRow(at: i)
+                }
+            } else {
+                if oldRange.lowerBound < desiredRange.lowerBound {
+                    let recycleEnd = min(oldRange.upperBound, desiredRange.lowerBound)
+                    for i in oldRange.lowerBound..<recycleEnd {
+                        _recycleRow(at: i)
+                    }
+                }
+                if oldRange.upperBound > desiredRange.upperBound {
+                    let recycleStart = max(oldRange.lowerBound, desiredRange.upperBound)
+                    for i in recycleStart..<oldRange.upperBound {
+                        _recycleRow(at: i)
+                    }
+                }
+            }
+        }
+
+        // 2. Materialize newly entering rows.
+        if !desiredRange.isEmpty {
+            if oldRange.isEmpty {
+                for i in desiredRange {
+                    _mountRow(at: i, dataSource: ds)
+                }
+            } else {
+                if desiredRange.lowerBound < oldRange.lowerBound {
+                    let mountEnd = min(desiredRange.upperBound, oldRange.lowerBound)
+                    for i in desiredRange.lowerBound..<mountEnd {
+                        _mountRow(at: i, dataSource: ds)
+                    }
+                }
+                if desiredRange.upperBound > oldRange.upperBound {
+                    let mountStart = max(desiredRange.lowerBound, oldRange.upperBound)
+                    for i in mountStart..<desiredRange.upperBound {
+                        _mountRow(at: i, dataSource: ds)
+                    }
+                }
+            }
+        }
+
+        _mountedRowRange = desiredRange
+        _orderedIndexPaths.removeAll(keepingCapacity: true)
+        if !desiredRange.isEmpty {
+            _orderedIndexPaths.reserveCapacity(desiredRange.count)
+            for i in desiredRange {
+                let entry = _rowLayouts[i]
+                _orderedIndexPaths.append(IndexPath(row: entry.row, section: entry.section))
+            }
+        }
     }
 
     private func _relayoutExistingTable() {
+        _syncVisibleCells()
         for cell in _cellsByIndexPath.values {
             cell.layoutIfNeeded()
         }
