@@ -11,8 +11,15 @@ import path from 'node:path';
 
 export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 export const NO_CACHE_CONTROL = 'no-cache';
+export const DEFAULT_S3_UPLOAD_CONCURRENCY = 16;
+export const MAX_S3_UPLOAD_CONCURRENCY = 64;
+
+const DEFAULT_S3_MAX_RETRIES = 3;
+const DEFAULT_S3_RETRY_BASE_DELAY_MS = 100;
+const MAX_RETRY_AFTER_MS = 5000;
 
 const CONTENT_HASHED_FILENAME_RE = /\.[a-f0-9]{8,}\.[a-z0-9]+$/i;
+const textEncoder = new TextEncoder();
 
 export class S3UploadError extends Error {
   readonly exitCode: number;
@@ -45,6 +52,12 @@ export interface S3UploadOptions {
   secretAccessKey?: string;
   sessionToken?: string;
   dryRun?: boolean;
+  /** Maximum concurrent Phase-0 asset uploads (clamped to 1..64, default 16). */
+  concurrency?: number;
+  /** Maximum retry attempts for transient 429/503/network errors (clamped to 0..10, default 3). */
+  maxRetries?: number;
+  /** Base backoff delay in ms for transient retries (clamped to 0..5000, default 100). */
+  retryBaseDelayMs?: number;
   env?: Record<string, string | undefined>;
   now?: Date;
   fetchImpl?: S3FetchLike;
@@ -83,6 +96,10 @@ export interface SignAwsV4Params {
   sessionToken?: string;
   headers?: Record<string, string>;
   body?: Uint8Array;
+  /** Precomputed lowercase hex SHA-256 of `body` to avoid double-hashing payloads. */
+  payloadHash?: string;
+  /** Optional pre-derived SigV4 HMAC-SHA256 signing CryptoKey scoped to a batch. */
+  signingKey?: CryptoKey;
   now?: Date;
 }
 
@@ -170,28 +187,60 @@ function toHex(bytes: Uint8Array): string {
   return out;
 }
 
-export async function sha256Hex(data: Uint8Array | string): Promise<string> {
-  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+function toDigestSource(bytes: Uint8Array): BufferSource {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+      return bytes.buffer;
+    }
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+  return copy;
+}
+
+export async function sha256Hex(data: Uint8Array | string): Promise<string> {
+  const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
+  const digest = await crypto.subtle.digest('SHA-256', toDigestSource(bytes));
   return toHex(new Uint8Array(digest));
 }
 
 async function hmacSha256(key: Uint8Array | string, message: string): Promise<Uint8Array> {
-  const keyBytes = typeof key === 'string' ? new TextEncoder().encode(key) : key;
-  const keyCopy = new Uint8Array(keyBytes.byteLength);
-  keyCopy.set(keyBytes);
-  const msgBytes = new TextEncoder().encode(message);
+  const keyBytes = typeof key === 'string' ? textEncoder.encode(key) : key;
+  const msgBytes = textEncoder.encode(message);
   const cryptoKey = await crypto.subtle.importKey(
     'raw',
-    keyCopy.buffer,
+    toDigestSource(keyBytes),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
   );
   const sig = await crypto.subtle.sign('HMAC', cryptoKey, msgBytes);
   return new Uint8Array(sig);
+}
+
+/**
+ * Derive a reusable non-extractable HMAC-SHA256 `CryptoKey` for AWS SigV4
+ * (`kDate -> kRegion -> kService -> kSigning`). Scope caching to a single
+ * upload batch so secrets are never retained globally.
+ */
+export async function deriveAwsV4SigningKey(
+  secretAccessKey: string,
+  dateStamp: string,
+  region: string,
+  service = 's3'
+): Promise<CryptoKey> {
+  const kDate = await hmacSha256(`AWS4${secretAccessKey}`, dateStamp);
+  const kRegion = await hmacSha256(kDate, region);
+  const kService = await hmacSha256(kRegion, service);
+  const kSigningBytes = await hmacSha256(kService, 'aws4_request');
+  return crypto.subtle.importKey(
+    'raw',
+    toDigestSource(kSigningBytes),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
 }
 
 /**
@@ -258,8 +307,7 @@ export async function signAwsV4Request(params: SignAwsV4Params): Promise<SignedA
   const service = params.service ?? 's3';
   const now = params.now ?? new Date();
   const { amzDate, dateStamp } = formatAmzDate(now);
-  const body = params.body ?? new Uint8Array(0);
-  const payloadHash = await sha256Hex(body);
+  const payloadHash = params.payloadHash ?? (await sha256Hex(params.body ?? new Uint8Array(0)));
 
   const normalizedHeaders = new Map<string, string>();
   if (params.headers) {
@@ -297,11 +345,12 @@ export async function signAwsV4Request(params: SignAwsV4Params): Promise<SignedA
     '\n'
   );
 
-  const kDate = await hmacSha256(`AWS4${params.secretAccessKey}`, dateStamp);
-  const kRegion = await hmacSha256(kDate, params.region);
-  const kService = await hmacSha256(kRegion, service);
-  const kSigning = await hmacSha256(kService, 'aws4_request');
-  const signatureBytes = await hmacSha256(kSigning, stringToSign);
+  const signingKey =
+    params.signingKey ??
+    (await deriveAwsV4SigningKey(params.secretAccessKey, dateStamp, params.region, service));
+  const signatureBytes = new Uint8Array(
+    await crypto.subtle.sign('HMAC', signingKey, textEncoder.encode(stringToSign))
+  );
   const signature = toHex(signatureBytes);
 
   const authorization = `AWS4-HMAC-SHA256 Credential=${params.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
@@ -417,6 +466,85 @@ function buildObjectUrl(
   };
 }
 
+function getPublishPriority(relPath: string): 0 | 1 | 2 {
+  if (relPath === 'index.html') return 2;
+  if (relPath === 'manifest.json') return 1;
+  return 0;
+}
+
+function resolveConcurrency(raw?: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return DEFAULT_S3_UPLOAD_CONCURRENCY;
+  }
+  const floored = Math.floor(raw);
+  if (floored < 1) return 1;
+  if (floored > MAX_S3_UPLOAD_CONCURRENCY) return MAX_S3_UPLOAD_CONCURRENCY;
+  return floored;
+}
+
+function resolveMaxRetries(raw?: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return DEFAULT_S3_MAX_RETRIES;
+  }
+  const floored = Math.floor(raw);
+  if (floored < 0) return 0;
+  if (floored > 10) return 10;
+  return floored;
+}
+
+function resolveRetryBaseDelayMs(raw?: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return DEFAULT_S3_RETRY_BASE_DELAY_MS;
+  }
+  if (raw <= 0) return 0;
+  if (raw > MAX_RETRY_AFTER_MS) return MAX_RETRY_AFTER_MS;
+  return raw;
+}
+
+function isRetryableStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  );
+}
+
+function computeRetryDelayMs(
+  attempt: number,
+  baseDelayMs: number,
+  retryAfterHeader?: string | null
+): number {
+  if (baseDelayMs <= 0) return 0;
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader.trim());
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.round(seconds * 1000), MAX_RETRY_AFTER_MS);
+    }
+  }
+  const exp = baseDelayMs * Math.pow(2, attempt);
+  const jitter = 0.75 + Math.random() * 0.5;
+  return Math.min(Math.round(exp * jitter), MAX_RETRY_AFTER_MS);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(!signal?.aborted);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function collectFilesRecursively(rootDir: string): Array<{ absPath: string; relPath: string }> {
   const results: Array<{ absPath: string; relPath: string }> = [];
 
@@ -438,14 +566,9 @@ function collectFilesRecursively(rootDir: string): Array<{ absPath: string; relP
 
   // Upload immutable assets first, and `manifest.json` + `index.html` last so
   // live visitors never observe an HTML shell pointing at not-yet-uploaded assets.
-  const priority = (relPath: string): number => {
-    if (relPath === 'index.html') return 2;
-    if (relPath === 'manifest.json') return 1;
-    return 0;
-  };
   results.sort((a, b) => {
-    const pa = priority(a.relPath);
-    const pb = priority(b.relPath);
+    const pa = getPublishPriority(a.relPath);
+    const pb = getPublishPriority(b.relPath);
     if (pa !== pb) return pa - pb;
     return a.relPath.localeCompare(b.relPath);
   });
@@ -477,6 +600,9 @@ export async function uploadDirectoryToS3(options: S3UploadOptions): Promise<S3U
     (isR2Endpoint ? 'auto' : 'us-east-1');
   const prefix = normalizePrefix(options.prefix);
   const dryRun = Boolean(options.dryRun);
+  const concurrency = resolveConcurrency(options.concurrency);
+  const maxRetries = resolveMaxRetries(options.maxRetries);
+  const retryBaseDelayMs = resolveRetryBaseDelayMs(options.retryBaseDelayMs);
 
   const credentials = dryRun ? null : resolveS3Credentials({ ...options, env });
   const files = collectFilesRecursively(sourceDir);
@@ -484,23 +610,41 @@ export async function uploadDirectoryToS3(options: S3UploadOptions): Promise<S3U
     throw new S3UploadError(`No files found to upload in "${sourceDir}".`);
   }
 
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const uploaded: UploadedObjectRecord[] = [];
-  let totalBytes = 0;
-  let resolvedEndpointBase = endpoint?.replace(/\/+$/, '') || `https://${bucket}.s3.${region}.amazonaws.com`;
+  // Validate endpoint URL eagerly before starting any concurrent upload workers.
+  const firstKey = prefix ? `${prefix}/${files[0]!.relPath}` : files[0]!.relPath;
+  const resolvedEndpointBase = buildObjectUrl(bucket, firstKey, region, endpoint).endpointBase;
 
-  for (const file of files) {
-    const body = new Uint8Array(fs.readFileSync(file.absPath));
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const uploaded = new Array<UploadedObjectRecord>(files.length);
+
+  // Batch-scoped SigV4 signing key cache: never retained globally across calls.
+  const signingKeyCache = new Map<string, Promise<CryptoKey>>();
+  const getSigningKey = (dateStamp: string): Promise<CryptoKey> => {
+    const cacheKey = `${dateStamp}\0${region}\0s3\0${credentials!.secretAccessKey}`;
+    let cached = signingKeyCache.get(cacheKey);
+    if (!cached) {
+      cached = deriveAwsV4SigningKey(credentials!.secretAccessKey, dateStamp, region, 's3');
+      signingKeyCache.set(cacheKey, cached);
+    }
+    return cached;
+  };
+
+  const uploadSingleFile = async (
+    file: { absPath: string; relPath: string },
+    signal?: AbortSignal
+  ): Promise<UploadedObjectRecord | null> => {
+    if (signal?.aborted) return null;
+
+    const rawBuf = fs.readFileSync(file.absPath);
+    const body = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
     const key = prefix ? `${prefix}/${file.relPath}` : file.relPath;
     const contentType = getMimeType(file.relPath);
     const cacheControl = getCacheControlHeader(file.relPath);
-    const { objectUrl, endpointBase } = buildObjectUrl(bucket, key, region, endpoint);
-    resolvedEndpointBase = endpointBase;
+    const { objectUrl } = buildObjectUrl(bucket, key, region, endpoint);
     const hash = await sha256Hex(body);
-    totalBytes += body.byteLength;
 
     if (dryRun) {
-      uploaded.push({
+      return {
         key,
         relativePath: file.relPath,
         bytes: body.byteLength,
@@ -509,72 +653,171 @@ export async function uploadDirectoryToS3(options: S3UploadOptions): Promise<S3U
         sha256: hash,
         url: objectUrl,
         dryRun: true,
-      });
-      continue;
+      };
     }
 
-    const signed = await signAwsV4Request({
-      method: 'PUT',
-      url: objectUrl,
-      region,
-      service: 's3',
-      accessKeyId: credentials!.accessKeyId,
-      secretAccessKey: credentials!.secretAccessKey,
-      sessionToken: credentials!.sessionToken,
-      headers: {
-        'Content-Type': contentType,
-        'Cache-Control': cacheControl,
-      },
-      body,
-      now: options.now,
-    });
+    for (let attempt = 0; ; attempt++) {
+      if (signal?.aborted) return null;
 
-    let response: Response;
-    try {
-      response = await fetchImpl(objectUrl, {
+      const requestNow = options.now ?? new Date();
+      const { dateStamp } = formatAmzDate(requestNow);
+      const signingKey = await getSigningKey(dateStamp);
+      const signed = await signAwsV4Request({
         method: 'PUT',
-        headers: signed.headers,
-        body,
+        url: objectUrl,
+        region,
+        service: 's3',
+        accessKeyId: credentials!.accessKeyId,
+        secretAccessKey: credentials!.secretAccessKey,
+        sessionToken: credentials!.sessionToken,
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': cacheControl,
+        },
+        payloadHash: hash,
+        signingKey,
+        now: requestNow,
       });
-    } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = redactSecrets(rawMsg, [
-        credentials?.secretAccessKey,
-        credentials?.sessionToken,
-      ]);
-      throw new S3UploadError(`S3/R2 upload network error for "${key}": ${safeMsg}`);
-    }
 
-    if (!response.ok) {
-      let bodySnippet = '';
+      if (signal?.aborted) return null;
+
+      let response: Response;
       try {
-        const text = await response.text();
-        bodySnippet = text.trim().slice(0, 300);
-      } catch {
-        // ignore body read error
+        response = await fetchImpl(objectUrl, {
+          method: 'PUT',
+          headers: signed.headers,
+          body,
+          signal,
+        });
+      } catch (err) {
+        if (signal?.aborted) return null;
+        if (attempt < maxRetries) {
+          const delayMs = computeRetryDelayMs(attempt, retryBaseDelayMs);
+          const shouldContinue = await sleepWithAbort(delayMs, signal);
+          if (!shouldContinue) return null;
+          continue;
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const safeMsg = redactSecrets(rawMsg, [
+          credentials?.secretAccessKey,
+          credentials?.sessionToken,
+        ]);
+        throw new S3UploadError(`S3/R2 upload network error for "${key}": ${safeMsg}`);
       }
-      const safeSnippet = redactSecrets(bodySnippet, [
-        credentials?.secretAccessKey,
-        credentials?.sessionToken,
-      ]);
-      const suffix = safeSnippet ? ` — ${safeSnippet}` : '';
-      throw new S3UploadError(
-        `S3/R2 upload failed for "${key}" with HTTP ${response.status} ${response.statusText}${suffix}`,
-        { statusCode: response.status }
-      );
-    }
 
-    uploaded.push({
-      key,
-      relativePath: file.relPath,
-      bytes: body.byteLength,
-      contentType,
-      cacheControl,
-      sha256: hash,
-      url: objectUrl,
-      etag: response.headers.get('etag') ?? undefined,
-      dryRun: false,
-    });
+      if (!response.ok) {
+        if (isRetryableStatus(response.status) && attempt < maxRetries && !signal?.aborted) {
+          const retryAfter = response.headers.get('retry-after');
+          try {
+            await response.body?.cancel();
+          } catch {
+            // ignore body cancel error
+          }
+          const delayMs = computeRetryDelayMs(attempt, retryBaseDelayMs, retryAfter);
+          const shouldContinue = await sleepWithAbort(delayMs, signal);
+          if (!shouldContinue) return null;
+          continue;
+        }
+
+        let bodySnippet = '';
+        try {
+          const text = await response.text();
+          bodySnippet = text.trim().slice(0, 300);
+        } catch {
+          // ignore body read error
+        }
+        const safeSnippet = redactSecrets(bodySnippet, [
+          credentials?.secretAccessKey,
+          credentials?.sessionToken,
+        ]);
+        const suffix = safeSnippet ? ` — ${safeSnippet}` : '';
+        throw new S3UploadError(
+          `S3/R2 upload failed for "${key}" with HTTP ${response.status} ${response.statusText}${suffix}`,
+          { statusCode: response.status }
+        );
+      }
+
+      return {
+        key,
+        relativePath: file.relPath,
+        bytes: body.byteLength,
+        contentType,
+        cacheControl,
+        sha256: hash,
+        url: objectUrl,
+        etag: response.headers.get('etag') ?? undefined,
+        dryRun: false,
+      };
+    }
+  };
+
+  // Partition files by atomic publish phase while retaining original sorted index
+  // for deterministic result ordering.
+  type IndexedFile = { file: { absPath: string; relPath: string }; index: number };
+  const phase0: IndexedFile[] = [];
+  const phase1: IndexedFile[] = [];
+  const phase2: IndexedFile[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i]!;
+    const p = getPublishPriority(file.relPath);
+    if (p === 0) phase0.push({ file, index: i });
+    else if (p === 1) phase1.push({ file, index: i });
+    else phase2.push({ file, index: i });
+  }
+
+  // Phase 0: bounded parallel asset uploads with strict fail-fast abort.
+  if (phase0.length > 0) {
+    const abortController = new AbortController();
+    let nextQueueIdx = 0;
+    let fatalError: unknown = null;
+    const workerCount = Math.min(concurrency, phase0.length);
+
+    const runWorker = async (): Promise<void> => {
+      while (!abortController.signal.aborted) {
+        const queueIdx = nextQueueIdx++;
+        if (queueIdx >= phase0.length) return;
+        const item = phase0[queueIdx]!;
+        try {
+          const record = await uploadSingleFile(item.file, abortController.signal);
+          if (record !== null) {
+            uploaded[item.index] = record;
+          }
+        } catch (err) {
+          if (fatalError === null) {
+            fatalError = err;
+            abortController.abort();
+          }
+          return;
+        }
+      }
+    };
+
+    const workers = Array.from({ length: workerCount }, () => runWorker());
+    await Promise.all(workers);
+    if (fatalError !== null) {
+      throw fatalError;
+    }
+  }
+
+  // Phase 1: `manifest.json` sequentially AFTER all Phase 0 assets have completed.
+  for (const item of phase1) {
+    const record = await uploadSingleFile(item.file);
+    if (record !== null) {
+      uploaded[item.index] = record;
+    }
+  }
+
+  // Phase 2: `index.html` sequentially AFTER `manifest.json` has completed.
+  for (const item of phase2) {
+    const record = await uploadSingleFile(item.file);
+    if (record !== null) {
+      uploaded[item.index] = record;
+    }
+  }
+
+  let totalBytes = 0;
+  for (let i = 0; i < uploaded.length; i++) {
+    totalBytes += uploaded[i]!.bytes;
   }
 
   const indexKey = prefix ? `${prefix}/index.html` : 'index.html';
