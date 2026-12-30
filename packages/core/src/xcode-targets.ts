@@ -99,29 +99,30 @@ function unquotePbxValue(raw: string): string {
 function findMatchingBrace(text: string, openIndex: number): number {
   let depth = 0;
   let inString = false;
-  for (let i = openIndex; i < text.length; i += 1) {
-    const ch = text[i]!;
+  const len = text.length;
+  for (let i = openIndex; i < len; i += 1) {
+    const ch = text.charCodeAt(i);
     if (inString) {
-      if (ch === '\\') {
+      if (ch === 92 /* \ */) {
         i += 1;
         continue;
       }
-      if (ch === '"') inString = false;
+      if (ch === 34 /* " */) inString = false;
       continue;
     }
-    if (ch === '"') {
+    if (ch === 34 /* " */) {
       inString = true;
       continue;
     }
-    if (ch === '/' && text[i + 1] === '*') {
+    if (ch === 47 /* / */ && i + 1 < len && text.charCodeAt(i + 1) === 42 /* * */) {
       const endComment = text.indexOf('*/', i + 2);
       if (endComment === -1) return -1;
       i = endComment + 1;
       continue;
     }
-    if (ch === '{') {
+    if (ch === 123 /* { */) {
       depth += 1;
-    } else if (ch === '}') {
+    } else if (ch === 125 /* } */) {
       depth -= 1;
       if (depth === 0) return i;
     }
@@ -129,8 +130,15 @@ function findMatchingBrace(text: string, openIndex: number): number {
   return -1;
 }
 
+const pbxStringFieldReCache = new Map<string, RegExp>();
+const pbxIdListReCache = new Map<string, RegExp>();
+
 function extractPbxStringField(body: string, fieldName: string): string | null {
-  const re = new RegExp(`\\b${fieldName}\\s*=\\s*("[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|[^;\\n]+)\\s*;`);
+  let re = pbxStringFieldReCache.get(fieldName);
+  if (!re) {
+    re = new RegExp(`\\b${fieldName}\\s*=\\s*("[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|[^;\\n]+)\\s*;`);
+    pbxStringFieldReCache.set(fieldName, re);
+  }
   const match = re.exec(body);
   if (!match) return null;
   // Strip trailing inline /* comment */ if unquoted
@@ -139,7 +147,11 @@ function extractPbxStringField(body: string, fieldName: string): string | null {
 }
 
 function extractPbxIdList(body: string, fieldName: string): string[] {
-  const re = new RegExp(`\\b${fieldName}\\s*=\\s*\\(([\\s\\S]*?)\\)\\s*;`);
+  let re = pbxIdListReCache.get(fieldName);
+  if (!re) {
+    re = new RegExp(`\\b${fieldName}\\s*=\\s*\\(([\\s\\S]*?)\\)\\s*;`);
+    pbxIdListReCache.set(fieldName, re);
+  }
   const match = re.exec(body);
   if (!match) return [];
   const inner = match[1]!.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -153,16 +165,29 @@ function extractPbxIdList(body: string, fieldName: string): string[] {
 
 function extractPbxObjects(pbxprojContent: string): Map<string, RawPbxObject> {
   const objects = new Map<string, RawPbxObject>();
+  // Scope to top-level `objects = { ... }` block when present so we don't scan the outer wrapper
+  // or nested `buildSettings = { ... }` blocks. Fall back to the full string for snippet inputs.
+  let searchRegion = pbxprojContent;
+  const objectsMatch = /(?:^|\n)[ \t]*objects[ \t]*=[ \t]*\{/.exec(pbxprojContent);
+  if (objectsMatch) {
+    const objectsOpen = objectsMatch.index + objectsMatch[0].length - 1;
+    const objectsClose = findMatchingBrace(pbxprojContent, objectsOpen);
+    if (objectsClose !== -1) {
+      searchRegion = pbxprojContent.slice(objectsOpen + 1, objectsClose);
+    }
+  }
+
   // Match `<ID> /* optional comment */ = {` where ID is a 24-char hex or alphanumeric pbxproj UUID
   const headerRe = /(?:^|\n)[ \t]*([A-Za-z0-9_]+)[ \t]*(?:\/\*[^*]*\*\/)?[ \t]*=[ \t]*\{/g;
   let match: RegExpExecArray | null;
 
-  while ((match = headerRe.exec(pbxprojContent)) !== null) {
+  while ((match = headerRe.exec(searchRegion)) !== null) {
     const id = match[1]!;
     const openBrace = match.index + match[0].length - 1;
-    const closeBrace = findMatchingBrace(pbxprojContent, openBrace);
+    const closeBrace = findMatchingBrace(searchRegion, openBrace);
     if (closeBrace === -1) continue;
-    const body = pbxprojContent.slice(openBrace + 1, closeBrace);
+    headerRe.lastIndex = closeBrace + 1;
+    const body = searchRegion.slice(openBrace + 1, closeBrace);
     const isa = extractPbxStringField(body, 'isa');
     if (isa) {
       objects.set(id, { id, isa, body });
@@ -288,27 +313,33 @@ export function parsePbxprojTargets(
     }
 
     const joined = path.resolve(rootDir, ...segments);
+    if (segments.length === 1) return joined;
     if (fs.existsSync(joined)) return joined;
 
     // Fallback: direct relative path from rootDir (some synthetic pbxproj files store full relative path on fileRef)
     const direct = path.resolve(rootDir, leafPath);
-    if (fs.existsSync(direct)) return direct;
+    if (direct !== joined && fs.existsSync(direct)) return direct;
 
     return joined;
   };
 
-  // Map PBXFileReference ID -> resolved path
-  const fileRefPathById = new Map<string, string>();
-  for (const obj of objects.values()) {
-    if (obj.isa === 'PBXFileReference') {
-      const refPath = extractPbxStringField(obj.body, 'path');
-      const sourceTree = extractPbxStringField(obj.body, 'sourceTree');
-      const resolved = resolveObjectPath(obj.id, refPath, sourceTree);
-      if (resolved) {
-        fileRefPathById.set(obj.id, resolved);
-      }
+  // Lazily resolve PBXFileReference ID -> resolved path only for referenced files
+  const fileRefPathById = new Map<string, string | null>();
+  const resolveFileRefPath = (fileRefId: string): string | undefined => {
+    if (fileRefPathById.has(fileRefId)) {
+      return fileRefPathById.get(fileRefId) ?? undefined;
     }
-  }
+    const obj = objects.get(fileRefId);
+    if (obj?.isa !== 'PBXFileReference') {
+      fileRefPathById.set(fileRefId, null);
+      return undefined;
+    }
+    const refPath = extractPbxStringField(obj.body, 'path');
+    const sourceTree = extractPbxStringField(obj.body, 'sourceTree');
+    const resolved = resolveObjectPath(obj.id, refPath, sourceTree);
+    fileRefPathById.set(fileRefId, resolved);
+    return resolved ?? undefined;
+  };
 
   // Map PBXFileSystemSynchronizedRootGroup ID -> resolved directory path (Xcode 16+)
   const syncGroupDirById = new Map<string, string>();
@@ -323,14 +354,21 @@ export function parsePbxprojTargets(
     }
   }
 
-  // Map PBXBuildFile ID -> fileRef ID
-  const buildFileRefById = new Map<string, string>();
-  for (const obj of objects.values()) {
-    if (obj.isa === 'PBXBuildFile') {
-      const fileRef = extractPbxStringField(obj.body, 'fileRef');
-      if (fileRef) buildFileRefById.set(obj.id, fileRef);
+  // Lazily resolve PBXBuildFile ID -> fileRef ID
+  const buildFileRefById = new Map<string, string | null>();
+  const resolveBuildFileRef = (buildFileId: string): string | undefined => {
+    if (buildFileRefById.has(buildFileId)) {
+      return buildFileRefById.get(buildFileId) ?? undefined;
     }
-  }
+    const obj = objects.get(buildFileId);
+    if (obj?.isa !== 'PBXBuildFile') {
+      buildFileRefById.set(buildFileId, null);
+      return undefined;
+    }
+    const fileRef = extractPbxStringField(obj.body, 'fileRef');
+    buildFileRefById.set(buildFileId, fileRef);
+    return fileRef ?? undefined;
+  };
 
   const readConfiguration = (config: RawPbxObject): XcodeBuildSettings[] => {
     const relativePath = extractPbxStringField(config.body, 'baseConfigurationReferenceRelativePath');
@@ -338,7 +376,7 @@ export function parsePbxprojTargets(
     const configFile =
       relativePath && anchorDir
         ? path.join(anchorDir, relativePath)
-        : fileRefPathById.get(extractPbxStringField(config.body, 'baseConfigurationReference') ?? '');
+        : resolveFileRefPath(extractPbxStringField(config.body, 'baseConfigurationReference') ?? '');
     return [...(configFile ? [readXcconfig(configFile)] : []), parsePbxBuildSettings(config.body)];
   };
 
@@ -388,9 +426,9 @@ export function parsePbxprojTargets(
       const phaseObj = objects.get(phaseId);
       if (phaseObj?.isa !== 'PBXSourcesBuildPhase' && phaseObj?.isa !== 'PBXFrameworksBuildPhase') continue;
       for (const buildFileId of extractPbxIdList(phaseObj.body, 'files')) {
-        const fileRefId = buildFileRefById.get(buildFileId);
+        const fileRefId = resolveBuildFileRef(buildFileId);
         if (!fileRefId) continue;
-        const absPath = fileRefPathById.get(fileRefId);
+        const absPath = resolveFileRefPath(fileRefId);
         if (!absPath) continue;
         if (phaseObj.isa === 'PBXFrameworksBuildPhase') linkedFiles.push(absPath);
         else if (absPath.endsWith('.swift')) sourceFileSet.add(absPath);
