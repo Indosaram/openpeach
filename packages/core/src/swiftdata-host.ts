@@ -488,7 +488,11 @@ export class SwiftDataHostStore {
             const stmt = this.sqliteDb.prepare(
               'INSERT OR REPLACE INTO swiftdata_models (entity, id, properties_json, updated_at) VALUES (?, ?, ?, ?)'
             );
-            stmt.run(req.entity, req.id, JSON.stringify(props), now);
+            try {
+              stmt.run(req.entity, req.id, JSON.stringify(props), now);
+            } finally {
+              stmt.finalize();
+            }
             return { ok: true, affected: 1 };
           }
 
@@ -523,9 +527,13 @@ export class SwiftDataHostStore {
             const stmt = this.sqliteDb.prepare(
               'DELETE FROM swiftdata_models WHERE entity = ? AND id = ?'
             );
-            const info = stmt.run(req.entity, req.id);
-            const affected = typeof info?.changes === 'number' ? info.changes : 0;
-            return { ok: true, affected };
+            try {
+              const info = stmt.run(req.entity, req.id);
+              const affected = typeof info?.changes === 'number' ? info.changes : 0;
+              return { ok: true, affected };
+            } finally {
+              stmt.finalize();
+            }
           }
 
           const key = this.rowKey(req.entity, req.id);
@@ -542,11 +550,20 @@ export class SwiftDataHostStore {
           if (this.backend === 'sqlite' && this.sqliteDb) {
             if (req.entity) {
               const stmt = this.sqliteDb.prepare('DELETE FROM swiftdata_models WHERE entity = ?');
-              const info = stmt.run(req.entity);
-              return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
+              try {
+                const info = stmt.run(req.entity);
+                return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
+              } finally {
+                stmt.finalize();
+              }
             }
-            const info = this.sqliteDb.prepare('DELETE FROM swiftdata_models').run();
-            return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
+            const stmt = this.sqliteDb.prepare('DELETE FROM swiftdata_models');
+            try {
+              const info = stmt.run();
+              return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
+            } finally {
+              stmt.finalize();
+            }
           }
 
           let removed = 0;
@@ -607,12 +624,22 @@ export class SwiftDataHostStore {
         const stmt = this.sqliteDb.prepare(
           'SELECT id, entity, properties_json, updated_at FROM swiftdata_models WHERE entity = ?'
         );
-        const dbRows = stmt.all(req.entity) as Array<{
+        let dbRows: Array<{
           id: string;
           entity: string;
           properties_json: string;
           updated_at: number;
         }>;
+        try {
+          dbRows = stmt.all(req.entity) as Array<{
+            id: string;
+            entity: string;
+            properties_json: string;
+            updated_at: number;
+          }>;
+        } finally {
+          stmt.finalize();
+        }
         for (const r of dbRows) {
           let props: Record<string, unknown> = {};
           try {

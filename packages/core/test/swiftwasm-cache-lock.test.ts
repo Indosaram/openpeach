@@ -122,8 +122,8 @@ describe('SwiftWasm content-hashed shared cache & cross-process build lock', () 
         Bun.plugin({ setup: (build) => build.onLoad({ filter: /swift-task-executor\\.ts$/ }, async ({ path }) => ({
           loader: 'ts', contents: (await Bun.file(path).text()).replace(start, start + '// ${comment}\\n'),
         })) });
-        const { computeProjectSwiftWasmContentHash } = await import('${REPO_ROOT}/packages/core/src/swiftwasm-builder.ts');
-        console.log(computeProjectSwiftWasmContentHash('${projectDir}', { pipeline: 'framework' }).contentHash);
+        const { computeProjectSwiftWasmContentHash } = await import(${JSON.stringify(path.join(REPO_ROOT, 'packages/core/src/swiftwasm-builder.ts'))});
+        console.log(computeProjectSwiftWasmContentHash(${JSON.stringify(projectDir)}, { pipeline: 'framework' }).contentHash);
       `;
       const { stdout, stderr } = Bun.spawnSync([process.execPath, '-e', script]);
       expect(stderr.toString()).toBe('');

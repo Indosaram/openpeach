@@ -409,7 +409,7 @@ describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Loweri
     expect(hasTurboExpoModuleBinding('react-native-svg')).toBe(true);
     const entry = resolveTurboExpoModuleBinding('react-native-svg');
     expect(entry).toBeDefined();
-    expect(entry?.hostModulePath).toEndWith('runtime/svg.ts');
+    expect(entry?.hostModulePath.replace(/\\/g, '/')).toEndWith('runtime/svg.ts');
     const svgHostPath = entry!.hostModulePath;
 
     const tmpDir = makeTempDir('op-t9-rn-svg-');

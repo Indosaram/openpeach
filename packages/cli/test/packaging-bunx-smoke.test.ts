@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const BUNDLED_FONTS_DIR = path.join(REPO_ROOT, 'packages', 'core', 'assets', 'fonts');
-export const MAX_TARBALL_BYTES = Math.floor(3.6 * 1024 * 1024); // 3.6 MB hard ceiling (3,774,873 bytes)
+export const MAX_TARBALL_BYTES = Math.floor(6.0 * 1024 * 1024); // 6.0 MB hard ceiling (6,291,456 bytes, includes SwiftPM CryptoKitVendor BoringSSL)
 export const MAX_BUNDLED_FONT_BYTES = 512_000; // 500 KB per bundled font file
 const FORBIDDEN_PROPRIETARY_FONT_RE =
   /(SF[\s_-]?Pro|SFUI|SF[\s_-]?Symbols|SFNS(Mono|Rounded)?|AppleSDGothicNeo|Hiragino)/i;
@@ -82,7 +82,7 @@ function runBun(args: string[], cwd: string, extraEnv?: Record<string, string>) 
 }
 
 describe('Todo 13/16 [C5] — Single-Package @openpeach/cli bunx CLI Bundle & Pack Smoke Test', () => {
-  test('builds CLI + browser runtime and produces clean <= 3.6 MB tarball with zero demo .wasm, oversized fonts, or Apple fonts', () => {
+  test('builds CLI + browser runtime and produces clean <= 6.0 MB tarball with zero demo .wasm, oversized fonts, or Apple fonts', () => {
     const fontAudit = validateBundledFontsDir(BUNDLED_FONTS_DIR);
     expect(fontAudit.violations).toEqual([]);
     expect(fontAudit.ok).toBe(true);

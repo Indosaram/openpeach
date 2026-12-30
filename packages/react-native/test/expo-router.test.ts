@@ -621,7 +621,7 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
 
     // Verify TurboModule/ExpoModulesCore resolver & bundler integration
     expect(hasTurboExpoModuleBinding('expo-router')).toBe(true);
-    expect(resolveTurboExpoModuleBinding('expo-router')?.hostModulePath).toEndWith('runtime/expo-router.ts');
+    expect(resolveTurboExpoModuleBinding('expo-router')?.hostModulePath.replace(/\\/g, '/')).toEndWith('runtime/expo-router.ts');
 
     const outDir = makeTempDir('openpeach-t7-bundle-out-');
     const bundled = await bundleResolvedReactNativeProject(projectDir, { outDir });
