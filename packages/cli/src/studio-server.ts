@@ -1241,8 +1241,11 @@ export class StudioTunnelManager {
   }
 }
 
+const MYERS_MAX_D = 2048;
+
 /** Line-level diff size: everything outside the longest common subsequence. */
 export function countLineChanges(before: string, after: string): { added: number; removed: number } {
+  if (before === after) return { added: 0, removed: 0 };
   const lines = (text: string): string[] => (text === '' ? [] : text.replace(/\n$/, '').split('\n'));
   const a = lines(before);
   const b = lines(after);
@@ -1254,17 +1257,57 @@ export function countLineChanges(before: string, after: string): { added: number
     endA--;
     endB--;
   }
-  let row = new Array<number>(endB - start + 1).fill(0);
-  for (let i = start; i < endA; i++) {
-    const next = [0];
-    for (let j = start; j < endB; j++) {
-      const k = j - start;
-      next.push(a[i] === b[j] ? row[k]! + 1 : Math.max(row[k + 1]!, next[k]!));
+  const n = endA - start;
+  const m = endB - start;
+  if (n === 0) return { added: m, removed: 0 };
+  if (m === 0) return { added: 0, removed: n };
+
+  // Myers' O((N+M)D) shortest edit script length, bounded by MYERS_MAX_D.
+  const maxD = Math.min(n + m, MYERS_MAX_D);
+  const offset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
+  for (let d = 0; d <= maxD; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (k === -d || (k !== d && v[offset + k - 1]! < v[offset + k + 1]!)) {
+        x = v[offset + k + 1]!;
+      } else {
+        x = v[offset + k - 1]! + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && a[start + x] === b[start + y]) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        return { added: (d + m - n) >> 1, removed: (d + n - m) >> 1 };
+      }
     }
-    row = next;
   }
-  const common = row[row.length - 1]!;
-  return { added: endB - start - common, removed: endA - start - common };
+
+  // Fallback for heavily rewritten files (edit distance > MYERS_MAX_D):
+  // two reusable Int32Array DP rows avoid boxed-array allocations.
+  let prev = new Int32Array(m + 1);
+  let curr = new Int32Array(m + 1);
+  for (let i = 0; i < n; i++) {
+    const ai = a[start + i];
+    curr[0] = 0;
+    for (let j = 0; j < m; j++) {
+      if (ai === b[start + j]) {
+        curr[j + 1] = prev[j]! + 1;
+      } else {
+        const up = prev[j + 1]!;
+        const left = curr[j]!;
+        curr[j + 1] = up >= left ? up : left;
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  const common = prev[m]!;
+  return { added: m - common, removed: n - common };
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,12 +1315,14 @@ export function countLineChanges(before: string, after: string): { added: number
 // ---------------------------------------------------------------------------
 
 export class StudioSession {
+  private static readonly LIST_FILES_CACHE_TTL_MS = 500;
   readonly projectDir: string;
   private readonly canonicalRoot: string;
   private readonly undoStack: UndoSnapshot[] = [];
   private readonly maxUndoDepth = 50;
   /** Hash of what Studio last wrote to each file, or null when it deleted the file. */
   private readonly studioWrites = new Map<string, string | null>();
+  private listFilesCache: { files: string[]; expiresAt: number } | null = null;
   private _isMutating = false;
 
   constructor(projectDir: string) {
@@ -1439,12 +1484,21 @@ export class StudioSession {
     return { absPath: resolved, relPath: cleanRel };
   }
 
+  invalidateFileListCache(): void {
+    this.listFilesCache = null;
+  }
+
   /**
    * Lists relative `.swift` and `.json` file paths in `projectDir`,
    * skipping `.git`, `.build`, `.swiftpm`, `DerivedData`, `node_modules`, `.omo`,
    * hidden dotfiles/dirs, and any symlinks escaping `projectDir` or forming cycles.
    */
   listFiles(): string[] {
+    const now = Date.now();
+    if (this.listFilesCache && now < this.listFilesCache.expiresAt) {
+      return [...this.listFilesCache.files];
+    }
+
     const results: string[] = [];
     const visitedDirs = new Set<string>([this.canonicalRoot]);
     const rootPrefix = this.canonicalRoot.endsWith(path.sep)
@@ -1463,9 +1517,28 @@ export class StudioSession {
         if (IGNORED_SEGMENTS.has(entry.name) || BLOCKED_SEGMENTS_LOWER.has(lower) || entry.name.startsWith('.')) {
           continue;
         }
-        const fullPath = path.join(dir, entry.name);
         const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
 
+        const isSymlink = entry.isSymbolicLink();
+        const isDir = !isSymlink && entry.isDirectory();
+        const isFile = !isSymlink && !isDir && entry.isFile();
+
+        if (isFile) {
+          if (/\.(swift|json)$/i.test(entry.name)) {
+            results.push(relPath);
+          }
+          continue;
+        }
+
+        const fullPath = path.join(dir, entry.name);
+        if (isDir) {
+          if (visitedDirs.has(fullPath)) continue;
+          visitedDirs.add(fullPath);
+          walk(fullPath, relPath);
+          continue;
+        }
+
+        // Symlink or unknown-type dirent (e.g. FUSE): verify canonical confinement & type.
         let realPath: string;
         try {
           realPath = fs.realpathSync(fullPath);
@@ -1476,11 +1549,16 @@ export class StudioSession {
           continue;
         }
 
-        const stat = fs.statSync(realPath);
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(realPath);
+        } catch {
+          continue;
+        }
         if (stat.isDirectory()) {
           if (visitedDirs.has(realPath)) continue;
           visitedDirs.add(realPath);
-          walk(fullPath, relPath);
+          walk(realPath, relPath);
         } else if (stat.isFile() && /\.(swift|json)$/i.test(entry.name)) {
           results.push(relPath);
         }
@@ -1488,7 +1566,9 @@ export class StudioSession {
     };
 
     walk(this.canonicalRoot, '');
-    return results.sort();
+    results.sort();
+    this.listFilesCache = { files: results, expiresAt: Date.now() + StudioSession.LIST_FILES_CACHE_TTL_MS };
+    return [...results];
   }
 
   /** Swift sources that make up the app, without the SwiftPM manifests. */
@@ -1614,12 +1694,14 @@ export class StudioSession {
     }
 
     const editedPaths = files.filter((entry) => entry.writtenHash !== null).map((entry) => entry.relPath);
+    this.invalidateFileListCache();
     return { editedPaths, snapshot };
   }
 
   private putFile(relPath: string, content: string | null): void {
     const { absPath } = this.resolveConfinedPath(relPath, { forWrite: true });
     this.studioWrites.set(relPath, content === null ? null : hashContent(content));
+    this.invalidateFileListCache();
     if (content === null) {
       fs.rmSync(absPath, { force: true });
       return;
@@ -1656,6 +1738,7 @@ export class StudioSession {
       entry.previousContent === null ? [] : [{ path: entry.relPath, content: entry.previousContent }]
     );
     const removals = snapshot.files.filter((entry) => entry.previousContent === null).map((entry) => entry.relPath);
+    this.invalidateFileListCache();
     return this.applyAtomicEdits(restores, `Undo ${snapshot.label}`, removals);
   }
 

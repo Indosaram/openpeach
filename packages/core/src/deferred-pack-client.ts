@@ -199,6 +199,15 @@ export class DeferredPackLoader {
   private readonly chunkCache = new Map<string, Uint8Array>();
   private readonly inFlight = new Map<string, Promise<Uint8Array>>();
   private readonly fetchHistory: DeferredPackFetchMetrics[] = [];
+  private fullPackBytes: Uint8Array | null = null;
+  private fullPackEpoch = -1;
+  private rangeSupportKnown = false;
+  private rangeFallbackDetected = false;
+  private inFlightFullPack: Promise<Uint8Array> | null = null;
+  private inFlightFullPackEpoch = -1;
+  private inFlightRangeProbe: Promise<void> | null = null;
+  private inFlightRangeProbeEpoch = -1;
+  private resolveInFlightRangeProbe: (() => void) | null = null;
 
   constructor(options: DeferredPackLoaderOptions = {}) {
     this.baseUrl = options.baseUrl ?? '';
@@ -348,6 +357,140 @@ export class DeferredPackLoader {
     return task;
   }
 
+  private maybeReleaseFullPack(manifest: DeferredPackManifest, capturedEpoch: number): void {
+    if (capturedEpoch !== this.cacheEpoch || this.fullPackBytes === null) {
+      return;
+    }
+    if (manifest.deferred.length === 0) {
+      this.fullPackBytes = null;
+      this.fullPackEpoch = -1;
+      return;
+    }
+    for (const item of manifest.deferred) {
+      if (!this.chunkCache.has(item.name)) {
+        return;
+      }
+    }
+    this.fullPackBytes = null;
+    this.fullPackEpoch = -1;
+  }
+
+  private consumeFullPackResponse(res: Response, capturedEpoch: number): Promise<Uint8Array> {
+    const bodyPromise = res.arrayBuffer().then((buf) => {
+      const bytes = new Uint8Array(buf);
+      if (capturedEpoch === this.cacheEpoch) {
+        this.fullPackBytes = bytes;
+        this.fullPackEpoch = capturedEpoch;
+      }
+      return bytes;
+    });
+    const tracked = bodyPromise.finally(() => {
+      if (this.inFlightFullPack === tracked) {
+        this.inFlightFullPack = null;
+        this.inFlightFullPackEpoch = -1;
+      }
+    });
+    if (capturedEpoch === this.cacheEpoch) {
+      this.inFlightFullPack = tracked;
+      this.inFlightFullPackEpoch = capturedEpoch;
+    }
+    return tracked;
+  }
+
+  private startFullPackDownload(
+    packUrl: string,
+    entryName: string,
+    expectedHash: string | undefined,
+    capturedEpoch: number
+  ): Promise<Uint8Array> {
+    const downloadPromise = (async (): Promise<Uint8Array> => {
+      const res = await this.fetchFn(packUrl, { method: 'GET' });
+      const headerManifestHash = res.headers.get('x-openpeach-manifest-sha256');
+      if (expectedHash && headerManifestHash) {
+        if (headerManifestHash.toLowerCase() !== expectedHash.toLowerCase()) {
+          throw new DeferredPackVersionMismatchError({
+            expectedSha256: expectedHash,
+            actualSha256: headerManifestHash,
+            source: 'range-header',
+          });
+        }
+      }
+      if (res.status === 416 || (!res.ok && res.status !== 206) || res.status !== 200) {
+        throw new DeferredPackRangeError(entryName, res.status);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (capturedEpoch === this.cacheEpoch) {
+        this.fullPackBytes = bytes;
+        this.fullPackEpoch = capturedEpoch;
+      }
+      return bytes;
+    })();
+
+    const tracked = downloadPromise.finally(() => {
+      if (this.inFlightFullPack === tracked) {
+        this.inFlightFullPack = null;
+        this.inFlightFullPackEpoch = -1;
+      }
+    });
+    if (capturedEpoch === this.cacheEpoch) {
+      this.inFlightFullPack = tracked;
+      this.inFlightFullPackEpoch = capturedEpoch;
+    }
+    return tracked;
+  }
+
+  private async extractAndVerifyFromFullPack(
+    fullPack: Uint8Array,
+    manifest: DeferredPackManifest,
+    entry: DeferredPackEntry,
+    capturedEpoch: number,
+    options: {
+      rangeHeader: string;
+      contentRange: string | null;
+      bytesTransferred: number;
+      fromCache: boolean;
+      rangeFallbackFullFetch: boolean;
+      started: number;
+    }
+  ): Promise<Uint8Array> {
+    if (entry.offset < 0 || entry.length < 0 || fullPack.byteLength < entry.offset + entry.length) {
+      throw new DeferredPackIntegrityError({
+        entryName: entry.name,
+        expectedSha256: entry.sha256,
+        actualSha256: '<truncated-200>',
+        detail: `Deferred pack HTTP 200 fallback body too short for "${entry.name}": need ${entry.offset + entry.length} bytes, received ${fullPack.byteLength} bytes`,
+      });
+    }
+    const chunkBytes = fullPack.slice(entry.offset, entry.offset + entry.length);
+    const actualSha256 = await computeBrowserSha256Hex(chunkBytes);
+    if (actualSha256.toLowerCase() !== entry.sha256.toLowerCase()) {
+      throw new DeferredPackIntegrityError({
+        entryName: entry.name,
+        expectedSha256: entry.sha256,
+        actualSha256,
+      });
+    }
+
+    if (capturedEpoch === this.cacheEpoch) {
+      this.chunkCache.set(entry.name, chunkBytes);
+      this.maybeReleaseFullPack(manifest, capturedEpoch);
+    }
+    this.fetchHistory.push({
+      entryName: entry.name,
+      status: 200,
+      rangeHeader: options.rangeHeader,
+      contentRange: options.contentRange,
+      bytesTransferred: options.bytesTransferred,
+      entryByteLength: chunkBytes.byteLength,
+      fromCache: options.fromCache,
+      rangeFallbackFullFetch: options.rangeFallbackFullFetch,
+      durationMs: Math.max(0, nowMs() - options.started),
+      verifiedSha256: actualSha256,
+    });
+
+    return chunkBytes;
+  }
+
   private async fetchChunkUncached(
     entryName: string,
     capturedEpoch: number,
@@ -372,90 +515,218 @@ export class DeferredPackLoader {
       this.baseUrl,
       this.packUrlOverride ?? manifest.packEndpoint
     );
-
-    const res = await this.fetchFn(packUrl, {
-      method: 'GET',
-      headers: {
-        Range: rangeHeader,
-      },
-    });
-
-    // Verify manifest hash header if server sends it (catches mid-session manifest drift)
     const expectedHash =
       options?.expectedManifestSha256 ??
       this.expectedManifestSha256 ??
       manifest.manifestSha256;
-    const headerManifestHash = res.headers.get('x-openpeach-manifest-sha256');
-    if (expectedHash && headerManifestHash) {
-      if (headerManifestHash.toLowerCase() !== expectedHash.toLowerCase()) {
-        throw new DeferredPackVersionMismatchError({
-          expectedSha256: expectedHash,
-          actualSha256: headerManifestHash,
-          source: 'range-header',
-        });
-      }
+
+    // Wait for an active initial Range-support probe so concurrent cold-start requests
+    // coalesce onto a single HTTP 200 full-pack download when Range is stripped.
+    while (
+      !this.rangeSupportKnown &&
+      this.inFlightRangeProbe !== null &&
+      this.inFlightRangeProbeEpoch === capturedEpoch &&
+      capturedEpoch === this.cacheEpoch
+    ) {
+      await this.inFlightRangeProbe;
     }
 
-    if (res.status === 416 || (!res.ok && res.status !== 206)) {
-      throw new DeferredPackRangeError(entryName, res.status);
+    // Fast path: full pack already cached for this epoch from a prior HTTP 200 fallback.
+    if (
+      this.fullPackBytes !== null &&
+      this.fullPackEpoch === capturedEpoch &&
+      capturedEpoch === this.cacheEpoch
+    ) {
+      return this.extractAndVerifyFromFullPack(
+        this.fullPackBytes,
+        manifest,
+        entry,
+        capturedEpoch,
+        {
+          rangeHeader,
+          contentRange: null,
+          bytesTransferred: 0,
+          fromCache: true,
+          rangeFallbackFullFetch: false,
+          started,
+        }
+      );
     }
 
-    const rawBytes = new Uint8Array(await res.arrayBuffer());
-    let chunkBytes: Uint8Array;
-    let rangeFallbackFullFetch = false;
-
-    if (res.status === 206) {
-      if (rawBytes.byteLength !== entry.length) {
-        throw new DeferredPackIntegrityError({
-          entryName,
-          expectedSha256: entry.sha256,
-          actualSha256: '<length-mismatch>',
-          detail: `Deferred pack HTTP 206 slice length mismatch for "${entryName}": expected ${entry.length} bytes, received ${rawBytes.byteLength} bytes`,
-        });
-      }
-      chunkBytes = rawBytes;
-    } else if (res.status === 200) {
-      // Server/proxy ignored Range header and sent full pack: slice exact byte window safely.
-      rangeFallbackFullFetch = true;
-      if (rawBytes.byteLength < entry.offset + entry.length) {
-        throw new DeferredPackIntegrityError({
-          entryName,
-          expectedSha256: entry.sha256,
-          actualSha256: '<truncated-200>',
-          detail: `Deferred pack HTTP 200 fallback body too short for "${entryName}": need ${entry.offset + entry.length} bytes, received ${rawBytes.byteLength} bytes`,
-        });
-      }
-      chunkBytes = rawBytes.slice(entry.offset, entry.offset + entry.length);
-    } else {
-      throw new DeferredPackRangeError(entryName, res.status);
+    // Coalesce onto an in-flight HTTP 200 full-pack download for this epoch.
+    if (
+      this.inFlightFullPack !== null &&
+      this.inFlightFullPackEpoch === capturedEpoch &&
+      capturedEpoch === this.cacheEpoch
+    ) {
+      const fullPack = await this.inFlightFullPack;
+      return this.extractAndVerifyFromFullPack(
+        fullPack,
+        manifest,
+        entry,
+        capturedEpoch,
+        {
+          rangeHeader,
+          contentRange: null,
+          bytesTransferred: 0,
+          fromCache: true,
+          rangeFallbackFullFetch: false,
+          started,
+        }
+      );
     }
 
-    const actualSha256 = await computeBrowserSha256Hex(chunkBytes);
-    if (actualSha256.toLowerCase() !== entry.sha256.toLowerCase()) {
-      throw new DeferredPackIntegrityError({
+    // If HTTP 200 fallback was already detected for this epoch (e.g., retry after a dropped
+    // connection), start one coalesced full-pack download instead of K simultaneous requests.
+    if (this.rangeFallbackDetected && capturedEpoch === this.cacheEpoch) {
+      const fullPack = await this.startFullPackDownload(
+        packUrl,
         entryName,
-        expectedSha256: entry.sha256,
-        actualSha256,
+        expectedHash,
+        capturedEpoch
+      );
+      return this.extractAndVerifyFromFullPack(
+        fullPack,
+        manifest,
+        entry,
+        capturedEpoch,
+        {
+          rangeHeader,
+          contentRange: null,
+          bytesTransferred: fullPack.byteLength,
+          fromCache: false,
+          rangeFallbackFullFetch: true,
+          started,
+        }
+      );
+    }
+
+    let resolveProbe: (() => void) | null = null;
+    let probePromise: Promise<void> | null = null;
+    if (
+      !this.rangeSupportKnown &&
+      this.inFlightRangeProbe === null &&
+      capturedEpoch === this.cacheEpoch
+    ) {
+      probePromise = new Promise<void>((resolve) => {
+        resolveProbe = resolve;
       });
+      this.inFlightRangeProbe = probePromise;
+      this.inFlightRangeProbeEpoch = capturedEpoch;
+      this.resolveInFlightRangeProbe = resolveProbe;
     }
 
-    if (capturedEpoch === this.cacheEpoch) {
-      this.chunkCache.set(entryName, chunkBytes);
-    }
-    this.fetchHistory.push({
-      entryName,
-      status: res.status,
-      rangeHeader,
-      contentRange: res.headers.get('content-range'),
-      bytesTransferred: rawBytes.byteLength,
-      entryByteLength: chunkBytes.byteLength,
-      fromCache: false,
-      rangeFallbackFullFetch,
-      durationMs: Math.max(0, nowMs() - started),
-      verifiedSha256: actualSha256,
-    });
+    const releaseProbe = (): void => {
+      if (probePromise && this.inFlightRangeProbe === probePromise) {
+        this.inFlightRangeProbe = null;
+        this.inFlightRangeProbeEpoch = -1;
+        this.resolveInFlightRangeProbe = null;
+      }
+      if (resolveProbe) {
+        const fn = resolveProbe;
+        resolveProbe = null;
+        fn();
+      }
+    };
 
-    return chunkBytes;
+    try {
+      const res = await this.fetchFn(packUrl, {
+        method: 'GET',
+        headers: {
+          Range: rangeHeader,
+        },
+      });
+
+      // Verify manifest hash header if server sends it (catches mid-session manifest drift)
+      const headerManifestHash = res.headers.get('x-openpeach-manifest-sha256');
+      if (expectedHash && headerManifestHash) {
+        if (headerManifestHash.toLowerCase() !== expectedHash.toLowerCase()) {
+          throw new DeferredPackVersionMismatchError({
+            expectedSha256: expectedHash,
+            actualSha256: headerManifestHash,
+            source: 'range-header',
+          });
+        }
+      }
+
+      if (res.status === 416 || (!res.ok && res.status !== 206)) {
+        throw new DeferredPackRangeError(entryName, res.status);
+      }
+
+      if (res.status === 206) {
+        if (capturedEpoch === this.cacheEpoch) {
+          this.rangeSupportKnown = true;
+        }
+        releaseProbe();
+
+        const rawBytes = new Uint8Array(await res.arrayBuffer());
+        if (rawBytes.byteLength !== entry.length) {
+          throw new DeferredPackIntegrityError({
+            entryName,
+            expectedSha256: entry.sha256,
+            actualSha256: '<length-mismatch>',
+            detail: `Deferred pack HTTP 206 slice length mismatch for "${entryName}": expected ${entry.length} bytes, received ${rawBytes.byteLength} bytes`,
+          });
+        }
+
+        const actualSha256 = await computeBrowserSha256Hex(rawBytes);
+        if (actualSha256.toLowerCase() !== entry.sha256.toLowerCase()) {
+          throw new DeferredPackIntegrityError({
+            entryName,
+            expectedSha256: entry.sha256,
+            actualSha256,
+          });
+        }
+
+        if (capturedEpoch === this.cacheEpoch) {
+          this.chunkCache.set(entryName, rawBytes);
+        }
+        this.fetchHistory.push({
+          entryName,
+          status: res.status,
+          rangeHeader,
+          contentRange: res.headers.get('content-range'),
+          bytesTransferred: rawBytes.byteLength,
+          entryByteLength: rawBytes.byteLength,
+          fromCache: false,
+          rangeFallbackFullFetch: false,
+          durationMs: Math.max(0, nowMs() - started),
+          verifiedSha256: actualSha256,
+        });
+
+        return rawBytes;
+      }
+
+      if (res.status === 200) {
+        // Server/proxy ignored Range header and sent full pack: cache & coalesce across chunks.
+        const fullPackPromise = this.consumeFullPackResponse(res, capturedEpoch);
+        if (capturedEpoch === this.cacheEpoch) {
+          this.rangeSupportKnown = true;
+          this.rangeFallbackDetected = true;
+        }
+        releaseProbe();
+
+        const fullPack = await fullPackPromise;
+        return this.extractAndVerifyFromFullPack(
+          fullPack,
+          manifest,
+          entry,
+          capturedEpoch,
+          {
+            rangeHeader,
+            contentRange: res.headers.get('content-range'),
+            bytesTransferred: fullPack.byteLength,
+            fromCache: false,
+            rangeFallbackFullFetch: true,
+            started,
+          }
+        );
+      }
+
+      throw new DeferredPackRangeError(entryName, res.status);
+    } finally {
+      releaseProbe();
+    }
   }
 
   /** Fetches a deferred JSON chunk (e.g. `ICULocaleData`, `MapKit`) and parses it. */
@@ -535,5 +806,18 @@ export class DeferredPackLoader {
     this.cacheEpoch += 1;
     this.chunkCache.clear();
     this.inFlight.clear();
+    this.fullPackBytes = null;
+    this.fullPackEpoch = -1;
+    this.rangeSupportKnown = false;
+    this.rangeFallbackDetected = false;
+    this.inFlightFullPack = null;
+    this.inFlightFullPackEpoch = -1;
+    const resolveProbe = this.resolveInFlightRangeProbe;
+    this.inFlightRangeProbe = null;
+    this.inFlightRangeProbeEpoch = -1;
+    this.resolveInFlightRangeProbe = null;
+    if (resolveProbe) {
+      resolveProbe();
+    }
   }
 }

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import React from 'react';
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, spyOn, test } from 'bun:test';
 import {
   ProjectResolutionError,
   bundleResolvedReactNativeProject,
@@ -566,6 +566,198 @@ export default function App() {
       const resErr = caught as ProjectResolutionError;
       expect(resErr.checkedPaths.some((p) => p.includes('does-not-exist.tsx'))).toBe(true);
       expect(resErr.message).toContain('does-not-exist.tsx');
+    });
+  });
+
+  describe('Lazy localPackages and asset dataUri deferral', () => {
+    test('defers node_modules scan and asset readFileSync until accessed while preserving Object.keys, JSON.stringify, and memoization', () => {
+      const fixtureDir = makeTempDir('openpeach-lazy-resolver-');
+      fs.writeFileSync(
+        path.join(fixtureDir, 'package.json'),
+        JSON.stringify({
+          name: 'lazy-fixture',
+          version: '1.0.0',
+          main: 'App.tsx',
+          dependencies: { react: '19.0.0', 'mini-util': '1.0.0' },
+        })
+      );
+      fs.writeFileSync(
+        path.join(fixtureDir, 'App.tsx'),
+        `import React from 'react';\nexport default function App() { return null; }\n`
+      );
+      fs.mkdirSync(path.join(fixtureDir, 'node_modules/mini-util'), { recursive: true });
+      fs.writeFileSync(
+        path.join(fixtureDir, 'node_modules/mini-util/package.json'),
+        JSON.stringify({ name: 'mini-util', version: '1.0.0', main: 'index.js' })
+      );
+      fs.writeFileSync(
+        path.join(fixtureDir, 'node_modules/mini-util/index.js'),
+        'module.exports = { ok: true };\n'
+      );
+      fs.mkdirSync(path.join(fixtureDir, 'assets'), { recursive: true });
+      const photoPath = path.join(fixtureDir, 'assets/photo.png');
+      fs.writeFileSync(photoPath, TINY_PNG_BYTES);
+
+      const readFileSpy = spyOn(fs, 'readFileSync');
+      const readdirSpy = spyOn(fs, 'readdirSync');
+      try {
+        const resolved = resolveReactNativeProject(fixtureDir);
+
+        // 1. Neither node_modules nor asset bytes were read during resolveReactNativeProject()
+        const nodeModulesDirReads = readdirSpy.mock.calls.filter(([p]) =>
+          String(p).includes('node_modules')
+        );
+        const assetByteReads = readFileSpy.mock.calls.filter(([p]) =>
+          String(p).endsWith('photo.png')
+        );
+        expect(nodeModulesDirReads).toHaveLength(0);
+        expect(assetByteReads).toHaveLength(0);
+
+        // 2. Object.keys and property descriptors remain enumerable & configurable without triggering getters
+        expect(Object.keys(resolved)).toContain('localPackages');
+        const lpDesc = Object.getOwnPropertyDescriptor(resolved, 'localPackages');
+        expect(lpDesc?.enumerable).toBe(true);
+        expect(lpDesc?.configurable).toBe(true);
+        expect(typeof lpDesc?.get).toBe('function');
+
+        const asset = resolved.assets.find((a) => a.relativePath === 'assets/photo.png');
+        expect(asset).toBeDefined();
+        expect(asset!.bytes).toBe(TINY_PNG_BYTES.byteLength);
+        expect(Object.keys(asset!)).toContain('dataUri');
+        const duDesc = Object.getOwnPropertyDescriptor(asset!, 'dataUri');
+        expect(duDesc?.enumerable).toBe(true);
+        expect(duDesc?.configurable).toBe(true);
+        expect(typeof duDesc?.get).toBe('function');
+
+        expect(
+          readdirSpy.mock.calls.filter(([p]) => String(p).includes('node_modules'))
+        ).toHaveLength(0);
+        expect(
+          readFileSpy.mock.calls.filter(([p]) => String(p).endsWith('photo.png'))
+        ).toHaveLength(0);
+
+        // 3. Accessing localPackages computes once and memoizes
+        const firstPkgs = resolved.localPackages;
+        const secondPkgs = resolved.localPackages;
+        expect(firstPkgs).toBe(secondPkgs);
+        expect(firstPkgs['mini-util']?.isPureJs).toBe(true);
+        const nodeModulesScanCount = readdirSpy.mock.calls.filter(([p]) =>
+          String(p).includes('node_modules')
+        ).length;
+        expect(nodeModulesScanCount).toBeGreaterThan(0);
+        void resolved.localPackages;
+        expect(
+          readdirSpy.mock.calls.filter(([p]) => String(p).includes('node_modules')).length
+        ).toBe(nodeModulesScanCount);
+
+        // 4. Accessing asset.dataUri computes exact value once and memoizes
+        const expectedDataUri = `data:image/png;base64,${TINY_PNG_BYTES.toString('base64')}`;
+        expect(asset!.dataUri).toBe(expectedDataUri);
+        expect(asset!.dataUri).toBe(expectedDataUri);
+        expect(
+          readFileSpy.mock.calls.filter(([p]) => String(p).endsWith('photo.png'))
+        ).toHaveLength(1);
+
+        // 5. JSON.stringify on a fresh unresolved instance serializes both lazy properties accurately
+        const fresh = resolveReactNativeProject(fixtureDir);
+        const serialized = JSON.parse(JSON.stringify(fresh)) as {
+          localPackages: Record<string, { isPureJs: boolean }>;
+          assets: Array<{ relativePath: string; dataUri: string }>;
+        };
+        expect(serialized.localPackages['mini-util']?.isPureJs).toBe(true);
+        expect(
+          serialized.assets.find((a) => a.relativePath === 'assets/photo.png')?.dataUri
+        ).toBe(expectedDataUri);
+
+        // 6. includeDataUris: false returns undefined without reading asset bytes
+        readFileSpy.mockClear();
+        const withoutDataUris = resolveReactNativeProject(fixtureDir, {
+          includeDataUris: false,
+        });
+        const noUriAsset = withoutDataUris.assets.find(
+          (a) => a.relativePath === 'assets/photo.png'
+        );
+        expect(noUriAsset).toBeDefined();
+        expect(noUriAsset!.bytes).toBe(TINY_PNG_BYTES.byteLength);
+        expect(noUriAsset!.dataUri).toBeUndefined();
+        expect(
+          readFileSpy.mock.calls.filter(([p]) => String(p).endsWith('photo.png'))
+        ).toHaveLength(0);
+      } finally {
+        readFileSpy.mockRestore();
+        readdirSpy.mockRestore();
+      }
+    });
+
+    test('handles missing/deleted asset gracefully when lazy dataUri is accessed later', () => {
+      const fixtureDir = makeTempDir('openpeach-lazy-deleted-asset-');
+      fs.writeFileSync(
+        path.join(fixtureDir, 'package.json'),
+        JSON.stringify({ name: 'deleted-asset-fixture', main: 'App.tsx' })
+      );
+      fs.writeFileSync(path.join(fixtureDir, 'App.tsx'), 'export default function App() { return null; }\n');
+      fs.mkdirSync(path.join(fixtureDir, 'assets'), { recursive: true });
+      const assetPath = path.join(fixtureDir, 'assets/ephemeral.png');
+      fs.writeFileSync(assetPath, TINY_PNG_BYTES);
+
+      const resolved = resolveReactNativeProject(fixtureDir);
+      const asset = resolved.assets.find((a) => a.relativePath === 'assets/ephemeral.png');
+      expect(asset).toBeDefined();
+      expect(asset!.bytes).toBe(TINY_PNG_BYTES.byteLength);
+
+      fs.unlinkSync(assetPath);
+      expect(() => asset!.dataUri).not.toThrow();
+      expect(asset!.dataUri).toBe('');
+    });
+
+    test('bad condition: resolves 1,200 node_modules packages and 150 binary assets (~59 MB) lazily in <50ms with minimal RSS', () => {
+      const fixtureDir = makeTempDir('openpeach-lazy-bad-cond-');
+      const deps: Record<string, string> = {};
+      const nodeModulesDir = path.join(fixtureDir, 'node_modules');
+      fs.mkdirSync(nodeModulesDir, { recursive: true });
+      for (let i = 0; i < 1200; i++) {
+        const name = `pkg-${i}`;
+        deps[name] = '1.0.0';
+        const dir = path.join(nodeModulesDir, name);
+        fs.mkdirSync(dir);
+        fs.writeFileSync(
+          path.join(dir, 'package.json'),
+          `{"name":"${name}","version":"1.0.0","main":"index.js"}`
+        );
+        fs.writeFileSync(path.join(dir, 'index.js'), 'module.exports = 1;\n');
+      }
+      fs.writeFileSync(
+        path.join(fixtureDir, 'package.json'),
+        JSON.stringify({ name: 'heavy-app', main: 'App.tsx', dependencies: deps })
+      );
+      fs.writeFileSync(path.join(fixtureDir, 'App.tsx'), 'export default function App() { return null; }\n');
+
+      const assetsDir = path.join(fixtureDir, 'assets');
+      fs.mkdirSync(assetsDir, { recursive: true });
+      const payload = Buffer.alloc(400 * 1024, 0x42); // 400 KB x 150 = ~58.6 MB
+      for (let i = 0; i < 150; i++) {
+        fs.writeFileSync(path.join(assetsDir, `img-${i}.png`), payload);
+      }
+
+      // Settle GC from fixture creation, then measure RSS delta and warm resolve latency
+      Bun.gc(true);
+      const rssBefore = process.memoryUsage().rss;
+      const resolved = resolveReactNativeProject(fixtureDir);
+      const rssDeltaMb = (process.memoryUsage().rss - rssBefore) / (1024 * 1024);
+
+      const timings: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const t0 = performance.now();
+        resolveReactNativeProject(fixtureDir);
+        timings.push(performance.now() - t0);
+      }
+      timings.sort((a, b) => a - b);
+      const medianMs = timings[1]!;
+
+      expect(resolved.assets).toHaveLength(150);
+      expect(resolved.assets[0]!.bytes).toBe(payload.byteLength);
+      expect(medianMs).toBeLessThan(50);
+      expect(rssDeltaMb).toBeLessThan(30);
     });
   });
 });

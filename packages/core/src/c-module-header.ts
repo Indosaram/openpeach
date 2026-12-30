@@ -116,8 +116,17 @@ const QUALIFIER_RE = /\b(?:_Nonnull|_Nullable|_Null_unspecified|__restrict|restr
  * empty string if no parameter needs it. clang's tree has `uint8_t key[KEY_BYTES]` as a plain
  * pointer, but lengths of ordinary types are in it.
  */
-export function arrayLengthProbe(astJson: string, headerDirs: readonly string[]): string {
-  const { lengthExpressions } = new HeaderReader(JSON.parse(astJson) as ClangNode, headerDirs, () => true);
+export function arrayLengthProbe(
+  astJson: string,
+  headerDirs: readonly string[],
+  fileContents?: Map<string, Buffer>
+): string {
+  const { lengthExpressions } = new HeaderReader(
+    JSON.parse(astJson) as ClangNode,
+    headerDirs,
+    () => true,
+    fileContents
+  );
   return lengthExpressions
     .map((expression, index) => `typedef char ${LENGTH_PROBE_PREFIX}${index}[(${expression})];\n`)
     .join('');
@@ -131,10 +140,11 @@ export function arrayLengthProbe(astJson: string, headerDirs: readonly string[])
 export function parseCHeaderInterface(
   astJson: string,
   headerDirs: readonly string[],
-  isDefined: (name: string) => boolean = () => true
+  isDefined: (name: string) => boolean = () => true,
+  fileContents?: Map<string, Buffer>
 ): CHeaderInterface {
   const root = JSON.parse(astJson) as ClangNode;
-  return new HeaderReader(root, headerDirs, isDefined).read();
+  return new HeaderReader(root, headerDirs, isDefined, fileContents).read();
 }
 
 class HeaderReader {
@@ -145,6 +155,9 @@ class HeaderReader {
   private readonly recordIndexes = new Map<ClangNode, number>();
   private readonly recordFailures = new Map<ClangNode, string>();
   private readonly callbackIndexes = new Map<string, number>();
+  private readonly parsedTypes = new Map<string, CType>();
+  private readonly parsedTypeFailures = new Map<string, string>();
+  private readonly fileContents: Map<string, Buffer>;
   private readonly module: CModuleInterface = { functions: [], callbacks: [], records: [] };
   private readonly spellings: CHostSpellings = { functions: [], callbacks: [], records: [] };
   /** What stands between the brackets of each parameter declared as an array. */
@@ -157,10 +170,19 @@ class HeaderReader {
   constructor(
     root: ClangNode,
     headerDirs: readonly string[],
-    private readonly isDefined: (name: string) => boolean
+    private readonly isDefined: (name: string) => boolean,
+    fileContents?: Map<string, Buffer>
   ) {
-    const isInHeaderDirs = (file: string): boolean =>
-      headerDirs.some((dir) => !path.relative(dir, file).startsWith('..'));
+    this.fileContents = fileContents ?? new Map();
+    const inHeaderDirsCache = new Map<string, boolean>();
+    const isInHeaderDirs = (file: string): boolean => {
+      let inside = inHeaderDirsCache.get(file);
+      if (inside === undefined) {
+        inside = headerDirs.some((dir) => !path.relative(dir, file).startsWith('..'));
+        inHeaderDirsCache.set(file, inside);
+      }
+      return inside;
+    };
     for (const node of root.inner ?? []) {
       this.enter(node.loc);
       const declaredIn = this.currentFile;
@@ -186,7 +208,13 @@ class HeaderReader {
       const begin = param.range?.begin?.offset;
       const end = param.range?.end;
       if (begin === undefined || end?.offset === undefined) continue;
-      source ??= fs.readFileSync(file);
+      if (source === undefined) {
+        source = this.fileContents.get(file);
+        if (source === undefined) {
+          source = fs.readFileSync(file);
+          this.fileContents.set(file, source);
+        }
+      }
       const declaration = source.toString('utf8', begin, end.offset + (end.tokLen ?? 0));
       const inside = /\[\s*(?:(?:static|const|restrict|volatile)\s+)*([^[\]]+?)\s*\]$/.exec(declaration)?.[1];
       if (!inside) continue;
@@ -422,6 +450,21 @@ class HeaderReader {
   }
 
   private parseType(spelling: string): CType {
+    const failure = this.parsedTypeFailures.get(spelling);
+    if (failure !== undefined) throw new Unsupported(failure);
+    const cached = this.parsedTypes.get(spelling);
+    if (cached !== undefined) return cached;
+    try {
+      const parsed = this.parseTypeUncached(spelling);
+      this.parsedTypes.set(spelling, parsed);
+      return parsed;
+    } catch (error) {
+      if (error instanceof Unsupported) this.parsedTypeFailures.set(spelling, error.message);
+      throw error;
+    }
+  }
+
+  private parseTypeUncached(spelling: string): CType {
     const text = spelling.replace(QUALIFIER_RE, '').replace(/\s+/g, ' ').trim();
     const functionPointer = splitFunctionPointer(text);
     if (functionPointer) {

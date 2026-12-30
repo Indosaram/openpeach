@@ -695,10 +695,10 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
       const ghEntry = getTurboExpoBinding('react-native-gesture-handler');
 
       expect(reanimEntry).toBeDefined();
-      expect(reanimEntry!.hostModulePath).toContain('runtime/reanimated.ts');
+      expect(reanimEntry!.hostModulePath.replace(/\\/g, '/')).toContain('runtime/reanimated.ts');
 
       expect(ghEntry).toBeDefined();
-      expect(ghEntry!.hostModulePath).toContain('runtime/gesture-handler.ts');
+      expect(ghEntry!.hostModulePath.replace(/\\/g, '/')).toContain('runtime/gesture-handler.ts');
     });
 
     test('bundler resolves react-native-reanimated and react-native-gesture-handler to real bridges without community stub shadowing', async () => {

@@ -342,59 +342,80 @@ export function hitTestSceneTree(
         ? (root.scene as Record<string, any>)
         : root;
 
+  const pathStack: Record<string, any>[] = [];
+
   function walk(
     node: Record<string, any>,
-    ancestors: string[],
     depth: number,
     scrollOffsetX: number,
     scrollOffsetY: number
   ): HitTestNodeResult | null {
     if (!node || typeof node !== 'object') return null;
 
-    const style = (node.style && typeof node.style === 'object' ? node.style : {}) as Record<
+    const style = (node.style && typeof node.style === 'object' ? node.style : null) as Record<
       string,
       any
-    >;
-    if (style.opacity === 0 || node.visible === false || node.hidden === true) {
+    > | null;
+    if (style?.opacity === 0 || node.visible === false || node.hidden === true) {
       return null;
     }
 
     const rawFrame = extractFrame(node);
-    const frame = rawFrame
-      ? {
-          x: rawFrame.x - scrollOffsetX,
-          y: rawFrame.y - scrollOffsetY,
-          width: rawFrame.width,
-          height: rawFrame.height,
-        }
-      : null;
-
-    const insideSelf =
-      frame !== null &&
-      frame.width > 0 &&
-      frame.height > 0 &&
-      x >= frame.x &&
-      x <= frame.x + frame.width &&
-      y >= frame.y &&
-      y <= frame.y + frame.height;
-
-    const nextAncestors = [...ancestors, formatAncestorSegment(node)];
-    const childScrollX = scrollOffsetX + asFiniteNumber(node.scrollOffsetX, 0);
-    const childScrollY = scrollOffsetY + asFiniteNumber(node.scrollOffsetY, 0);
-
-    // Search children in reverse paint order so topmost sibling wins
-    const children = Array.isArray(node.children) ? node.children : [];
-    for (let i = children.length - 1; i >= 0; i--) {
-      const child = children[i];
-      if (!child || typeof child !== 'object') continue;
-      const hit = walk(child as Record<string, any>, nextAncestors, depth + 1, childScrollX, childScrollY);
-      if (hit) return hit;
+    let fx = 0;
+    let fy = 0;
+    let fw = 0;
+    let fh = 0;
+    let hasFrame = false;
+    if (rawFrame) {
+      fx = rawFrame.x - scrollOffsetX;
+      fy = rawFrame.y - scrollOffsetY;
+      fw = rawFrame.width;
+      fh = rawFrame.height;
+      hasFrame = true;
     }
 
-    if (!insideSelf || !frame) {
+    const insideSelf =
+      hasFrame && fw > 0 && fh > 0 && x >= fx && x <= fx + fw && y >= fy && y <= fy + fh;
+
+    const clipsChildren =
+      style?.overflow === 'hidden' ||
+      style?.overflow === 'scroll' ||
+      style?.masksToBounds === true ||
+      node.masksToBounds === true ||
+      (node.type === 'ScrollView' && style?.overflow !== 'visible');
+    if (clipsChildren && hasFrame && !insideSelf) {
       return null;
     }
 
+    // Search children in reverse paint order so topmost sibling wins
+    const children = Array.isArray(node.children) ? node.children : null;
+    if (children && children.length > 0) {
+      pathStack.push(node);
+      const childScrollX = scrollOffsetX + asFiniteNumber(node.scrollOffsetX, 0);
+      const childScrollY = scrollOffsetY + asFiniteNumber(node.scrollOffsetY, 0);
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (!child || typeof child !== 'object') continue;
+        const hit = walk(child as Record<string, any>, depth + 1, childScrollX, childScrollY);
+        if (hit) {
+          pathStack.pop();
+          return hit;
+        }
+      }
+      pathStack.pop();
+    }
+
+    if (!insideSelf || !hasFrame) {
+      return null;
+    }
+
+    const ancestorPath = new Array<string>(pathStack.length + 1);
+    for (let i = 0; i < pathStack.length; i++) {
+      ancestorPath[i] = formatAncestorSegment(pathStack[i]!);
+    }
+    ancestorPath[pathStack.length] = formatAncestorSegment(node);
+
+    const resolvedStyle = style ?? {};
     return {
       id:
         (typeof node.id === 'string' && node.id) ||
@@ -408,16 +429,16 @@ export function hitTestSceneTree(
           : typeof node.label === 'string'
             ? node.label
             : null,
-      frame,
-      padding: extractEdges(style, 'padding'),
-      margin: extractEdges(style, 'margin'),
+      frame: { x: fx, y: fy, width: fw, height: fh },
+      padding: extractEdges(resolvedStyle, 'padding'),
+      margin: extractEdges(resolvedStyle, 'margin'),
       style: extractStyleMetadata(node),
-      ancestorPath: nextAncestors,
+      ancestorPath,
       depth,
     };
   }
 
-  return walk(startNode, [], 0, 0, 0);
+  return walk(startNode, 0, 0, 0);
 }
 
 // ============================================================================

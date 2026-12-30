@@ -1282,11 +1282,208 @@ describe('StudioTunnelManager & Public Share QR', () => {
 });
 
 describe('Edit stats', () => {
+  /** Reference O(N*M) DP LCS implementation for exact parity verification. */
+  function referenceCountLineChanges(before: string, after: string): { added: number; removed: number } {
+    const lines = (text: string): string[] => (text === '' ? [] : text.replace(/\n$/, '').split('\n'));
+    const a = lines(before);
+    const b = lines(after);
+    let start = 0;
+    while (start < a.length && start < b.length && a[start] === b[start]) start++;
+    let endA = a.length;
+    let endB = b.length;
+    while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+      endA--;
+      endB--;
+    }
+    let row = new Array<number>(endB - start + 1).fill(0);
+    for (let i = start; i < endA; i++) {
+      const next = [0];
+      for (let j = start; j < endB; j++) {
+        const k = j - start;
+        next.push(a[i] === b[j] ? row[k]! + 1 : Math.max(row[k + 1]!, next[k]!));
+      }
+      row = next;
+    }
+    const common = row[row.length - 1]!;
+    return { added: endB - start - common, removed: endA - start - common };
+  }
+
   test('countLineChanges counts changed, added and removed lines apart from the common ones', () => {
     expect(countLineChanges('a\nb\nc', 'a\nB\nc')).toEqual({ added: 1, removed: 1 });
     expect(countLineChanges('a\nb\nc\nd', 'x\na\nc\nd\ne')).toEqual({ added: 2, removed: 1 });
     expect(countLineChanges('', 'a\nb')).toEqual({ added: 2, removed: 0 });
     expect(countLineChanges('a\nb', 'a\nb')).toEqual({ added: 0, removed: 0 });
+  });
+
+  test('countLineChanges matches reference DP LCS across edge cases, scattered edits, fallback (>2048), and 10k lines', () => {
+    // Empty & identical files
+    const basicCases: Array<[string, string]> = [
+      ['', ''],
+      ['', 'line1\nline2\n'],
+      ['line1\nline2\n', ''],
+      ['same\nlines\nhere\n', 'same\nlines\nhere\n'],
+      ['same\nlines\nhere', 'same\nlines\nhere\n'],
+      // Pure insert / pure delete
+      ['a\nb\nc\n', 'x\ny\na\nb\nc\nz\n'],
+      ['x\ny\na\nb\nc\nz\n', 'a\nb\nc\n'],
+      ['a\nb\nc\nd\n', 'a\nb\nins1\nins2\nc\nd\n'],
+      ['a\nb\ndel1\ndel2\nc\nd\n', 'a\nb\nc\nd\n'],
+    ];
+    for (const [before, after] of basicCases) {
+      expect(countLineChanges(before, after)).toEqual(referenceCountLineChanges(before, after));
+    }
+
+    // Top + bottom scattered edits on a 300-line file
+    const base300 = Array.from({ length: 300 }, (_, i) => `let line_${i} = ${i}`);
+    const edited300 = [...base300];
+    edited300[0] = 'let line_0 = 999';
+    edited300[5] = 'let line_5 = 999';
+    edited300.splice(100, 3);
+    edited300.splice(200, 0, 'let inserted_a = 1', 'let inserted_b = 2');
+    edited300[edited300.length - 1] = 'let last_changed = true';
+    expect(countLineChanges(base300.join('\n'), edited300.join('\n'))).toEqual(
+      referenceCountLineChanges(base300.join('\n'), edited300.join('\n'))
+    );
+
+    // 100% completely rewritten file exercising maxD > 2048 fallback (1200 old + 1200 new => d = 2400)
+    const oldRewrite = Array.from({ length: 1200 }, (_, i) => `old_line_${i}`).join('\n');
+    const newRewrite = Array.from({ length: 1200 }, (_, i) => `new_line_${i}`).join('\n');
+    expect(countLineChanges(oldRewrite, newRewrite)).toEqual({ added: 1200, removed: 1200 });
+
+    // Partially overlapping file with edit distance > 2048 (exercises fallback with non-zero LCS)
+    const partialOld: string[] = [];
+    const partialNew: string[] = [];
+    for (let i = 0; i < 1200; i++) {
+      if (i % 10 === 0) {
+        partialOld.push(`shared_${i}`);
+        partialNew.push(`shared_${i}`);
+      } else {
+        partialOld.push(`old_only_${i}`);
+        partialNew.push(`new_only_${i}`);
+      }
+    }
+    // 120 shared lines, 1080 replaced => d = 2160 > 2048
+    expect(countLineChanges(partialOld.join('\n'), partialNew.join('\n'))).toEqual(
+      referenceCountLineChanges(partialOld.join('\n'), partialNew.join('\n'))
+    );
+
+    // 10,000-line file with 10 scattered edits (top, middle, bottom)
+    const base10k = Array.from({ length: 10_000 }, (_, i) => `func step_${i}() { return ${i} }`);
+    const edited10k = [...base10k];
+    const editIndices = [0, 1000, 2500, 4000, 5000, 6500, 7500, 8888, 9500, 9999];
+    for (const idx of editIndices) {
+      edited10k[idx] = `func step_${idx}_edited() { return ${idx + 1} }`;
+    }
+    expect(countLineChanges(base10k.join('\n'), edited10k.join('\n'))).toEqual({ added: 10, removed: 10 });
+  });
+});
+
+describe('StudioSession.listFiles() dirent parity, symlink safety, caching & burst', () => {
+  test('handles internal symlinks, blocks escaped symlinks, breaks symlink cycles, and skips non-swift/json assets', () => {
+    const outsideDir = makeTempProject({
+      'outside.swift': 'let secret = true\n',
+      'nested/deep.json': '{"secret":true}\n',
+    });
+    const projectDir = makeTempProject({
+      'App.swift': 'import SwiftUI\n',
+      'Sources/View.swift': 'struct V {}\n',
+      'Resources/data.json': '{"ok":true}\n',
+      'Assets/logo.png': 'PNGDATA',
+      'Assets/notes.txt': 'ignored',
+      'DirA/a.swift': 'let a = 1\n',
+      'DirB/b.swift': 'let b = 2\n',
+    });
+
+    // Internal file symlink (allowed)
+    fs.symlinkSync(path.join(projectDir, 'Sources/View.swift'), path.join(projectDir, 'AliasView.swift'));
+    // Internal file symlink with non-swift extension (ignored)
+    fs.symlinkSync(path.join(projectDir, 'Sources/View.swift'), path.join(projectDir, 'AliasView.txt'));
+    // Internal directory symlink (allowed, deduplicated by canonical realPath)
+    fs.symlinkSync(path.join(projectDir, 'Resources'), path.join(projectDir, 'LinkedResources'));
+    // Escaped file and directory symlinks (blocked)
+    fs.symlinkSync(path.join(outsideDir, 'outside.swift'), path.join(projectDir, 'EscapeFile.swift'));
+    fs.symlinkSync(outsideDir, path.join(projectDir, 'EscapeDir'));
+    // Dangling symlink (skipped cleanly)
+    fs.symlinkSync(path.join(projectDir, 'does-not-exist.swift'), path.join(projectDir, 'Dangling.swift'));
+    // Symlink cycles: self-loop to root, parent-loop, and mutual cycle A <-> B
+    fs.symlinkSync(projectDir, path.join(projectDir, 'RootLoop'));
+    fs.symlinkSync(path.join(projectDir, 'Sources'), path.join(projectDir, 'Sources/SelfLoop'));
+    fs.symlinkSync(path.join(projectDir, 'DirB'), path.join(projectDir, 'DirA/ToB'));
+    fs.symlinkSync(path.join(projectDir, 'DirA'), path.join(projectDir, 'DirB/ToA'));
+
+    const session = new StudioSession(projectDir);
+    const files = session.listFiles();
+
+    expect(files).toContain('AliasView.swift');
+    expect(files).toContain('App.swift');
+    expect(files).toContain('Sources/View.swift');
+    // Resources is reachable via either Resources/data.json or LinkedResources/data.json depending on readdir order
+    expect(files.some((f) => f === 'Resources/data.json' || f === 'LinkedResources/data.json')).toBe(true);
+    // DirA and DirB are both visited without infinite recursion
+    expect(files.some((f) => f.endsWith('/a.swift'))).toBe(true);
+    expect(files.some((f) => f.endsWith('/b.swift'))).toBe(true);
+
+    // Excluded items
+    expect(files).not.toContain('AliasView.txt');
+    expect(files).not.toContain('Assets/logo.png');
+    expect(files).not.toContain('Assets/notes.txt');
+    expect(files).not.toContain('EscapeFile.swift');
+    expect(files).not.toContain('EscapeDir/outside.swift');
+    expect(files).not.toContain('Dangling.swift');
+  });
+
+  test('caches listFiles() with shallow copy isolation and invalidates on edits, rollback, and external changes', async () => {
+    const projectDir = makeTempProject({
+      'App.swift': 'let v = 1\n',
+    });
+    const session = new StudioSession(projectDir);
+
+    // Shallow copy isolation: mutating returned array must not corrupt cache
+    const first = session.listFiles();
+    expect(first).toEqual(['App.swift']);
+    first.push('Mutated.swift');
+    expect(session.listFiles()).toEqual(['App.swift']);
+
+    // applyAtomicEdits (calls putFile) immediately invalidates cache
+    const change = session.applyAtomicEdits([{ path: 'Added.swift', content: 'let added = true\n' }], 'Add file');
+    expect(session.listFiles()).toEqual(['Added.swift', 'App.swift']);
+
+    // rollbackSnapshot immediately invalidates cache
+    session.rollbackSnapshot(change.snapshot);
+    expect(session.listFiles()).toEqual(['App.swift']);
+
+    // External file creation: cached within TTL, visible immediately on invalidateFileListCache()
+    fs.writeFileSync(path.join(projectDir, 'External.swift'), 'let ext = 1\n');
+    expect(session.listFiles()).toEqual(['App.swift']);
+    session.invalidateFileListCache();
+    expect(session.listFiles()).toEqual(['App.swift', 'External.swift']);
+
+    // TTL expiration (>500ms) refreshes without explicit invalidation
+    fs.writeFileSync(path.join(projectDir, 'AfterTtl.swift'), 'let ttl = 1\n');
+    expect(session.listFiles()).toEqual(['App.swift', 'External.swift']);
+    await Bun.sleep(550);
+    expect(session.listFiles()).toEqual(['AfterTtl.swift', 'App.swift', 'External.swift']);
+  });
+
+  test('handles 5,000-file project burst accurately', () => {
+    const projectDir = makeTempProject();
+    // Create 5,000 files across 50 directories (100 .swift/.json + 4,900 non-code assets)
+    for (let d = 0; d < 50; d++) {
+      const subDir = path.join(projectDir, `dir_${String(d).padStart(2, '0')}`);
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.writeFileSync(path.join(subDir, `File_${d}.swift`), `let x = ${d}\n`);
+      fs.writeFileSync(path.join(subDir, `Config_${d}.json`), `{"d":${d}}\n`);
+      for (let a = 0; a < 98; a++) {
+        fs.writeFileSync(path.join(subDir, `asset_${a}.png`), '');
+      }
+    }
+
+    const session = new StudioSession(projectDir);
+    const first = session.listFiles();
+    expect(first.length).toBe(100);
+    for (let i = 0; i < 19; i++) {
+      expect(session.listFiles()).toEqual(first);
+    }
   });
 });
 

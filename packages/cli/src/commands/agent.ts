@@ -343,7 +343,7 @@ async function createAgentApp(
       const resolvedDir = path.resolve(projectDir);
       const platform = device.os === 'android' ? 'android' : 'ios';
       const resolvedProject = resolveReactNativeProject(resolvedDir, {
-        includeDataUris: true,
+        includeDataUris: false,
         platform,
       });
       const result = await runReactNativeApp({

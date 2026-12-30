@@ -201,15 +201,70 @@ interface StorageDriver {
   get(ns: StorageNamespace, key: string): Promise<string | null>;
   set(ns: StorageNamespace, key: string, value: string): Promise<void>;
   remove(ns: StorageNamespace, key: string): Promise<void>;
+  multiGet?(
+    ns: StorageNamespace,
+    keys: readonly string[]
+  ): Promise<readonly [string, string | null][]>;
+  multiSet?(ns: StorageNamespace, entries: readonly [string, string][]): Promise<void>;
+  multiRemove?(ns: StorageNamespace, keys: readonly string[]): Promise<void>;
   keys(ns: StorageNamespace): Promise<string[]>;
   clear(ns: StorageNamespace): Promise<void>;
   clearAll(): Promise<void>;
   reload(): Promise<void>;
 }
 
+// Lazily resolved Node/Bun fs+path modules so browser bundles never statically import node:*
+let cachedNodeFs: typeof import('node:fs') | null = null;
+let cachedNodePath: typeof import('node:path') | null = null;
+let atomicTempSeq = 0;
+
+async function getNodeFsAndPath(): Promise<{
+  fs: typeof import('node:fs');
+  path: typeof import('node:path');
+}> {
+  if (!cachedNodeFs || !cachedNodePath) {
+    const fsSpec = 'node:' + 'fs';
+    const pathSpec = 'node:' + 'path';
+    const [fsMod, pathMod] = await Promise.all([
+      import(fsSpec) as Promise<typeof import('node:fs')>,
+      import(pathSpec) as Promise<typeof import('node:path')>,
+    ]);
+    cachedNodeFs = fsMod;
+    cachedNodePath = pathMod;
+  }
+  return { fs: cachedNodeFs, path: cachedNodePath };
+}
+
 // ============================================================================
 // Bun In-Memory + Optional Temp-File Persistence Driver
 // ============================================================================
+
+interface DeferredFlush {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (err: unknown) => void;
+}
+
+type StoreUndoOp =
+  | {
+      kind: 'key';
+      ns: StorageNamespace;
+      key: string;
+      hadPrev: boolean;
+      prevValue: string | undefined;
+      nextKind: 'set' | 'delete';
+      nextValue?: string;
+    }
+  | {
+      kind: 'clear';
+      ns: StorageNamespace;
+      prevEntries: [string, string][];
+    }
+  | {
+      kind: 'clearAll';
+      prevAsync: [string, string][];
+      prevSecure: [string, string][];
+    };
 
 class MemoryFileDriver implements StorageDriver {
   private stores: Record<StorageNamespace, Map<string, string>> = {
@@ -219,18 +274,75 @@ class MemoryFileDriver implements StorageDriver {
   private hydrated = false;
   private hydrationPromise: Promise<void> | null = null;
   private hydrationGeneration = 0;
-  private flushChain: Promise<void> = Promise.resolve();
+  private activeFlush: Promise<void> | null = null;
+  private queuedFlush: DeferredFlush | null = null;
+  private queuedOps: StoreUndoOp[] = [];
+  private flushScheduled = false;
+  private flushEpoch = 0;
+  private dirty = false;
   private persistPath?: string;
 
   constructor(persistPath?: string) {
     this.persistPath = persistPath;
   }
 
-  setPersistPath(persistPath?: string): void {
-    this.persistPath = persistPath;
-    this.hydrated = false;
-    this.hydrationPromise = null;
+  dispose(): void {
+    this.persistPath = undefined;
+    this.flushEpoch++;
     this.hydrationGeneration++;
+    this.hydrationPromise = null;
+    this.queuedOps = [];
+    this.dirty = false;
+  }
+
+  private undoOps(ops: readonly StoreUndoOp[]): void {
+    for (let i = ops.length - 1; i >= 0; i--) {
+      const op = ops[i]!;
+      if (op.kind === 'key') {
+        const store = this.stores[op.ns];
+        if (op.hadPrev) {
+          store.set(op.key, op.prevValue!);
+        } else {
+          store.delete(op.key);
+        }
+      } else if (op.kind === 'clear') {
+        this.stores[op.ns] = new Map(op.prevEntries);
+      } else {
+        this.stores.asyncStorage = new Map(op.prevAsync);
+        this.stores.secureStore = new Map(op.prevSecure);
+      }
+    }
+  }
+
+  private reapplyOps(ops: readonly StoreUndoOp[]): StoreUndoOp[] {
+    const fresh: StoreUndoOp[] = [];
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
+      if (op.kind === 'key') {
+        const store = this.stores[op.ns];
+        const hadPrev = store.has(op.key);
+        const prevValue = hadPrev ? store.get(op.key) : undefined;
+        fresh.push({ ...op, hadPrev, prevValue });
+        if (op.nextKind === 'set') {
+          store.set(op.key, op.nextValue!);
+        } else {
+          store.delete(op.key);
+        }
+      } else if (op.kind === 'clear') {
+        const store = this.stores[op.ns];
+        fresh.push({ kind: 'clear', ns: op.ns, prevEntries: Array.from(store.entries()) });
+        store.clear();
+      } else {
+        fresh.push({
+          kind: 'clearAll',
+          prevAsync: Array.from(this.stores.asyncStorage.entries()),
+          prevSecure: Array.from(this.stores.secureStore.entries()),
+        });
+        this.stores.asyncStorage.clear();
+        this.stores.secureStore.clear();
+      }
+    }
+    return fresh;
   }
 
   private ensureHydrated(): Promise<void> {
@@ -275,69 +387,340 @@ class MemoryFileDriver implements StorageDriver {
     return promise;
   }
 
-  private async flush(): Promise<void> {
-    const persistPath = this.persistPath;
-    if (!persistPath) return;
+  private async writeSnapshotAtomic(persistPath: string, epoch: number): Promise<void> {
     const bunRuntime = (globalThis as { Bun?: typeof Bun }).Bun;
     if (!bunRuntime) return;
+    if (this.persistPath !== persistPath || this.flushEpoch !== epoch) return;
 
-    const next = this.flushChain.then(async () => {
-      if (this.persistPath !== persistPath) return;
-      const snapshot: PersistedStorageSnapshot = {
-        asyncStorage: Object.fromEntries(this.stores.asyncStorage.entries()),
-        secureStore: Object.fromEntries(this.stores.secureStore.entries()),
-      };
-      await bunRuntime.write(persistPath, JSON.stringify(snapshot, null, 2));
-    });
-    this.flushChain = next.catch(() => {});
-    await next;
+    const { fs, path } = await getNodeFsAndPath();
+    if (this.persistPath !== persistPath || this.flushEpoch !== epoch) return;
+
+    const snapshot: PersistedStorageSnapshot = {
+      asyncStorage: Object.fromEntries(this.stores.asyncStorage.entries()),
+      secureStore: Object.fromEntries(this.stores.secureStore.entries()),
+    };
+    const payload = JSON.stringify(snapshot);
+    const dir = path.dirname(persistPath);
+    const base = path.basename(persistPath);
+    const pid = typeof process !== 'undefined' && typeof process.pid === 'number' ? process.pid : 0;
+    const tmpPath = path.join(dir, `.${base}.${pid}.${Date.now()}.${++atomicTempSeq}.tmp`);
+
+    try {
+      await bunRuntime.write(tmpPath, payload);
+      if (this.persistPath !== persistPath || this.flushEpoch !== epoch) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup failure
+        }
+        return;
+      }
+      fs.renameSync(tmpPath, persistPath);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure if temp file was never created or already moved
+      }
+      throw err;
+    }
+  }
+
+  private kickFlush(): void {
+    if (this.activeFlush || !this.queuedFlush) return;
+    const batch = this.queuedFlush;
+    const batchOps = this.queuedOps;
+    this.queuedFlush = null;
+    this.queuedOps = [];
+    this.dirty = false;
+
+    const persistPath = this.persistPath;
+    const epoch = this.flushEpoch;
+    const run = (async () => {
+      let failed = false;
+      let flushError: unknown = null;
+      try {
+        if (persistPath && epoch === this.flushEpoch) {
+          await this.writeSnapshotAtomic(persistPath, epoch);
+        }
+      } catch (err) {
+        failed = true;
+        flushError = err;
+        // Roll back this failed batch's uncommitted in-memory mutations while preserving
+        // any newer queued mutations that arrived while this flush was in-flight.
+        if (epoch === this.flushEpoch && batchOps.length > 0) {
+          const pendingQueued = this.queuedOps;
+          if (pendingQueued.length > 0) {
+            this.undoOps(pendingQueued);
+          }
+          this.undoOps(batchOps);
+          if (pendingQueued.length > 0) {
+            this.queuedOps = this.reapplyOps(pendingQueued);
+          }
+        }
+      } finally {
+        this.activeFlush = null;
+        if (this.queuedFlush) {
+          this.kickFlush();
+        }
+      }
+
+      if (failed) {
+        batch.reject(flushError);
+      } else {
+        batch.resolve();
+      }
+    })();
+
+    this.activeFlush = run;
+  }
+
+  /**
+   * Coalesces concurrent pending flushes while preserving strict durability:
+   * the returned promise resolves only after a flush that snapshotted AFTER
+   * this call has atomically committed to disk.
+   * When `deferKick` is true, the caller guarantees `flushIfPending()` will be
+   * invoked once the current batch of queued operations finishes mutating memory.
+   */
+  scheduleFlush(deferKick = false): Promise<void> {
+    if (!this.persistPath) return Promise.resolve();
+    const bunRuntime = (globalThis as { Bun?: typeof Bun }).Bun;
+    if (!bunRuntime) return Promise.resolve();
+    if (!this.dirty) {
+      return this.queuedFlush ? this.queuedFlush.promise : Promise.resolve();
+    }
+
+    if (!this.queuedFlush) {
+      let resolve!: () => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      this.queuedFlush = { promise, resolve, reject };
+    }
+
+    const promise = this.queuedFlush.promise;
+    if (!deferKick) {
+      this.flushIfPending();
+    }
+    return promise;
+  }
+
+  flushIfPending(): void {
+    if (this.queuedFlush && !this.activeFlush && !this.flushScheduled) {
+      this.flushScheduled = true;
+      queueMicrotask(() => {
+        this.flushScheduled = false;
+        this.kickFlush();
+      });
+    }
+  }
+
+  private async waitForIdleFlush(): Promise<void> {
+    if (this.queuedFlush && !this.activeFlush) {
+      this.kickFlush();
+    }
+    while (this.activeFlush || this.queuedFlush) {
+      const pending = this.activeFlush ?? this.queuedFlush?.promise;
+      if (pending) {
+        await pending.catch(() => {});
+      }
+      if (this.queuedFlush && !this.activeFlush) {
+        this.kickFlush();
+      }
+    }
+  }
+
+  async setNoFlush(ns: StorageNamespace, key: string, value: string): Promise<void> {
+    if (!this.hydrated) await this.ensureHydrated();
+    const store = this.stores[ns];
+    if (this.persistPath) {
+      const hadPrev = store.has(key);
+      this.queuedOps.push({
+        kind: 'key',
+        ns,
+        key,
+        hadPrev,
+        prevValue: hadPrev ? store.get(key) : undefined,
+        nextKind: 'set',
+        nextValue: value,
+      });
+    }
+    store.set(key, value);
+    this.dirty = true;
+  }
+
+  async removeNoFlush(ns: StorageNamespace, key: string): Promise<void> {
+    if (!this.hydrated) await this.ensureHydrated();
+    const store = this.stores[ns];
+    if (this.persistPath) {
+      const hadPrev = store.has(key);
+      this.queuedOps.push({
+        kind: 'key',
+        ns,
+        key,
+        hadPrev,
+        prevValue: hadPrev ? store.get(key) : undefined,
+        nextKind: 'delete',
+      });
+    }
+    store.delete(key);
+    this.dirty = true;
+  }
+
+  async multiSetNoFlush(ns: StorageNamespace, entries: readonly [string, string][]): Promise<void> {
+    if (!this.hydrated) await this.ensureHydrated();
+    if (entries.length === 0) return;
+    const store = this.stores[ns];
+    const trackUndo = Boolean(this.persistPath);
+    for (let i = 0; i < entries.length; i++) {
+      const [key, value] = entries[i]!;
+      if (trackUndo) {
+        const hadPrev = store.has(key);
+        this.queuedOps.push({
+          kind: 'key',
+          ns,
+          key,
+          hadPrev,
+          prevValue: hadPrev ? store.get(key) : undefined,
+          nextKind: 'set',
+          nextValue: value,
+        });
+      }
+      store.set(key, value);
+    }
+    this.dirty = true;
+  }
+
+  async multiRemoveNoFlush(ns: StorageNamespace, keys: readonly string[]): Promise<void> {
+    if (!this.hydrated) await this.ensureHydrated();
+    if (keys.length === 0) return;
+    const store = this.stores[ns];
+    const trackUndo = Boolean(this.persistPath);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      if (trackUndo) {
+        const hadPrev = store.has(key);
+        this.queuedOps.push({
+          kind: 'key',
+          ns,
+          key,
+          hadPrev,
+          prevValue: hadPrev ? store.get(key) : undefined,
+          nextKind: 'delete',
+        });
+      }
+      store.delete(key);
+    }
+    this.dirty = true;
+  }
+
+  async clearNoFlush(ns: StorageNamespace): Promise<void> {
+    if (!this.hydrated) await this.ensureHydrated();
+    const store = this.stores[ns];
+    if (this.persistPath) {
+      this.queuedOps.push({
+        kind: 'clear',
+        ns,
+        prevEntries: Array.from(store.entries()),
+      });
+    }
+    store.clear();
+    this.dirty = true;
   }
 
   async get(ns: StorageNamespace, key: string): Promise<string | null> {
-    await this.ensureHydrated();
+    if (!this.hydrated) await this.ensureHydrated();
+    if (this.persistPath && (this.activeFlush || this.queuedFlush)) {
+      await this.waitForIdleFlush();
+    }
     const val = this.stores[ns].get(key);
     return val === undefined ? null : val;
   }
 
   async set(ns: StorageNamespace, key: string, value: string): Promise<void> {
-    await this.ensureHydrated();
-    this.stores[ns].set(key, value);
-    await this.flush();
+    await this.setNoFlush(ns, key, value);
+    await this.scheduleFlush();
   }
 
   async remove(ns: StorageNamespace, key: string): Promise<void> {
-    await this.ensureHydrated();
-    this.stores[ns].delete(key);
-    await this.flush();
+    await this.removeNoFlush(ns, key);
+    await this.scheduleFlush();
+  }
+
+  async multiGet(
+    ns: StorageNamespace,
+    keys: readonly string[]
+  ): Promise<readonly [string, string | null][]> {
+    if (!this.hydrated) await this.ensureHydrated();
+    if (this.persistPath && (this.activeFlush || this.queuedFlush)) {
+      await this.waitForIdleFlush();
+    }
+    const store = this.stores[ns];
+    const out: [string, string | null][] = new Array(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const val = store.get(k);
+      out[i] = [k, val === undefined ? null : val];
+    }
+    return out;
+  }
+
+  async multiSet(ns: StorageNamespace, entries: readonly [string, string][]): Promise<void> {
+    await this.multiSetNoFlush(ns, entries);
+    if (entries.length > 0) {
+      await this.scheduleFlush();
+    }
+  }
+
+  async multiRemove(ns: StorageNamespace, keys: readonly string[]): Promise<void> {
+    await this.multiRemoveNoFlush(ns, keys);
+    if (keys.length > 0) {
+      await this.scheduleFlush();
+    }
   }
 
   async keys(ns: StorageNamespace): Promise<string[]> {
-    await this.ensureHydrated();
+    if (!this.hydrated) await this.ensureHydrated();
+    if (this.persistPath && (this.activeFlush || this.queuedFlush)) {
+      await this.waitForIdleFlush();
+    }
     return Array.from(this.stores[ns].keys());
   }
 
   async clear(ns: StorageNamespace): Promise<void> {
-    await this.ensureHydrated();
-    this.stores[ns].clear();
-    await this.flush();
+    await this.clearNoFlush(ns);
+    await this.scheduleFlush();
   }
 
   async clearAll(): Promise<void> {
     this.hydrationGeneration++;
     this.hydrationPromise = null;
+    if (this.persistPath) {
+      this.queuedOps.push({
+        kind: 'clearAll',
+        prevAsync: Array.from(this.stores.asyncStorage.entries()),
+        prevSecure: Array.from(this.stores.secureStore.entries()),
+      });
+    }
     this.stores.asyncStorage.clear();
     this.stores.secureStore.clear();
     this.hydrated = true;
+    this.dirty = true;
     if (this.persistPath) {
-      await this.flush();
+      await this.scheduleFlush();
     }
   }
 
   async reload(): Promise<void> {
+    await this.waitForIdleFlush();
     this.hydrationGeneration++;
     this.hydrationPromise = null;
     this.stores.asyncStorage.clear();
     this.stores.secureStore.clear();
+    this.queuedOps = [];
+    this.dirty = false;
     this.hydrated = false;
     await this.ensureHydrated();
   }
@@ -385,6 +768,39 @@ class LocalStorageDriver implements StorageDriver {
     s.removeItem(this.nsPrefix(ns) + key);
   }
 
+  async multiGet(
+    ns: StorageNamespace,
+    keys: readonly string[]
+  ): Promise<readonly [string, string | null][]> {
+    const s = this.getStorage();
+    const p = this.nsPrefix(ns);
+    const out: [string, string | null][] = new Array(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      out[i] = [k, s ? s.getItem(p + k) : null];
+    }
+    return out;
+  }
+
+  async multiSet(ns: StorageNamespace, entries: readonly [string, string][]): Promise<void> {
+    const s = this.getStorage();
+    if (!s) return;
+    const p = this.nsPrefix(ns);
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i]!;
+      s.setItem(p + k, v);
+    }
+  }
+
+  async multiRemove(ns: StorageNamespace, keys: readonly string[]): Promise<void> {
+    const s = this.getStorage();
+    if (!s) return;
+    const p = this.nsPrefix(ns);
+    for (let i = 0; i < keys.length; i++) {
+      s.removeItem(p + keys[i]!);
+    }
+  }
+
   async keys(ns: StorageNamespace): Promise<string[]> {
     const s = this.getStorage();
     if (!s) return [];
@@ -429,6 +845,28 @@ class LocalStorageDriver implements StorageDriver {
 // Browser IndexedDB Driver (with automatic localStorage fallback)
 // ============================================================================
 
+function isRetryableIdbError(err: unknown): boolean {
+  if (!err) return false;
+  const name =
+    typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message)
+        : String(err);
+  return (
+    name === 'InvalidStateError' ||
+    name === 'TransactionInactiveError' ||
+    msg.includes('InvalidStateError') ||
+    msg.includes('closing') ||
+    msg.includes('closed')
+  );
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyIDBRequest = IDBRequest<any>;
+
 class IndexedDBDriver implements StorageDriver {
   private readonly dbName: string;
   private readonly fallback: LocalStorageDriver;
@@ -446,6 +884,16 @@ class IndexedDBDriver implements StorageDriver {
         db.close();
       } catch {
         // Ignore close errors
+      }
+    }
+  }
+
+  private abortTxQuietly(tx: IDBTransaction | null): void {
+    if (tx && typeof tx.abort === 'function') {
+      try {
+        tx.abort();
+      } catch {
+        // Ignore abort errors on already-finished or inactive transactions
       }
     }
   }
@@ -484,6 +932,21 @@ class IndexedDBDriver implements StorageDriver {
             resolve(null);
             return;
           }
+          try {
+            db.onclose = () => {
+              if (this.dbPromise === openPromise) {
+                this.dbPromise = null;
+              }
+            };
+            db.onversionchange = () => {
+              if (this.dbPromise === openPromise) {
+                this.dbPromise = null;
+              }
+              this.closeDbQuietly(db);
+            };
+          } catch {
+            // Ignore read-only mock IDBDatabase instances
+          }
           resolve(db);
         };
         req.onerror = fail;
@@ -495,53 +958,122 @@ class IndexedDBDriver implements StorageDriver {
     return openPromise;
   }
 
-  private async runTx<T>(
+  private async runBatchTx<T>(
     ns: StorageNamespace,
     mode: IDBTransactionMode,
-    op: (store: IDBObjectStore) => IDBRequest<T>
+    op: (store: IDBObjectStore) => { requests: readonly AnyIDBRequest[]; collect: () => T },
+    retried = false,
+    reloadRetries = 0
   ): Promise<{ ok: true; value: T } | { ok: false }> {
     const generation = this.generation;
-    const db = await this.openDB();
-    if (generation !== this.generation) return this.runTx(ns, mode, op);
+    const dbPromise = this.openDB();
+    const db = await dbPromise;
+    if (generation !== this.generation) {
+      if (reloadRetries >= 8) return { ok: false };
+      return this.runBatchTx(ns, mode, op, retried, reloadRetries + 1);
+    }
     if (!db) return { ok: false };
-    return new Promise((resolve) => {
+
+    const outcome = await new Promise<
+      { ok: true; value: T } | { ok: false; retryable?: boolean }
+    >((resolve) => {
       let settled = false;
-      const finish = (outcome: { ok: true; value: T } | { ok: false }) => {
+      const finish = (res: { ok: true; value: T } | { ok: false; retryable?: boolean }) => {
         if (settled) return;
         settled = true;
-        resolve(outcome);
+        resolve(res);
       };
-      try {
-        const tx = db.transaction(ns, mode);
-        const supportsTxLifecycle = 'oncomplete' in tx;
-        const store = tx.objectStore(ns);
-        const req = op(store);
-        let hasResult = false;
-        let resultValue!: T;
 
-        req.onsuccess = () => {
-          hasResult = true;
-          resultValue = req.result;
-          if (!supportsTxLifecycle) {
-            finish({ ok: true, value: resultValue });
-          }
-        };
-        req.onerror = () => finish({ ok: false });
+      let tx: IDBTransaction;
+      let store: IDBObjectStore;
+      try {
+        tx = db.transaction(ns, mode);
+        store = tx.objectStore(ns);
+      } catch {
+        finish({ ok: false, retryable: true });
+        return;
+      }
+
+      try {
+        const supportsTxLifecycle = 'oncomplete' in tx;
+        const { requests, collect } = op(store);
+
+        if (requests.length === 0) {
+          finish({ ok: true, value: collect() });
+          return;
+        }
+
+        let remaining = requests.length;
+        let allRequestsSucceeded = false;
+
+        for (let i = 0; i < requests.length; i++) {
+          const req = requests[i]!;
+          req.onsuccess = () => {
+            remaining--;
+            if (remaining === 0) {
+              allRequestsSucceeded = true;
+              if (!supportsTxLifecycle) {
+                finish({ ok: true, value: collect() });
+              }
+            }
+          };
+          req.onerror = () => {
+            const reqErr = (req as { error?: unknown }).error ?? tx.error;
+            if (mode === 'readwrite') {
+              this.abortTxQuietly(tx);
+            }
+            finish({ ok: false, retryable: isRetryableIdbError(reqErr) });
+          };
+        }
 
         if (supportsTxLifecycle) {
           tx.oncomplete = () => {
-            if (hasResult) {
-              finish({ ok: true, value: resultValue });
+            if (allRequestsSucceeded) {
+              finish({ ok: true, value: collect() });
             } else {
               finish({ ok: false });
             }
           };
-          tx.onabort = () => finish({ ok: false });
-          tx.onerror = () => finish({ ok: false });
+          tx.onabort = () => {
+            finish({ ok: false, retryable: isRetryableIdbError(tx.error) });
+          };
+          tx.onerror = () => {
+            if (mode === 'readwrite') {
+              this.abortTxQuietly(tx);
+            }
+            finish({ ok: false, retryable: isRetryableIdbError(tx.error) });
+          };
         }
-      } catch {
-        finish({ ok: false });
+      } catch (err) {
+        if (mode === 'readwrite') {
+          this.abortTxQuietly(tx);
+        }
+        finish({ ok: false, retryable: isRetryableIdbError(err) });
       }
+    });
+
+    if (!outcome.ok && outcome.retryable && !retried) {
+      if (this.dbPromise === dbPromise) {
+        this.dbPromise = null;
+      }
+      this.closeDbQuietly(db);
+      return this.runBatchTx(ns, mode, op, true, reloadRetries);
+    }
+
+    return outcome.ok ? { ok: true, value: outcome.value } : { ok: false };
+  }
+
+  private runTx<T>(
+    ns: StorageNamespace,
+    mode: IDBTransactionMode,
+    op: (store: IDBObjectStore) => IDBRequest<T>
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    return this.runBatchTx<T>(ns, mode, (store) => {
+      const req = op(store);
+      return {
+        requests: [req],
+        collect: () => req.result,
+      };
     });
   }
 
@@ -559,6 +1091,63 @@ class IndexedDBDriver implements StorageDriver {
   async remove(ns: StorageNamespace, key: string): Promise<void> {
     const res = await this.runTx(ns, 'readwrite', (s) => s.delete(key));
     if (!res.ok) await this.fallback.remove(ns, key);
+  }
+
+  async multiGet(
+    ns: StorageNamespace,
+    keys: readonly string[]
+  ): Promise<readonly [string, string | null][]> {
+    if (keys.length === 0) return [];
+    const res = await this.runBatchTx<[string, string | null][]>(ns, 'readonly', (store) => {
+      const requests: AnyIDBRequest[] = new Array(keys.length);
+      for (let i = 0; i < keys.length; i++) {
+        requests[i] = store.get(keys[i]!);
+      }
+      return {
+        requests,
+        collect: () => {
+          const out: [string, string | null][] = new Array(keys.length);
+          for (let i = 0; i < keys.length; i++) {
+            const raw = requests[i]!.result;
+            out[i] = [keys[i]!, raw === undefined ? null : String(raw)];
+          }
+          return out;
+        },
+      };
+    });
+    if (!res.ok) return this.fallback.multiGet(ns, keys);
+    return res.value;
+  }
+
+  async multiSet(ns: StorageNamespace, entries: readonly [string, string][]): Promise<void> {
+    if (entries.length === 0) return;
+    const res = await this.runBatchTx<void>(ns, 'readwrite', (store) => {
+      const requests: AnyIDBRequest[] = new Array(entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        const [key, value] = entries[i]!;
+        requests[i] = store.put(value, key);
+      }
+      return {
+        requests,
+        collect: () => undefined,
+      };
+    });
+    if (!res.ok) await this.fallback.multiSet(ns, entries);
+  }
+
+  async multiRemove(ns: StorageNamespace, keys: readonly string[]): Promise<void> {
+    if (keys.length === 0) return;
+    const res = await this.runBatchTx<void>(ns, 'readwrite', (store) => {
+      const requests: AnyIDBRequest[] = new Array(keys.length);
+      for (let i = 0; i < keys.length; i++) {
+        requests[i] = store.delete(keys[i]!);
+      }
+      return {
+        requests,
+        collect: () => undefined,
+      };
+    });
+    if (!res.ok) await this.fallback.multiRemove(ns, keys);
   }
 
   async keys(ns: StorageNamespace): Promise<string[]> {
@@ -655,25 +1244,89 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
   // several times (mergeItem reads then writes; multi* loop over keys), so they run through this
   // queue to keep other calls from interleaving with them.
   let pending: Promise<unknown> = Promise.resolve();
+  let serialDepth = 0;
   const serial = <T>(operation: () => Promise<T>): Promise<T> => {
-    const run = pending.then(operation);
+    serialDepth++;
+    const run = pending.then(async () => {
+      const activeDriver = driver;
+      try {
+        return await operation();
+      } finally {
+        serialDepth--;
+        if (serialDepth === 0) {
+          if (activeDriver instanceof MemoryFileDriver) {
+            activeDriver.flushIfPending();
+          }
+          if (driver !== activeDriver && driver instanceof MemoryFileDriver) {
+            driver.flushIfPending();
+          }
+        }
+      }
+    });
     pending = run.catch(() => undefined);
     return run;
+  };
+
+  // For MemoryFileDriver, serializing the in-memory mutation and awaiting the coalesced flush
+  // outside the serial lock lets concurrent writes coalesce into 1–2 atomic disk flushes while
+  // preserving strict call order and post-await disk durability.
+  // Note: wrap `flushPromise` in a plain object so `serial`'s async function does not unwrap it.
+  const serialWrite = async (
+    operation: (activeDriver: StorageDriver) => Promise<void>
+  ): Promise<void> => {
+    const result = await serial(async () => {
+      const activeDriver = driver;
+      await operation(activeDriver);
+      if (activeDriver instanceof MemoryFileDriver) {
+        return { flushPromise: activeDriver.scheduleFlush(serialDepth > 1) };
+      }
+      return { flushPromise: null as Promise<void> | null };
+    });
+    if (result.flushPromise) {
+      await result.flushPromise;
+    }
   };
 
   // Native multiSet/multiMerge run in one transaction: every pair is validated and merged before
   // anything is written, so a bad pair leaves storage untouched.
   const stageMerges = async (
+    activeDriver: StorageDriver,
     method: string,
     keyValuePairs: readonly [string, string][]
   ): Promise<Map<string, string>> => {
     const staged = new Map<string, string>();
+    if (keyValuePairs.length === 0) return staged;
+
+    const uniqueKeys: string[] = [];
+    const seenKeys = new Set<string>();
+    for (let i = 0; i < keyValuePairs.length; i++) {
+      const key = String(keyValuePairs[i]![0]);
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        uniqueKeys.push(key);
+      }
+    }
+
+    const existingMap = new Map<string, string | null>();
+    if (activeDriver.multiGet) {
+      const fetched = await activeDriver.multiGet('asyncStorage', uniqueKeys);
+      for (let i = 0; i < fetched.length; i++) {
+        const [k, v] = fetched[i]!;
+        existingMap.set(k, v);
+      }
+    } else {
+      for (let i = 0; i < uniqueKeys.length; i++) {
+        const k = uniqueKeys[i]!;
+        existingMap.set(k, await activeDriver.get('asyncStorage', k));
+      }
+    }
+
     for (const [rawKey, value] of keyValuePairs) {
       const key = String(rawKey);
       if (typeof value !== 'string') {
         throw new TypeError(`AsyncStorage.${method}: value for key "${key}" must be a string`);
       }
-      const existingRaw = staged.get(key) ?? (await driver.get('asyncStorage', key));
+      const existingRaw = staged.has(key) ? staged.get(key)! : (existingMap.get(key) ?? null);
       let nextValue = value;
       if (existingRaw !== null) {
         const existingParsed = JSON.parse(existingRaw) as unknown;
@@ -687,9 +1340,20 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
     return staged;
   };
 
-  const writeStaged = async (staged: Map<string, string>): Promise<void> => {
-    for (const [key, value] of staged) {
-      await driver.set('asyncStorage', key, value);
+  const writeStaged = async (
+    activeDriver: StorageDriver,
+    staged: Map<string, string>
+  ): Promise<void> => {
+    if (staged.size === 0) return;
+    const entries = Array.from(staged.entries());
+    if (activeDriver instanceof MemoryFileDriver) {
+      await activeDriver.multiSetNoFlush('asyncStorage', entries);
+    } else if (activeDriver.multiSet) {
+      await activeDriver.multiSet('asyncStorage', entries);
+    } else {
+      for (const [key, value] of entries) {
+        await activeDriver.set('asyncStorage', key, value);
+      }
     }
   };
 
@@ -711,7 +1375,14 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
         if (typeof value !== 'string') {
           throw new TypeError(`AsyncStorage.setItem: value for key "${key}" must be a string`);
         }
-        await serial(() => driver.set('asyncStorage', String(key), value));
+        const normalizedKey = String(key);
+        await serialWrite(async (activeDriver) => {
+          if (activeDriver instanceof MemoryFileDriver) {
+            await activeDriver.setNoFlush('asyncStorage', normalizedKey, value);
+          } else {
+            await activeDriver.set('asyncStorage', normalizedKey, value);
+          }
+        });
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -722,7 +1393,14 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async removeItem(key: string, callback?: AsyncStorageCallback): Promise<void> {
       try {
-        await serial(() => driver.remove('asyncStorage', String(key)));
+        const normalizedKey = String(key);
+        await serialWrite(async (activeDriver) => {
+          if (activeDriver instanceof MemoryFileDriver) {
+            await activeDriver.removeNoFlush('asyncStorage', normalizedKey);
+          } else {
+            await activeDriver.remove('asyncStorage', normalizedKey);
+          }
+        });
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -733,7 +1411,10 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async mergeItem(key: string, value: string, callback?: AsyncStorageCallback): Promise<void> {
       try {
-        await serial(async () => writeStaged(await stageMerges('mergeItem', [[key, value]])));
+        await serialWrite(async (activeDriver) => {
+          const staged = await stageMerges(activeDriver, 'mergeItem', [[key, value]]);
+          await writeStaged(activeDriver, staged);
+        });
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -748,9 +1429,12 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
     ): Promise<readonly [string, string | null][]> {
       try {
         const results = await serial(async () => {
+          const normalized = keys.map((key) => String(key));
+          if (driver.multiGet) {
+            return driver.multiGet('asyncStorage', normalized);
+          }
           const pairs: [string, string | null][] = [];
-          for (const key of keys) {
-            const k = String(key);
+          for (const k of normalized) {
             pairs.push([k, await driver.get('asyncStorage', k)]);
           }
           return pairs;
@@ -769,7 +1453,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageMultiCallback
     ): Promise<void> {
       try {
-        await serial(async () => {
+        await serialWrite(async (activeDriver) => {
           const staged = new Map<string, string>();
           for (const [key, value] of keyValuePairs) {
             if (typeof value !== 'string') {
@@ -777,7 +1461,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
             }
             staged.set(String(key), value);
           }
-          await writeStaged(staged);
+          await writeStaged(activeDriver, staged);
         });
         callback?.(null);
       } catch (err) {
@@ -792,9 +1476,17 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageMultiCallback
     ): Promise<void> {
       try {
-        await serial(async () => {
-          for (const key of keys) {
-            await driver.remove('asyncStorage', String(key));
+        await serialWrite(async (activeDriver) => {
+          const normalized = keys.map((key) => String(key));
+          if (normalized.length === 0) return;
+          if (activeDriver instanceof MemoryFileDriver) {
+            await activeDriver.multiRemoveNoFlush('asyncStorage', normalized);
+          } else if (activeDriver.multiRemove) {
+            await activeDriver.multiRemove('asyncStorage', normalized);
+          } else {
+            for (const k of normalized) {
+              await activeDriver.remove('asyncStorage', k);
+            }
           }
         });
         callback?.(null);
@@ -810,7 +1502,10 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageMultiCallback
     ): Promise<void> {
       try {
-        await serial(async () => writeStaged(await stageMerges('multiMerge', keyValuePairs)));
+        await serialWrite(async (activeDriver) => {
+          const staged = await stageMerges(activeDriver, 'multiMerge', keyValuePairs);
+          await writeStaged(activeDriver, staged);
+        });
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -835,7 +1530,13 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async clear(callback?: AsyncStorageCallback): Promise<void> {
       try {
-        await serial(() => driver.clear('asyncStorage'));
+        await serialWrite(async (activeDriver) => {
+          if (activeDriver instanceof MemoryFileDriver) {
+            await activeDriver.clearNoFlush('asyncStorage');
+          } else {
+            await activeDriver.clear('asyncStorage');
+          }
+        });
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -852,7 +1553,8 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async getItemAsync(key: string, options?: SecureStoreOptions): Promise<string | null> {
       validateSecureStoreKey(key);
-      return driver.get('secureStore', formatSecureStoreKey(key, options));
+      const formattedKey = formatSecureStoreKey(key, options);
+      return serial(() => driver.get('secureStore', formattedKey));
     },
 
     async setItemAsync(
@@ -866,12 +1568,26 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
           `Invalid value provided to SecureStore. Values must be strings; consider JSON-encoding your values if they are serializable.`
         );
       }
-      await driver.set('secureStore', formatSecureStoreKey(key, options), value);
+      const formattedKey = formatSecureStoreKey(key, options);
+      await serialWrite(async (activeDriver) => {
+        if (activeDriver instanceof MemoryFileDriver) {
+          await activeDriver.setNoFlush('secureStore', formattedKey, value);
+        } else {
+          await activeDriver.set('secureStore', formattedKey, value);
+        }
+      });
     },
 
     async deleteItemAsync(key: string, options?: SecureStoreOptions): Promise<void> {
       validateSecureStoreKey(key);
-      await driver.remove('secureStore', formatSecureStoreKey(key, options));
+      const formattedKey = formatSecureStoreKey(key, options);
+      await serialWrite(async (activeDriver) => {
+        if (activeDriver instanceof MemoryFileDriver) {
+          await activeDriver.removeNoFlush('secureStore', formattedKey);
+        } else {
+          await activeDriver.remove('secureStore', formattedKey);
+        }
+      });
     },
   };
 
@@ -888,11 +1604,21 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
     AsyncStorage: asyncStorage,
     SecureStore: secureStore,
     async reload(): Promise<void> {
-      await driver.reload();
+      if (driver instanceof MemoryFileDriver) {
+        await serial(async () => {
+          await driver.reload();
+        });
+      } else {
+        await driver.reload();
+      }
     },
     async reset(): Promise<void> {
       await serial(async () => {
-        await driver.clearAll();
+        const prevDriver = driver;
+        await prevDriver.clearAll();
+        if (prevDriver instanceof MemoryFileDriver) {
+          prevDriver.dispose();
+        }
         resolved = resolveDriver(config);
         driver = resolved.driver;
       });

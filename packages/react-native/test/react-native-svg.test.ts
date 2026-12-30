@@ -409,7 +409,7 @@ describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Loweri
     expect(hasTurboExpoModuleBinding('react-native-svg')).toBe(true);
     const entry = resolveTurboExpoModuleBinding('react-native-svg');
     expect(entry).toBeDefined();
-    expect(entry?.hostModulePath).toEndWith('runtime/svg.ts');
+    expect(entry?.hostModulePath.replace(/\\/g, '/')).toEndWith('runtime/svg.ts');
     const svgHostPath = entry!.hostModulePath;
 
     const tmpDir = makeTempDir('op-t9-rn-svg-');
@@ -446,7 +446,7 @@ export { SvgXml };
 
     const bundled = await bundleReactNativeApp({ entryPath: entryFile });
     expect(bundled.bytes).toBeGreaterThan(0);
-    expect(bundled.code).toContain(svgHostPath);
+    expect(bundled.code).toContain(JSON.stringify(svgHostPath));
     expect(bundled.code).not.toContain('openpeach-rn-community-stub');
     expect(bundled.diagnostics.length).toBe(0);
     const warned = (globalThis as { __openpeachCommunityStubWarned?: Set<string> })

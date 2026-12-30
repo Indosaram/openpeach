@@ -20,8 +20,14 @@ function finished<Value>(request: IDBRequest<Value>): Promise<Value> {
   });
 }
 
+interface OriginStorageState {
+  map: Map<string, string>;
+  entrySizes: Map<string, number>;
+  totalBytes: number;
+}
+
 export class WebViewStorage {
-  private readonly known = new Map<string, Map<string, string>>();
+  private readonly known = new Map<string, OriginStorageState>();
   private database: Promise<IDBDatabase> | null = null;
 
   /** `place` names the app, whose pages' storage is kept apart from other apps'. */
@@ -36,32 +42,55 @@ export class WebViewStorage {
     return this.database;
   }
 
-  /** The items of an origin; `lasts` is false for those that end with the web view. */
-  async items(area: StorageArea, origin: string, lasts: boolean): Promise<ReadonlyMap<string, string>> {
+  private async state(area: StorageArea, origin: string, lasts: boolean): Promise<OriginStorageState> {
     const name = `${area} ${origin}`;
-    let items = this.known.get(name);
-    if (items) return items;
-    const stored = new Map<string, string>();
+    let current = this.known.get(name);
+    if (current) return current;
+    const map = new Map<string, string>();
+    const entrySizes = new Map<string, number>();
+    let totalBytes = 0;
     if (lasts) {
       const store = (await this.open()).transaction(STORE).objectStore(STORE);
       const range = IDBKeyRange.bound([this.place, area, origin], [this.place, area, origin, []]);
       const [keys, values] = await Promise.all([finished(store.getAllKeys(range)), finished(store.getAll(range) as IDBRequest<string[]>)]);
-      keys.forEach((key, index) => stored.set((key as string[])[3]!, values[index]!));
+      keys.forEach((key, index) => {
+        const entryKey = (key as string[])[3]!;
+        const entryValue = values[index]!;
+        const entryBytes = sizeOf(entryKey) + sizeOf(entryValue);
+        const previousBytes = entrySizes.get(entryKey) ?? 0;
+        map.set(entryKey, entryValue);
+        entrySizes.set(entryKey, entryBytes);
+        totalBytes += entryBytes - previousBytes;
+      });
     }
-    items = this.known.get(name) ?? stored;
-    this.known.set(name, items);
-    return items;
+    current = this.known.get(name) ?? { map, entrySizes, totalBytes };
+    this.known.set(name, current);
+    return current;
+  }
+
+  /** The items of an origin; `lasts` is false for those that end with the web view. */
+  async items(area: StorageArea, origin: string, lasts: boolean): Promise<ReadonlyMap<string, string>> {
+    return (await this.state(area, origin, lasts)).map;
   }
 
   /** Keeps `value`, or forgets the item for null. False when the origin has no room for it. */
   async set(area: StorageArea, origin: string, lasts: boolean, key: string, value: string | null): Promise<boolean> {
-    const items = (await this.items(area, origin, lasts)) as Map<string, string>;
-    if (value === null) items.delete(key);
-    else {
-      let size = sizeOf(key) + sizeOf(value);
-      for (const [name, text] of items) if (name !== key) size += sizeOf(name) + sizeOf(text);
-      if (size > STORAGE_LIMIT_BYTES) return false;
-      items.set(key, value);
+    const current = await this.state(area, origin, lasts);
+    if (value === null) {
+      const previousBytes = current.entrySizes.get(key);
+      if (previousBytes !== undefined) {
+        current.map.delete(key);
+        current.entrySizes.delete(key);
+        current.totalBytes -= previousBytes;
+      }
+    } else {
+      const previousBytes = current.entrySizes.get(key) ?? 0;
+      const nextBytes = sizeOf(key) + sizeOf(value);
+      const nextTotal = current.totalBytes - previousBytes + nextBytes;
+      if (nextTotal > STORAGE_LIMIT_BYTES) return false;
+      current.map.set(key, value);
+      current.entrySizes.set(key, nextBytes);
+      current.totalBytes = nextTotal;
     }
     if (lasts) {
       const store = (await this.open()).transaction(STORE, 'readwrite').objectStore(STORE);

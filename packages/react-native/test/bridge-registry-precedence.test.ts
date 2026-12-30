@@ -62,7 +62,7 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
         expect(hasTurboExpoBinding(pkg)).toBe(true);
         const entry = getTurboExpoBinding(pkg);
         expect(entry).toBeDefined();
-        expect(entry?.hostModulePath.endsWith('runtime/expo-core.ts')).toBe(true);
+        expect(entry?.hostModulePath.replace(/\\/g, '/').endsWith('runtime/expo-core.ts')).toBe(true);
         expect(fs.existsSync(entry!.hostModulePath)).toBe(true);
       }
 
@@ -74,7 +74,7 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
         expect(hasTurboExpoBinding(pkg)).toBe(true);
         const entry = getTurboExpoBinding(pkg);
         expect(entry).toBeDefined();
-        expect(entry?.hostModulePath.endsWith('runtime/storage.ts')).toBe(true);
+        expect(entry?.hostModulePath.replace(/\\/g, '/').endsWith('runtime/storage.ts')).toBe(true);
         expect(fs.existsSync(entry!.hostModulePath)).toBe(true);
       }
     });
@@ -110,7 +110,7 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
       for (const pkg of wave2ImplementedExpoSdks) {
         expect(hasTurboExpoBinding(pkg)).toBe(true);
         const entry = getTurboExpoBinding(pkg);
-        expect(entry?.hostModulePath.endsWith('runtime/expo-extended.ts')).toBe(true);
+        expect(entry?.hostModulePath.replace(/\\/g, '/').endsWith('runtime/expo-extended.ts')).toBe(true);
         expect(fs.existsSync(entry!.hostModulePath)).toBe(true);
       }
 
@@ -193,7 +193,7 @@ export async function runPrecedenceCheck() {
         const bundled = await bundleResolvedReactNativeProject(projectDir, { outDir });
 
         // Must reference the real externalized runtime/expo-core.ts, never an inline stub.
-        expect(bundled.code).toContain('runtime/expo-core.ts');
+        expect(bundled.code).toMatch(/runtime[\\/]+expo-core\.ts/);
         expect(bundled.code).not.toContain('poisoned');
         expect(bundled.diagnostics).toEqual([]);
 

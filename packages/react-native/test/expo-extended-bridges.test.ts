@@ -586,7 +586,7 @@ export async function runAllTenBridges() {
       );
 
       const bundled = await bundleReactNativeApp({ entryPath, outDir });
-      expect(bundled.code).toContain('runtime/expo-extended.ts');
+      expect(bundled.code).toMatch(/runtime[\\/]+expo-extended\.ts/);
       expect(bundled.diagnostics).toEqual([]);
 
       const mod = await bundled.loadModule<{

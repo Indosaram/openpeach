@@ -287,11 +287,12 @@ export class FlutterProjectAdapter implements LiveProjectAdapter {
         }, 150);
       };
       const evictTree = (dirAbs: string) => {
+        if (!this.dirWatchers.has(dirAbs)) return;
         const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
-        for (const [k, entry] of Array.from(this.dirWatchers.entries())) {
+        for (const [k, entry] of this.dirWatchers) {
           if (k === dirAbs || k.startsWith(prefix)) {
-            try { entry.watcher.close(); } catch {}
             this.dirWatchers.delete(k);
+            try { entry.watcher.close(); } catch {}
           }
         }
       };
@@ -322,7 +323,7 @@ export class FlutterProjectAdapter implements LiveProjectAdapter {
             }
             triggerReload();
           });
-          w.on('error', () => { this.dirWatchers.delete(dirAbs); });
+          w.on('error', () => { evictTree(dirAbs); });
           this.dirWatchers.set(dirAbs, { watcher: w, ino: st.ino });
         } catch {
           return;

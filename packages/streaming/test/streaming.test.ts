@@ -488,4 +488,117 @@ describe('.oprec replay determinism and bounded buffers', () => {
     expect(resumer.scrubToIndex(0).scene?.children[0].text).toBe(`frame ${timeline[0].frameNumber}`);
     expect(resumer.scrubToFrame(25).scene?.children[0].text).toBe('frame 25');
   });
+
+  test('GoLiveResumer cached scrub cursor matches keyframe replay across forward, backward, random jumps, and caller mutations', () => {
+    const recorder = new SceneRecorder({ keyframeInterval: 5 });
+    const expectedScenes = [];
+    for (let i = 0; i < 18; i++) {
+      const scene = {
+        type: 'View',
+        testID: 'root',
+        style: { backgroundColor: i % 2 === 0 ? '#111111' : '#222222', padding: 8 },
+        modelRect: { x: 0, y: 0, width: 300, height: 600 },
+        children: [
+          {
+            type: 'Text',
+            testID: 'title',
+            text: `frame-${i}`,
+            style: { color: '#ffffff', fontSize: 14 + (i % 3) },
+            children: [],
+          },
+          {
+            type: 'View',
+            testID: 'static-node',
+            text: 'unchanged',
+            style: { opacity: 1 },
+            children: [],
+          },
+          ...(i % 3 === 0
+            ? [{ type: 'Text', testID: `extra-${i}`, text: `extra-${i}`, children: [] }]
+            : []),
+        ],
+      };
+      expectedScenes.push(stripSceneCallbacks(scene));
+      recorder.recordCommit({
+        frameNumber: i + 1,
+        displayTimestampMs: i * 16,
+        sceneHash: `hash-${i}`,
+        scene,
+      });
+    }
+
+    const resumer = GoLiveResumer.fromJSONL(recorder.toJSONL());
+
+    // 1. Sequential forward pass across multiple keyframe groups
+    for (let i = 0; i < expectedScenes.length; i++) {
+      const res = resumer.scrubToIndex(i);
+      expect(res.commitIndex).toBe(i);
+      expect(res.scene).toEqual(expectedScenes[i]);
+    }
+
+    // 2. Repeated same-index, backward scrubs, and random jumps across keyframe boundaries
+    const jumpOrder = [17, 17, 12, 0, 4, 5, 9, 10, 14, 3, 15, 7, 1, 16, 6, 6, 2, 11];
+    for (const idx of jumpOrder) {
+      expect(resumer.scrubToIndex(idx).scene).toEqual(expectedScenes[idx]);
+    }
+
+    // 3. Caller mutation of returned scene MUST NOT corrupt cached cursor for subsequent scrubs
+    const at6 = resumer.scrubToIndex(6);
+    expect(at6.scene).toEqual(expectedScenes[6]);
+    at6.scene!.text = 'MUTATED_ROOT';
+    at6.scene!.style!.backgroundColor = '#ff00ff';
+    at6.scene!.modelRect!.width = 9999;
+    at6.scene!.children[0].text = 'MUTATED_TITLE';
+    at6.scene!.children[1].text = 'MUTATED_STATIC';
+    at6.scene!.children[1].style!.opacity = 0;
+    at6.scene!.children.push({ type: 'View', testID: 'injected', children: [] });
+
+    // Re-scrubbing same index and advancing sequentially to index 7 must be completely uncorrupted
+    expect(resumer.scrubToIndex(6).scene).toEqual(expectedScenes[6]);
+    expect(resumer.scrubToIndex(7).scene).toEqual(expectedScenes[7]);
+    expect(resumer.scrubToIndex(8).scene).toEqual(expectedScenes[8]);
+
+    // 4. Corrupt / missing initial keyframe edge cases:
+    // (a) Child-only diff before first keyframe -> null until keyframe arrives
+    const childOnlyRec = new SceneRecorder({ keyframeInterval: 3 });
+    for (let i = 0; i < 5; i++) {
+      childOnlyRec.recordCommit({
+        frameNumber: i + 1,
+        displayTimestampMs: i * 16,
+        sceneHash: `co-${i}`,
+        scene: {
+          type: 'View',
+          testID: 'root',
+          children: [{ type: 'Text', testID: 'label', text: `v${i}`, children: [] }],
+        },
+      });
+    }
+    const rawChildOnly = childOnlyRec.toRecording();
+    const corruptChildOnly = {
+      ...rawChildOnly,
+      commits: rawChildOnly.commits.slice(1), // commits 1, 2 (child-only diffs), 3 (keyframe), 4 (diff)
+    };
+    const corruptResumer = new GoLiveResumer(corruptChildOnly);
+    expect(corruptResumer.scrubToIndex(0).scene).toBeNull();
+    expect(corruptResumer.scrubToIndex(1).scene).toBeNull();
+    expect(corruptResumer.scrubToIndex(2).scene?.children[0].text).toBe('v3');
+    expect(corruptResumer.scrubToIndex(3).scene?.children[0].text).toBe('v4');
+    // Re-scrub backward into the pre-keyframe region still returns null cleanly
+    expect(corruptResumer.scrubToIndex(1).scene).toBeNull();
+    expect(corruptResumer.scrubToIndex(3).scene?.children[0].text).toBe('v4');
+
+    // (b) Root-upserting diff before first keyframe -> matches fresh replay from commit 0
+    const rawRecording = recorder.toRecording();
+    const corruptRootUpsert = {
+      ...rawRecording,
+      commits: rawRecording.commits.slice(1, 7),
+    };
+    const corruptRootResumer = new GoLiveResumer(corruptRootUpsert);
+    for (let i = 0; i < corruptRootUpsert.commits.length; i++) {
+      const fresh = new GoLiveResumer(corruptRootUpsert);
+      expect(corruptRootResumer.scrubToIndex(i).scene).toEqual(fresh.scrubToIndex(i).scene);
+    }
+    expect(corruptRootResumer.scrubToIndex(4).scene).toEqual(expectedScenes[5]);
+    expect(corruptRootResumer.scrubToIndex(5).scene).toEqual(expectedScenes[6]);
+  });
 });

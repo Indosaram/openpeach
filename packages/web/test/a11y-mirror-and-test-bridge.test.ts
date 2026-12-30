@@ -673,6 +673,353 @@ describe('Workstream F — Accessibility DOM Mirror (a11y-dom-mirror.ts)', () =>
     expect(win.__openpeachA11y).toBeUndefined();
     skewMirror.dispose();
   });
+
+  test('reconciles DOM nodes in-place across scroll and incremental updates while preserving identity, focus, and live listener state', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const actions: A11yMirrorAction[] = [];
+    let now = 1000;
+
+    const mirror = createA11yDomMirror(container, (a) => actions.push(a), {
+      document: doc,
+      mode: 'active',
+      depth: 'deep',
+      activeThrottleMs: 0,
+      now: () => now,
+    });
+
+    const scene = makeRichSampleScene();
+    mirror.sync(scene);
+
+    const find = (id: string) =>
+      container.findAll((el) => el.getAttribute('data-testid') === id)[0]!;
+
+    const scrollBefore = find('settings-scroll');
+    const emailBefore = find('email-field');
+    const saveBefore = find('save-button');
+    const switchBefore = find('dark-mode-switch');
+    const deleteBefore = find('delete-button');
+    const spacerBefore = scrollBefore.childrenList.find(
+      (c) => c.getAttribute('data-a11y-scroll-spacer') === 'true'
+    )!;
+
+    // 1. Scroll update preserves exact DOM element identity (===) so focus & virtual cursor survive
+    const scrollNode = scene.children[2] as any;
+    scrollNode.scrollOffsetY = 180;
+    now += 33;
+    mirror.sync(scene);
+
+    expect(find('settings-scroll')).toBe(scrollBefore);
+    expect(find('email-field')).toBe(emailBefore);
+    expect(find('save-button')).toBe(saveBefore);
+    expect(find('dark-mode-switch')).toBe(switchBefore);
+    expect(
+      scrollBefore.childrenList.find((c) => c.getAttribute('data-a11y-scroll-spacer') === 'true')
+    ).toBe(spacerBefore);
+    expect(scrollBefore.scrollTop).toBe(180);
+
+    // 2. Incremental prop/text/role/bounds/ARIA updates patch in-place and existing listeners read updated actionRef
+    const saveNode = scrollNode.children[5] as any;
+    saveNode.accessibilityLabel = 'Confirm Save';
+    saveNode.accessibilityHint = undefined;
+    saveNode.modelRect = { x: 24, y: 450, width: 340, height: 54 };
+    const switchNode = scrollNode.children[3] as any;
+    switchNode.accessibilityState = { checked: false, disabled: false };
+    const deleteNode = scrollNode.children[6] as any;
+    deleteNode.accessibilityState = { disabled: false };
+
+    now += 33;
+    mirror.sync(scene);
+
+    expect(find('save-button')).toBe(saveBefore);
+    expect(saveBefore.getAttribute('aria-label')).toBe('Confirm Save');
+    expect(saveBefore.textContent).toBe('Confirm Save');
+    expect(saveBefore.getAttribute('aria-hint')).toBeNull();
+    expect(saveBefore.getAttribute('aria-description')).toBeNull();
+    expect(saveBefore.style.width).toBe('340px');
+    expect(saveBefore.style.height).toBe('54px');
+    expect(switchBefore.getAttribute('aria-checked')).toBe('false');
+    expect(deleteBefore.disabled).toBe(false);
+    expect(deleteBefore.getAttribute('aria-disabled')).toBeNull();
+    expect(deleteBefore.getAttribute('disabled')).toBeNull();
+
+    // Existing click listener on reused saveBefore reports updated label & bounds
+    saveBefore.dispatch('click');
+    deleteBefore.dispatch('click');
+    expect(actions.length).toBe(2);
+    expect(actions[0]!.label).toBe('Confirm Save');
+    expect(actions[0]!.bounds.width).toBe(340);
+    expect(actions[1]!.testID).toBe('delete-button');
+
+    // 3. TagName change replaces element cleanly and detaches old element's listeners
+    const linkNode = scrollNode.children[4] as any;
+    const oldLinkEl = find('docs-link');
+    expect(oldLinkEl.tagName).toBe('a');
+    linkNode.type = 'Button';
+    linkNode.accessibilityRole = 'button';
+    now += 33;
+    mirror.sync(scene);
+
+    const newLinkEl = find('docs-link');
+    expect(newLinkEl).not.toBe(oldLinkEl);
+    expect(newLinkEl.tagName).toBe('button');
+    // Old element's listeners were detached
+    const countBeforeOldClick = actions.length;
+    oldLinkEl.dispatch('click');
+    expect(actions.length).toBe(countBeforeOldClick);
+    newLinkEl.dispatch('click');
+    expect(actions.length).toBe(countBeforeOldClick + 1);
+
+    // 4. Sibling reorder updates DOM child order while preserving reused element identities
+    const firstChild = scrollNode.children[0];
+    const secondChild = scrollNode.children[1];
+    scrollNode.children[0] = secondChild;
+    scrollNode.children[1] = firstChild;
+    now += 33;
+    mirror.sync(scene);
+
+    const orderedTestIds = scrollBefore.childrenList
+      .filter((c) => c.getAttribute('data-a11y-scroll-spacer') !== 'true')
+      .map((c) => c.getAttribute('data-testid'));
+    expect(orderedTestIds[0]).toBe('bio-textarea');
+    expect(orderedTestIds[1]).toBe('email-field');
+    expect(find('email-field')).toBe(emailBefore);
+
+    // 5. Removing a node detaches both DOM node and its event listeners
+    const removedEl = find('delete-button');
+    scrollNode.children.splice(6, 1);
+    now += 33;
+    mirror.sync(scene);
+
+    expect(container.findAll((el) => el.getAttribute('data-testid') === 'delete-button').length).toBe(0);
+    const totalListenersOnRemoved = [...removedEl.listeners.values()].reduce((s, set) => s + set.size, 0);
+    expect(totalListenersOnRemoved).toBe(0);
+
+    // 6. Duplicate node IDs are disambiguated cleanly across frames
+    scrollNode.children.push(
+      {
+        type: 'Button',
+        id: 'dup-btn',
+        testID: 'dup-a',
+        accessibilityLabel: 'Dup A',
+        modelRect: { x: 20, y: 620, width: 100, height: 40 },
+      },
+      {
+        type: 'Button',
+        id: 'dup-btn',
+        testID: 'dup-b',
+        accessibilityLabel: 'Dup B',
+        modelRect: { x: 140, y: 620, width: 100, height: 40 },
+      }
+    );
+    now += 33;
+    mirror.sync(scene);
+    const dupA1 = find('dup-a');
+    const dupB1 = find('dup-b');
+    expect(dupA1).toBeDefined();
+    expect(dupB1).toBeDefined();
+    expect(dupA1).not.toBe(dupB1);
+
+    now += 33;
+    mirror.sync(scene);
+    expect(find('dup-a')).toBe(dupA1);
+    expect(find('dup-b')).toBe(dupB1);
+
+    // 7. dispose() removes all elements and detaches all listeners
+    mirror.dispose();
+    expect(container.childrenList.length).toBe(0);
+    expect(mirror.getMirroredCount()).toBe(0);
+    const remainingSaveListeners = [...saveBefore.listeners.values()].reduce((s, set) => s + set.size, 0);
+    expect(remainingSaveListeners).toBe(0);
+  });
+
+  test('Bad condition: 2,000-node deep & shallow scroll sync executes near-zero DOM mutations', () => {
+    class CountingElement extends MockElement {
+      private _rawStyle: Record<string, string> = {};
+      declare ownerDocument: CountingDocument;
+
+      constructor(tagName: string, doc: CountingDocument) {
+        super(tagName, doc);
+        this.style = new Proxy(this._rawStyle, {
+          set: (target, prop, value) => {
+            if (typeof prop === 'string') {
+              doc.counts.style += 1;
+              target[prop] = value;
+            }
+            return true;
+          },
+        });
+      }
+
+      override setAttribute(name: string, value: string): void {
+        this.ownerDocument.counts.setAttribute += 1;
+        super.setAttribute(name, value);
+      }
+
+      override appendChild(child: MirrorElementLike): MirrorElementLike {
+        this.ownerDocument.counts.appendChild += 1;
+        return super.appendChild(child);
+      }
+
+      override removeChild(child: MirrorElementLike): MirrorElementLike {
+        this.ownerDocument.counts.removeChild += 1;
+        return super.removeChild(child);
+      }
+
+      override addEventListener(type: string, listener: (ev: any) => void): void {
+        this.ownerDocument.counts.addEventListener += 1;
+        super.addEventListener(type, listener);
+      }
+    }
+
+    class CountingDocument extends MockDocument {
+      counts = {
+        createElement: 0,
+        removeChild: 0,
+        appendChild: 0,
+        setAttribute: 0,
+        style: 0,
+        addEventListener: 0,
+      };
+
+      resetCounts() {
+        this.counts = {
+          createElement: 0,
+          removeChild: 0,
+          appendChild: 0,
+          setAttribute: 0,
+          style: 0,
+          addEventListener: 0,
+        };
+      }
+
+      override createElement(tagName: string): CountingElement {
+        this.counts.createElement += 1;
+        return new CountingElement(tagName, this);
+      }
+    }
+
+    const makeLargeScene = (scrollOffsetY: number) => ({
+      type: 'View',
+      id: 'root',
+      modelRect: { x: 0, y: 0, width: 393, height: 852 },
+      children: [
+        {
+          type: 'ScrollView',
+          id: 'big-scroll',
+          testID: 'big-scroll',
+          scrollOffsetY,
+          scrollMetrics: {
+            contentWidth: 393,
+            contentHeight: 30000,
+            viewportWidth: 393,
+            viewportHeight: 800,
+            maxScrollX: 0,
+            maxScrollY: 29200,
+          },
+          modelRect: { x: 0, y: 0, width: 393, height: 800 },
+          children: Array.from({ length: 500 }, (_, i) => ({
+            type: 'View',
+            id: `wrap-${i}`,
+            modelRect: { x: 0, y: i * 56, width: 393, height: 56 },
+            children: [
+              {
+                type: 'View',
+                id: `inner-${i}`,
+                modelRect: { x: 8, y: i * 56 + 4, width: 377, height: 48 },
+                children: [
+                  {
+                    type: 'Pressable',
+                    id: `row-${i}`,
+                    testID: `row-btn-${i}`,
+                    accessibilityRole: 'button',
+                    accessibilityLabel: `Row ${i}`,
+                    modelRect: { x: 12, y: i * 56 + 6, width: 369, height: 44 },
+                    children: [
+                      {
+                        type: 'Text',
+                        id: `row-txt-${i}`,
+                        text: `Row ${i}`,
+                        modelRect: { x: 20, y: i * 56 + 16, width: 200, height: 20 },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          })),
+        },
+      ],
+    });
+
+    // 1. Deep mode scroll across 2,000 scene nodes: 0 DOM mutations per scroll sync
+    const deepDoc = new CountingDocument();
+    const deepContainer = deepDoc.createElement('div');
+    let now = 1000;
+    const deepMirror = createA11yDomMirror(deepContainer, () => {}, {
+      document: deepDoc,
+      mode: 'active',
+      depth: 'deep',
+      activeThrottleMs: 0,
+      now: () => now,
+    });
+
+    const deepScene = makeLargeScene(0);
+    deepMirror.sync(deepScene);
+    expect(deepMirror.getMirroredCount()).toBe(1001);
+
+    deepDoc.resetCounts();
+    for (let f = 1; f <= 5; f++) {
+      deepScene.children[0]!.scrollOffsetY = f * 24;
+      now += 33;
+      deepMirror.sync(deepScene);
+    }
+    const deepTotalMutations =
+      deepDoc.counts.createElement +
+      deepDoc.counts.removeChild +
+      deepDoc.counts.appendChild +
+      deepDoc.counts.setAttribute +
+      deepDoc.counts.style +
+      deepDoc.counts.addEventListener;
+    expect(deepTotalMutations).toBe(0);
+    const deepScrollEl = deepContainer.findAll((el) => el.getAttribute('data-testid') === 'big-scroll')[0]!;
+    expect(deepScrollEl.scrollTop).toBe(120);
+    deepMirror.dispose();
+
+    // 2. Shallow mode scroll across 2,000 scene nodes: 0 structural/attribute/listener mutations
+    const shallowDoc = new CountingDocument();
+    const shallowContainer = shallowDoc.createElement('div');
+    const shallowMirror = createA11yDomMirror(shallowContainer, () => {}, {
+      document: shallowDoc,
+      mode: 'active',
+      depth: 'shallow',
+      activeThrottleMs: 0,
+      now: () => now,
+    });
+
+    const shallowScene = makeLargeScene(0);
+    shallowMirror.sync(shallowScene);
+    expect(shallowMirror.getMirroredCount()).toBe(501);
+
+    shallowDoc.resetCounts();
+    shallowScene.children[0]!.scrollOffsetY = 48;
+    now += 33;
+    shallowMirror.sync(shallowScene);
+
+    expect(shallowDoc.counts.createElement).toBe(0);
+    expect(shallowDoc.counts.removeChild).toBe(0);
+    expect(shallowDoc.counts.appendChild).toBe(0);
+    expect(shallowDoc.counts.setAttribute).toBe(0);
+    expect(shallowDoc.counts.addEventListener).toBe(0);
+    // Only style.top updates for the 500 scrolled rows (1 mutation per row)
+    expect(shallowDoc.counts.style).toBe(500);
+    // Unchanged follow-up sync executes 0 mutations total
+    shallowDoc.resetCounts();
+    now += 33;
+    shallowMirror.sync(shallowScene);
+    expect(shallowDoc.counts.style).toBe(0);
+    shallowMirror.dispose();
+  });
 });
 
 describe('Workstream F — window.__openpeachTest Runtime Bridge (test-bridge.ts)', () => {

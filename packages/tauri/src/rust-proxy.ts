@@ -516,12 +516,161 @@ function transformMirroredRustSource(source: string, opts: { renameMain?: boolea
   return out;
 }
 
-function copyAndTransformSrcDir(
+interface MirroredFileCacheEntry {
+  srcPath: string;
+  srcMtimeNs: bigint;
+  srcSize: bigint;
+  destMtimeNs: bigint;
+  destSize: bigint;
+  modeKey: string;
+}
+
+const MAX_MIRRORED_FILE_CACHE_ENTRIES = 20_000;
+const mirroredFileCache = new Map<string, MirroredFileCacheEntry>();
+
+function tryBigIntStat(filePath: string): fs.BigIntStats | null {
+  try {
+    return fs.statSync(filePath, { bigint: true });
+  } catch {
+    return null;
+  }
+}
+
+function tryLstat(filePath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function writeUtf8IfChanged(filePath: string, content: string): boolean {
+  const existingLstat = tryLstat(filePath);
+  if (existingLstat?.isDirectory()) {
+    fs.rmSync(filePath, { recursive: true, force: true });
+  } else if (existingLstat?.isFile()) {
+    try {
+      const existing = fs.readFileSync(filePath, 'utf8');
+      if (existing === content) {
+        return false;
+      }
+    } catch {
+      // Fall through and overwrite
+    }
+  }
+  fs.writeFileSync(filePath, content, 'utf8');
+  return true;
+}
+
+function syncFileIncremental(
+  srcPath: string,
+  destPath: string,
+  modeKey: string,
+  produceContent: () => string | Buffer
+): void {
+  const srcStat = tryBigIntStat(srcPath);
+  const destStat = tryBigIntStat(destPath);
+
+  if (srcStat && destStat && destStat.isFile()) {
+    const cached = mirroredFileCache.get(destPath);
+    if (
+      cached &&
+      cached.srcPath === srcPath &&
+      cached.modeKey === modeKey &&
+      cached.srcMtimeNs === srcStat.mtimeNs &&
+      cached.srcSize === srcStat.size &&
+      cached.destMtimeNs === destStat.mtimeNs &&
+      cached.destSize === destStat.size
+    ) {
+      return;
+    }
+  }
+
+  const content = produceContent();
+  let wrote = false;
+  if (typeof content === 'string') {
+    wrote = writeUtf8IfChanged(destPath, content);
+  } else {
+    const existingLstat = tryLstat(destPath);
+    if (existingLstat?.isDirectory()) {
+      fs.rmSync(destPath, { recursive: true, force: true });
+      fs.writeFileSync(destPath, content);
+      wrote = true;
+    } else if (existingLstat?.isFile() && existingLstat.size === content.length) {
+      try {
+        const existingBuf = fs.readFileSync(destPath);
+        if (Buffer.compare(existingBuf, content) !== 0) {
+          fs.writeFileSync(destPath, content);
+          wrote = true;
+        }
+      } catch {
+        fs.writeFileSync(destPath, content);
+        wrote = true;
+      }
+    } else {
+      fs.writeFileSync(destPath, content);
+      wrote = true;
+    }
+  }
+
+  if (srcStat) {
+    const updatedDestStat = wrote ? tryBigIntStat(destPath) : destStat;
+    if (updatedDestStat && updatedDestStat.isFile()) {
+      if (mirroredFileCache.size >= MAX_MIRRORED_FILE_CACHE_ENTRIES) {
+        mirroredFileCache.clear();
+      }
+      mirroredFileCache.set(destPath, {
+        srcPath,
+        srcMtimeNs: srcStat.mtimeNs,
+        srcSize: srcStat.size,
+        destMtimeNs: updatedDestStat.mtimeNs,
+        destSize: updatedDestStat.size,
+        modeKey,
+      });
+    }
+  }
+}
+
+function pruneStaleDestEntries(
+  destRoot: string,
+  currentDir: string,
+  expectedFiles: ReadonlySet<string>,
+  expectedDirs: ReadonlySet<string>,
+  preserveFiles: ReadonlySet<string>
+): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    const fullPath = path.join(currentDir, entry.name);
+    const rel = path.relative(destRoot, fullPath).split(path.sep).join('/');
+
+    if (entry.isDirectory()) {
+      if (!expectedDirs.has(rel)) {
+        fs.rmSync(fullPath, { recursive: true, force: true });
+      } else {
+        pruneStaleDestEntries(destRoot, fullPath, expectedFiles, expectedDirs, preserveFiles);
+      }
+      continue;
+    }
+
+    if (!expectedFiles.has(rel) && !preserveFiles.has(rel)) {
+      fs.rmSync(fullPath, { force: true });
+      mirroredFileCache.delete(fullPath);
+    }
+  }
+}
+
+export function copyAndTransformSrcDir(
   srcRoot: string,
   destRoot: string,
-  scan: TauriProjectScanResult
+  scan: TauriProjectScanResult,
+  opts?: { preserveFiles?: ReadonlySet<string> }
 ): void {
-  fs.rmSync(destRoot, { recursive: true, force: true });
   fs.mkdirSync(destRoot, { recursive: true });
 
   const libCommands = scan.commands.filter(
@@ -535,14 +684,25 @@ function copyAndTransformSrcDir(
   const includeMainSubmod =
     scan.crateStructure.hasLibRs && scan.crateStructure.hasMainRs && mainCommands.length > 0;
 
+  const expectedFiles = new Set<string>();
+  const expectedDirs = new Set<string>();
+  const preserveFiles = opts?.preserveFiles ?? new Set<string>();
+
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const fullPath = path.join(dir, entry.name);
-      const rel = path.relative(srcRoot, fullPath);
-      const destPath = path.join(destRoot, rel);
+      const relNative = path.relative(srcRoot, fullPath);
+      const rel = relNative.split(path.sep).join('/');
+      const destPath = path.join(destRoot, relNative);
 
       if (entry.isDirectory()) {
         if (entry.name === 'target' || entry.name === '.git') continue;
+        expectedDirs.add(rel);
+        const existing = tryLstat(destPath);
+        if (existing && !existing.isDirectory()) {
+          fs.rmSync(destPath, { force: true });
+          mirroredFileCache.delete(destPath);
+        }
         fs.mkdirSync(destPath, { recursive: true });
         walk(fullPath);
         continue;
@@ -552,32 +712,43 @@ function copyAndTransformSrcDir(
 
       // Skip copying main.rs to destRoot/main.rs directly because destRoot/main.rs is our bridge runner!
       if (rel === 'main.rs') {
-        const raw = fs.readFileSync(fullPath, 'utf8');
-        const transformed = transformMirroredRustSource(raw, { renameMain: true });
         if (useMainAsLib) {
-          fs.writeFileSync(path.join(destRoot, 'lib.rs'), transformed, 'utf8');
+          const libDest = path.join(destRoot, 'lib.rs');
+          expectedFiles.add('lib.rs');
+          syncFileIncremental(fullPath, libDest, 'main-as-lib', () =>
+            transformMirroredRustSource(fs.readFileSync(fullPath, 'utf8'), { renameMain: true })
+          );
         } else if (includeMainSubmod) {
-          fs.writeFileSync(path.join(destRoot, '__openpeach_bin_main.rs'), transformed, 'utf8');
+          const submodDest = path.join(destRoot, '__openpeach_bin_main.rs');
+          expectedFiles.add('__openpeach_bin_main.rs');
+          syncFileIncremental(fullPath, submodDest, 'main-submod', () =>
+            transformMirroredRustSource(fs.readFileSync(fullPath, 'utf8'), { renameMain: true })
+          );
         }
         continue;
       }
 
       if (rel === 'lib.rs') {
-        const raw = fs.readFileSync(fullPath, 'utf8');
-        let transformed = transformMirroredRustSource(raw, { renameMain: false });
-        if (includeMainSubmod) {
-          transformed += '\npub mod __openpeach_bin_main;\n';
-        }
-        fs.writeFileSync(destPath, transformed, 'utf8');
+        expectedFiles.add('lib.rs');
+        const modeKey = includeMainSubmod ? 'lib-with-submod' : 'lib-plain';
+        syncFileIncremental(fullPath, destPath, modeKey, () => {
+          const raw = fs.readFileSync(fullPath, 'utf8');
+          let transformed = transformMirroredRustSource(raw, { renameMain: false });
+          if (includeMainSubmod) {
+            transformed += '\npub mod __openpeach_bin_main;\n';
+          }
+          return transformed;
+        });
         continue;
       }
 
+      expectedFiles.add(rel);
       if (entry.name.endsWith('.rs')) {
-        const raw = fs.readFileSync(fullPath, 'utf8');
-        const transformed = transformMirroredRustSource(raw, { renameMain: false });
-        fs.writeFileSync(destPath, transformed, 'utf8');
+        syncFileIncremental(fullPath, destPath, 'rs', () =>
+          transformMirroredRustSource(fs.readFileSync(fullPath, 'utf8'), { renameMain: false })
+        );
       } else {
-        fs.copyFileSync(fullPath, destPath);
+        syncFileIncremental(fullPath, destPath, 'raw', () => fs.readFileSync(fullPath));
       }
     }
   };
@@ -587,10 +758,15 @@ function copyAndTransformSrcDir(
   }
 
   // Ensure lib.rs always exists even if src-tauri/src was empty
-  const destLibPath = path.join(destRoot, 'lib.rs');
-  if (!fs.existsSync(destLibPath)) {
-    fs.writeFileSync(destLibPath, '// Empty mirrored crate root\n', 'utf8');
+  if (!expectedFiles.has('lib.rs')) {
+    const destLibPath = path.join(destRoot, 'lib.rs');
+    expectedFiles.add('lib.rs');
+    writeUtf8IfChanged(destLibPath, '// Empty mirrored crate root\n');
+    mirroredFileCache.delete(destLibPath);
   }
+
+  // Prune any stale files or subdirectories removed from srcRoot
+  pruneStaleDestEntries(destRoot, destRoot, expectedFiles, expectedDirs, preserveFiles);
 
   // Silence unused variable warning for libCommands if unused
   void libCommands;
@@ -707,7 +883,7 @@ function resolveCommandCallPath(cmd: TauriRustCommand, scan: TauriProjectScanRes
   return `${BRIDGE_CRATE_NAME}::${cmd.name}`;
 }
 
-function generateBridgeMainRs(scan: TauriProjectScanResult, hasSerdeJson: boolean): string {
+export function generateBridgeMainRs(scan: TauriProjectScanResult, hasSerdeJson: boolean): string {
   const commandNamesJson = JSON.stringify(scan.commands.map((c) => c.name));
   const matchArms: string[] = [];
 
@@ -1117,114 +1293,130 @@ ${matchArms.join('\n')}
     }
 }
 
-fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &str, keep_alive: bool) -> bool {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let resp = format!(
-        "HTTP/1.1 {} {}\\r\\nContent-Type: application/json; charset=utf-8\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{}",
+        "HTTP/1.1 {} {}\\r\\nContent-Type: application/json; charset=utf-8\\r\\nContent-Length: {}\\r\\nConnection: {}\\r\\n\\r\\n{}",
         status,
         reason,
         body.len(),
+        conn,
         body
     );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
+    stream.write_all(resp.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
 fn handle_client(mut stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
 
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
-        return;
-    }
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
-    if parts.len() < 2 {
-        write_http_json(&mut stream, 400, "Bad Request", "{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":\\"Malformed HTTP request\\"}");
-        return;
-    }
-    let method = parts[0];
-    let path = parts[1];
+    let mut header_line = String::new();
 
-    let mut content_length: usize = 0;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
+        request_line.clear();
+        match reader.read_line(&mut request_line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let trimmed_req = request_line.trim();
+        if trimmed_req.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed_req.split_whitespace().collect();
+        if parts.len() < 2 {
+            let _ = write_http_json(&mut stream, 400, "Bad Request", "{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":\\"Malformed HTTP request\\"}", false);
             return;
         }
-        if line == "\\r\\n" || line == "\\n" || line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
+        let method = parts[0];
+        let path = parts[1];
+        let http_version = parts.get(2).copied().unwrap_or("HTTP/1.1");
+        let mut keep_alive = !http_version.eq_ignore_ascii_case("HTTP/1.0");
+
+        let mut content_length: usize = 0;
+        loop {
+            header_line.clear();
+            match reader.read_line(&mut header_line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            if header_line == "\\r\\n" || header_line == "\\n" {
+                break;
+            }
+            if let Some((k, v)) = header_line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_length = val.parse::<usize>().unwrap_or(0);
+                } else if key.eq_ignore_ascii_case("connection") {
+                    if val.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
+                        keep_alive = false;
+                    } else if val.split(',').any(|t| t.trim().eq_ignore_ascii_case("keep-alive")) {
+                        keep_alive = true;
+                    }
+                }
             }
         }
-    }
 
-    let mut body_buf = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
-        write_http_json(&mut stream, 400, "Bad Request", "{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":\\"Failed to read request body\\"}");
-        return;
-    }
-    let body_str = String::from_utf8_lossy(&body_buf).to_string();
-
-    if method == "GET" && path == "/health" {
-        let body = format!("{{\\"ok\\":true,\\"commands\\":${escapeRustString(commandNamesJson)}}}", );
-        write_http_json(&mut stream, 200, "OK", &body);
-        return;
-    }
-
-    if method == "POST" && path == "/shutdown" {
-        write_http_json(&mut stream, 200, "OK", "{\\"ok\\":true}");
-        std::process::exit(0);
-    }
-
-    if method == "POST" && path == "/invoke" {
-        let payload = match __openpeach_json::parse_json_object(&body_str) {
-            Ok(obj) => obj,
-            Err(e) => {
-                let err_json = format!("{{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":{}}}", __openpeach_json::escape_json_str(&e));
-                write_http_json(&mut stream, 400, "Bad Request", &err_json);
-                return;
-            }
-        };
-        let cmd_name = match __openpeach_json::get_required_string(&payload, "cmd", "command") {
-            Ok(c) => c,
-            Err(e) => {
-                let err_json = format!("{{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":{}}}", __openpeach_json::escape_json_str(&e));
-                write_http_json(&mut stream, 400, "Bad Request", &err_json);
-                return;
-            }
-        };
-        let args_raw = payload.get("args").map(|s| s.as_str()).unwrap_or("{}");
-        let args_obj = match __openpeach_json::parse_json_object(args_raw) {
-            Ok(obj) => obj,
-            Err(e) => {
-                let err_json = format!("{{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":{}}}", __openpeach_json::escape_json_str(&e));
-                write_http_json(&mut stream, 400, "Bad Request", &err_json);
-                return;
-            }
-        };
-
-        match dispatch_command(&cmd_name, args_obj) {
-            Ok(result_json) => {
-                let resp_body = format!("{{\\"ok\\":true,\\"result\\":{}}}", result_json);
-                write_http_json(&mut stream, 200, "OK", &resp_body);
-            }
-            Err((_code, err_msg)) => {
-                let resp_body = format!(
-                    "{{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":{}}}",
-                    __openpeach_json::escape_json_str(&err_msg)
-                );
-                write_http_json(&mut stream, 200, "OK", &resp_body);
-            }
+        let mut body_buf = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
+            let _ = write_http_json(&mut stream, 400, "Bad Request", "{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":\\"Failed to read request body\\"}", false);
+            return;
         }
-        return;
-    }
+        let body_str = String::from_utf8_lossy(&body_buf);
 
-    write_http_json(&mut stream, 404, "Not Found", "{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":\\"Endpoint not found\\"}");
+        let wrote_ok = if method == "GET" && path == "/health" {
+            let body = format!("{{\\"ok\\":true,\\"commands\\":${escapeRustString(commandNamesJson)}}}", );
+            write_http_json(&mut stream, 200, "OK", &body, keep_alive)
+        } else if method == "POST" && path == "/shutdown" {
+            let _ = write_http_json(&mut stream, 200, "OK", "{\\"ok\\":true}", false);
+            std::process::exit(0);
+        } else if method == "POST" && path == "/invoke" {
+            match __openpeach_json::parse_json_object(&body_str) {
+                Err(e) => {
+                    let err_json = format!("{{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":{}}}", __openpeach_json::escape_json_str(&e));
+                    write_http_json(&mut stream, 400, "Bad Request", &err_json, keep_alive)
+                }
+                Ok(payload) => match __openpeach_json::get_required_string(&payload, "cmd", "command") {
+                    Err(e) => {
+                        let err_json = format!("{{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":{}}}", __openpeach_json::escape_json_str(&e));
+                        write_http_json(&mut stream, 400, "Bad Request", &err_json, keep_alive)
+                    }
+                    Ok(cmd_name) => {
+                        let args_raw = payload.get("args").map(|s| s.as_str()).unwrap_or("{}");
+                        match __openpeach_json::parse_json_object(args_raw) {
+                            Err(e) => {
+                                let err_json = format!("{{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":{}}}", __openpeach_json::escape_json_str(&e));
+                                write_http_json(&mut stream, 400, "Bad Request", &err_json, keep_alive)
+                            }
+                            Ok(args_obj) => match dispatch_command(&cmd_name, args_obj) {
+                                Ok(result_json) => {
+                                    let resp_body = format!("{{\\"ok\\":true,\\"result\\":{}}}", result_json);
+                                    write_http_json(&mut stream, 200, "OK", &resp_body, keep_alive)
+                                }
+                                Err((_code, err_msg)) => {
+                                    let resp_body = format!(
+                                        "{{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":{}}}",
+                                        __openpeach_json::escape_json_str(&err_msg)
+                                    );
+                                    write_http_json(&mut stream, 200, "OK", &resp_body, keep_alive)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            write_http_json(&mut stream, 404, "Not Found", "{\\"ok\\":false,\\"phase\\":\\"ipc\\",\\"error\\":\\"Endpoint not found\\"}", keep_alive)
+        };
+
+        if !keep_alive || !wrote_ok {
+            return;
+        }
+    }
 }
 
 fn main() {
@@ -1278,6 +1470,20 @@ export function extractCargoDiagnostics(
       .replaceAll(normalizedScratch, 'src-tauri/src');
   }
   return combined;
+}
+
+export function stageVersionedBinary(builtBinary: string, versionedBinary: string): void {
+  try {
+    if (fs.existsSync(versionedBinary)) {
+      fs.rmSync(versionedBinary, { force: true });
+    }
+    fs.linkSync(builtBinary, versionedBinary);
+  } catch {
+    fs.copyFileSync(builtBinary, versionedBinary);
+  }
+  if (process.platform !== 'win32') {
+    fs.chmodSync(versionedBinary, 0o755);
+  }
 }
 
 export class TauriRustProxy {
@@ -1517,10 +1723,12 @@ export class TauriRustProxy {
     }
 
     const scratchSrcDir = path.join(this.scratchDir, 'src');
-    copyAndTransformSrcDir(scan.crateStructure.srcDir, scratchSrcDir, scan);
+    copyAndTransformSrcDir(scan.crateStructure.srcDir, scratchSrcDir, scan, {
+      preserveFiles: new Set(['main.rs']),
+    });
 
     const mainRs = generateBridgeMainRs(scan, hasSerdeJson);
-    fs.writeFileSync(path.join(scratchSrcDir, 'main.rs'), mainRs, 'utf8');
+    writeUtf8IfChanged(path.join(scratchSrcDir, 'main.rs'), mainRs);
   }
 
   private async runCargoBuild(): Promise<string> {
@@ -1716,10 +1924,7 @@ export class TauriRustProxy {
       this.binDir,
       process.platform === 'win32' ? `bridge-v${nextVersion}.exe` : `bridge-v${nextVersion}`
     );
-    fs.copyFileSync(builtBinary, versionedBinary);
-    if (process.platform !== 'win32') {
-      fs.chmodSync(versionedBinary, 0o755);
-    }
+    stageVersionedBinary(builtBinary, versionedBinary);
 
     const newSidecar = await this.spawnSidecar(versionedBinary, nextVersion);
     if (this.stopped) {
@@ -1787,15 +1992,16 @@ export class TauriRustProxy {
     const ignoredRustDirs = new Set(['target', '.git', 'node_modules', 'gen']);
     const dirWatchers = new Map<string, { watcher: fs.FSWatcher; ino: number }>();
     const evictDirTree = (dirAbs: string): void => {
+      if (!dirWatchers.has(dirAbs)) return;
       const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
-      for (const [k, entry] of Array.from(dirWatchers.entries())) {
+      for (const [k, entry] of dirWatchers) {
         if (k === dirAbs || k.startsWith(prefix)) {
+          dirWatchers.delete(k);
           try {
             entry.watcher.close();
           } catch {
             // ignore
           }
-          dirWatchers.delete(k);
         }
       }
     };
@@ -1830,7 +2036,7 @@ export class TauriRustProxy {
           handleChange(`${prefix}${name}`);
         });
         w.on('error', () => {
-          dirWatchers.delete(rootDir);
+          evictDirTree(rootDir);
         });
         dirWatchers.set(rootDir, { watcher: w, ino: st.ino });
         this.watchers.push(w);

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import {
   type CModuleTransport,
 } from '../src/c-module-bridge.ts';
 import { discoverCModules, type ScannedCModules } from '../src/c-module-discovery.ts';
-import { parseCHeaderInterface } from '../src/c-module-header.ts';
+import { arrayLengthProbe, parseCHeaderInterface } from '../src/c-module-header.ts';
 import { CModuleHost, handleCModuleRequest } from '../src/c-module-host.ts';
 import { C_FRAME, CFrameReader, CFrameWriter, type CModuleInterface } from '../src/c-module-interface.ts';
 import {
@@ -274,6 +274,200 @@ describe('deriving the interface from a header', () => {
       ['bits_again', true],
       ['by_value', true],
     ]);
+  });
+
+  test('preserves exact Unsupported errors when memoized types recur', () => {
+    const { functions } = interfaceOf(`
+      #include <stdint.h>
+      enum __attribute__((packed)) PackedKind { PackedA = 1, PackedB = 2 };
+      uintptr_t addr_one(uintptr_t a);
+      uintptr_t addr_two(uintptr_t b);
+      intptr_t signed_addr_one(intptr_t a);
+      intptr_t signed_addr_two(intptr_t b);
+      void packed_one(enum PackedKind k);
+      void packed_two(enum PackedKind k);
+    `);
+    expect(functions).toEqual([
+      { name: 'addr_one', unsupported: 'uses "uintptr_t", an address with 64 bits in the library and 32 in the app' },
+      { name: 'addr_two', unsupported: 'uses "uintptr_t", an address with 64 bits in the library and 32 in the app' },
+      { name: 'signed_addr_one', unsupported: 'uses "intptr_t", an address with 64 bits in the library and 32 in the app' },
+      { name: 'signed_addr_two', unsupported: 'uses "intptr_t", an address with 64 bits in the library and 32 in the app' },
+      { name: 'packed_one', unsupported: 'PackedKind has its own packing' },
+      { name: 'packed_two', unsupported: 'PackedKind has its own packing' },
+    ]);
+  });
+
+  test('caches each header file once across multi-file bracket params and arrayLengthProbe + parseCHeaderInterface', () => {
+    const dir = fs.mkdtempSync(path.join(workDir, 'multi-header-'));
+    const bHeader = path.join(dir, 'b.h');
+    const aHeader = path.join(dir, 'a.h');
+    const driver = path.join(dir, 'driver.c');
+    fs.writeFileSync(
+      bHeader,
+      `#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#define B_KEY_LEN (8 + 8)
+void b_key(uint8_t key[B_KEY_LEN]);
+void b_split(int32_t parts, int32_t shares[parts]);
+int32_t b_sum(const int32_t *values, size_t count);
+`
+    );
+    fs.writeFileSync(
+      aHeader,
+      `#pragma once
+#include "b.h"
+#define A_TAG_LEN 12
+void a_tag(const uint8_t tag[static A_TAG_LEN]);
+void a_copy(size_t n, uint8_t out[n], const uint8_t in[n]);
+`
+    );
+    const baseSource = `#include ${JSON.stringify(aHeader)}\n`;
+    fs.writeFileSync(driver, baseSource);
+    const dumpAst = (): string =>
+      run([
+        path.join(toolsDir, 'clang'),
+        '--target=wasm32-unknown-wasip1',
+        `--sysroot=${sdkPaths.sdkRootPath}`,
+        '-I',
+        dir,
+        '-fsyntax-only',
+        '-Xclang',
+        '-ast-dump=json',
+        driver,
+      ]);
+
+    const initialAst = dumpAst();
+    const sharedCache = new Map<string, Buffer>();
+    const readSpy = spyOn(fs, 'readFileSync');
+    try {
+      const probe = arrayLengthProbe(initialAst, [dir], sharedCache);
+      expect(probe).toContain('B_KEY_LEN');
+      expect(probe).toContain('A_TAG_LEN');
+
+      fs.writeFileSync(driver, baseSource + probe);
+      const probedAst = dumpAst();
+      const { module } = parseCHeaderInterface(probedAst, [dir], () => true, sharedCache);
+
+      const headerReads = readSpy.mock.calls.map(([target]) => String(target)).filter((target) => target.startsWith(dir));
+      expect(headerReads.filter((target) => target === aHeader)).toHaveLength(1);
+      expect(headerReads.filter((target) => target === bHeader)).toHaveLength(1);
+
+      expect(module.functions).toEqual([
+        { name: 'b_key', params: [{ kind: 'array', element: 'u8', length: 16, writable: true }], result: { kind: 'void' } },
+        {
+          name: 'b_split',
+          params: [
+            { kind: 'scalar', scalar: 'i32' },
+            { kind: 'array', element: 'i32', countIndex: 0, writable: true },
+          ],
+          result: { kind: 'void' },
+        },
+        {
+          name: 'b_sum',
+          params: [
+            { kind: 'array', element: 'i32', countIndex: 1, writable: false },
+            { kind: 'scalar', scalar: 'ulong' },
+          ],
+          result: { kind: 'scalar', scalar: 'i32' },
+        },
+        { name: 'a_tag', params: [{ kind: 'array', element: 'u8', length: 12, writable: false }], result: { kind: 'void' } },
+        {
+          name: 'a_copy',
+          params: [
+            { kind: 'scalar', scalar: 'ulong' },
+            { kind: 'array', element: 'u8', countIndex: 0, writable: true },
+            { kind: 'array', element: 'u8', countIndex: 0, writable: false },
+          ],
+          result: { kind: 'void' },
+        },
+      ]);
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  test('reads a 600-function ~400 KB header from disk only once per unique file', () => {
+    const dir = fs.mkdtempSync(path.join(workDir, 'large-header-'));
+    const headerPath = path.join(dir, 'big.h');
+    const pad = `/* ${'x'.repeat(560)} */\n`;
+    const lines = [
+      '#pragma once',
+      '#include <stddef.h>',
+      '#include <stdint.h>',
+      '#define BIG_KEY_BYTES 32',
+      'typedef struct BigCtx BigCtx;',
+    ];
+    for (let i = 0; i < 600; i += 1) {
+      lines.push(pad);
+      if (i % 60 === 0) {
+        lines.push(`void big_key_${i}(uint8_t key[BIG_KEY_BYTES]);`);
+      } else if (i % 60 === 1) {
+        lines.push(`uintptr_t big_addr_${i}(const BigCtx *ctx);`);
+      } else if (i % 60 === 2) {
+        lines.push(`void big_vla_${i}(size_t count, int32_t out[count]);`);
+      } else {
+        lines.push(`int32_t big_fn_${i}(BigCtx *ctx, const uint8_t *bytes, size_t len);`);
+      }
+    }
+    const headerText = lines.join('\n') + '\n';
+    expect(Buffer.byteLength(headerText, 'utf8')).toBeGreaterThan(380_000);
+    fs.writeFileSync(headerPath, headerText);
+
+    const ast = run([
+      path.join(toolsDir, 'clang'),
+      '--target=wasm32-unknown-wasip1',
+      `--sysroot=${sdkPaths.sdkRootPath}`,
+      '-x',
+      'c',
+      '-fsyntax-only',
+      '-Xclang',
+      '-ast-dump=json',
+      headerPath,
+    ]);
+
+    const readSpy = spyOn(fs, 'readFileSync');
+    try {
+      const { module } = parseCHeaderInterface(ast, [dir]);
+      const reads = readSpy.mock.calls.filter(([target]) => String(target) === headerPath);
+      expect(reads).toHaveLength(1);
+      expect(module.functions).toHaveLength(600);
+      expect(module.functions[1]).toEqual({
+        name: 'big_addr_1',
+        unsupported: 'uses "uintptr_t", an address with 64 bits in the library and 32 in the app',
+      });
+      expect(module.functions[61]).toEqual({
+        name: 'big_addr_61',
+        unsupported: 'uses "uintptr_t", an address with 64 bits in the library and 32 in the app',
+      });
+      expect(module.functions[2]).toEqual({
+        name: 'big_vla_2',
+        params: [
+          { kind: 'scalar', scalar: 'ulong' },
+          { kind: 'array', element: 'i32', countIndex: 0, writable: true },
+        ],
+        result: { kind: 'void' },
+      });
+      expect(module.functions[3]).toEqual({
+        name: 'big_fn_3',
+        params: [
+          { kind: 'handle', type: 'BigCtx' },
+          { kind: 'array', element: 'u8', countIndex: 2, writable: false },
+          { kind: 'scalar', scalar: 'ulong' },
+        ],
+        result: { kind: 'scalar', scalar: 'i32' },
+      });
+
+      readSpy.mockClear();
+      const sharedCache = new Map<string, Buffer>();
+      const probe = arrayLengthProbe(ast, [dir], sharedCache);
+      expect(probe).toBe('typedef char openpeach_length_0[(BIG_KEY_BYTES)];\n');
+      parseCHeaderInterface(ast, [dir], () => true, sharedCache);
+      const sharedReads = readSpy.mock.calls.filter(([target]) => String(target) === headerPath);
+      expect(sharedReads).toHaveLength(1);
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 });
 

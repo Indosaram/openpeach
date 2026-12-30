@@ -1128,3 +1128,44 @@ describe('several windows', () => {
     expect(applier.toSceneInput()?.key).toBe('layer:1');
   });
 });
+
+describe('SceneCommitApplier.insert no-op fast path', () => {
+  test('re-inserting 5,000 existing children in place skips detach/splice, preserves identity, and runs in O(N)', () => {
+    const N = 5000;
+    const applier = new SceneCommitApplier();
+    const mountOps: CommitOp[] = [{ op: 'create', id: 1, kind: OP_KIND.ROOT }];
+    const reinsertOps: CommitOp[] = [];
+    for (let i = 0; i < N; i++) {
+      const id = i + 2;
+      mountOps.push({ op: 'create', id, kind: OP_KIND.LAYER });
+      mountOps.push({ op: 'insert', parent: 1, id, index: i });
+      reinsertOps.push({ op: 'insert', parent: 1, id, index: i });
+    }
+    applier.applyBytes(encodeCommit({ sequence: 1, ops: mountOps }));
+    const sceneBefore = applier.toSceneInput();
+
+    const reinsertBytes = encodeCommit({ sequence: 2, ops: reinsertOps });
+    const t0 = performance.now();
+    applier.applyBytes(reinsertBytes);
+    const elapsedMs = performance.now() - t0;
+
+    // Exact child order and cached SceneNodeInput identity preserved (no dirty marking on no-op insert)
+    expect(applier.childCountOf(1)).toBe(N);
+    expect(applier.childIdAt(1, 0)).toBe(2);
+    expect(applier.childIdAt(1, N - 1)).toBe(N + 1);
+    expect(applier.toSceneInput()).toBe(sceneBefore);
+    expect(elapsedMs).toBeLessThan(10);
+
+    // Real move still reorders and marks dirty
+    applier.applyBytes(
+      encodeCommit({
+        sequence: 3,
+        ops: [{ op: 'insert', parent: 1, id: N + 1, index: 0 }],
+      }),
+    );
+    expect(applier.childIdAt(1, 0)).toBe(N + 1);
+    expect(applier.childIdAt(1, 1)).toBe(2);
+    expect(applier.toSceneInput()).not.toBe(sceneBefore);
+  });
+});
+

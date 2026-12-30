@@ -147,6 +147,154 @@ describe('Track P2 — hitTestSceneTree (Layout / SceneTree Inspector)', () => {
     expect(hitTestSceneTree(sampleTree, Number.NaN, 50)).toBeNull();
     expect(hitTestSceneTree(sampleTree, 50, Number.POSITIVE_INFINITY)).toBeNull();
   });
+
+  test('hits overflowing children inside non-clipping containers with full ancestor path', () => {
+    const overflowTree = {
+      id: 'root',
+      type: 'Root',
+      frame: { x: 0, y: 0, width: 400, height: 800 },
+      children: [
+        {
+          id: 'unclipped-card',
+          type: 'View',
+          frame: { x: 20, y: 20, width: 100, height: 100 },
+          style: { overflow: 'visible' },
+          children: [
+            {
+              id: 'floating-badge',
+              type: 'View',
+              frame: { x: 150, y: 40, width: 40, height: 40 },
+              style: { backgroundColor: '#ef4444' },
+            },
+          ],
+        },
+      ],
+    };
+
+    const hit = hitTestSceneTree(overflowTree, 165, 55);
+    expect(hit).not.toBeNull();
+    expect(hit!.id).toBe('floating-badge');
+    expect(hit!.depth).toBe(2);
+    expect(hit!.ancestorPath).toEqual(['Root#root', 'View#unclipped-card', 'View#floating-badge']);
+  });
+
+  test('culls clipped off-screen children inside overflow:hidden, masksToBounds, and ScrollView containers', () => {
+    const clippedTree = {
+      id: 'root',
+      type: 'Root',
+      frame: { x: 0, y: 0, width: 400, height: 800 },
+      children: [
+        {
+          id: 'hidden-panel',
+          type: 'View',
+          frame: { x: 20, y: 20, width: 100, height: 100 },
+          style: { overflow: 'hidden' },
+          children: [
+            {
+              id: 'visible-inside-hidden',
+              type: 'Text',
+              text: 'Visible',
+              frame: { x: 30, y: 30, width: 60, height: 24 },
+            },
+            {
+              id: 'clipped-outside-hidden',
+              type: 'View',
+              frame: { x: 200, y: 30, width: 80, height: 40 },
+            },
+          ],
+        },
+        {
+          id: 'masked-panel',
+          type: 'View',
+          frame: { x: 20, y: 160, width: 100, height: 100 },
+          masksToBounds: true,
+          children: [
+            {
+              id: 'clipped-outside-masked',
+              type: 'View',
+              frame: { x: 200, y: 180, width: 80, height: 40 },
+            },
+          ],
+        },
+        {
+          id: 'feed-scroll',
+          type: 'ScrollView',
+          frame: { x: 20, y: 300, width: 200, height: 150 },
+          scrollOffsetY: 120,
+          children: [
+            {
+              id: 'scrolled-out-top',
+              type: 'View',
+              frame: { x: 20, y: 310, width: 180, height: 40 }, // visual y: 190..230 (above ScrollView)
+            },
+            {
+              id: 'scrolled-into-view',
+              type: 'Text',
+              text: 'Row 4',
+              frame: { x: 20, y: 460, width: 180, height: 40 }, // visual y: 340..380 (inside ScrollView)
+            },
+            {
+              id: 'scrolled-below-bottom',
+              type: 'View',
+              frame: { x: 20, y: 700, width: 180, height: 40 }, // visual y: 580..620 (below ScrollView)
+            },
+          ],
+        },
+      ],
+    };
+
+    // Visible child inside overflow:hidden is hit
+    const visHit = hitTestSceneTree(clippedTree, 45, 40);
+    expect(visHit?.id).toBe('visible-inside-hidden');
+    expect(visHit?.ancestorPath).toEqual([
+      'Root#root',
+      'View#hidden-panel',
+      'Text#visible-inside-hidden',
+    ]);
+
+    // Clipped off-screen children fall through to root (or non-clipped sibling), NOT the clipped children
+    expect(hitTestSceneTree(clippedTree, 230, 45)?.id).toBe('root');
+    expect(hitTestSceneTree(clippedTree, 230, 195)?.id).toBe('root');
+    expect(hitTestSceneTree(clippedTree, 150, 210)?.id).toBe('root');
+    expect(hitTestSceneTree(clippedTree, 60, 600)?.id).toBe('root');
+
+    // Scrolled-into-view child inside ScrollView IS hit with scrolled visual frame
+    const rowHit = hitTestSceneTree(clippedTree, 60, 360);
+    expect(rowHit?.id).toBe('scrolled-into-view');
+    expect(rowHit?.frame).toEqual({ x: 20, y: 340, width: 180, height: 40 });
+    expect(rowHit?.ancestorPath).toEqual([
+      'Root#root',
+      'ScrollView#feed-scroll',
+      'Text#scrolled-into-view',
+    ]);
+  });
+
+  test('handles 4,807-node clipped panel tree accurately on hit and miss', () => {
+    const panels = Array.from({ length: 6 }, (_, p) => ({
+      id: `panel-${p}`,
+      type: 'ScrollView',
+      frame: { x: p * 120, y: 0, width: 100, height: 600 },
+      style: { overflow: 'hidden' },
+      children: Array.from({ length: 800 }, (_, i) => ({
+        id: `p${p}-item-${i}`,
+        type: 'View',
+        frame: { x: p * 120 + 8, y: i * 40, width: 84, height: 32 },
+      })),
+    }));
+    const bigTree = {
+      id: 'big-root',
+      type: 'Root',
+      frame: { x: 0, y: 0, width: 720, height: 600 },
+      children: panels,
+    };
+
+    const hit = hitTestSceneTree(bigTree, 2 * 120 + 20, 5 * 40 + 10);
+    expect(hit?.id).toBe('p2-item-5');
+    expect(hit?.ancestorPath).toEqual(['Root#big-root', 'ScrollView#panel-2', 'View#p2-item-5']);
+
+    // Miss outside all clipped panels (y=650 is below panel-2's height 600, even though item-20 is at y=800)
+    expect(hitTestSceneTree(bigTree, 2 * 120 + 20, 810)).toBeNull();
+  });
 });
 
 describe('Track P2 — FrameTimeTracker (Live FPS & p95 HUD)', () => {

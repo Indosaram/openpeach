@@ -523,49 +523,83 @@ inline constexpr float kRimShare = 0.85f;
 
 // kRimBlender over the pixels of `area`, which are opaque: `rim` has `kRimShare` of the light and shade, `light` is for all of it.
 inline sk_sp<SkImage> blendRim(
-    const SkPixmap& pixels, const SkPixmap& rim, SkIPoint rim_at, const std::vector<float>& light, const SkIRect& area) {
+    const SkPixmap& pixels, const SkPixmap& rim, SkIPoint rim_at, SkVector rest, const std::vector<float>& light,
+    const SkIRect& area) {
   SkBitmap lit;
   if (!lit.tryAllocPixels(pixels.info().makeWH(area.width(), area.height()))) return nullptr;
   const bool is_bgra = pixels.colorType() == kBGRA_8888_SkColorType;
   const Float4 to_luma = is_bgra ? Float4{0.0722f, 0.7152f, 0.2126f, 0} : Float4{0.2126f, 0.7152f, 0.0722f, 0};
   const float white = light[3];
   constexpr float kPerUnit = 1.0f / (65535.0f * kRimShare);
-  for (int y = area.top(); y < area.bottom(); ++y) {
-    const uint8_t* from = static_cast<const uint8_t*>(pixels.addr(area.left(), y));
-    const uint16_t* edge = static_cast<const uint16_t*>(rim.addr(area.left() - rim_at.x(), y - rim_at.y()));
-    uint8_t* to = static_cast<uint8_t*>(lit.getAddr(0, y - area.top()));
-    for (int x = area.left(); x < area.right(); ++x, from += 4, edge += 4, to += 4) {
-      if (edge[0] == 0 && edge[1] == 0) {
-        std::memcpy(to, from, 4);
-        continue;
+  const auto blend_pixel = [&](const uint8_t* from, float e0, float e1, uint8_t* to) {
+    const Float4 glass = loadBytes(from);
+    const Float4 parts = glass * to_luma;
+    const float luma = parts[0] + parts[1] + parts[2];
+    const float whole = std::max(light[6] > 0 ? std::max({glass[0], glass[1], glass[2]}) : luma, 0.001f);
+    const Float4 level = luma + (glass - luma) * white;
+    Float4 strength = light[0] + (light[1] - light[0]) * clamped(level / 0.6f);
+    strength += (light[2] - strength) * clamped((level - 0.6f) / 0.4f);
+    const Float4 hue = glass / whole;
+    const Float4 bright = glass + (e0 * kPerUnit) * strength * (hue + (1.0f - hue) * white);
+    const float shade = e1 * kPerUnit * (light[4] - light[5] * luma);
+    storeOpaque(clamped(bright * (1 - shade) + (glass - luma) * shade * 0.5f), to);
+  };
+  if (rest.x() == 0.0f && rest.y() == 0.0f) {
+    for (int y = area.top(); y < area.bottom(); ++y) {
+      const uint8_t* from = static_cast<const uint8_t*>(pixels.addr(area.left(), y));
+      const uint16_t* edge = static_cast<const uint16_t*>(rim.addr(area.left() - rim_at.x(), y - rim_at.y()));
+      uint8_t* to = static_cast<uint8_t*>(lit.getAddr(0, y - area.top()));
+      for (int x = area.left(); x < area.right(); ++x, from += 4, edge += 4, to += 4) {
+        if (edge[0] == 0 && edge[1] == 0) {
+          std::memcpy(to, from, 4);
+          continue;
+        }
+        blend_pixel(from, static_cast<float>(edge[0]), static_cast<float>(edge[1]), to);
       }
-      const Float4 glass = loadBytes(from);
-      const Float4 parts = glass * to_luma;
-      const float luma = parts[0] + parts[1] + parts[2];
-      const float whole = std::max(light[6] > 0 ? std::max({glass[0], glass[1], glass[2]}) : luma, 0.001f);
-      const Float4 level = luma + (glass - luma) * white;
-      Float4 strength = light[0] + (light[1] - light[0]) * clamped(level / 0.6f);
-      strength += (light[2] - strength) * clamped((level - 0.6f) / 0.4f);
-      const Float4 hue = glass / whole;
-      const Float4 bright = glass + (edge[0] * kPerUnit) * strength * (hue + (1.0f - hue) * white);
-      const float shade = edge[1] * kPerUnit * (light[4] - light[5] * luma);
-      storeOpaque(clamped(bright * (1 - shade) + (glass - luma) * shade * 0.5f), to);
+    }
+  } else {
+    const int rw = rim.width();
+    const int rh = rim.height();
+    const float wx0 = rest.x(), wx1 = 1.0f - rest.x();
+    const float wy0 = rest.y(), wy1 = 1.0f - rest.y();
+    const float w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
+    static constexpr uint16_t kZero[4]{0, 0, 0, 0};
+    for (int y = area.top(); y < area.bottom(); ++y) {
+      const int ry = y - rim_at.y();
+      const uint16_t* row0 = (ry - 1 >= 0 && ry - 1 < rh) ? static_cast<const uint16_t*>(rim.addr(0, ry - 1)) : nullptr;
+      const uint16_t* row1 = (ry >= 0 && ry < rh) ? static_cast<const uint16_t*>(rim.addr(0, ry)) : nullptr;
+      const uint8_t* from = static_cast<const uint8_t*>(pixels.addr(area.left(), y));
+      uint8_t* to = static_cast<uint8_t*>(lit.getAddr(0, y - area.top()));
+      for (int x = area.left(); x < area.right(); ++x, from += 4, to += 4) {
+        const int rx = x - rim_at.x();
+        const uint16_t* p00 = (row0 && rx - 1 >= 0 && rx - 1 < rw) ? (row0 + static_cast<size_t>(rx - 1) * 4) : kZero;
+        const uint16_t* p10 = (row0 && rx >= 0 && rx < rw) ? (row0 + static_cast<size_t>(rx) * 4) : kZero;
+        const uint16_t* p01 = (row1 && rx - 1 >= 0 && rx - 1 < rw) ? (row1 + static_cast<size_t>(rx - 1) * 4) : kZero;
+        const uint16_t* p11 = (row1 && rx >= 0 && rx < rw) ? (row1 + static_cast<size_t>(rx) * 4) : kZero;
+        if ((p00[0] | p10[0] | p01[0] | p11[0] | p00[1] | p10[1] | p01[1] | p11[1]) == 0) {
+          std::memcpy(to, from, 4);
+          continue;
+        }
+        const float e0 = w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0];
+        const float e1 = w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1];
+        blend_pixel(from, e0, e1, to);
+      }
     }
   }
   lit.setImmutable();
   return lit.asImage();
 }
 
-// The light, shade and shadow of one glass outline at one place within a pixel, as an image. They depend on nothing behind
-// the glass, so glass over moving content draws them once.
+// The light, shade and shadow of one glass outline at integer-aligned origin, as an image. They depend on nothing behind
+// the glass and are positioned subpixel-smoothly at blit time, so scrolling or animating glass draws them once.
 struct GlassEdge {
-  std::array<float, 11> key{};
+  std::array<float, 9> key{};
   sk_sp<SkImage> rim, shadow;
-  SkIPoint rim_at{}, shadow_at{};  // from the whole pixel of the shape's origin
+  SkIPoint rim_at{}, shadow_at{};  // from the shape's origin
 };
 
-// As many as a screen shows at once; a shape that changes its size leaves its old outlines behind.
-inline constexpr size_t kGlassEdgesKept = 12;
+// Bounded LRU capacity for glass-heavy screens; a shape that changes its size leaves its old outlines behind.
+inline constexpr size_t kGlassEdgesKept = 64;
 
 // The shadow and rim of glass. `shadows` keeps the blurs. With `edges` both are kept there as images, for raster
 // canvases that only scale and move and draw straight to `pixels`.
@@ -585,7 +619,7 @@ inline void paintGlassEdge(
 
   // The blur is kept as an image of a pixel per point, a sixteenth of the blur: a GPU takes long to blur the outline anew.
   const auto draw_kept_shadow = [&](SkCanvas* to, float alpha) {
-    const std::array<float, 11> key{w, h, shape.radius, shape.continuous ? 1.0f : 0.0f};
+    const std::array<float, 9> key{w, h, shape.radius, shape.continuous ? 1.0f : 0.0f};
     auto kept = std::find_if(shadows->begin(), shadows->end(), [&](const GlassEdge& one) { return one.key == key; });
     const SkPath outline =
         shape.continuous ? continuousRoundedRect(shape.rect, shape.radius, 15) : SkPath::RRect(shape.rrect);
@@ -667,21 +701,21 @@ inline void paintGlassEdge(
   const SkPoint at = matrix.mapPoint({shape.rect.left(), shape.rect.top()});
   const SkIPoint pixel{static_cast<int>(std::floor(at.x())), static_cast<int>(std::floor(at.y()))};
   const SkVector rest{at.x() - pixel.x(), at.y() - pixel.y()};
-  const std::array<float, 11> key{w, h, shape.radius, scale, rest.x(), rest.y(), rim->shade, opacity > 0 ? 1.0f : 0.0f,
-                                  shape.continuous ? 1.0f : 0.0f, static_cast<float>(top), static_cast<float>(bottom)};
+  const std::array<float, 9> key{w, h, shape.radius, scale, rim->shade, opacity > 0 ? 1.0f : 0.0f,
+                                 shape.continuous ? 1.0f : 0.0f, static_cast<float>(top), static_cast<float>(bottom)};
   auto found = std::find_if(edges->begin(), edges->end(), [&](const GlassEdge& kept) { return kept.key == key; });
   if (found == edges->end()) {
     GlassEdge made;
     made.key = key;
     const auto render = [&](float outset, float down, SkColorType type, SkIPoint* origin, const auto& draw) -> sk_sp<SkImage> {
-      const SkIRect area = SkRect::MakeXYWH(rest.x(), rest.y() + down * scale, w * scale, h * scale)
+      const SkIRect area = SkRect::MakeXYWH(0.0f, down * scale, w * scale, h * scale)
                                .makeOutset(outset * scale, outset * scale).roundOut();
       *origin = {area.left(), area.top()};
       const auto surface = SkSurfaces::Raster(
           SkImageInfo::Make(area.size(), type, kPremul_SkAlphaType, canvas->imageInfo().refColorSpace()));
       if (!surface) return nullptr;
       SkCanvas* to = surface->getCanvas();
-      to->translate(rest.x() - area.left(), rest.y() - area.top());
+      to->translate(-area.left(), -area.top());
       to->scale(scale, scale);
       to->translate(-shape.rect.left(), -shape.rect.top());
       draw(to);
@@ -718,12 +752,15 @@ inline void paintGlassEdge(
   if (found->shadow) {
     SkPaint shadow;
     shadow.setColor4f({0, 0, 0, opacity});
-    canvas->drawImage(found->shadow, pixel.x() + found->shadow_at.x(), pixel.y() + found->shadow_at.y(), SkSamplingOptions(), &shadow);
+    canvas->drawImage(found->shadow, at.x() + found->shadow_at.x(), at.y() + found->shadow_at.y(),
+                      SkSamplingOptions(SkFilterMode::kLinear), &shadow);
   }
   SkPixmap rim_pixels;
   found->rim->peekPixels(&rim_pixels);
   const SkIPoint rim_at{pixel.x() + found->rim_at.x(), pixel.y() + found->rim_at.y()};
-  const SkIRect all = SkIRect::MakeXYWH(rim_at.x(), rim_at.y(), rim_pixels.width(), rim_pixels.height());
+  const SkIRect all = SkIRect::MakeXYWH(
+      rim_at.x(), rim_at.y(), rim_pixels.width() + (rest.x() > 0.0f ? 1 : 0),
+      rim_pixels.height() + (rest.y() > 0.0f ? 1 : 0));
   // The top and bottom with the corners, and what is left of the sides.
   const int corner = std::min(static_cast<int>(std::ceil((15.0f + 1.528665f * shape.radius) * scale)), (all.height() + 1) / 2);
   const int side = std::min(static_cast<int>(std::ceil(15.0f * scale)), (all.width() + 1) / 2);
@@ -738,7 +775,7 @@ inline void paintGlassEdge(
     SkIRect strip = strips[i];
     if (i == 1) strip.fTop = std::max(strip.top(), strips[0].bottom());
     if (strip.isEmpty() || !strip.intersect(bounds) || !strip.intersect(pixels->bounds())) continue;
-    if (const auto lit = blendRim(*pixels, rim_pixels, rim_at, light, strip)) canvas->drawImage(lit, strip.left(), strip.top());
+    if (const auto lit = blendRim(*pixels, rim_pixels, rim_at, rest, light, strip)) canvas->drawImage(lit, strip.left(), strip.top());
   }
   canvas->restore();
 }

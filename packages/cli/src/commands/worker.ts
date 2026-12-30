@@ -238,6 +238,7 @@ export class WorkspaceCacheManager {
   private readonly now: () => number;
   private readonly pins = new Map<string, number>();
   private readonly accessTimes = new Map<string, number>();
+  private readonly sizeCache = new Map<string, number>();
 
   constructor(opts: WorkspaceCacheManagerOptions) {
     this.cacheDir = path.resolve(opts.cacheDir);
@@ -255,6 +256,27 @@ export class WorkspaceCacheManager {
     fs.mkdirSync(this.stagingDir, { recursive: true });
   }
 
+  private sizeCacheKey(kind: 'workspace' | 'derived-data', key: string): string {
+    return `${kind}:${key}`;
+  }
+
+  invalidateSize(key: string, kind?: 'workspace' | 'derived-data'): void {
+    if (kind) {
+      this.sizeCache.delete(this.sizeCacheKey(kind, key));
+      return;
+    }
+    this.sizeCache.delete(this.sizeCacheKey('workspace', key));
+    this.sizeCache.delete(this.sizeCacheKey('derived-data', key));
+  }
+
+  invalidateAllDerivedDataSizes(): void {
+    for (const cacheKey of this.sizeCache.keys()) {
+      if (cacheKey.startsWith('derived-data:')) {
+        this.sizeCache.delete(cacheKey);
+      }
+    }
+  }
+
   pin(key: string): void {
     const current = this.pins.get(key) ?? 0;
     this.pins.set(key, current + 1);
@@ -266,6 +288,13 @@ export class WorkspaceCacheManager {
       this.pins.delete(key);
     } else {
       this.pins.set(key, current - 1);
+    }
+    // DerivedData directories are mutable during active jobs; invalidate their
+    // cached size on release so subsequent eviction and stats reflect growth.
+    if (key === DERIVED_DATA_WILDCARD_PIN) {
+      this.invalidateAllDerivedDataSizes();
+    } else {
+      this.sizeCache.delete(this.sizeCacheKey('derived-data', key));
     }
   }
 
@@ -306,6 +335,7 @@ export class WorkspaceCacheManager {
 
     const derivedPath = path.join(this.derivedDataDir, key);
     if (fs.existsSync(derivedPath)) {
+      this.sizeCache.delete(this.sizeCacheKey('derived-data', key));
       const dt = new Date(ts);
       try {
         fs.utimesSync(derivedPath, dt, dt);
@@ -336,6 +366,23 @@ export class WorkspaceCacheManager {
       // Best-effort
     }
     this.accessTimes.set(hash, ts);
+    this.sizeCache.set(
+      this.sizeCacheKey('workspace', hash),
+      computeDirectorySizeBytes(workspaceDir),
+    );
+  }
+
+  private getEntrySizeBytes(
+    kind: 'workspace' | 'derived-data',
+    key: string,
+    dirPath: string,
+  ): number {
+    const cacheKey = this.sizeCacheKey(kind, key);
+    const cached = this.sizeCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const sizeBytes = computeDirectorySizeBytes(dirPath);
+    this.sizeCache.set(cacheKey, sizeBytes);
+    return sizeBytes;
   }
 
   private readEntryLastAccessedMs(entryDir: string, key: string, kind: 'workspace' | 'derived-data'): number {
@@ -355,8 +402,9 @@ export class WorkspaceCacheManager {
     }
   }
 
-  private scanEntries(): ScannedCacheEntry[] {
+  private scanEntries(includeLastAccessed = true): ScannedCacheEntry[] {
     const results: ScannedCacheEntry[] = [];
+    const seenCacheKeys = new Set<string>();
 
     const scanRoot = (rootDir: string, kind: 'workspace' | 'derived-data'): void => {
       if (!fs.existsSync(rootDir)) return;
@@ -369,8 +417,12 @@ export class WorkspaceCacheManager {
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         const dirPath = path.join(rootDir, entry.name);
-        const sizeBytes = computeDirectorySizeBytes(dirPath);
-        const lastAccessedMs = this.readEntryLastAccessedMs(dirPath, entry.name, kind);
+        const cacheKey = this.sizeCacheKey(kind, entry.name);
+        seenCacheKeys.add(cacheKey);
+        const sizeBytes = this.getEntrySizeBytes(kind, entry.name, dirPath);
+        const lastAccessedMs = includeLastAccessed
+          ? this.readEntryLastAccessedMs(dirPath, entry.name, kind)
+          : 0;
         results.push({
           kind,
           key: entry.name,
@@ -383,6 +435,14 @@ export class WorkspaceCacheManager {
 
     scanRoot(this.workspacesDir, 'workspace');
     scanRoot(this.derivedDataDir, 'derived-data');
+
+    // Prune stale cached sizes for directories deleted externally on disk
+    for (const cacheKey of this.sizeCache.keys()) {
+      if (!seenCacheKeys.has(cacheKey)) {
+        this.sizeCache.delete(cacheKey);
+      }
+    }
+
     return results;
   }
 
@@ -401,7 +461,7 @@ export class WorkspaceCacheManager {
    */
   evict(): CacheEvictionResult {
     const currentNow = this.now();
-    const entries = this.scanEntries();
+    const entries = this.scanEntries(true);
     const evicted: string[] = [];
     const skippedPinned: string[] = [];
     let freedBytes = 0;
@@ -418,6 +478,7 @@ export class WorkspaceCacheManager {
         } else {
           fs.rmSync(entry.dirPath, { recursive: true, force: true });
           this.accessTimes.delete(entry.key);
+          this.sizeCache.delete(this.sizeCacheKey(entry.kind, entry.key));
           evicted.push(entry.key);
           freedBytes += entry.sizeBytes;
         }
@@ -442,6 +503,7 @@ export class WorkspaceCacheManager {
         if (totalBytes <= this.maxCacheBytes) break;
         fs.rmSync(entry.dirPath, { recursive: true, force: true });
         this.accessTimes.delete(entry.key);
+        this.sizeCache.delete(this.sizeCacheKey(entry.kind, entry.key));
         evicted.push(entry.key);
         freedBytes += entry.sizeBytes;
         totalBytes = Math.max(0, totalBytes - entry.sizeBytes);
@@ -466,7 +528,7 @@ export class WorkspaceCacheManager {
   }
 
   getStats(): CacheStats {
-    const entries = this.scanEntries();
+    const entries = this.scanEntries(false);
     let workspaceCount = 0;
     let derivedDataCount = 0;
     let totalBytes = 0;

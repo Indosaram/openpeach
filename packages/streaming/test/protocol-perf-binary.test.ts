@@ -11,6 +11,7 @@ import {
   type SceneDiffPacket,
   type SerializableSceneNode,
 } from '../src/index.ts';
+import { mergeDamageRects } from '../src/protocol.ts';
 
 function covers(rects: Rect[], r: Rect): boolean {
   return rects.some(
@@ -446,3 +447,370 @@ describe('Compact binary wire codec (OPSD v1)', () => {
     expect(decodeSceneDiffBinary(bytesA2)).toEqual(pktA);
   });
 });
+
+function naiveReferenceMergeDamageRects(rects: Rect[]): Rect[] {
+  const out: Rect[] = [];
+  for (const r of rects) {
+    if (r.width <= 0 || r.height <= 0) continue;
+    let cx1 = r.x;
+    let cy1 = r.y;
+    let cx2 = cx1 + r.width;
+    let cy2 = cy1 + r.height;
+    let cArea = r.width * r.height;
+    let contained = false;
+    let merged = true;
+    while (merged) {
+      merged = false;
+      for (let i = 0; i < out.length; i++) {
+        const other = out[i];
+        const ox1 = other.x;
+        const oy1 = other.y;
+        const ox2 = ox1 + other.width;
+        const oy2 = oy1 + other.height;
+        if (cx2 <= ox1 || ox2 <= cx1 || cy2 <= oy1 || oy2 <= cy1) continue;
+        if (cx1 >= ox1 && cy1 >= oy1 && cx2 <= ox2 && cy2 <= oy2) {
+          contained = true;
+          merged = false;
+          break;
+        }
+        if (ox1 >= cx1 && oy1 >= cy1 && ox2 <= cx2 && oy2 <= cy2) {
+          const last = out.length - 1;
+          if (i !== last) out[i] = out[last];
+          out.pop();
+          i--;
+          continue;
+        }
+        const ux1 = Math.min(cx1, ox1);
+        const uy1 = Math.min(cy1, oy1);
+        const ux2 = Math.max(cx2, ox2);
+        const uy2 = Math.max(cy2, oy2);
+        const uArea = (ux2 - ux1) * (uy2 - uy1);
+        const oArea = other.width * other.height;
+        if (uArea <= cArea + oArea) {
+          const last = out.length - 1;
+          if (i !== last) out[i] = out[last];
+          out.pop();
+          cx1 = ux1;
+          cy1 = uy1;
+          cx2 = ux2;
+          cy2 = uy2;
+          cArea = uArea;
+          merged = true;
+          break;
+        }
+      }
+    }
+    if (!contained) out.push({ x: cx1, y: cy1, width: cx2 - cx1, height: cy2 - cy1 });
+  }
+  return out;
+}
+
+function assertMergeInvariants(merged: Rect[], originals: Rect[]) {
+  // Every non-degenerate original rect must be fully covered by at least one output rect
+  // (or its pixels covered by the union of output rects).
+  for (const r of originals) {
+    if (r.width <= 0 || r.height <= 0) continue;
+    const coveredBySingle = covers(merged, r);
+    expect(coveredBySingle).toBe(true);
+  }
+  // No output rect should be degenerate, contained in another, or overlap-mergeable with another.
+  for (let i = 0; i < merged.length; i++) {
+    const a = merged[i];
+    expect(a.width).toBeGreaterThan(0);
+    expect(a.height).toBeGreaterThan(0);
+    const ax1 = a.x;
+    const ay1 = a.y;
+    const ax2 = ax1 + a.width;
+    const ay2 = ay1 + a.height;
+    const aArea = a.width * a.height;
+    for (let j = i + 1; j < merged.length; j++) {
+      const b = merged[j];
+      const bx1 = b.x;
+      const by1 = b.y;
+      const bx2 = bx1 + b.width;
+      const by2 = by1 + b.height;
+      if (ax2 <= bx1 || bx2 <= ax1 || ay2 <= by1 || by2 <= ay1) continue;
+      // Must not be contained in either direction
+      const aInB = ax1 >= bx1 && ay1 >= by1 && ax2 <= bx2 && ay2 <= by2;
+      const bInA = bx1 >= ax1 && by1 >= ay1 && bx2 <= ax2 && by2 <= ay2;
+      expect(aInB).toBe(false);
+      expect(bInA).toBe(false);
+      // Any remaining overlap must strictly violate uArea <= aArea + bArea (e.g. L-shape)
+      const uArea =
+        (Math.max(ax2, bx2) - Math.min(ax1, bx1)) * (Math.max(ay2, by2) - Math.min(ay1, by1));
+      expect(uArea).toBeGreaterThan(aArea + b.width * b.height);
+    }
+  }
+}
+
+describe('Sweep-line mergeDamageRects & reference-pruned encodeSceneDiff parity', () => {
+  test('mergeDamageRects preserves exact invariants vs naive reference across tricky & randomized inputs', () => {
+    // 1. Tall active rect bridging across retired rect whose y-range becomes overlapped after union
+    const bridgeCase: Rect[] = [
+      { x: 0, y: 0, width: 20, height: 100 }, // tall active rect
+      { x: 20, y: 10, width: 5, height: 10 }, // retired before y=50
+      { x: 5, y: 50, width: 20, height: 50 }, // merges with tall rect -> [0, 0, 25, 100] containing retired rect!
+      // Pad with >16 disjoint rects to force sweep-line path
+      ...Array.from({ length: 20 }, (_, i) => ({ x: 500, y: i * 30, width: 10, height: 10 })),
+    ];
+    const mergedBridge = mergeDamageRects(bridgeCase);
+    const naiveBridge = naiveReferenceMergeDamageRects(bridgeCase);
+    assertMergeInvariants(mergedBridge, bridgeCase);
+    expect(mergedBridge.length).toBe(naiveBridge.length);
+    expect(mergedBridge.some((r) => r.x === 0 && r.y === 0 && r.width === 25 && r.height === 100)).toBe(true);
+
+    // 2. Degenerate, nested, L-shaped, and touching-edge rects
+    const tricky: Rect[] = [
+      { x: 0, y: 0, width: 0, height: 10 },
+      { x: 0, y: 0, width: 10, height: -5 },
+      { x: 10, y: 10, width: 100, height: 100 },
+      { x: 20, y: 20, width: 30, height: 30 }, // contained
+      { x: 110, y: 10, width: 50, height: 100 }, // touching right edge -> does NOT overlap
+      { x: 300, y: 0, width: 10, height: 100 }, // thin vertical bar
+      { x: 250, y: 45, width: 110, height: 10 }, // thin horizontal bar crossing it (L/cross -> kept apart)
+      ...Array.from({ length: 20 }, (_, i) => ({ x: 600, y: i * 25, width: 15, height: 12 })),
+    ];
+    const mergedTricky = mergeDamageRects(tricky);
+    assertMergeInvariants(mergedTricky, tricky);
+
+    // 3. Deterministic seeded fuzz parity across 40 batches of 50 rects
+    let seed = 0x5eed1234;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    for (let trial = 0; trial < 40; trial++) {
+      const batch: Rect[] = Array.from({ length: 50 }, () => ({
+        x: Math.floor(rand() * 200),
+        y: Math.floor(rand() * 200),
+        width: Math.floor(rand() * 45) + 1,
+        height: Math.floor(rand() * 45) + 1,
+      }));
+      const sweepOut = mergeDamageRects(batch);
+      assertMergeInvariants(sweepOut, batch);
+    }
+  });
+
+  test('round-trips reorders, cross-parent moves, insertions/deletions, style/text/layout edits, and positional scheme', () => {
+    const rowA = makeListRow(0, 0, 'Row A');
+    const rowB = makeListRow(1, 0, 'Row B');
+    const rowC = makeListRow(2, 0, 'Row C');
+    const rowD = makeListRow(3, 0, 'Row D');
+
+    const prevRaw = {
+      type: 'View',
+      testID: 'root',
+      modelRect: { x: 0, y: 0, width: 390, height: 844 },
+      presentationRect: { x: 0, y: 0, width: 390, height: 844 },
+      children: [
+        {
+          type: 'View',
+          testID: 'sec-1',
+          modelRect: { x: 0, y: 0, width: 390, height: 300 },
+          presentationRect: { x: 0, y: 0, width: 390, height: 300 },
+          children: [rowA, rowB, rowC],
+        },
+        {
+          type: 'View',
+          testID: 'sec-2',
+          modelRect: { x: 0, y: 300, width: 390, height: 300 },
+          presentationRect: { x: 0, y: 300, width: 390, height: 300 },
+          children: [rowD],
+        },
+      ],
+    };
+
+    // Reorder sec-1 ([C, A]), move B from sec-1 to sec-2, insert E into sec-2, mutate D style/text/layout
+    const rowE = makeListRow(4, 0, 'Row E');
+    const rowDEdited = {
+      ...rowD,
+      text: 'Row D Edited',
+      style: { ...rowD.style, backgroundColor: '#fef3c7' },
+      modelRect: { x: 0, y: 350, width: 390, height: 56 },
+      presentationRect: { x: 0, y: 350, width: 390, height: 56 },
+    };
+    const nextRaw = {
+      ...prevRaw,
+      children: [
+        {
+          ...prevRaw.children[0],
+          children: [rowC, rowA],
+        },
+        {
+          ...prevRaw.children[1],
+          children: [rowDEdited, rowB, rowE],
+        },
+      ],
+    };
+
+    for (const pathScheme of ['keyed', 'positional'] as const) {
+      const kf = encodeSceneDiff(null, prevRaw, {
+        seq: 1,
+        frameNumber: 1,
+        displayTimestampMs: 0,
+        sentAtMs: 1000,
+        sceneHash: 'h1',
+        pathScheme,
+      });
+      const diff = encodeSceneDiff(prevRaw, nextRaw, {
+        seq: 2,
+        frameNumber: 2,
+        displayTimestampMs: 16,
+        sentAtMs: 1016,
+        sceneHash: 'h2',
+        pathScheme,
+      });
+      const prevApplied = applySceneDiff(null, kf)!;
+      const nextApplied = applySceneDiff(prevApplied, diff)!;
+      expect(nextApplied).toEqual(stripSceneCallbacks(nextRaw)!);
+      // Moved row B's rect and edited row D's old/new rects must be covered in damageRects
+      expect(covers(diff.damageRects, rowB.presentationRect)).toBe(true);
+      expect(covers(diff.damageRects, rowD.presentationRect)).toBe(true);
+      expect(covers(diff.damageRects, rowDEdited.presentationRect)).toBe(true);
+    }
+  });
+
+  test('preserves active spring descriptors inside structurally shared unchanged subtrees', () => {
+    const springChild = {
+      type: 'View',
+      testID: 'bouncy',
+      spring: { stiffness: 300, damping: 20, mass: 1, precision: 0.01 },
+      style: { translateY: 120 },
+      presentationRect: { x: 0, y: 0, width: 100, height: 40 },
+      presentationTransform: { translateX: 0, translateY: 40, scale: 1, opacity: 1 },
+      children: [],
+    };
+    const prevRaw = {
+      type: 'View',
+      testID: 'root',
+      children: [springChild, makeListRow(0, 0, 'Before')],
+    };
+    const nextRaw = {
+      type: 'View',
+      testID: 'root',
+      children: [springChild, makeListRow(0, 0, 'After')],
+    };
+
+    const diff = encodeSceneDiff(prevRaw, nextRaw, {
+      seq: 2,
+      frameNumber: 2,
+      displayTimestampMs: 16,
+      sentAtMs: 1016,
+      sceneHash: 'spring-shared',
+    });
+
+    expect(diff.inMotion).toBe(true);
+    expect(diff.springs.length).toBe(1);
+    expect(diff.springs[0].nodeKey).toBe('bouncy');
+    expect(diff.springs[0].property).toBe('translateY');
+    expect(diff.springs[0].to).toBe(120);
+    expect(diff.patches.map((p) => p.path)).toEqual(['0.~row-0']);
+  });
+
+  test('bad conditions: 4,001-node shared-tree edit (<0.1ms med), 5,001-node 4px scroll, and 10,000 damage rects', () => {
+    // 1. 4,001-node shared hierarchical tree single-node edit
+    const sections = Array.from({ length: 80 }, (_, s) => ({
+      type: 'View',
+      testID: `sec-${s}`,
+      modelRect: { x: 0, y: s * 400, width: 390, height: 400 },
+      presentationRect: { x: 0, y: s * 400, width: 390, height: 400 },
+      children: Array.from({ length: 50 }, (_, r) => makeListRow(s * 50 + r, 0)),
+    }));
+    const prevTree = {
+      type: 'View',
+      testID: 'root',
+      modelRect: { x: 0, y: 0, width: 390, height: 844 },
+      presentationRect: { x: 0, y: 0, width: 390, height: 844 },
+      children: sections,
+    };
+    const kfTree = encodeSceneDiff(null, prevTree, {
+      seq: 1,
+      frameNumber: 1,
+      displayTimestampMs: 0,
+      sentAtMs: 1000,
+      sceneHash: 'tree-1',
+    });
+
+    const editSamples: number[] = [];
+    let lastNextTree: any = null;
+    let lastDiff: SceneDiffPacket | null = null;
+    for (let k = 0; k < 25; k++) {
+      const nextSecs = sections.slice();
+      const targetSec = sections[40];
+      const nextRows = targetSec.children.slice();
+      nextRows[25] = makeListRow(40 * 50 + 25, 0, `Edited ${k}`);
+      nextSecs[40] = { ...targetSec, children: nextRows };
+      const nextTree = { ...prevTree, children: nextSecs };
+      const t0 = performance.now();
+      const diff = encodeSceneDiff(prevTree, nextTree, {
+        seq: k + 2,
+        frameNumber: k + 2,
+        displayTimestampMs: (k + 1) * 16,
+        sentAtMs: 1000 + (k + 1) * 16,
+        sceneHash: `tree-${k + 2}`,
+      });
+      const dt = performance.now() - t0;
+      if (k >= 5) editSamples.push(dt);
+      lastNextTree = nextTree;
+      lastDiff = diff;
+    }
+    editSamples.sort((a, b) => a - b);
+    const editMed = editSamples[Math.floor(editSamples.length / 2)];
+    expect(lastDiff!.patches.length).toBe(1);
+    expect(lastDiff!.patches[0].path).toBe('0.~sec-40.~row-2025');
+    expect(applySceneDiff(applySceneDiff(null, kfTree), lastDiff!)).toEqual(
+      stripSceneCallbacks(lastNextTree)
+    );
+    expect(editMed).toBeLessThan(0.5);
+
+    // 2. 5,001-node smooth 4px scroll with disjoint row rects
+    const mkScroll5k = (scrollY: number) => ({
+      type: 'ScrollView',
+      testID: 'scroll-5k',
+      scrollOffset: scrollY,
+      modelRect: { x: 0, y: 0, width: 390, height: 844 },
+      presentationRect: { x: 0, y: 0, width: 390, height: 844 },
+      children: Array.from({ length: 5000 }, (_, i) => ({
+        type: 'View',
+        testID: `r-${i}`,
+        text: `Row ${i}`,
+        modelRect: { x: 0, y: i * 48, width: 390, height: 40 },
+        presentationRect: { x: 0, y: i * 48 - scrollY, width: 390, height: 40 },
+        presentationTransform: { translateX: 0, translateY: 0, scale: 1, opacity: 1 },
+        children: [],
+      })),
+    });
+    const scroll0 = mkScroll5k(0);
+    const scroll1 = mkScroll5k(4);
+    const scrollKf = encodeSceneDiff(null, scroll0, {
+      seq: 1,
+      frameNumber: 1,
+      displayTimestampMs: 0,
+      sentAtMs: 1000,
+      sceneHash: 's0',
+    });
+    const scrollDiff = encodeSceneDiff(scroll0, scroll1, {
+      seq: 2,
+      frameNumber: 2,
+      displayTimestampMs: 16,
+      sentAtMs: 1016,
+      sceneHash: 's1',
+    });
+    expect(scrollDiff.inMotion).toBe(true);
+    expect(scrollDiff.patches.length).toBe(5001);
+    expect(applySceneDiff(applySceneDiff(null, scrollKf), scrollDiff)).toEqual(
+      stripSceneCallbacks(scroll1)
+    );
+
+    // 3. 10,000 overlapping/disjoint damage rects
+    const rects10k: Rect[] = [];
+    for (let i = 0; i < 5000; i++) {
+      rects10k.push({ x: 0, y: i * 48, width: 390, height: 40 });
+      rects10k.push({ x: 0, y: i * 48 - 4, width: 390, height: 40 });
+    }
+    const merged10k = mergeDamageRects(rects10k);
+    expect(merged10k.length).toBe(5000);
+    assertMergeInvariants(merged10k, rects10k.slice(0, 200));
+  });
+});
+

@@ -4926,6 +4926,8 @@ OP_COMP_API int32_t op_comp_encode_png(
     return OP_COMP_ERR_ENCODE_FAILED;
   }
   SkPngEncoder::Options opts;
+  opts.fFilterFlags = SkPngEncoder::FilterFlag::kNone;
+  opts.fZLibLevel = 1;
   sk_sp<SkData> png = SkPngEncoder::Encode(handle->backend->directContext(), snapshot.get(), opts);
   if (!png || png->size() == 0) {
     return OP_COMP_ERR_ENCODE_FAILED;

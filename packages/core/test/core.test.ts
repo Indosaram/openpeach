@@ -27,7 +27,7 @@ import { createCounterApp, runDefaultQAFlow } from '../../../examples/counter-ap
 describe('OpenPeach Native C++20 FFI Engine', () => {
   test('loads libopenpeach_engine.dylib via bun:ffi and exposes version string', () => {
     expect(isNativeLoaded()).toBe(true);
-    expect(getNativeLibraryPath()).toContain('libopenpeach_engine');
+    expect(getNativeLibraryPath()).toMatch(/(?:lib)?openpeach_engine\.(?:dylib|so|dll)$/);
     const version = nativeEngineVersion();
     expect(version).toContain('openpeach-engine/');
     expect(version).toContain('C++20');

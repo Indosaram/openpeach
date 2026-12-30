@@ -24,6 +24,10 @@ export interface MapTileCacheOptions {
   maxMemoryEntries?: number;
   /** Maximum total tile bytes kept in the in-memory LRU (defaults to 32 MiB). */
   maxMemoryBytes?: number;
+  /** Micro-batch flush interval in milliseconds for background IndexedDB writes (defaults to 10). */
+  idbBatchFlushMs?: number;
+  /** Maximum tiles coalesced per background IndexedDB transaction (defaults to 64). */
+  idbBatchMaxSize?: number;
 }
 
 export interface MapTileFetchResult {
@@ -43,6 +47,8 @@ const DEFAULT_PROXY_BASE_URL = '/api/map-tiles';
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_MEMORY_ENTRIES = 512;
 const DEFAULT_MAX_MEMORY_BYTES = 32 * 1024 * 1024;
+const DEFAULT_IDB_BATCH_FLUSH_MS = 10;
+const DEFAULT_IDB_BATCH_MAX_SIZE = 64;
 
 export class MapTileCache {
   private readonly dbName: string;
@@ -53,10 +59,14 @@ export class MapTileCache {
   private readonly fetchImpl: typeof fetch;
   private readonly maxMemoryEntries: number;
   private readonly maxMemoryBytes: number;
+  private readonly idbBatchFlushMs: number;
+  private readonly idbBatchMaxSize: number;
   /** LRU: Map iteration order is least- to most-recently used. */
   private readonly memory = new Map<string, StoredTileRecord>();
   private memoryBytes = 0;
   private readonly inFlight = new Map<string, Promise<MapTileFetchResult>>();
+  private readonly pendingIdbWrites = new Map<string, StoredTileRecord>();
+  private batchTimer: ReturnType<typeof setTimeout> | null = null;
   private clearEpoch = 0;
   private dbGeneration = 0;
   private idbWriteChain: Promise<void> = Promise.resolve();
@@ -77,6 +87,8 @@ export class MapTileCache {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.maxMemoryEntries = Math.max(1, options.maxMemoryEntries ?? DEFAULT_MAX_MEMORY_ENTRIES);
     this.maxMemoryBytes = Math.max(0, options.maxMemoryBytes ?? DEFAULT_MAX_MEMORY_BYTES);
+    this.idbBatchFlushMs = Math.max(0, options.idbBatchFlushMs ?? DEFAULT_IDB_BATCH_FLUSH_MS);
+    this.idbBatchMaxSize = Math.max(1, options.idbBatchMaxSize ?? DEFAULT_IDB_BATCH_MAX_SIZE);
   }
 
   /** Number of tiles and total bytes currently held in the in-memory LRU. */
@@ -172,6 +184,12 @@ export class MapTileCache {
       return mem.bytes;
     }
 
+    const pendingWrite = this.pendingIdbWrites.get(key);
+    if (this.isFresh(pendingWrite)) {
+      this.memorySet(pendingWrite);
+      return pendingWrite.bytes;
+    }
+
     const epoch = this.clearEpoch;
     const db = await this.openDb();
     if (!db || epoch !== this.clearEpoch) return null;
@@ -201,10 +219,86 @@ export class MapTileCache {
     });
   }
 
+  private clearBatchTimer(): void {
+    if (this.batchTimer !== null) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
+  }
+
   private enqueueIdbWrite(op: () => Promise<void>): Promise<void> {
-    const next = this.idbWriteChain.then(op, op);
-    this.idbWriteChain = next.catch(() => {});
+    const next = this.idbWriteChain.then(op, op).catch(() => {});
+    this.idbWriteChain = next;
     return next;
+  }
+
+  private writeBatchToIdb(db: IDBDatabase, batch: StoredTileRecord[]): Promise<void> {
+    if (batch.length === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      try {
+        const tx = db.transaction(this.storeName, 'readwrite');
+        const store = tx.objectStore(this.storeName);
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
+        for (const record of batch) {
+          const req = store.put(record);
+          if (req) {
+            req.onerror = finish;
+          }
+        }
+      } catch {
+        finish();
+      }
+    });
+  }
+
+  private scheduleIdbWrite(record: StoredTileRecord): void {
+    if (!this.idbFactory) return;
+    this.pendingIdbWrites.set(record.key, record);
+    if (this.pendingIdbWrites.size >= this.idbBatchMaxSize) {
+      this.clearBatchTimer();
+      void this.drainPendingIdbWrites();
+      return;
+    }
+    if (this.batchTimer === null) {
+      this.batchTimer = setTimeout(() => {
+        this.batchTimer = null;
+        void this.drainPendingIdbWrites();
+      }, this.idbBatchFlushMs);
+    }
+  }
+
+  private drainPendingIdbWrites(): Promise<void> {
+    this.clearBatchTimer();
+    if (this.pendingIdbWrites.size === 0) {
+      return this.idbWriteChain;
+    }
+    const epoch = this.clearEpoch;
+    const generation = this.dbGeneration;
+    const batch = Array.from(this.pendingIdbWrites.values());
+    this.pendingIdbWrites.clear();
+
+    return this.enqueueIdbWrite(async () => {
+      if (epoch !== this.clearEpoch || generation !== this.dbGeneration) return;
+      const db = await this.openDb();
+      if (!db || epoch !== this.clearEpoch || generation !== this.dbGeneration) return;
+      await this.writeBatchToIdb(db, batch);
+    });
+  }
+
+  /** Flushes all buffered background IndexedDB writes and waits for active IDB writes to settle. */
+  async flush(): Promise<void> {
+    while (this.pendingIdbWrites.size > 0 || this.batchTimer !== null) {
+      await this.drainPendingIdbWrites();
+    }
+    await this.idbWriteChain;
   }
 
   async put(
@@ -215,6 +309,7 @@ export class MapTileCache {
     style = 'standard'
   ): Promise<void> {
     const epoch = this.clearEpoch;
+    const generation = this.dbGeneration;
     const key = MapTileCache.makeKey(z, x, y, style);
     const record: StoredTileRecord = {
       key,
@@ -222,22 +317,54 @@ export class MapTileCache {
       timestamp: Date.now(),
     };
     this.memorySet(record);
+    if (!this.idbFactory) return;
+
+    this.pendingIdbWrites.delete(key);
 
     await this.enqueueIdbWrite(async () => {
-      if (epoch !== this.clearEpoch) return;
+      if (epoch !== this.clearEpoch || generation !== this.dbGeneration) return;
       const db = await this.openDb();
-      if (!db || epoch !== this.clearEpoch) return;
+      if (!db || epoch !== this.clearEpoch || generation !== this.dbGeneration) return;
+      await this.writeBatchToIdb(db, [record]);
+    });
+  }
+
+  async delete(z: number, x: number, y: number, style = 'standard'): Promise<void> {
+    const epoch = this.clearEpoch;
+    const generation = this.dbGeneration;
+    const key = MapTileCache.makeKey(z, x, y, style);
+    this.pendingIdbWrites.delete(key);
+    const existing = this.memory.get(key);
+    if (existing) {
+      this.memory.delete(key);
+      this.memoryBytes -= existing.bytes.byteLength;
+    }
+    if (!this.idbFactory) return;
+
+    await this.enqueueIdbWrite(async () => {
+      if (epoch !== this.clearEpoch || generation !== this.dbGeneration) return;
+      const db = await this.openDb();
+      if (!db || epoch !== this.clearEpoch || generation !== this.dbGeneration) return;
 
       await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
         try {
           const tx = db.transaction(this.storeName, 'readwrite');
           const store = tx.objectStore(this.storeName);
-          const req = store.put(record);
-          tx.oncomplete = () => resolve();
-          req.onerror = () => resolve();
-          tx.onerror = () => resolve();
+          tx.oncomplete = finish;
+          tx.onerror = finish;
+          tx.onabort = finish;
+          const req = store.delete(key);
+          if (req) {
+            req.onerror = finish;
+          }
         } catch {
-          resolve();
+          finish();
         }
       });
     });
@@ -291,45 +418,87 @@ export class MapTileCache {
     }
     const bytes = new Uint8Array(await resp.arrayBuffer());
     if (epoch === this.clearEpoch) {
-      await this.put(z, x, y, bytes, style);
+      const record: StoredTileRecord = {
+        key: MapTileCache.makeKey(z, x, y, style),
+        bytes: new Uint8Array(bytes),
+        timestamp: Date.now(),
+      };
+      this.memorySet(record);
+      this.scheduleIdbWrite(record);
     }
     return { bytes, source: 'network' };
   }
 
   async clear(): Promise<void> {
     this.clearEpoch += 1;
+    this.clearBatchTimer();
+    this.pendingIdbWrites.clear();
     this.inFlight.clear();
     this.memory.clear();
     this.memoryBytes = 0;
+    const generation = this.dbGeneration;
     await this.enqueueIdbWrite(async () => {
+      if (generation !== this.dbGeneration) return;
       const db = await this.openDb();
-      if (!db) return;
+      if (!db || generation !== this.dbGeneration) return;
 
       await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
         try {
           const tx = db.transaction(this.storeName, 'readwrite');
           const store = tx.objectStore(this.storeName);
+          tx.oncomplete = finish;
+          tx.onerror = finish;
+          tx.onabort = finish;
           const req = store.clear();
-          tx.oncomplete = () => resolve();
-          req.onerror = () => resolve();
-          tx.onerror = () => resolve();
+          if (req) {
+            req.onerror = finish;
+          }
         } catch {
-          resolve();
+          finish();
         }
       });
     });
   }
 
   close(): void {
+    this.clearBatchTimer();
+    const pendingBatch =
+      this.pendingIdbWrites.size > 0 ? Array.from(this.pendingIdbWrites.values()) : null;
+    this.pendingIdbWrites.clear();
+
     this.dbGeneration += 1;
-    if (this.dbInstance) {
+    const db = this.dbInstance;
+    this.dbInstance = null;
+    this.dbPromise = null;
+
+    if (db) {
+      if (pendingBatch) {
+        try {
+          const tx = db.transaction(this.storeName, 'readwrite');
+          const store = tx.objectStore(this.storeName);
+          tx.onerror = () => {};
+          tx.onabort = () => {};
+          for (const record of pendingBatch) {
+            const req = store.put(record);
+            if (req) {
+              req.onerror = () => {};
+            }
+          }
+        } catch {
+          // ignore errors if db is already closing/closed
+        }
+      }
       try {
-        this.dbInstance.close();
+        db.close();
       } catch {
         // ignore close errors
       }
-      this.dbInstance = null;
     }
-    this.dbPromise = null;
   }
 }

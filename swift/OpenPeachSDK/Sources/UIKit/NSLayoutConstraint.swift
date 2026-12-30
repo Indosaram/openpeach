@@ -84,6 +84,8 @@ open class NSLayoutConstraint: NSObject {
     open var constant: CGFloat { didSet { if constant != oldValue { changed() } } }
     open var priority: UILayoutPriority = .required { didSet { if priority != oldValue { changed() } } }
     open var identifier: String?
+    fileprivate var _isActive = false
+    fileprivate var _activeToken: UInt64 = 0
 
     public init(
         item view1: Any, attribute attr1: Attribute, relatedBy relation: Relation, toItem view2: Any?,
@@ -100,10 +102,16 @@ open class NSLayoutConstraint: NSObject {
     }
 
     open var isActive: Bool {
-        get { _LayoutSolver.active.contains { $0 === self } }
+        get { _isActive }
         set {
-            guard newValue != isActive else { return }
-            if newValue { _LayoutSolver.active.append(self) } else { _LayoutSolver.active.removeAll { $0 === self } }
+            guard newValue != _isActive else { return }
+            if newValue {
+                _isActive = true
+                _LayoutSolver.activateConstraint(self)
+            } else {
+                _isActive = false
+                _LayoutSolver.deactivateConstraint(self)
+            }
             changed()
         }
     }
@@ -259,7 +267,53 @@ public extension UIView {
 /// that contradicts them has no effect, and an inequality only takes part once it is violated.
 @MainActor
 enum _LayoutSolver {
-    static var active: [NSLayoutConstraint] = []
+    private static var activeEntries: [(constraint: NSLayoutConstraint, token: UInt64)] = []
+    private static var activeCount = 0
+    private static var nextToken: UInt64 = 0
+    private static var needsCompaction = false
+
+    static var active: [NSLayoutConstraint] {
+        compactActive(pruneDead: false)
+        return activeEntries.map(\.constraint)
+    }
+
+    static func activateConstraint(_ constraint: NSLayoutConstraint) {
+        nextToken &+= 1
+        if nextToken == 0 { nextToken = 1 }
+        constraint._activeToken = nextToken
+        activeEntries.append((constraint, nextToken))
+        activeCount += 1
+    }
+
+    static func deactivateConstraint(_ constraint: NSLayoutConstraint) {
+        constraint._activeToken = 0
+        activeCount -= 1
+        if activeCount == 0 {
+            activeEntries.removeAll(keepingCapacity: true)
+            needsCompaction = false
+        } else {
+            needsCompaction = true
+            if activeEntries.count > max(64, activeCount * 2) {
+                compactActive(pruneDead: false)
+            }
+        }
+    }
+
+    private static func compactActive(pruneDead: Bool) {
+        guard needsCompaction || pruneDead else { return }
+        activeEntries.removeAll { entry in
+            let constraint = entry.constraint
+            guard constraint._isActive && constraint._activeToken == entry.token else { return true }
+            if pruneDead && !constraint.isAlive {
+                constraint._isActive = false
+                constraint._activeToken = 0
+                activeCount -= 1
+                return true
+            }
+            return false
+        }
+        needsCompaction = false
+    }
 
     private struct Term {
         var parts: [Int: Double] = [:]
@@ -283,31 +337,86 @@ enum _LayoutSolver {
     private struct System {
         /// pivot variable = the other variables and a constant
         var rows: [Int: Term] = [:]
+        /// inverted index: variable -> set of pivot row keys whose `parts` reference that variable
+        var varToRows: [Int: Set<Int>] = [:]
 
         func reduced(_ term: Term) -> Term {
-            var result = Term(constant: term.constant)
-            for (key, factor) in term.parts { result = result + (rows[key] ?? Term(parts: [key: 1])) * factor }
-            result.parts = result.parts.filter { abs($0.value) > 1e-9 }
-            return result
+            var parts: [Int: Double] = [:]
+            var constant = term.constant
+            for (key, factor) in term.parts {
+                if let row = rows[key] {
+                    constant += row.constant * factor
+                    for (varKey, coeff) in row.parts {
+                        parts[varKey, default: 0.0] += coeff * factor
+                    }
+                } else {
+                    parts[key, default: 0.0] += factor
+                }
+            }
+            parts = parts.filter { abs($0.value) > 1e-9 }
+            return Term(parts: parts, constant: constant)
+        }
+
+        private static func substitute(
+            into other: inout Term,
+            pivotKey: Int,
+            row: Term,
+            rowKey: Int,
+            varToRows: inout [Int: Set<Int>]
+        ) {
+            guard let factor = other.parts.removeValue(forKey: pivotKey) else { return }
+            other.constant += row.constant * factor
+            for (varKey, coeff) in row.parts {
+                let updated = (other.parts[varKey] ?? 0.0) + coeff * factor
+                if abs(updated) > 1e-9 {
+                    other.parts[varKey] = updated
+                    varToRows[varKey, default: []].insert(rowKey)
+                } else if other.parts.removeValue(forKey: varKey) != nil {
+                    varToRows[varKey]?.remove(rowKey)
+                }
+            }
         }
 
         mutating func require(_ term: Term) {
             let left = reduced(term)
             // Nothing left to choose: it holds already or contradicts something more important.
             guard let pivot = left.parts.max(by: { (abs($0.value), $1.key) < (abs($1.value), $0.key) }) else { return }
-            var row = left * (-1 / pivot.value)
-            row.parts[pivot.key] = nil
-            for (key, other) in rows {
-                guard let factor = other.parts[pivot.key] else { continue }
-                var next = other
-                next.parts[pivot.key] = nil
-                rows[key] = next + row * factor
+            let pivotKey = pivot.key
+            let invNegPivot = -1.0 / pivot.value
+            var row = Term(constant: left.constant * invNegPivot)
+            row.parts.reserveCapacity(left.parts.count - 1)
+            for (varKey, coeff) in left.parts where varKey != pivotKey {
+                let scaled = coeff * invNegPivot
+                if abs(scaled) > 1e-9 {
+                    row.parts[varKey] = scaled
+                }
             }
-            rows[pivot.key] = row
+            if let dependentRows = varToRows.removeValue(forKey: pivotKey) {
+                for rowKey in dependentRows where rows[rowKey] != nil {
+                    Self.substitute(
+                        into: &rows[rowKey]!,
+                        pivotKey: pivotKey,
+                        row: row,
+                        rowKey: rowKey,
+                        varToRows: &varToRows)
+                }
+            }
+            for varKey in row.parts.keys {
+                varToRows[varKey, default: []].insert(pivotKey)
+            }
+            rows[pivotKey] = row
         }
 
         /// What nothing determines is 0.
-        func value(_ term: Term) -> Double { reduced(term).constant }
+        func value(_ term: Term) -> Double {
+            var constant = term.constant
+            for (key, factor) in term.parts {
+                if let row = rows[key] { constant += row.constant * factor }
+            }
+            return constant
+        }
+
+        func value(of variable: Int) -> Double { rows[variable]?.constant ?? 0.0 }
     }
 
     @MainActor private struct Problem {
@@ -358,8 +467,9 @@ enum _LayoutSolver {
 
     /// Lays out what `host` is responsible for: the constrained views below it, down to the next scroll view.
     static func layOut(_ host: UIView) {
-        active.removeAll { !$0.isAlive }
-        guard !active.isEmpty, host.translatesAutoresizingMaskIntoConstraints || host is UIScrollView || host.superview == nil
+        guard activeCount > 0 else { return }
+        compactActive(pruneDead: true)
+        guard !activeEntries.isEmpty, host.translatesAutoresizingMaskIntoConstraints || host is UIScrollView || host.superview == nil
         else { return }
         var problem = Problem(host: host)
         func collect(_ view: UIView) {
@@ -370,7 +480,8 @@ enum _LayoutSolver {
             }
         }
         collect(host)
-        for constraint in active {
+        for entry in activeEntries {
+            let constraint = entry.constraint
             for case let guide as UILayoutGuide in [constraint.firstItem, constraint.secondItem].compactMap(\.self)
             where problem.indices[ObjectIdentifier(guide)] == nil {
                 guard let owner = guide.owningView else { continue }
@@ -388,7 +499,8 @@ enum _LayoutSolver {
         guard !problem.views.isEmpty || !problem.guides.isEmpty else { return }
 
         var rules: [Rule] = []
-        for constraint in active {
+        for entry in activeEntries {
+            let constraint = entry.constraint
             guard let first = constraint.firstItem, let left = problem.value(first, constraint.firstAttribute) else { continue }
             var right = Term()
             if let second = constraint.secondItem {
@@ -420,24 +532,42 @@ enum _LayoutSolver {
         }
         let order = rules.indices.sorted { (-rules[$0].priority, $0) < (-rules[$1].priority, $1) }
 
-        var taken = Set(rules.indices.filter { rules[$0].relation == .equal })
+        var taken = [Bool](repeating: false, count: rules.count)
         var system = System()
+        var maxOrderPos = -1
+        for (pos, index) in order.enumerated() where rules[index].relation == .equal {
+            taken[index] = true
+            system.require(rules[index].term)
+            maxOrderPos = pos
+        }
         while true {
-            system = System()
-            for index in order where taken.contains(index) { system.require(rules[index].term) }
-            let broken = order.first { index in
-                guard !taken.contains(index) else { return false }
+            var brokenPos: Int?
+            for (pos, index) in order.enumerated() where !taken[index] {
                 let value = system.value(rules[index].term)
-                return rules[index].relation == .lessThanOrEqual ? value > 1e-6 : value < -1e-6
+                if rules[index].relation == .lessThanOrEqual ? value > 1e-6 : value < -1e-6 {
+                    brokenPos = pos
+                    break
+                }
             }
-            guard let broken else { break }
-            taken.insert(broken)
+            guard let brokenPos else { break }
+            let broken = order[brokenPos]
+            taken[broken] = true
+            if brokenPos > maxOrderPos {
+                system.require(rules[broken].term)
+                maxOrderPos = brokenPos
+            } else {
+                system = System()
+                for index in order where taken[index] { system.require(rules[index].term) }
+            }
         }
 
         func solved(_ item: AnyObject) -> CGRect {
             let index = problem.indices[ObjectIdentifier(item)]!
-            let values = (0..<4).map { CGFloat(system.value(Term(parts: [index + $0: 1]))) }
-            return CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+            return CGRect(
+                x: CGFloat(system.value(of: index)),
+                y: CGFloat(system.value(of: index + 1)),
+                width: CGFloat(system.value(of: index + 2)),
+                height: CGFloat(system.value(of: index + 3)))
         }
         for view in problem.views {
             var frame = solved(view)
