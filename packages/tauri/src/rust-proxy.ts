@@ -1787,15 +1787,16 @@ export class TauriRustProxy {
     const ignoredRustDirs = new Set(['target', '.git', 'node_modules', 'gen']);
     const dirWatchers = new Map<string, { watcher: fs.FSWatcher; ino: number }>();
     const evictDirTree = (dirAbs: string): void => {
+      if (!dirWatchers.has(dirAbs)) return;
       const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
-      for (const [k, entry] of Array.from(dirWatchers.entries())) {
+      for (const [k, entry] of dirWatchers) {
         if (k === dirAbs || k.startsWith(prefix)) {
+          dirWatchers.delete(k);
           try {
             entry.watcher.close();
           } catch {
             // ignore
           }
-          dirWatchers.delete(k);
         }
       }
     };
@@ -1830,7 +1831,7 @@ export class TauriRustProxy {
           handleChange(`${prefix}${name}`);
         });
         w.on('error', () => {
-          dirWatchers.delete(rootDir);
+          evictDirTree(rootDir);
         });
         dirWatchers.set(rootDir, { watcher: w, ino: st.ino });
         this.watchers.push(w);

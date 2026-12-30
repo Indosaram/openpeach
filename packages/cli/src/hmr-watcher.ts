@@ -194,6 +194,35 @@ function computePercentile(values: number[], p: number): number {
   return sorted[idx]!;
 }
 
+/**
+ * Evict `dirAbs` and all nested descendant directory watchers from `dirWatchers`.
+ *
+ * Invariant: `dirWatchers` is always populated top-down (parent before child)
+ * and evicted subtree-at-a-time (including on watcher `'error'`), so a missing
+ * `dirAbs` key guarantees no descendants exist — giving O(1) early exit on
+ * regular/temp file `ENOENT` events without allocating `Array.from(...)`.
+ */
+export function evictDirWatchersTree(
+  dirWatchers: Map<string, { watcher: Pick<fs.FSWatcher, 'close'>; ino: number }>,
+  dirAbs: string
+): number {
+  if (!dirWatchers.has(dirAbs)) return 0;
+  let evicted = 0;
+  const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
+  for (const [k, entry] of dirWatchers) {
+    if (k === dirAbs || k.startsWith(prefix)) {
+      dirWatchers.delete(k);
+      evicted += 1;
+      try {
+        entry.watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return evicted;
+}
+
 export class HmrWatcher {
   readonly projectDir: string;
   readonly debounceMs: number;
@@ -381,17 +410,7 @@ export class HmrWatcher {
           return Boolean(relDir && relDir.split('/').some((seg) => IGNORED_SEGMENTS.has(seg)));
         };
         const evictDirAndDescendants = (dirAbs: string): void => {
-          const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
-          for (const [k, entry] of Array.from(this.dirWatchers.entries())) {
-            if (k === dirAbs || k.startsWith(prefix)) {
-              try {
-                entry.watcher.close();
-              } catch {
-                // ignore
-              }
-              this.dirWatchers.delete(k);
-            }
-          }
+          evictDirWatchersTree(this.dirWatchers, dirAbs);
         };
         const attachDir = (dirAbs: string): boolean => {
           if (!this.running || isIgnoredDir(dirAbs)) return false;
@@ -427,7 +446,7 @@ export class HmrWatcher {
               this.scheduleRebuild(relPosix);
             });
             w.on('error', (err) => {
-              this.dirWatchers.delete(dirAbs);
+              evictDirAndDescendants(dirAbs);
               const code = (err as NodeJS.ErrnoException)?.code;
               if (code === 'ENOENT' || code === 'ENOTDIR') return;
               handleWatcherError(err);

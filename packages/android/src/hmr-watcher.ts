@@ -699,15 +699,16 @@ export class AndroidHmrWatcher {
           return Boolean(relDir && relDir.split('/').some((seg) => IGNORED_WATCH_DIRS.has(seg)));
         };
         const evictDirAndDescendants = (dirAbs: string): void => {
+          if (!this.dirWatchers.has(dirAbs)) return;
           const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
-          for (const [k, entry] of Array.from(this.dirWatchers.entries())) {
+          for (const [k, entry] of this.dirWatchers) {
             if (k === dirAbs || k.startsWith(prefix)) {
+              this.dirWatchers.delete(k);
               try {
                 entry.watcher.close();
               } catch {
                 // ignore
               }
-              this.dirWatchers.delete(k);
             }
           }
         };
@@ -744,7 +745,7 @@ export class AndroidHmrWatcher {
               this.scheduleDebouncedRebuild(relPosix);
             });
             w.on('error', (err) => {
-              this.dirWatchers.delete(dirAbs);
+              evictDirAndDescendants(dirAbs);
               const code = (err as NodeJS.ErrnoException)?.code;
               if (code === 'ENOENT' || code === 'ENOTDIR') return;
               emitWatchError(err);
