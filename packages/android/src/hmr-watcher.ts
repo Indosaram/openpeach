@@ -79,7 +79,7 @@ export interface AndroidHmrWatcherStats {
   lastError: HmrErrorMessage | null;
 }
 
-const IGNORED_WATCH_DIRS = new Set([
+export const IGNORED_WATCH_DIRS = new Set([
   '.git',
   'build',
   '.gradle',
@@ -139,7 +139,7 @@ export function shouldWatchAndroidPath(relPosix: string): boolean {
   return false;
 }
 
-function computeSceneHash(scene: SerializableSceneNode | null): string {
+export function computeSceneHash(scene: SerializableSceneNode | null): string {
   const hasher = new Bun.CryptoHasher('sha256');
   hasher.update(JSON.stringify(scene));
   return hasher.digest('hex').slice(0, 12);

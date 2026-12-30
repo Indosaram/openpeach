@@ -114,6 +114,8 @@ interface PendingRpc {
 
 const DEFAULT_COMPILE_TIMEOUT_MS = 60_000;
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+/** How often a process group is looked at, which nothing tells the end of. */
+const GROUP_LOOK_MS = 10;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000;
 const MAX_STDERR_LINES = 60;
 
@@ -274,25 +276,47 @@ export async function terminateProcessGroup(
     }
   };
 
+  const groupLives = (): boolean => {
+    if (pid === undefined || process.platform === 'win32') return false;
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // The child can be gone before the processes it started are.
+  const waitForGroup = async (timeoutMs: number): Promise<boolean> => {
+    const until = Date.now() + timeoutMs;
+    if (!(await waitForExit(timeoutMs))) return false;
+    while (groupLives()) {
+      if (Date.now() >= until) return false;
+      await new Promise((resolve) => setTimeout(resolve, GROUP_LOOK_MS));
+    }
+    return true;
+  };
+
   signalGroup('SIGTERM');
-  const exitedAfterTerm = await waitForExit(graceMs);
-  if (!exitedAfterTerm && child.exitCode === null) {
-    signalGroup('SIGKILL');
-    await waitForExit(Math.min(graceMs, 1_500));
-  }
+  if (await waitForGroup(graceMs)) return;
+  signalGroup('SIGKILL');
+  await waitForGroup(Math.min(graceMs, 1_500));
 }
 
 /**
  * Spawns a short-lived command (such as `kotlinc`) in its own POSIX process group
  * with bounded timeout and clean group termination on timeout.
  */
-async function runCommandAsync(
+export async function runCommandAsync(
   bin: string,
   args: string[],
-  timeoutMs: number
+  timeoutMs: number,
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {}
 ): Promise<SpawnOutput> {
+  const { signal, ...where } = options;
+  signal?.throwIfAborted();
   return new Promise<SpawnOutput>((resolve, reject) => {
     const child = spawn(bin, args, {
+      ...where,
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -301,6 +325,7 @@ async function runCommandAsync(
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let ending: Promise<void> | null = null;
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -313,13 +338,19 @@ async function runCommandAsync(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      void terminateProcessGroup(child, 500);
+      ending ??= terminateProcessGroup(child, 500);
     }, timeoutMs);
+    // The whole group goes, so a build tool's own compilers end with it.
+    const abort = () => {
+      ending ??= terminateProcessGroup(child, 500);
+    };
+    signal?.addEventListener('abort', abort, { once: true });
 
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       reject(err);
     });
 
@@ -327,12 +358,9 @@ async function runCommandAsync(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({
-        exitCode: code,
-        stdout,
-        stderr,
-        timedOut,
-      });
+      signal?.removeEventListener('abort', abort);
+      const output = { exitCode: code, stdout, stderr, timedOut };
+      void (ending ?? Promise.resolve()).then(() => resolve(output));
     });
   });
 }

@@ -20,6 +20,8 @@ import {
   type AndroidHmrWatcherOptions,
   type AndroidSceneSnapshot,
 } from './hmr-watcher.ts';
+import { AndroidGradleAdapter } from './gradle-adapter.ts';
+import { isGradleApplication } from './gradle-build.ts';
 import {
   scanAndroidProject,
   type AndroidEntryPoint,
@@ -44,6 +46,8 @@ export interface AndroidProjectAdapterOptions {
   shutdownTimeoutMs?: number;
   kotlincBin?: string;
   javaBin?: string;
+  /** What follows `--` in `openpeach run`: `am start` extras for an app run from its own Gradle build. */
+  launchArguments?: readonly string[];
 }
 
 const ASSET_PREFIX = '/assets/android/';
@@ -309,9 +313,20 @@ export class AndroidProjectAdapter implements LiveProjectAdapter {
   }
 }
 
+/**
+ * An app with its own Gradle build runs from that build on the real Android framework; a directory of
+ * Compose sources without one is compiled against OpenPeach's Compose shims.
+ */
 export function createAndroidProjectAdapter(
   projectDir: string,
   options?: AndroidProjectAdapterOptions
-): AndroidProjectAdapter {
+): AndroidProjectAdapter | AndroidGradleAdapter {
+  if (isGradleApplication(path.resolve(projectDir))) {
+    return new AndroidGradleAdapter(projectDir, {
+      cacheRoot: options?.cacheRoot,
+      javaBin: options?.javaBin,
+      launchArguments: options?.launchArguments,
+    });
+  }
   return new AndroidProjectAdapter(projectDir, options);
 }

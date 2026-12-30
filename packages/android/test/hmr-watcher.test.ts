@@ -12,7 +12,7 @@ import {
   type ServerStreamMessage,
 } from '../../streaming/src/protocol.ts';
 import {
-  createAndroidProjectAdapter,
+  AndroidProjectAdapter,
   detectAndroidProject,
   hitTestAndroidScene,
   shouldWatchAndroidPath,
@@ -322,7 +322,7 @@ fun ComposeScope.MainScreen() {
       writeFile(mainScreenPath, renderMainScreen('Count'));
       const initialFiles = listAllRelativeFiles(projectDir);
 
-      const adapter = createAndroidProjectAdapter(projectDir, {
+      const adapter = new AndroidProjectAdapter(projectDir, {
         cacheRoot: sharedCacheRoot,
         debounceMs: 120,
       });

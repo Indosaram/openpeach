@@ -6,6 +6,10 @@ export {
   type AndroidProjectDetection,
 } from './adapter.ts';
 
+export { AndroidGradleAdapter, type AndroidGradleAdapterOptions } from './gradle-adapter.ts';
+
+export { parseIntentExtras, type IntentExtra, type IntentExtras } from './intent-extras.ts';
+
 export {
   AndroidHmrWatcher,
   hitTestAndroidScene,
