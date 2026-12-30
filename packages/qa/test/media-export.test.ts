@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { computeLayout, type LayoutNode, type SceneNodeInput } from '../../core/src/scene.ts';
-import { SceneRecorder } from '../../streaming/src/recorder.ts';
+import { GoLiveResumer, SceneRecorder } from '../../streaming/src/recorder.ts';
 import {
   APP_STORE_SIZE_PRESETS,
   FfmpegNotFoundError,
@@ -12,6 +12,7 @@ import {
   composeAppStoreScreenshot,
   decodePngToRgba,
   exportOprecToMedia,
+  loadFramesFromSource,
   parseAppStorePlanYaml,
   parseCropArea,
   resolveBackgroundTheme,
@@ -554,5 +555,100 @@ shots:
     expect(parsed0.sizes).toEqual(['android-phone']);
     expect(parsed0.shots.map((s) => s.id)).toEqual(['z1', 'z2']);
     expect(parsed0.shots[0]?.sizes).toEqual(['iphone-6-1']);
+  });
+});
+
+describe('loadFramesFromSource linear forward replay parity & scale', () => {
+  test('matches GoLiveResumer.scrubToIndex frame-for-frame across keyframes, deltas, and missing initial keyframe', () => {
+    const recorder = new SceneRecorder({ appName: 'parity-test', keyframeInterval: 4 });
+    for (let step = 0; step < 14; step++) {
+      const scene = buildTestScene(step);
+      recorder.recordCommit({
+        frameNumber: step + 1,
+        displayTimestampMs: step * 16.667,
+        sceneHash: `hash-${step}`,
+        scene,
+      });
+    }
+
+    const recording = recorder.toRecording();
+    const resumer = new GoLiveResumer(recording);
+    const { frames } = loadFramesFromSource(recording);
+
+    expect(frames.length).toBe(recording.commits.length);
+    for (let i = 0; i < recording.commits.length; i++) {
+      const expected = resumer.scrubToIndex(i);
+      expect(frames[i]!.timestampMs).toBe(expected.timestampMs);
+      expect(frames[i]!.scene).toEqual(expected.scene!);
+    }
+
+    // Corrupt / missing initial keyframe: skips null commits until first keyframe identically to scrubToIndex
+    const corruptRecording = {
+      ...recording,
+      commits: recording.commits.slice(1, 7),
+    };
+    const corruptResumer = new GoLiveResumer(corruptRecording);
+    const corruptLoaded = loadFramesFromSource(corruptRecording);
+    const expectedNonNull = [];
+    for (let i = 0; i < corruptRecording.commits.length; i++) {
+      const s = corruptResumer.scrubToIndex(i);
+      if (s.scene) expectedNonNull.push({ scene: s.scene, timestampMs: s.timestampMs });
+    }
+    expect(corruptLoaded.frames).toEqual(expectedNonNull);
+  });
+
+  test('replays 1,000 commits x 1,000 nodes (keyframeInterval=200) linearly with low heap', () => {
+    const nodeCount = 1000;
+    const commitCount = 1000;
+    const recorder = new SceneRecorder({ appName: 'scale-test', keyframeInterval: 200 });
+
+    const baseChildren = Array.from({ length: nodeCount }, (_, idx) => ({
+      type: 'Text',
+      testID: `item-${idx}`,
+      text: `row-${idx}-0`,
+      style: { fontSize: 14, color: '#ffffff' },
+      modelRect: { x: 0, y: idx * 20, width: 200, height: 20 },
+      presentationRect: { x: 0, y: idx * 20, width: 200, height: 20 },
+      children: [],
+    }));
+
+    for (let i = 0; i < commitCount; i++) {
+      const mutatedIdx = i % nodeCount;
+      const children = baseChildren.slice();
+      children[mutatedIdx] = {
+        ...baseChildren[mutatedIdx]!,
+        text: `row-${mutatedIdx}-${i}`,
+      };
+      recorder.recordCommit({
+        frameNumber: i + 1,
+        displayTimestampMs: i * 16.667,
+        sceneHash: `h-${i}`,
+        scene: {
+          type: 'View',
+          testID: 'root',
+          modelRect: { x: 0, y: 0, width: 390, height: 844 },
+          presentationRect: { x: 0, y: 0, width: 390, height: 844 },
+          children,
+        },
+      });
+    }
+
+    const recording = recorder.toRecording();
+    Bun.gc(true);
+    const heapBefore = process.memoryUsage().heapUsed;
+    const t0 = performance.now();
+    const { frames } = loadFramesFromSource(recording);
+    const elapsedMs = performance.now() - t0;
+    const heapDeltaMb = (process.memoryUsage().heapUsed - heapBefore) / (1024 * 1024);
+
+    expect(frames.length).toBe(commitCount);
+    // Spot-check frame 0, keyframe boundary 200, mid-group 555, and final frame 999
+    expect((frames[0]!.scene as any).children[0].text).toBe('row-0-0');
+    expect((frames[200]!.scene as any).children[200].text).toBe('row-200-200');
+    expect((frames[555]!.scene as any).children[555].text).toBe('row-555-555');
+    expect((frames[999]!.scene as any).children[999].text).toBe('row-999-999');
+    // Structural sharing + single forward pass stays well under quadratic time/heap budgets
+    expect(elapsedMs).toBeLessThan(500);
+    expect(heapDeltaMb).toBeLessThan(120);
   });
 });

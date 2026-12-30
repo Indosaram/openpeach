@@ -38,11 +38,13 @@ import {
 import { resolveDevicePreset, type DevicePreset, type DevicePresetId } from '../../core/src/device-presets.ts';
 import type { ColorScheme } from '../../core/src/theme-tokens.ts';
 import {
-  GoLiveResumer,
   SceneRecorder,
   type OprecRecording,
 } from '../../streaming/src/recorder.ts';
-import type { SerializableSceneNode } from '../../streaming/src/protocol.ts';
+import {
+  applySceneDiff,
+  type SerializableSceneNode,
+} from '../../streaming/src/protocol.ts';
 
 // ============================================================================
 // 1. Shared Scene Normalization & Errors
@@ -208,7 +210,7 @@ interface ExtractedFrame {
   timestampMs: number;
 }
 
-function loadFramesFromSource(source: OprecMediaSource): {
+export function loadFramesFromSource(source: OprecMediaSource): {
   frames: ExtractedFrame[];
   profile?: string;
 } {
@@ -235,14 +237,19 @@ function loadFramesFromSource(source: OprecMediaSource): {
     recording = source as OprecRecording;
   }
 
-  const resumer = new GoLiveResumer(recording);
+  // Single O(N) forward replay: applySceneDiff is strictly copy-on-write
+  // (never mutates prevScene, and resets from fullScene on keyframes), so
+  // previously pushed frames remain intact without re-cloning per commit.
+  const commits = recording.commits;
   const frames: ExtractedFrame[] = [];
-  for (let i = 0; i < recording.commits.length; i++) {
-    const scrubbed = resumer.scrubToIndex(i);
-    if (scrubbed.scene) {
+  let scene: SerializableSceneNode | null = null;
+  for (let i = 0; i < commits.length; i++) {
+    const commit = commits[i]!;
+    scene = applySceneDiff(scene, commit.diff);
+    if (scene) {
       frames.push({
-        scene: scrubbed.scene,
-        timestampMs: scrubbed.timestampMs,
+        scene,
+        timestampMs: commit.timestampMs,
       });
     }
   }

@@ -907,7 +907,7 @@ function cloneJsonValue<T>(val: T): T {
   return out as T;
 }
 
-function cloneSceneNode(node: SerializableSceneNode): SerializableSceneNode {
+export function cloneSceneNode(node: SerializableSceneNode): SerializableSceneNode {
   const srcChildren = node.children;
   const children = new Array<SerializableSceneNode>(srcChildren.length);
   for (let i = 0; i < srcChildren.length; i++) {

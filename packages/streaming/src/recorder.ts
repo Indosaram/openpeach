@@ -9,6 +9,7 @@
 
 import {
   applySceneDiff,
+  cloneSceneNode,
   encodeSceneDiff,
   type InputEvent,
   type SceneDiffPacket,
@@ -353,6 +354,8 @@ export interface GoLiveResult<TApp = any, TLoop = any> {
 
 export class GoLiveResumer {
   private readonly recording: OprecRecording;
+  private lastScrubIndex = -1;
+  private lastScrubScene: SerializableSceneNode | null = null;
 
   constructor(recording: OprecRecording) {
     this.recording = recording;
@@ -378,8 +381,11 @@ export class GoLiveResumer {
   }
 
   /**
-   * Reconstructs the scene at the given commit index by walking forward
-   * from the nearest preceding keyframe.
+   * Reconstructs the scene at the given commit index. Advances incrementally
+   * from the cached scrub cursor when scrubbing forward within the same
+   * keyframe group, otherwise walks forward from the nearest preceding
+   * keyframe. Returns an isolated clone so caller mutations cannot corrupt
+   * the cached cursor.
    */
   scrubToIndex(commitIndex: number): ScrubResult {
     const commits = this.recording.commits;
@@ -395,15 +401,42 @@ export class GoLiveResumer {
 
     const clampedIdx = Math.max(0, Math.min(commits.length - 1, commitIndex));
 
-    // Find nearest preceding keyframe
-    let startIdx = clampedIdx;
-    while (startIdx > 0 && !commits[startIdx].diff.isKeyframe) {
-      startIdx -= 1;
-    }
+    let scene: SerializableSceneNode | null;
+    if (this.lastScrubIndex === clampedIdx) {
+      scene = this.lastScrubScene;
+    } else {
+      let canAdvanceFromCache = false;
+      let startIdx = clampedIdx;
 
-    let scene: SerializableSceneNode | null = null;
-    for (let i = startIdx; i <= clampedIdx; i++) {
-      scene = applySceneDiff(scene, commits[i].diff);
+      if (this.lastScrubIndex >= 0 && clampedIdx > this.lastScrubIndex) {
+        // Check only commits in (lastScrubIndex, clampedIdx] for an intervening keyframe.
+        while (startIdx > this.lastScrubIndex && !commits[startIdx].diff.isKeyframe) {
+          startIdx -= 1;
+        }
+        if (startIdx === this.lastScrubIndex) {
+          canAdvanceFromCache = true;
+        }
+      } else {
+        // Initial or backward scrub: locate nearest preceding keyframe.
+        while (startIdx > 0 && !commits[startIdx].diff.isKeyframe) {
+          startIdx -= 1;
+        }
+      }
+
+      if (canAdvanceFromCache) {
+        scene = this.lastScrubScene;
+        for (let i = this.lastScrubIndex + 1; i <= clampedIdx; i++) {
+          scene = applySceneDiff(scene, commits[i].diff);
+        }
+      } else {
+        scene = null;
+        for (let i = startIdx; i <= clampedIdx; i++) {
+          scene = applySceneDiff(scene, commits[i].diff);
+        }
+      }
+
+      this.lastScrubIndex = clampedIdx;
+      this.lastScrubScene = scene;
     }
 
     const target = commits[clampedIdx];
@@ -412,7 +445,7 @@ export class GoLiveResumer {
       frameNumber: target.frameNumber,
       timestampMs: target.timestampMs,
       sceneHash: target.sceneHash,
-      scene,
+      scene: scene ? cloneSceneNode(scene) : null,
       accessibilityTree: target.diff.accessibilityTree,
     };
   }
