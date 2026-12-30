@@ -229,133 +229,6 @@ public extension Measurement {
 }
 
 // MARK: - WASI URLSession / URLRequest Shims
-
-public struct URLRequest: Equatable, Hashable, Sendable {
-    public var url: URL?
-    public var httpMethod: String?
-    public var allHTTPHeaderFields: [String: String]?
-    public var httpBody: Data?
-    public var timeoutInterval: TimeInterval
-
-    public init(url: URL, timeoutInterval: TimeInterval = 60.0) {
-        self.url = url
-        self.httpMethod = "GET"
-        self.allHTTPHeaderFields = nil
-        self.httpBody = nil
-        self.timeoutInterval = timeoutInterval
-    }
-
-    public mutating func setValue(_ value: String?, forHTTPHeaderField field: String) {
-        var headers = allHTTPHeaderFields ?? [:]
-        headers[field] = value
-        allHTTPHeaderFields = headers
-    }
-
-    public mutating func addValue(_ value: String, forHTTPHeaderField field: String) {
-        var headers = allHTTPHeaderFields ?? [:]
-        if let existing = headers[field] {
-            headers[field] = "\(existing),\(value)"
-        } else {
-            headers[field] = value
-        }
-        allHTTPHeaderFields = headers
-    }
-
-    public func value(forHTTPHeaderField field: String) -> String? {
-        allHTTPHeaderFields?[field]
-    }
-}
-
-open class URLResponse: @unchecked Sendable {
-    public let url: URL?
-    public let mimeType: String?
-    public let expectedContentLength: Int64
-    public let textEncodingName: String?
-
-    public init(
-        url: URL?,
-        mimeType: String? = nil,
-        expectedContentLength: Int = 0,
-        textEncodingName: String? = nil
-    ) {
-        self.url = url
-        self.mimeType = mimeType
-        self.expectedContentLength = Int64(expectedContentLength)
-        self.textEncodingName = textEncodingName
-    }
-}
-
-open class HTTPURLResponse: URLResponse, @unchecked Sendable {
-    public let statusCode: Int
-    public let allHeaderFields: [AnyHashable: Any]
-
-    public init?(
-        url: URL,
-        statusCode: Int,
-        httpVersion: String?,
-        headerFields: [String: String]?
-    ) {
-        _ = httpVersion
-        self.statusCode = statusCode
-        self.allHeaderFields = headerFields ?? [:]
-        super.init(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
-    }
-}
-
-open class URLSessionTask: @unchecked Sendable {
-    public init() {}
-    open func resume() {}
-    open func cancel() {}
-    open func suspend() {}
-}
-
-open class URLSessionDataTask: URLSessionTask {
-    private let _onResume: (() -> Void)?
-    public init(onResume: (() -> Void)? = nil) {
-        self._onResume = onResume
-        super.init()
-    }
-    open override func resume() {
-        _onResume?()
-    }
-}
-
-public final class URLSession: @unchecked Sendable {
-    public static let shared = URLSession()
-
-    private init() {}
-
-    public func data(from url: URL) async throws -> (Data, URLResponse) {
-        (Data(), URLResponse(url: url))
-    }
-
-    public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        (Data(), URLResponse(url: request.url))
-    }
-
-    public func upload(for request: URLRequest, from bodyData: Data) async throws -> (Data, URLResponse) {
-        (bodyData, URLResponse(url: request.url))
-    }
-
-    public func dataTask(
-        with url: URL,
-        completionHandler: @escaping @Sendable (Data?, URLResponse?, Error?) -> Void
-    ) -> URLSessionDataTask {
-        URLSessionDataTask {
-            completionHandler(Data(), URLResponse(url: url), nil)
-        }
-    }
-
-    public func dataTask(
-        with request: URLRequest,
-        completionHandler: @escaping @Sendable (Data?, URLResponse?, Error?) -> Void
-    ) -> URLSessionDataTask {
-        URLSessionDataTask {
-            completionHandler(Data(), URLResponse(url: request.url), nil)
-        }
-    }
-}
-
 #endif
 
 public extension AttributeScopes {
@@ -384,7 +257,7 @@ public struct DispatchTime: Equatable, Comparable, Sendable {
     }
 
     public static func now() -> DispatchTime {
-        DispatchTime(uptimeNanoseconds: 0)
+        DispatchTime(uptimeNanoseconds: UInt64(max(0, OpenPeachRunLoop.main.currentTime) * 1_000_000_000))
     }
 
     public static func < (lhs: DispatchTime, rhs: DispatchTime) -> Bool {
@@ -405,8 +278,71 @@ public struct DispatchTime: Equatable, Comparable, Sendable {
         case .nanoseconds(let v): delta = v > 0 ? UInt64(v) : 0
         case .never: delta = .max
         }
-        return DispatchTime(uptimeNanoseconds: lhs.uptimeNanoseconds &+ delta)
+        let (sum, overflows) = lhs.uptimeNanoseconds.addingReportingOverflow(delta)
+        return DispatchTime(uptimeNanoseconds: overflows ? .max : sum)
     }
+
+    /// Never.
+    public static let distantFuture = DispatchTime(uptimeNanoseconds: .max)
+}
+
+/// A timer source. It fires on the main run loop, which every queue drains on.
+public final class DispatchSourceTimer: @unchecked Sendable {
+    private var handler: (() -> Void)?
+    private var schedule: (start: Double, interval: Double)?
+    private var timer: OpenPeachRunLoop.Timer?
+    private var isResumed = false
+    public private(set) var isCancelled = false
+
+    public func schedule(
+        deadline: DispatchTime, repeating interval: DispatchTimeInterval = .never, leeway: DispatchTimeInterval = .nanoseconds(0)
+    ) {
+        let step: Double
+        switch interval {
+        case .never: step = 0
+        case .seconds(let count): step = Double(count)
+        case .milliseconds(let count): step = Double(count) / 1_000
+        case .microseconds(let count): step = Double(count) / 1_000_000
+        case .nanoseconds(let count): step = Double(count) / 1_000_000_000
+        }
+        schedule(deadline: deadline, repeating: step, leeway: leeway)
+    }
+
+    public func schedule(deadline: DispatchTime, repeating interval: Double, leeway: DispatchTimeInterval = .nanoseconds(0)) {
+        schedule = (Double(deadline.uptimeNanoseconds) / 1_000_000_000, interval)
+        if isResumed { start() }
+    }
+
+    public func setEventHandler(handler: (() -> Void)?) { self.handler = handler }
+
+    public func resume() {
+        isResumed = true
+        start()
+    }
+    public func activate() { resume() }
+    public func suspend() {
+        isResumed = false
+        timer?.invalidate()
+    }
+    public func cancel() {
+        isCancelled = true
+        timer?.invalidate()
+        handler = nil
+    }
+
+    private func start() {
+        timer?.invalidate()
+        guard !isCancelled, let schedule else { return }
+        let timer = OpenPeachRunLoop.Timer(fireTime: schedule.start, interval: schedule.interval) { [weak self] _ in self?.handler?() }
+        self.timer = timer
+        OpenPeachRunLoop.main.add(timer)
+    }
+
+    deinit { timer?.invalidate() }
+}
+
+public enum DispatchSource {
+    public static func makeTimerSource(queue: DispatchQueue? = nil) -> DispatchSourceTimer { DispatchSourceTimer() }
 }
 
 public enum DispatchTimeInterval: Equatable, Sendable {
@@ -417,6 +353,43 @@ public enum DispatchTimeInterval: Equatable, Sendable {
     case never
 }
 
+public struct DispatchQoS: Equatable, Sendable {
+    public enum QoSClass: Sendable {
+        case background
+        case utility
+        case `default`
+        case userInitiated
+        case userInteractive
+        case unspecified
+    }
+
+    public let qosClass: QoSClass
+    public let relativePriority: Int
+    public init(qosClass: QoSClass, relativePriority: Int) {
+        self.qosClass = qosClass
+        self.relativePriority = relativePriority
+    }
+
+    public static let background = DispatchQoS(qosClass: .background, relativePriority: 0)
+    public static let utility = DispatchQoS(qosClass: .utility, relativePriority: 0)
+    public static let `default` = DispatchQoS(qosClass: .default, relativePriority: 0)
+    public static let userInitiated = DispatchQoS(qosClass: .userInitiated, relativePriority: 0)
+    public static let userInteractive = DispatchQoS(qosClass: .userInteractive, relativePriority: 0)
+    public static let unspecified = DispatchQoS(qosClass: .unspecified, relativePriority: 0)
+}
+
+public struct DispatchWorkItemFlags: OptionSet, Sendable {
+    public let rawValue: UInt
+    public init(rawValue: UInt) { self.rawValue = rawValue }
+    // dispatch/block.h
+    public static let barrier = DispatchWorkItemFlags(rawValue: 0x1)
+    public static let detached = DispatchWorkItemFlags(rawValue: 0x2)
+    public static let assignCurrentContext = DispatchWorkItemFlags(rawValue: 0x4)
+    public static let noQoS = DispatchWorkItemFlags(rawValue: 0x8)
+    public static let inheritQoS = DispatchWorkItemFlags(rawValue: 0x10)
+    public static let enforceQoS = DispatchWorkItemFlags(rawValue: 0x20)
+}
+
 public final class DispatchQueue: @unchecked Sendable {
     public static let main = DispatchQueue(label: "com.apple.main-thread")
     public let label: String
@@ -425,17 +398,48 @@ public final class DispatchQueue: @unchecked Sendable {
         self.label = label
     }
 
-    public static func global(qos: Int = 0) -> DispatchQueue {
+    public convenience init(
+        label: String,
+        qos: DispatchQoS = .unspecified,
+        attributes: Attributes = [],
+        autoreleaseFrequency: AutoreleaseFrequency = .inherit,
+        target: DispatchQueue? = nil
+    ) {
+        // WASI has one thread, so every queue drains on the main run loop and priorities do not apply.
+        _ = (qos, attributes, autoreleaseFrequency, target)
+        self.init(label: label)
+    }
+
+    public struct Attributes: OptionSet, Sendable {
+        public let rawValue: UInt64
+        public init(rawValue: UInt64) { self.rawValue = rawValue }
+        public static let concurrent = Attributes(rawValue: 1 << 1)
+        public static let initiallyInactive = Attributes(rawValue: 1 << 2)
+    }
+
+    public enum AutoreleaseFrequency: Sendable {
+        case inherit
+        case workItem
+        case never
+    }
+
+    public static func global(qos: DispatchQoS.QoSClass = .default) -> DispatchQueue {
         _ = qos
         return main
     }
 
+    /// Runs `work` on a later block-draining point of the main run loop, never inside the call.
     public func async(execute work: @escaping @Sendable () -> Void) {
-        work()
+        OpenPeachRunLoop.main.perform(work)
+    }
+
+    /// Runs `work` immediately: with one thread nothing else can hold the queue, so flags change nothing.
+    public func sync<T>(flags: DispatchWorkItemFlags = [], execute work: () throws -> T) rethrows -> T {
+        try work()
     }
 
     public func asyncAfter(deadline: DispatchTime, execute work: @escaping @Sendable () -> Void) {
-        _ = (deadline, work)
+        OpenPeachRunLoop.main.perform(at: Double(deadline.uptimeNanoseconds) / 1_000_000_000, work)
     }
 }
 #endif

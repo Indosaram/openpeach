@@ -23,6 +23,9 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
     "MapKit",
     "AVKit",
     "PhotosUI",
+    "CoreTransferable",
+    "Metal",
+    "NaturalLanguage",
     "Charts",
     "SwiftData",
     "StoreKit",
@@ -37,6 +40,31 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
     "WebKit",
     "UserNotifications",
     "SpriteKit",
+    "AVFAudio",
+    "CoreVideo",
+    "CoreMedia",
+    "VideoToolbox",
+    "ImageIO",
+    "Security",
+    "SafariServices",
+    "GameController",
+    "BackgroundTasks",
+    "Vision",
+    "VisionKit",
+    "CoreML",
+    "Accelerate",
+    "CryptoKit",
+]
+
+// The settings of swift-crypto's own manifest.
+let cryptoSwiftSettings: [SwiftSetting] = [
+    .define("CRYPTO_IN_SWIFTPM"),
+    .enableExperimentalFeature("Lifetimes"),
+    .enableExperimentalFeature("SourceWarningControl"),
+    .enableUpcomingFeature("MemberImportVisibility"),
+    // Upstream uses Apple's CryptoKit on a Mac, so its sources name no macOS version for what they need
+    // (macOS 26). Only the host tests build them there.
+    .unsafeFlags(["-Xfrontend", "-disable-availability-checking"], .when(platforms: [.macOS])),
 ]
 
 let package = Package(
@@ -61,7 +89,11 @@ let package = Package(
         .library(name: "Combine", targets: ["Combine"]),
         .library(name: "MapKit", targets: ["MapKit"]),
         .library(name: "AVKit", targets: ["AVKit"]),
+        .library(name: "CoreTransferable", targets: ["CoreTransferable"]),
         .library(name: "PhotosUI", targets: ["PhotosUI"]),
+        .library(name: "OpenPeachMach", targets: ["OpenPeachMach"]),
+        .library(name: "Metal", targets: ["Metal"]),
+        .library(name: "NaturalLanguage", targets: ["NaturalLanguage"]),
         .library(name: "Charts", targets: ["Charts"]),
         .library(name: "SwiftData", targets: ["SwiftData"]),
         .library(name: "StoreKit", targets: ["StoreKit"]),
@@ -76,6 +108,20 @@ let package = Package(
         .library(name: "WebKit", targets: ["WebKit"]),
         .library(name: "UserNotifications", targets: ["UserNotifications"]),
         .library(name: "SpriteKit", targets: ["SpriteKit"]),
+        .library(name: "AVFAudio", targets: ["AVFAudio"]),
+        .library(name: "CoreVideo", targets: ["CoreVideo"]),
+        .library(name: "CoreMedia", targets: ["CoreMedia"]),
+        .library(name: "VideoToolbox", targets: ["VideoToolbox"]),
+        .library(name: "ImageIO", targets: ["ImageIO"]),
+        .library(name: "Security", targets: ["Security"]),
+        .library(name: "SafariServices", targets: ["SafariServices"]),
+        .library(name: "GameController", targets: ["GameController"]),
+        .library(name: "BackgroundTasks", targets: ["BackgroundTasks"]),
+        .library(name: "Vision", targets: ["Vision"]),
+        .library(name: "VisionKit", targets: ["VisionKit"]),
+        .library(name: "CoreML", targets: ["CoreML"]),
+        .library(name: "Accelerate", targets: ["Accelerate"]),
+        .library(name: "CryptoKit", targets: ["CryptoKit"]),
         .library(name: "ExpoModulesCore", targets: ["ExpoModulesCore"]),
     ],
     targets: [
@@ -87,17 +133,17 @@ let package = Package(
         // Observation bridge (re-exports toolchain `Observation` + cancellable tracking tokens
         // without shadowing `Observation` or `ObservationMacros` on Darwin or wasm32).
         .target(name: "OpenPeachObservation", path: "Sources/Observation"),
-        .target(name: "CoreGraphics"),
+        .target(name: "CoreGraphics", dependencies: ["OpenPeachFoundation"]),
         .target(name: "QuartzCore", dependencies: ["OpenPeachFoundation", "CoreGraphics", "OpenPeachCommit"]),
         .target(name: "CoreText", dependencies: ["CoreGraphics", "OpenPeachCommit"]),
         .target(
             name: "UIKit",
-            dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit"]
+            dependencies: ["OpenPeachFoundation", "CoreGraphics", "ImageIO", "QuartzCore", "CoreText", "OpenPeachCommit", "UniformTypeIdentifiers"]
         ),
         // Phase 2: SwiftUI hosted directly on UIKit/CALayer (zero JSON).
         .target(
             name: "SwiftUI",
-            dependencies: ["OpenPeachFoundation", "OpenPeachObservation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit", "UIKit", "Combine"]
+            dependencies: ["OpenPeachFoundation", "OpenPeachObservation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit", "UIKit", "Combine", "UniformTypeIdentifiers"]
         ),
         // Phase 2: Apple framework shims.
         .target(name: "Combine"),
@@ -130,21 +176,80 @@ let package = Package(
             exclude: ["HostBridge"]
         ),
         .target(name: "MapKit", dependencies: ["CoreLocation", "CoreGraphics", "UIKit", "SwiftUI"]),
-        .target(name: "AVKit", dependencies: ["UIKit", "SwiftUI"]),
-        .target(name: "PhotosUI", dependencies: ["UIKit", "SwiftUI"]),
+        .target(name: "AVKit", dependencies: ["AVFoundation", "UIKit", "SwiftUI"]),
+        // Headers for C code in an app's packages that includes <mach/mach.h>.
+        .target(name: "OpenPeachMach"),
+        .target(name: "Metal"),
+        .target(name: "NaturalLanguage"),
+        .target(name: "CoreTransferable", dependencies: ["UniformTypeIdentifiers"]),
+        .target(name: "PhotosUI", dependencies: ["CoreTransferable", "UIKit", "SwiftUI", "UniformTypeIdentifiers"]),
         .target(name: "Charts", dependencies: ["CoreGraphics", "QuartzCore", "UIKit", "SwiftUI"]),
-        .target(name: "SwiftData", dependencies: ["SwiftUI"]),
+        .target(name: "SwiftData", dependencies: ["OpenPeachFoundation", "SwiftUI"]),
         .target(name: "StoreKit", dependencies: ["SwiftUI"]),
         .target(name: "AuthenticationServices", dependencies: ["UIKit", "SwiftUI"]),
         .target(name: "WeatherKit", dependencies: ["CoreLocation", "OpenPeachCommit"]),
         .target(name: "ActivityKit", dependencies: ["UserNotifications"]),
-        .target(name: "AppIntents", dependencies: ["SwiftUI"]),
+        .target(name: "AppIntents", dependencies: ["OpenPeachFoundation", "SwiftUI"]),
         .target(name: "WidgetKit", dependencies: ["CoreGraphics", "SwiftUI", "AppIntents", "ActivityKit"]),
-        .target(name: "AVFoundation", dependencies: ["OpenPeachFoundation"]),
+        .target(name: "AVFAudio", dependencies: ["OpenPeachFoundation", "CoreMedia"]),
+        .target(name: "CoreVideo", dependencies: ["OpenPeachFoundation", "CoreGraphics"]),
+        .target(name: "CoreMedia", dependencies: ["OpenPeachFoundation", "CoreVideo"]),
+        .target(name: "VideoToolbox", dependencies: ["OpenPeachFoundation", "CoreGraphics", "CoreMedia"]),
+        .target(name: "ImageIO", dependencies: ["OpenPeachFoundation", "CoreGraphics", "OpenPeachCommit"]),
+        .target(name: "OpenPeachSecurity", dependencies: ["OpenPeachFoundation"]),
+        // On a Mac this passes Apple's Security on, which Foundation itself imports, so it may not depend on
+        // anything that imports Foundation there.
+        .target(name: "Security", dependencies: [.target(name: "OpenPeachSecurity", condition: .when(platforms: [.wasi]))]),
+        .target(name: "SafariServices", dependencies: ["OpenPeachFoundation", "UIKit", "WebKit"]),
+        .target(name: "GameController", dependencies: ["OpenPeachFoundation"]),
+        .target(name: "BackgroundTasks", dependencies: ["OpenPeachFoundation"]),
+        .target(name: "Vision"),
+        .target(name: "VisionKit", dependencies: ["OpenPeachFoundation", "UIKit", "Vision"]),
+        .target(name: "CoreML", dependencies: ["OpenPeachFoundation", "CoreVideo"]),
+        .target(name: "Accelerate", dependencies: ["OpenPeachFoundation"]),
+        // CryptoKit is swift-crypto 5.4.0 (https://github.com/apple/swift-crypto, commit
+        // df01f95c89b1e93435419ed15ffd51c9d98293db, Apache License 2.0: Sources/CryptoKitVendor/LICENSE.txt)
+        // built under Apple's module name. Only the BoringSSL files its API links are kept. The C
+        // modules and their symbols carry a prefix of their own, so an app may use swift-crypto as well.
+        .target(
+            name: "COpenPeachBoringSSL",
+            path: "Sources/CryptoKitVendor/COpenPeachBoringSSL",
+            cSettings: [
+                // As upstream sets for WASI, which has one thread and no assembler sources.
+                .define("OPENSSL_NO_ASM"),
+                .define("OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED", .when(platforms: [.wasi])),
+            ]
+        ),
+        .target(
+            name: "COpenPeachXKCP",
+            path: "Sources/CryptoKitVendor/COpenPeachXKCP",
+            cSettings: [
+                .define("XKCP_has_KeccakP1600"),
+                .headerSearchPath("include"),
+                .headerSearchPath("high"),
+                .headerSearchPath("low"),
+                .headerSearchPath("low/KeccakP-1600"),
+                .headerSearchPath("low/common"),
+                .headerSearchPath("common"),
+            ]
+        ),
+        .target(name: "COpenPeachXKCPShims", dependencies: ["COpenPeachXKCP"], path: "Sources/CryptoKitVendor/COpenPeachXKCPShims"),
+        .target(
+            name: "OpenPeachCryptoBoringWrapper",
+            dependencies: ["COpenPeachBoringSSL"],
+            path: "Sources/CryptoKitVendor/OpenPeachCryptoBoringWrapper",
+            swiftSettings: cryptoSwiftSettings
+        ),
+        .target(
+            name: "CryptoKit",
+            dependencies: ["COpenPeachBoringSSL", "COpenPeachXKCP", "COpenPeachXKCPShims", "OpenPeachCryptoBoringWrapper"],
+            swiftSettings: cryptoSwiftSettings
+        ),
+        .target(name: "AVFoundation", dependencies: ["OpenPeachFoundation", "CoreGraphics", "AVFAudio", "CoreMedia", "CoreVideo"]),
         .target(name: "Speech", dependencies: ["OpenPeachFoundation", "AVFoundation"]),
         .target(name: "Network", dependencies: ["OpenPeachFoundation"]),
-        .target(name: "WebKit", dependencies: ["CoreGraphics", "UIKit"]),
-        .target(name: "UserNotifications"),
+        .target(name: "WebKit", dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "UIKit", "Network"]),
+        .target(name: "UserNotifications", dependencies: ["OpenPeachFoundation"]),
         .target(
             name: "SpriteKit",
             dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "UIKit", "SwiftUI", "OpenPeachCommit"]
@@ -165,9 +270,10 @@ let package = Package(
         .testTarget(name: "SwiftUITests", dependencies: allSDKTargets),
         .testTarget(
             name: "AppleShimTests",
-            dependencies: allSDKTargets
+            dependencies: allSDKTargets + ["OpenPeachSecurity"]
         ),
         .testTarget(name: "SpriteKitTests", dependencies: allSDKTargets),
         .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
-    ]
+    ],
+    cxxLanguageStandard: .cxx17
 )

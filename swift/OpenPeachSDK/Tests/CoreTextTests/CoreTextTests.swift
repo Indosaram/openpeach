@@ -269,9 +269,15 @@ final class CoreTextTests: XCTestCase {
         XCTAssertEqual(CTFontGetUnitsPerEm(font), 2048)
         XCTAssertEqual(CTFontGetLeading(font), 0)
 
+        // With host text measurement active, non-system fonts report host-measured ascent/descent.
+        XCTAssertEqual(CTFontGetAscent(font), 17 * 0.95, accuracy: 1e-6)
+        XCTAssertEqual(CTFontGetDescent(font), 17 * 0.25, accuracy: 1e-6)
+
+        // System fonts and host-less fallback use SFUI system font metrics.
+        let sys = UIFont.systemFont(ofSize: 17)
         let scale: CGFloat = 17.0 / 2048.0
-        XCTAssertEqual(CTFontGetAscent(font), 1950 * scale, accuracy: 1e-6)
-        XCTAssertEqual(CTFontGetDescent(font), 494 * scale, accuracy: 1e-6)
+        XCTAssertEqual(CTFontGetAscent(sys), 1950 * scale, accuracy: 1e-6)
+        XCTAssertEqual(CTFontGetDescent(sys), 494 * scale, accuracy: 1e-6)
         XCTAssertEqual(CTFontGetCapHeight(font), 1443 * scale, accuracy: 1e-6)
         XCTAssertEqual(CTFontGetXHeight(font), 1078 * scale, accuracy: 1e-6)
 
@@ -281,6 +287,26 @@ final class CoreTextTests: XCTestCase {
 
         let keepSize = CTFontCreateCopyWithAttributes(font, 0, nil, nil)
         XCTAssertEqual(CTFontGetSize(keepSize), 17)
+    }
+
+    func testCustomFontLineHeightUsesHostMeasuredMetricsAndCaches() {
+        let callsBefore = CoreTextHostState.shared.measureCalls
+        let custom = UIFont(name: "CustomSlab", size: 32)!
+        XCTAssertEqual(custom.lineHeight, 32 * 1.2, accuracy: 1e-6)
+        XCTAssertEqual(custom.ascender, 32 * 0.95, accuracy: 1e-6)
+        XCTAssertEqual(custom.descender, -(32 * 0.25), accuracy: 1e-6)
+        let callsAfterFirst = CoreTextHostState.shared.measureCalls
+        XCTAssertEqual(callsAfterFirst - callsBefore, 1)
+        // Repeated queries for the same font reuse the cached measurement.
+        _ = custom.lineHeight
+        XCTAssertEqual(CoreTextHostState.shared.measureCalls, callsAfterFirst)
+
+        // Without host imports, custom fonts fall back cleanly to system metrics.
+        op_host_set_imports(nil)
+        let fallback = CTFontCreateWithName("UncachedFace", 20, nil)
+        let scale: CGFloat = 20.0 / 2048.0
+        XCTAssertEqual(CTFontGetAscent(fallback), 1950 * scale, accuracy: 1e-6)
+        XCTAssertEqual(CTFontGetDescent(fallback), 494 * scale, accuracy: 1e-6)
     }
 
     // MARK: - CTLine

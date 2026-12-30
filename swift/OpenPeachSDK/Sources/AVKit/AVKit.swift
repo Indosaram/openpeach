@@ -1,39 +1,10 @@
-import Foundation
+@_exported import AVFoundation
+import OpenPeachFoundation
 import SwiftUI
 import UIKit
 #if os(WASI)
 import WASILibc
 #endif
-
-// MARK: - CMTime
-
-public struct CMTime: Equatable, Hashable, Comparable, Sendable {
-    public let value: Int64
-    public let timescale: Int32
-
-    public static let zero = CMTime(value: 0, timescale: 600)
-
-    public init(value: Int64, timescale: Int32) {
-        self.value = value
-        self.timescale = timescale > 0 ? timescale : 600
-    }
-
-    public init(seconds: Double, preferredTimescale: Int32 = 600) {
-        let scale = preferredTimescale > 0 ? preferredTimescale : 600
-        let safeSeconds = seconds.isFinite ? max(0.0, seconds) : 0.0
-        self.timescale = scale
-        self.value = Int64((safeSeconds * Double(scale)).rounded())
-    }
-
-    public var seconds: Double {
-        guard timescale > 0 else { return 0.0 }
-        return Double(value) / Double(timescale)
-    }
-
-    public static func < (lhs: CMTime, rhs: CMTime) -> Bool {
-        lhs.seconds < rhs.seconds
-    }
-}
 
 // MARK: - AVPlayer Status & Host Bridge
 

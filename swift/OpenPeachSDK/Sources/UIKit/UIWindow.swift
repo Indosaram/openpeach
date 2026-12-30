@@ -15,10 +15,31 @@ open class UIWindow: UIView {
         }
     }
 
+    public nonisolated static let didBecomeKeyNotification = Notification.Name("UIWindowDidBecomeKeyNotification")
+    public nonisolated static let didResignKeyNotification = Notification.Name("UIWindowDidResignKeyNotification")
+    public nonisolated static let didBecomeVisibleNotification = Notification.Name("UIWindowDidBecomeVisibleNotification")
+    public nonisolated static let didBecomeHiddenNotification = Notification.Name("UIWindowDidBecomeHiddenNotification")
+
+    /// The raw values were printed from Apple's UIKit.
+    public struct Level: RawRepresentable, Hashable, Comparable, Sendable, ExpressibleByFloatLiteral, ExpressibleByIntegerLiteral {
+        public let rawValue: CGFloat
+        public init(rawValue: CGFloat) { self.rawValue = rawValue }
+        public init(_ rawValue: CGFloat) { self.rawValue = rawValue }
+        public init(floatLiteral value: Double) { rawValue = CGFloat(value) }
+        public init(integerLiteral value: Int) { rawValue = CGFloat(value) }
+        public static let normal = Level(0)
+        public static let statusBar = Level(1000)
+        public static let alert = Level(2000)
+        public static func < (lhs: Level, rhs: Level) -> Bool { lhs.rawValue < rhs.rawValue }
+        public static func + (lhs: Level, rhs: CGFloat) -> Level { Level(lhs.rawValue + rhs) }
+        public static func - (lhs: Level, rhs: CGFloat) -> Level { Level(lhs.rawValue - rhs) }
+    }
+
     open weak var windowScene: UIWindowScene?
 
     public nonisolated(unsafe) internal(set) var isKeyWindow: Bool = false
-    open var windowLevel: CGFloat = 0
+    /// Higher windows are drawn over lower ones, whatever order they were made in.
+    open var windowLevel: Level = .normal { didSet { layer.zPosition = windowLevel.rawValue } }
 
     open override var window: UIWindow? { self }
 
@@ -57,6 +78,7 @@ open class UIWindow: UIView {
         super.init(frame: frame)
         isHidden = true
         UIApplication.shared._registerWindow(self)
+        windowScene = UIApplication.shared._mainScene
     }
 
     public convenience init() {
@@ -70,13 +92,21 @@ open class UIWindow: UIView {
     }
 
     open func makeKey() {
+        guard !isKeyWindow else { return }
         isKeyWindow = true
         UIApplication.shared._setKeyWindow(self)
+        becomeKey()
+        NotificationCenter.default.post(name: Self.didBecomeKeyNotification, object: self)
     }
 
     internal func _resignKey() {
         isKeyWindow = false
+        resignKey()
+        NotificationCenter.default.post(name: Self.didResignKeyNotification, object: self)
     }
+
+    open func becomeKey() {}
+    open func resignKey() {}
 
     open func makeKeyAndVisible() {
         makeKey()
@@ -109,12 +139,12 @@ open class UIWindow: UIView {
     }
 
     internal func _screenMetricsDidChange() {
-        let previousTraits = traitCollection
         if frame.size != screen.bounds.size {
             frame = screen.bounds
         }
         layer.contentsScale = screen.scale
-        _propagateTraitCollectionChange(previous: previousTraits)
+        // The screen has its new traits already, so only the ones kept from before tell what changed.
+        _propagateTraitCollectionChange(previous: _cachedTraitCollection)
         _updateSafeAreaInsetsIfNeeded()
     }
 }

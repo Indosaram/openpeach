@@ -1,4 +1,4 @@
-@_exported import Foundation
+@_exported import OpenPeachFoundation
 import SwiftUI
 #if os(WASI)
 import WASILibc

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import OpenPeachFoundation
 
 /// Clean-room discrete `UITapGestureRecognizer` supporting single/multi-tap, multi-touch,
 /// and movement slop rejection.
@@ -23,10 +24,7 @@ open class UITapGestureRecognizer: UIGestureRecognizer {
     private var completedTapCount: Int = 0
     private var lastTapEndTimestamp: TimeInterval = 0
     private var firstTapAnchorInWindow: CGPoint?
-
-    public override init(action: ((UIGestureRecognizer) -> Void)? = nil) {
-        super.init(action: action)
-    }
+    private var nextTapTimer: OpenPeachRunLoop.Timer?
 
     open override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         let now = touches.map(\.timestamp).max() ?? event.timestamp
@@ -101,8 +99,21 @@ open class UITapGestureRecognizer: UIGestureRecognizer {
                 maxConcurrentTouchesInCurrentTap = 0
 
                 if completedTapCount >= numberOfTapsRequired {
-                    let shouldBegin = delegate?.gestureRecognizerShouldBegin(self) ?? true
-                    state = shouldBegin ? .ended : .failed
+                    _recognize(as: .ended)
+                } else {
+                    // The next tap has to come in time, or whatever waits for this one goes ahead.
+                    let timer = OpenPeachRunLoop.Timer(fireTime: endTimestamp + maximumIntervalBetweenTaps, interval: 0) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self, self.state == .possible, self.activeTouchIds.isEmpty else { return }
+                            let waiting = self._competitors
+                            self.state = .failed
+                            waiting.forEach { $0._retryHeld() }
+                            self.reset()
+                        }
+                    }
+                    nextTapTimer?.invalidate()
+                    nextTapTimer = timer
+                    OpenPeachRunLoop.main.add(timer)
                 }
             } else {
                 state = .failed
@@ -115,6 +126,8 @@ open class UITapGestureRecognizer: UIGestureRecognizer {
     }
 
     open override func reset() {
+        nextTapTimer?.invalidate()
+        nextTapTimer = nil
         startLocationsByTouchId.removeAll()
         activeTouchIds.removeAll()
         maxConcurrentTouchesInCurrentTap = 0

@@ -7,19 +7,37 @@ import Foundation
 public protocol UIGestureRecognizerDelegate: AnyObject {
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool
 }
 
 @MainActor
 public extension UIGestureRecognizerDelegate {
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool { true }
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool { true }
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool { false }
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool { false }
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool { false }
 }
 
 // MARK: - UIGestureRecognizer
 
 /// Clean-room `UIGestureRecognizer` state machine and target-action dispatcher.
 @MainActor
-open class UIGestureRecognizer {
+open class UIGestureRecognizer: NSObject {
     public enum State: Int, Equatable, Hashable, Sendable {
         case possible = 0
         case began = 1
@@ -34,6 +52,7 @@ open class UIGestureRecognizer {
     private struct TargetAction {
         weak var target: AnyObject?
         let hasTarget: Bool
+        var selector: OpenPeachSelector?
         let action: (UIGestureRecognizer) -> Void
     }
 
@@ -114,13 +133,31 @@ open class UIGestureRecognizer {
 
     // MARK: - Initialization
 
-    public init(action: ((UIGestureRecognizer) -> Void)? = nil) {
-        if let action {
-            _targetActions.append(TargetAction(target: nil, hasTarget: false, action: action))
-        }
+    public init(target: Any?, action: OpenPeachSelector?) {
+        super.init()
+        if let target, let action { addTarget(target, action: action) }
+    }
+
+    public override convenience init() { self.init(target: nil, action: nil) }
+
+    public convenience init(action: @escaping (UIGestureRecognizer) -> Void) {
+        self.init(target: nil, action: nil)
+        addTarget(action)
     }
 
     // MARK: - Target-Action Registration
+
+    open func addTarget(_ target: Any, action: OpenPeachSelector) {
+        let target = target as AnyObject
+        _targetActions.append(TargetAction(target: target, hasTarget: true, selector: action) { [weak target] recognizer in
+            if let target { action.send(to: target, with: recognizer) }
+        })
+    }
+
+    open func removeTarget(_ target: Any?, action: OpenPeachSelector?) {
+        let target = target.map { $0 as AnyObject }
+        _targetActions.removeAll { ($0.target === target || target == nil) && (action == nil || $0.selector == action) }
+    }
 
     /// Registers a closure action to be invoked on gesture state transitions.
     open func addTarget(_ action: @escaping (UIGestureRecognizer) -> Void) {
@@ -148,6 +185,83 @@ open class UIGestureRecognizer {
             if entry.hasTarget && entry.target == nil { continue }
             entry.action(self)
         }
+    }
+
+    // MARK: - Arbitration
+
+    private var _requiredToFail: [ObjectIdentifier: _Weak] = [:]
+    private struct _Weak { weak var recognizer: UIGestureRecognizer? }
+
+    /// The other recognizers that see the same touches, set while a touch is delivered.
+    internal var _competitors: [UIGestureRecognizer] {
+        get { _others.compactMap(\.recognizer) }
+        set { _others = newValue.map(_Weak.init) }
+    }
+    private var _others: [_Weak] = []
+    /// A recognizer of the same view that always runs along: a scroll view's pan and pinch.
+    internal weak var _companion: UIGestureRecognizer?
+    /// Recognized, but waiting for another recognizer to fail.
+    private var _held: State?
+
+    open func require(toFail otherGestureRecognizer: UIGestureRecognizer) {
+        _requiredToFail[ObjectIdentifier(otherGestureRecognizer)] = _Weak(recognizer: otherGestureRecognizer)
+    }
+
+    open func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+    open func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+    open func shouldRequireFailure(of otherGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    open func shouldBeRequiredToFail(by otherGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    private func _mayRunWith(_ other: UIGestureRecognizer) -> Bool {
+        _companion === other || other._companion === self
+            || delegate?.gestureRecognizer(self, shouldRecognizeSimultaneouslyWith: other) ?? false
+            || other.delegate?.gestureRecognizer(other, shouldRecognizeSimultaneouslyWith: self) ?? false
+    }
+
+    private func _mustWait(for other: UIGestureRecognizer) -> Bool {
+        guard other.isEnabled, other.state == .possible || other._held != nil else { return false }
+        return _requiredToFail[ObjectIdentifier(other)]?.recognizer === other
+            || shouldRequireFailure(of: other) || other.shouldBeRequiredToFail(by: self)
+            || delegate?.gestureRecognizer(self, shouldRequireFailureOf: other) ?? false
+            || other.delegate?.gestureRecognizer(other, shouldBeRequiredToFailBy: self) ?? false
+    }
+
+    /// Subclasses recognize through this: it asks the view and the delegate, waits for recognizers
+    /// that go first, and fails the ones that may not run at the same time.
+    internal func _recognize(as next: State) {
+        guard state == .possible else { return }
+        for other in _competitors where other !== self {
+            if other.state == .began || other.state == .changed || other._endedNow,
+                other.canPrevent(self), canBePrevented(by: other), !_mayRunWith(other) {
+                state = .failed
+                return
+            }
+        }
+        if _competitors.contains(where: { $0 !== self && _mustWait(for: $0) }) {
+            // A discrete gesture is over by now; a continuous one tries again as the touch moves.
+            if next == .ended { _held = next }
+            return
+        }
+        _held = nil
+        guard view?.gestureRecognizerShouldBegin(self) ?? true, delegate?.gestureRecognizerShouldBegin(self) ?? true else {
+            state = .failed
+            return
+        }
+        for other in _competitors where other !== self && other.state == .possible && other.isEnabled {
+            if canPrevent(other), other.canBePrevented(by: self), !_mayRunWith(other) { other.state = .failed }
+        }
+        _endedNow = next == .ended
+        state = next
+    }
+
+    /// Set until the touch sequence is over, so that a discrete gesture also keeps others from running.
+    internal var _endedNow = false
+
+    internal var _isHeld: Bool { _held != nil }
+
+    /// Goes on with a held gesture once nothing it waits for is left.
+    internal func _retryHeld() {
+        if let held = _held { _recognize(as: held) }
     }
 
     // MARK: - Location Queries
@@ -185,7 +299,7 @@ open class UIGestureRecognizer {
     // MARK: - Internal Touch Routing
 
     internal func _deliverTouchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard isEnabled, !_isTerminalState else { return }
+        guard isEnabled, !_isTerminalState, !_isHeld else { return }
         let accepted = touches.filter { touch in
             delegate?.gestureRecognizer(self, shouldReceive: touch) ?? true
         }
@@ -260,6 +374,9 @@ open class UIGestureRecognizer {
 
     /// Resets internal recognition state back to `.possible` without firing actions.
     open func reset() {
+        _held = nil
+        _endedNow = false
+        _competitors = []
         _trackedTouches.removeAll()
         _suppressActionNotification = true
         state = .possible

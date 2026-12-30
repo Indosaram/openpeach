@@ -4,8 +4,21 @@ import UIKit
 
 // MARK: - LocalizedStringKey
 
-public struct LocalizedStringKey: ExpressibleByStringLiteral, ExpressibleByStringInterpolation, Equatable, Hashable, Sendable {
+/// The type has a name of its own because Apple's SwiftUICore has `SwiftUI.LocalizedStringKey` too: with the same
+/// symbol names, the host compiler takes that module's inlinable bodies for these and aborts (Swift 6.4.4 of Xcode).
+public typealias LocalizedStringKey = _LocalizedStringKey
+
+public struct _LocalizedStringKey: ExpressibleByStringLiteral, ExpressibleByStringInterpolation, Equatable, Hashable, Sendable {
     public let key: String
+    /// The parts of an interpolation that has styled texts in it.
+    internal var pieces: Pieces?
+
+    internal struct Pieces: Hashable, @unchecked Sendable {
+        let texts: [Text]
+
+        static func == (lhs: Pieces, rhs: Pieces) -> Bool { lhs.texts.map(\.content) == rhs.texts.map(\.content) }
+        func hash(into hasher: inout Hasher) { hasher.combine(texts.map(\.content)) }
+    }
 
     public init(_ value: String) {
         self.key = value
@@ -17,6 +30,14 @@ public struct LocalizedStringKey: ExpressibleByStringLiteral, ExpressibleByStrin
 
     public struct StringInterpolation: StringInterpolationProtocol {
         public var output: String = ""
+        internal var texts: [Text] = []
+        /// How much of the output is in `texts`.
+        internal var textLength = 0
+
+        internal mutating func closeText() {
+            if output.count > textLength { texts.append(Text(verbatim: String(output.dropFirst(textLength)))) }
+            textLength = output.count
+        }
 
         public init(literalCapacity: Int, interpolationCount: Int) {
             output.reserveCapacity(literalCapacity + interpolationCount * 8)
@@ -31,7 +52,10 @@ public struct LocalizedStringKey: ExpressibleByStringLiteral, ExpressibleByStrin
         }
 
         public mutating func appendInterpolation(_ value: Text) {
+            closeText()
             output.append(value.content)
+            textLength = output.count
+            texts.append(value)
         }
 
         public mutating func appendInterpolation(_ value: Image) {
@@ -50,6 +74,10 @@ public struct LocalizedStringKey: ExpressibleByStringLiteral, ExpressibleByStrin
 
     public init(stringInterpolation: StringInterpolation) {
         self.key = stringInterpolation.output
+        guard !stringInterpolation.texts.isEmpty else { return }
+        var interpolation = stringInterpolation
+        interpolation.closeText()
+        pieces = Pieces(texts: interpolation.texts)
     }
 }
 
@@ -174,8 +202,11 @@ public extension View {
 }
 
 public struct Menu<Label: View, Content: View>: View {
+    public typealias Body = Never
     public let label: Label
     public let content: Content
+    /// Runs on a tap instead of opening the menu.
+    internal var primaryAction: (() -> Void)?
 
     public init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
         self.content = content()
@@ -187,14 +218,12 @@ public struct Menu<Label: View, Content: View>: View {
         @ViewBuilder label: () -> Label,
         primaryAction: @escaping () -> Void
     ) {
-        _ = primaryAction
+        self.primaryAction = primaryAction
         self.content = content()
         self.label = label()
     }
 
-    public var body: some View {
-        label
-    }
+    public var body: Never { fatalError("Menu is a primitive view") }
 }
 
 public extension Menu where Label == Text {
@@ -209,7 +238,7 @@ public extension Menu where Label == Text {
     }
 
     init(_ title: String, @ViewBuilder content: () -> Content, primaryAction: @escaping () -> Void) {
-        _ = primaryAction
+        self.primaryAction = primaryAction
         self.label = Text(title)
         self.content = content()
     }
@@ -320,8 +349,41 @@ public struct ViewThatFits<Content: View>: View {
         self.content = content()
     }
 
-    public var body: some View {
-        content
+    public typealias Body = Never
+    public var body: Never { fatalError("ViewThatFits is a primitive view") }
+}
+
+extension ViewThatFits: _OpenPeachPrimitiveRenderable {
+    /// Draws the first child whose ideal length on `axes` is within the offered one, and the last child if none is.
+    /// It draws nothing of its own, so the chosen child also decides the size.
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let offered = context.proposedSize
+        let choice = context.stateStore.measuring { () -> (child: _LayoutSubviewProxy, isOnly: Bool)? in
+            var children: [_LayoutSubviewProxy] = []
+            _collectLayoutChildrenOf(content, context: context.child("fits"), into: &children)
+            let ideal = ProposedViewSize(
+                width: axes.contains(.horizontal) || !_isSpecified(offered.width) ? nil : offered.width,
+                height: axes.contains(.vertical) || !_isSpecified(offered.height) ? nil : offered.height)
+            let fitting = children.dropLast().first { child in
+                let size = child.renderNode(ideal).size
+                return (!axes.contains(.horizontal) || !_isSpecified(offered.width) || size.width <= offered.width)
+                    && (!axes.contains(.vertical) || !_isSpecified(offered.height) || size.height <= offered.height)
+            }
+            return (fitting ?? children.last).map { ($0, children.count == 1) }
+        }
+        guard let choice else {
+            let (empty, _) = context.reuseOrCreateView(as: _LayoutView.self) { _LayoutView(frame: .zero) }
+            return _RenderedNode(view: empty, size: .zero)
+        }
+        // The length without a limit stays one: a stack uses it to find out what a child would take.
+        var node = choice.child.renderNode(ProposedViewSize(
+            width: offered.width == 0 ? nil : offered.width, height: offered.height == 0 ? nil : offered.height))
+        if !choice.isOnly {
+            // Another length may choose another child, so a stack has to ask again with the one it settles on.
+            if axes.contains(.horizontal) { (node.hasRigidWidth, node.yieldsWidth, node.reRenderWithProposedWidth) = (false, true, nil) }
+            if axes.contains(.vertical) { (node.yieldsHeight, node.reRenderWithProposedHeight) = (true, nil) }
+        }
+        return node
     }
 }
 
@@ -836,15 +898,25 @@ public struct ButtonStyleConfiguration {
         public init<V: View>(_ view: V) { self.content = AnyView(view) }
     }
 
+    public let role: ButtonRole?
     public let label: Label
     public let isPressed: Bool
+    /// The tint set on the button, for the styles that the framework itself draws with it.
+    internal var tint: Color?
 
     public init(label: Label, isPressed: Bool = false) {
+        self.init(role: nil, label: label, isPressed: isPressed)
+    }
+
+    internal init(role: ButtonRole?, label: Label, isPressed: Bool) {
+        self.role = role
         self.label = label
         self.isPressed = isPressed
     }
 }
 
+@MainActor
+@preconcurrency
 public protocol ButtonStyle {
     associatedtype Body: View
     typealias Configuration = ButtonStyleConfiguration
@@ -882,6 +954,14 @@ public extension ButtonStyle where Self == BorderedButtonStyle { static var bord
 public extension ButtonStyle where Self == BorderedProminentButtonStyle { static var borderedProminent: BorderedProminentButtonStyle { .init() } }
 public extension ButtonStyle where Self == BorderlessButtonStyle { static var borderless: BorderlessButtonStyle { .init() } }
 
+/// Draws a custom style's body as a view of its own, so the style's `@Environment` values are bound.
+private struct _StyledButtonBody<Style: ButtonStyle>: View, _OpenPeachBodyHost {
+    let style: Style
+    let configuration: ButtonStyleConfiguration
+    var _dynamicPropertyOwner: Any { style }
+    var body: some View { style.makeBody(configuration: configuration) }
+}
+
 internal enum _ButtonStyleKind: Equatable, Sendable {
     case automatic
     case plain
@@ -912,11 +992,18 @@ public extension View {
             kind = .glassProminent
         } else if style is GlassButtonStyle {
             kind = .glass
-        } else {
+        } else if style is DefaultButtonStyle {
             kind = .automatic
+        } else {
+            nonisolated(unsafe) let style = style
+            return _ContextModifierView(content: self) { ctx in
+                ctx.buttonStyleKind = .plain
+                ctx.customButtonStyle = { AnyView(_StyledButtonBody(style: style, configuration: $0)) }
+            }
         }
         return _ContextModifierView(content: self) { ctx in
             ctx.buttonStyleKind = kind
+            ctx.customButtonStyle = nil
         }
     }
 }
@@ -1281,6 +1368,25 @@ public extension View {
             message: msg,
             buttons: buttons
         )
+    }
+
+    func alert<A: View, T>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        presenting data: T?,
+        @ViewBuilder actions: (T) -> A
+    ) -> _AlertModifierView<Self> {
+        alert(title, isPresented: isPresented, presenting: data, actions: actions) { _ in EmptyView() }
+    }
+
+    func confirmationDialog<A: View, T>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        presenting data: T?,
+        @ViewBuilder actions: (T) -> A
+    ) -> _ConfirmationDialogModifierView<Self> {
+        confirmationDialog(title, isPresented: isPresented, titleVisibility: titleVisibility, presenting: data, actions: actions) { _ in EmptyView() }
     }
 }
 

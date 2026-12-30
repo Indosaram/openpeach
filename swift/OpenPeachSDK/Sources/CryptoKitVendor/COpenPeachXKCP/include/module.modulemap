@@ -1,0 +1,4 @@
+module COpenPeachXKCP {
+    header "COpenPeachXKCP.h"
+    export *
+}

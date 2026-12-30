@@ -6,15 +6,19 @@ public final class CGImage: Equatable, Sendable {
     public let width: Int
     public let height: Int
     public let openPeachImageId: UInt32
+    /// The file the image was read from, when it came as data rather than by name.
+    public let _encoded: [UInt8]?
 
-    public init(openPeachImageId: UInt32, width: Int, height: Int) {
+    public init(openPeachImageId: UInt32, width: Int, height: Int, _encoded: [UInt8]? = nil) {
         self.openPeachImageId = openPeachImageId
+        self._encoded = _encoded
         self.width = width
         self.height = height
     }
 
     public static func == (lhs: CGImage, rhs: CGImage) -> Bool {
         lhs.openPeachImageId == rhs.openPeachImageId && lhs.width == rhs.width && lhs.height == rhs.height
+            && lhs._encoded == rhs._encoded
     }
 }
 
@@ -83,6 +87,26 @@ public final class CGContext {
     private var stack: [GState] = []
     private var path = CGMutablePath()
     public private(set) var recordedShapes: [OPShape] = []
+
+    /// Images drawn so far. A recording holds shapes only, so whoever made the context decides what
+    /// becomes of them.
+    public private(set) var _drawnImages: [(image: AnyObject, rect: CGRect)] = []
+    public func _drawImage(_ image: AnyObject, in rect: CGRect) { _drawnImages.append((image, rect.applying(state.ctm))) }
+
+    /// Draws recorded shapes again under this context's transform.
+    public func _replay(_ shapes: [OPShape], in transform: CGAffineTransform) {
+        let all = transform.concatenating(state.ctm)
+        let scale = CGFloat(abs(Double(all.a * all.d - all.b * all.c)).squareRoot())
+        for var shape in shapes {
+            let path = CGMutablePath()
+            path.addPath(shape.path, transform: all)
+            shape.path = path
+            shape.lineWidth *= scale
+            shape.lineDashPhase *= scale
+            shape.lineDashPattern = shape.lineDashPattern.map { $0 * scale }
+            recordedShapes.append(shape)
+        }
+    }
 
     public init(openPeachRecordingWithBounds bounds: CGRect) {
         self.boundingBoxOfClipPath = bounds

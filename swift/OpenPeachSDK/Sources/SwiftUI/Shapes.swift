@@ -5,9 +5,10 @@ import UIKit
 
 // MARK: - Path
 
-public struct Path: Equatable {
+public struct Path: Equatable, Sendable {
     public typealias Body = Never
-    private var _cgPath: CGMutablePath
+    /// Copied before every mutation, so no other value sees a change.
+    nonisolated(unsafe) private var _cgPath: CGMutablePath
 
     public init() {
         self._cgPath = CGMutablePath()
@@ -140,7 +141,8 @@ extension Path: Shape {}
 
 // MARK: - Shape Protocol
 
-public protocol Shape: View {
+/// Shapes are plain values: unlike other views they are not tied to the main actor.
+nonisolated public protocol Shape: Sendable, Animatable, View {
     func path(in rect: CGRect) -> Path
 }
 
@@ -209,8 +211,26 @@ public struct _StrokedShape<Content: Shape>: Shape {
         self.style = style
     }
 
+    /// The path being stroked. The renderer strokes it; it does not fill it.
     public func path(in rect: CGRect) -> Path {
         shape.path(in: rect)
+    }
+
+    public func fill<S: ShapeStyle>(_ content: S, style _: FillStyle = FillStyle()) -> _StyledShapeView<Content> {
+        shape.stroke(content, style: style)
+    }
+}
+
+extension _StrokedShape: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        _renderShape(
+            shape,
+            fillColor: nil,
+            fillStyle: FillStyle(),
+            strokeColor: context.foregroundColor,
+            strokeStyle: style,
+            context: context
+        )
     }
 }
 
@@ -368,6 +388,137 @@ public struct RoundedRectangle: InsettableShape, Equatable, Sendable {
         let clampedW = min(max(0, cornerSize.width - insetAmount), insetRect.width / 2)
         let clampedH = min(max(0, cornerSize.height - insetAmount), insetRect.height / 2)
         return Path(roundedRect: insetRect, cornerSize: CGSize(width: clampedW, height: clampedH))
+    }
+}
+
+/// The radii of the four corners of a rectangle.
+public struct RectangleCornerRadii: Equatable, Hashable, Sendable, Animatable {
+    public var topLeading: CGFloat
+    public var bottomLeading: CGFloat
+    public var bottomTrailing: CGFloat
+    public var topTrailing: CGFloat
+
+    public init(
+        topLeading: CGFloat = 0, bottomLeading: CGFloat = 0, bottomTrailing: CGFloat = 0, topTrailing: CGFloat = 0, _op: _OpenPeachInitTag = .init()
+    ) {
+        _ = _op
+        self.topLeading = topLeading
+        self.bottomLeading = bottomLeading
+        self.bottomTrailing = bottomTrailing
+        self.topTrailing = topTrailing
+    }
+
+    public var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<CGFloat, CGFloat>> {
+        get {
+            AnimatablePair(AnimatablePair(topLeading, bottomLeading), AnimatablePair(bottomTrailing, topTrailing))
+        }
+        set {
+            (topLeading, bottomLeading) = (newValue.first.first, newValue.first.second)
+            (bottomTrailing, topTrailing) = (newValue.second.first, newValue.second.second)
+        }
+    }
+}
+
+public struct UnevenRoundedRectangle: InsettableShape, Equatable, Sendable, Animatable {
+    public typealias Body = Never
+    public var cornerRadii: RectangleCornerRadii
+    public var style: RoundedCornerStyle
+    internal var insetAmount: CGFloat = 0
+
+    nonisolated public init(
+        cornerRadii: RectangleCornerRadii, style: RoundedCornerStyle = .continuous, _op: _OpenPeachInitTag = .init()
+    ) {
+        _ = _op
+        self.cornerRadii = cornerRadii
+        self.style = style
+    }
+
+    nonisolated public init(
+        topLeadingRadius: CGFloat = 0,
+        bottomLeadingRadius: CGFloat = 0,
+        bottomTrailingRadius: CGFloat = 0,
+        topTrailingRadius: CGFloat = 0,
+        style: RoundedCornerStyle = .continuous,
+        _op: _OpenPeachInitTag = .init()
+    ) {
+        self.init(
+            cornerRadii: RectangleCornerRadii(
+                topLeading: topLeadingRadius,
+                bottomLeading: bottomLeadingRadius,
+                bottomTrailing: bottomTrailingRadius,
+                topTrailing: topTrailingRadius
+            ),
+            style: style
+        )
+    }
+
+    nonisolated public var animatableData: RectangleCornerRadii.AnimatableData {
+        get { cornerRadii.animatableData }
+        set { cornerRadii.animatableData = newValue }
+    }
+
+    public func inset(by amount: CGFloat) -> UnevenRoundedRectangle {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        guard r.width > 0, r.height > 0 else { return Path() }
+        let inset = insetAmount
+        func shrunk(_ radius: CGFloat) -> CGFloat { max(0, radius - inset) }
+        var (tl, bl) = (shrunk(cornerRadii.topLeading), shrunk(cornerRadii.bottomLeading))
+        var (br, tr) = (shrunk(cornerRadii.bottomTrailing), shrunk(cornerRadii.topTrailing))
+        // Radii that would overlap along a side shrink together.
+        let across = max(tl + tr, bl + br, .leastNonzeroMagnitude)
+        let down = max(tl + bl, tr + br, .leastNonzeroMagnitude)
+        let fit = min(1, r.width / across, r.height / down)
+        (tl, bl, br, tr) = (tl * fit, bl * fit, br * fit, tr * fit)
+        // Offset of a cubic's control points from the corner, in radii, for a quarter circle:
+        // 1 - 4/3 (sqrt(2) - 1).
+        let reach = 1 - 4.0 / 3.0 * (CGFloat(2).squareRoot() - 1)
+        return Path { p in
+            /// Draws the corner at `(x, y)` between the sides that lie in directions `from` and `to`.
+            func corner(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat, from: CGPoint, to: CGPoint) {
+                func at(_ direction: CGPoint, _ distance: CGFloat) -> CGPoint {
+                    CGPoint(x: x + direction.x * distance, y: y + direction.y * distance)
+                }
+                p.addLine(to: at(from, radius))
+                guard radius > 0 else { return }
+                p.addCurve(to: at(to, radius), control1: at(from, radius * reach), control2: at(to, radius * reach))
+            }
+            let (left, right) = (CGPoint(x: -1, y: 0), CGPoint(x: 1, y: 0))
+            let (up, below) = (CGPoint(x: 0, y: -1), CGPoint(x: 0, y: 1))
+            p.move(to: CGPoint(x: r.minX + tl, y: r.minY))
+            corner(r.maxX, r.minY, tr, from: left, to: below)
+            corner(r.maxX, r.maxY, br, from: up, to: left)
+            corner(r.minX, r.maxY, bl, from: right, to: up)
+            corner(r.minX, r.minY, tl, from: below, to: right)
+            p.closeSubpath()
+        }
+    }
+}
+
+public extension Shape where Self == UnevenRoundedRectangle {
+    static func rect(cornerRadii: RectangleCornerRadii, style: RoundedCornerStyle = .continuous) -> Self {
+        UnevenRoundedRectangle(cornerRadii: cornerRadii, style: style)
+    }
+
+    static func rect(
+        topLeadingRadius: CGFloat = 0,
+        bottomLeadingRadius: CGFloat = 0,
+        bottomTrailingRadius: CGFloat = 0,
+        topTrailingRadius: CGFloat = 0,
+        style: RoundedCornerStyle = .continuous
+    ) -> Self {
+        UnevenRoundedRectangle(
+            topLeadingRadius: topLeadingRadius,
+            bottomLeadingRadius: bottomLeadingRadius,
+            bottomTrailingRadius: bottomTrailingRadius,
+            topTrailingRadius: topTrailingRadius,
+            style: style
+        )
     }
 }
 

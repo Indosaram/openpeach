@@ -149,6 +149,59 @@ open class CGPath: Equatable {
 
     public static func == (lhs: CGPath, rhs: CGPath) -> Bool { lhs.elements == rhs.elements }
 
+    /// Counts signed crossings of a ray from the point to the right; open subpaths count as closed.
+    public func contains(_ point: CGPoint, using rule: CGPathFillRule = .winding, transform: CGAffineTransform = .identity) -> Bool {
+        let (x, y) = (Double(point.x), Double(point.y))
+        typealias Place = (x: Double, y: Double)
+
+        func crossings(_ curve: [Place], _ depth: Int) -> Int {
+            guard curve.contains(where: { $0.y > y }), curve.contains(where: { $0.y <= y }), curve.contains(where: { $0.x > x })
+            else { return 0 }
+            let isUp = curve[0].y <= y && curve[curve.count - 1].y > y
+            let isDown = curve[0].y > y && curve[curve.count - 1].y <= y
+            // With every control point on the right, only which side of the ray the ends are on matters.
+            if curve.allSatisfy({ $0.x > x }) { return isUp ? 1 : isDown ? -1 : 0 }
+            if curve.count == 2 {
+                guard isUp || isDown else { return 0 }
+                let at = curve[0].x + (y - curve[0].y) / (curve[1].y - curve[0].y) * (curve[1].x - curve[0].x)
+                return at > x ? (isUp ? 1 : -1) : 0
+            }
+            // Halving 30 times leaves a billionth of the curve, which is a line for any use.
+            if depth == 30 { return crossings([curve[0], curve[curve.count - 1]], 0) }
+            var (rest, left, right) = (curve, [curve[0]], [curve[curve.count - 1]])
+            while rest.count > 1 {
+                rest = zip(rest, rest.dropFirst()).map { (($0.x + $1.x) / 2, ($0.y + $1.y) / 2) }
+                left.append(rest[0])
+                right.insert(rest[rest.count - 1], at: 0)
+            }
+            return crossings(left, depth + 1) + crossings(right, depth + 1)
+        }
+
+        var total = 0
+        var start: Place = (0, 0)
+        var current = start
+        for element in elements {
+            let points = element.points.map { point -> Place in
+                let moved = point.applying(transform)
+                return (Double(moved.x), Double(moved.y))
+            }
+            switch element.type {
+            case .moveToPoint:
+                total += crossings([current, start], 0)
+                start = points[0]
+                current = start
+            case .closeSubpath:
+                total += crossings([current, start], 0)
+                current = start
+            default:
+                total += crossings([current] + points, 0)
+                current = points[points.count - 1]
+            }
+        }
+        total += crossings([current, start], 0)
+        return rule == .evenOdd ? total % 2 != 0 : total != 0
+    }
+
     private func boundingRect(of points: [CGPoint]) -> CGRect {
         guard let first = points.first else { return .null }
         var minX = first.x, minY = first.y, maxX = first.x, maxY = first.y

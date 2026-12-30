@@ -1,6 +1,14 @@
 import CoreGraphics
 import Foundation
 
+public struct UIScrollTypeMask: OptionSet, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let discrete = UIScrollTypeMask(rawValue: 1 << 0)
+    public static let continuous = UIScrollTypeMask(rawValue: 1 << 1)
+    public static let all: UIScrollTypeMask = [.discrete, .continuous]
+}
+
 /// Clean-room continuous `UIPanGestureRecognizer` tracking translation and instantaneous velocity.
 @MainActor
 open class UIPanGestureRecognizer: UIGestureRecognizer {
@@ -15,6 +23,10 @@ open class UIPanGestureRecognizer: UIGestureRecognizer {
     /// Maximum number of touches allowed for a pan.
     open var maximumNumberOfTouches: Int = 1_000_000
 
+    /// Whether a wheel or trackpad also pans. The engine turns those into scrolling of its own, so
+    /// no pan gets them yet.
+    open var allowedScrollTypesMask: UIScrollTypeMask = []
+
     /// Minimum drag distance in points before transitioning from `.possible` to `.began`.
     open var minimumMovement: CGFloat = 5
 
@@ -25,10 +37,6 @@ open class UIPanGestureRecognizer: UIGestureRecognizer {
     private var samples: [VelocitySample] = []
     private var cachedVelocityInWindow: CGPoint = .zero
     private var lastSampleTimestamp: TimeInterval = 0
-
-    public override init(action: ((UIGestureRecognizer) -> Void)? = nil) {
-        super.init(action: action)
-    }
 
     // MARK: - Translation & Velocity
 
@@ -119,8 +127,7 @@ open class UIPanGestureRecognizer: UIGestureRecognizer {
                 centroid.y - initialCentroidInWindow.y
             )
             if dist >= minimumMovement {
-                let shouldBegin = delegate?.gestureRecognizerShouldBegin(self) ?? true
-                state = shouldBegin ? .began : .failed
+                _recognize(as: .began)
             }
         case .began, .changed:
             state = .changed

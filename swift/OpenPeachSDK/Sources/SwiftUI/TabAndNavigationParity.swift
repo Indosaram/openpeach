@@ -30,88 +30,19 @@ public final class _OpenPeachLiquidGlassView: UIView {
     public static let wireGlassSpecularOpacityFieldId: UInt16 = 28
 
     public private(set) var glassStyle: Glass = .regular
-    public private(set) var backdropBlurSigma: CGFloat = 18.0
-    public private(set) var backdropTintColor: UIColor = UIColor(white: 1.0, alpha: 0.82)
-    public private(set) var glassSpecularOpacity: CGFloat = 0.35
 
     public override init(frame: CGRect = .zero) {
         super.init(frame: frame)
         layer.cornerCurve = .continuous
     }
 
-    public func applyGlass(
-        _ glass: Glass,
-        colorScheme: ColorScheme,
-        cornerRadius: CGFloat,
-        elevationShadow: Bool = true
-    ) {
-        self.glassStyle = glass
-        let isDark = (colorScheme == .dark)
-
-        let sigma: CGFloat
-        let specular: CGFloat
-        let baseTint: UIColor
-        switch glass.variant {
-        case .regular:
-            sigma = 18.0
-            specular = isDark ? 0.28 : 0.35
-            baseTint = isDark
-                ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 0.82)
-                : UIColor(white: 1.0, alpha: 0.82)
-        case .clear:
-            sigma = 10.0
-            specular = isDark ? 0.18 : 0.22
-            baseTint = isDark
-                ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 0.45)
-                : UIColor(white: 1.0, alpha: 0.48)
-        case .identity:
-            sigma = 0.0
-            specular = 0.0
-            baseTint = .clear
-        }
-
-        let resolvedTint: UIColor
-        if let customTint = glass.tintColor {
-            resolvedTint = customTint.uiColor.withAlphaComponent(isDark ? 0.32 : 0.22)
-        } else {
-            resolvedTint = baseTint
-        }
-
-        self.backdropBlurSigma = sigma
-        self.backdropTintColor = resolvedTint
-        self.glassSpecularOpacity = specular
-
+    /// The painters add the light on the edge and the shadow. In an iOS 27.2 simulator bar buttons, the tab bar and the
+    /// search field show the same colors as `glassEffect(.regular)`.
+    public func applyGlass(_ glass: Glass, colorScheme: ColorScheme, cornerRadius: CGFloat) {
+        glassStyle = glass
+        glass._apply(to: layer, colorScheme: colorScheme)
         layer.cornerRadius = cornerRadius
         layer.cornerCurve = .continuous
-        if isDark && glass.variant != .identity && glass.tintColor == nil {
-            backgroundColor = .clear
-            layer.backdropBlurSigma = sigma
-            layer.backdropTint = UIColor(white: 1.0, alpha: glass.variant == .regular ? 0.08 : 0.04).cgColor
-            layer.glassSpecularOpacity = 0.0
-        } else {
-            backgroundColor = resolvedTint
-        }
-
-        if glass.variant != .identity {
-            layer.borderWidth = 0.75
-            layer.borderColor = (isDark
-                ? UIColor(white: 1.0, alpha: 0.12)
-                : UIColor(white: 0.0, alpha: 0.08)).cgColor
-        } else {
-            layer.borderWidth = 0
-            layer.borderColor = nil
-        }
-
-        if elevationShadow && glass.variant != .identity {
-            layer.shadowColor = UIColor.black.cgColor
-            layer.shadowOpacity = isDark ? 0.05 : 0.04
-            layer.shadowRadius = 6
-            layer.shadowOffset = CGSize(width: 0, height: 2)
-        } else {
-            layer.shadowOpacity = 0
-            layer.shadowRadius = 0
-            layer.shadowOffset = .zero
-        }
     }
 }
 
@@ -132,9 +63,9 @@ public final class _OpenPeachFloatingTabBarView: UIView {
     /// Height of each tab button / active selection capsule (pt).
     public static let buttonHeightPt: CGFloat = 54
     /// Vertical center of the SF Symbol icon within each tab button (pt).
-    public static let iconCenterYPt: CGFloat = 19.5
+    public static let iconCenterYPt: CGFloat = 19.83
     /// Top offset of the tab title label within each tab button (pt).
-    public static let labelTopPt: CGFloat = 35.0
+    public static let labelTopPt: CGFloat = 34.67
     /// Tab title font size (pt).
     public static let labelFontSizePt: CGFloat = 10
 
@@ -180,13 +111,11 @@ public final class _OpenPeachFloatingTabBarView: UIView {
         self.tabSystemImages = entries.map { $0.systemImage }
 
         let isDark = (colorScheme == .dark)
-        let platterBottomGap: CGFloat = isDark ? 21 : 20.33
-        let platterHeight: CGFloat = isDark ? 62 : 63.33
-        let buttonHeight: CGFloat = isDark ? 54 : 55.33
-        let iconCenterY: CGFloat = isDark ? 19.5 : 20.33
-        let labelTop: CGFloat = isDark ? 35.0 : 35.33
+        let platterHeight = Self.platterHeightPt
+        let buttonHeight = Self.buttonHeightPt
 
-        let maxPlatterW = max(88, viewportSize.width - 40)
+        // Four tabs on a screen of 402 are 360 wide, in light mode as in dark mode.
+        let maxPlatterW = max(88, viewportSize.width - 42)
         let platterWidth: CGFloat
         if count == 1 {
             platterWidth = min(maxPlatterW, 112)
@@ -194,24 +123,17 @@ public final class _OpenPeachFloatingTabBarView: UIView {
             // Exact measured iOS 27.2 platter width for 2 items
             platterWidth = min(maxPlatterW, 188)
         } else {
-            platterWidth = isDark
-                ? min(maxPlatterW, max(188, CGFloat(count) * 89 + 7))
-                : min(maxPlatterW, max(188, CGFloat(count) * 90 + 8))
+            platterWidth = min(maxPlatterW, max(188, CGFloat(count) * 89 + 7))
         }
         let platterX = max(0, (viewportSize.width - platterWidth) / 2)
-        let platterY = max(0, viewportSize.height - platterBottomGap - platterHeight)
+        let platterY = max(0, viewportSize.height - Self.platterBottomGapPt - platterHeight)
 
-        _setFrameIfChanged(self, to: CGRect(x: 0, y: platterY, width: viewportSize.width, height: platterHeight + platterBottomGap))
+        _setFrameIfChanged(self, to: CGRect(x: 0, y: platterY, width: viewportSize.width, height: platterHeight + Self.platterBottomGapPt))
         _setFrameIfChanged(platterView, to: CGRect(x: platterX, y: 0, width: platterWidth, height: platterHeight))
-        platterView.applyGlass(.regular, colorScheme: colorScheme, cornerRadius: platterHeight / 2, elevationShadow: true)
-        if isDark {
-            platterView.layer.backdropTint = UIColor(white: 1.0, alpha: 0.20).cgColor
-            platterView.layer.borderWidth = 0
-            platterView.layer.borderColor = nil
-        }
+        platterView.applyGlass(.regular, colorScheme: colorScheme, cornerRadius: platterHeight / 2)
 
         let inset = Self.buttonInsetPt
-        let horizontalInset: CGFloat = (count == 3) ? 8.33 : (count >= 4 ? 12 : inset)
+        let horizontalInset: CGFloat = (count == 3) ? 8.33 : (count >= 4 ? 10.67 : inset)
         let innerWidth = max(0, platterWidth - 2 * horizontalInset)
         let slotWidth = innerWidth / CGFloat(count)
 
@@ -236,9 +158,11 @@ public final class _OpenPeachFloatingTabBarView: UIView {
         _setFrameIfChanged(selectionCapsuleView, to: capsuleFrame)
         selectionCapsuleView.layer.cornerRadius = buttonHeight / 2
         selectionCapsuleView.layer.cornerCurve = .continuous
-        selectionCapsuleView.backgroundColor = isDark
-            ? UIColor(red: 0.0, green: 0.14, blue: 0.30, alpha: 0.48)
-            : UIColor(white: 0.0, alpha: 0.07)
+        // Black of the opacity that comes closest on a white screen, and in dark mode on a black, a grey and a white one.
+        // The painters know the measured curves behind these tints: `backdrop-materials.ts` has a row for each. The blur
+        // is as good as none.
+        selectionCapsuleView.layer.backdropBlurSigma = 0.5
+        selectionCapsuleView.layer.backdropTint = UIColor(white: 0, alpha: isDark ? 0.26 : 0.07).cgColor
 
         // Reuse or rebuild tab buttons
         while tabButtons.count > count {
@@ -255,11 +179,12 @@ public final class _OpenPeachFloatingTabBarView: UIView {
             tabButtons.append(btn)
         }
 
-        let normalColor: UIColor = isDark ? .white : UIColor(white: 14.0 / 255.0, alpha: 1.0)
-        let activeColor: UIColor = isDark
-            ? (tintColor == .systemBlue
-                ? UIColor(red: 54.0 / 255.0, green: 199.0 / 255.0, blue: 1.0, alpha: 1.0)
-                : tintColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)))
+        let normalColor: UIColor = isDark ? .white : UIColor(white: 15.0 / 255.0, alpha: 1.0)
+        // In dark mode the bar adds what is behind it to the tint: 6, 59 and 85 to the system blue on a black, a grey and
+        // a white screen in an iOS 27.2 simulator, and 7, 74 and 107 to a pink. This is the mean for the blue, and what
+        // the capture 14-weather-composite shows.
+        let activeColor = isDark
+            ? tintColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark))._lightened(by: 50.0 / 255.0)
             : tintColor
         for idx in 0..<count {
             let entry = entries[idx]
@@ -298,7 +223,7 @@ public final class _OpenPeachFloatingTabBarView: UIView {
                     iconH = 24
                 }
                 let iconY: CGFloat = (entry.title?.isEmpty == false)
-                    ? (iconCenterY - iconH / 2)
+                    ? (Self.iconCenterYPt - iconH / 2)
                     : ((buttonHeight - iconH) / 2)
                 _setFrameIfChanged(iv, to: CGRect(
                     x: ((slotWidth - iconW) / 2 * 3).rounded() / 3,
@@ -320,7 +245,7 @@ public final class _OpenPeachFloatingTabBarView: UIView {
                 lbl.textAlignment = .center
                 lbl.numberOfLines = 1
                 let lblY: CGFloat = (entry.systemImage?.isEmpty == false)
-                    ? labelTop
+                    ? Self.labelTopPt
                     : ((buttonHeight - 13) / 2)
                 _setFrameIfChanged(lbl, to: CGRect(
                     x: 2,
@@ -331,7 +256,19 @@ public final class _OpenPeachFloatingTabBarView: UIView {
                 desiredChildren.append(lbl)
             }
 
+            if let badge = entry.badge {
+                let view = (btn.subviews.first { $0 is _TabBadgeView } as? _TabBadgeView) ?? _TabBadgeView()
+                view.show(badge, in: CGSize(width: slotWidth, height: buttonHeight))
+                desiredChildren.append(view)
+            }
             _reconcileSubviews(of: btn, desired: desiredChildren)
+            _AccessibilityActions.makeIfNeeded(for: btn).describe = { node in
+                var node = node
+                node.label = entry.title
+                node.value = entry.badge == nil ? nil : entry.badgeCount.map { "\($0) \($0 == 1 ? "item" : "items")" } ?? entry.badge
+                node.traits = isSelected ? [.button, ._tabItem, .selected] : [.button, ._tabItem]
+                return node
+            }
         }
     }
 }
@@ -353,8 +290,6 @@ public final class _OpenPeachPageIndicatorView: UIView {
         count: Int,
         activeIndex: Int,
         viewportSize: CGSize,
-        tintColor: UIColor,
-        colorScheme: ColorScheme,
         onSelect: @escaping @MainActor (Int) -> Void
     ) {
         guard count > 0 else {
@@ -386,8 +321,8 @@ public final class _OpenPeachPageIndicatorView: UIView {
             dots.append(dot)
         }
 
-        let isDark = (colorScheme == .dark)
-        let inactiveColor = isDark ? UIColor(white: 1.0, alpha: 0.3) : UIColor(white: 0.0, alpha: 0.25)
+        // 115 over black and 185 over 128 in an iOS 27.2 simulator, in both modes. The current dot is white in both.
+        let inactiveColor = UIColor(white: 1, alpha: 0.45)
         for idx in 0..<count {
             let dot = dots[idx]
             dot.accessibilityIdentifier = "openpeach.tabview.pageDot.\(idx)"
@@ -398,7 +333,7 @@ public final class _OpenPeachPageIndicatorView: UIView {
                 height: dotSize
             ))
             dot.layer.cornerRadius = dotSize / 2
-            dot.backgroundColor = (idx == self.activeIndex) ? tintColor : inactiveColor
+            dot.backgroundColor = (idx == self.activeIndex) ? .white : inactiveColor
             dot.onTapAction = {
                 MainActor.assumeIsolated {
                     onSelect(idx)
@@ -472,15 +407,7 @@ public final class _OpenPeachSearchBarView: UIView {
     ) {
         _setFrameIfChanged(self, to: frame)
         _setFrameIfChanged(pillView, to: CGRect(origin: .zero, size: frame.size))
-        pillView.applyGlass(.regular, colorScheme: colorScheme, cornerRadius: frame.height / 2, elevationShadow: true)
-        if colorScheme != .dark {
-            pillView.backgroundColor = UIColor(red: 247.0 / 255.0, green: 247.0 / 255.0, blue: 252.0 / 255.0, alpha: 0.96)
-            pillView.layer.borderColor = UIColor(white: 1.0, alpha: 0.95).cgColor
-            pillView.layer.borderWidth = 1.0
-            pillView.layer.shadowOpacity = 0.16
-            pillView.layer.shadowRadius = 1.0
-            pillView.layer.shadowOffset = CGSize(width: 0, height: 0.15)
-        }
+        pillView.applyGlass(.regular, colorScheme: colorScheme, cornerRadius: frame.height / 2)
 
         let isDark = (colorScheme == .dark)
         let text = config.text.wrappedValue
@@ -491,9 +418,10 @@ public final class _OpenPeachSearchBarView: UIView {
             onInvalidate()
         }
 
+        // The prompt shows as 149 on the field over white, and as 109 over black, in an iOS 27.2 simulator.
         let iconColor: UIColor = isDark
-            ? UIColor(white: 1.0, alpha: 0.65)
-            : UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.52)
+            ? UIColor(white: 1, alpha: 0.345)
+            : UIColor(red: 60 / 255, green: 60 / 255, blue: 67 / 255, alpha: 0.54)
         leadingIconView.tintColor = isDark ? .white : .label
         _setFrameIfChanged(leadingIconView, to: CGRect(x: 15, y: (frame.height - 17) / 2, width: 17, height: 17))
 
@@ -532,6 +460,8 @@ internal struct _OpenPeachTabEntry {
     var systemImage: String?
     var tag: AnyHashable?
     var role: TabRole?
+    var badge: String?
+    var badgeCount: Int?
 }
 
 internal protocol _OpenPeachTabContainerFlattenable {
@@ -820,8 +750,6 @@ extension TabView: _OpenPeachPrimitiveRenderable {
                     count: entries.count,
                     activeIndex: activeIndex,
                     viewportSize: viewport,
-                    tintColor: context.tintColor,
-                    colorScheme: colorScheme,
                     onSelect: handleSelect
                 )
                 indicator = view
@@ -865,6 +793,7 @@ extension TabView: _OpenPeachPrimitiveRenderable {
 
 @MainActor
 private func _applyBottomInsetIfScrollView(_ view: UIView, bottomInset: CGFloat) {
+    if view is _TextEntryView { return }
     if let scroll = view as? UIScrollView {
         if scroll.contentInset.bottom < bottomInset {
             var inset = scroll.contentInset

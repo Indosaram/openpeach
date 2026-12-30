@@ -34,8 +34,65 @@ open class CTFont: @unchecked Sendable {
 
     private var _systemUnitScale: CGFloat { _size / CGFloat(_CTSystemFontMetrics.unitsPerEm) }
 
-    public var _ascent: CGFloat { _CTSystemFontMetrics.ascender * _systemUnitScale }
-    public var _descent: CGFloat { _CTSystemFontMetrics.descender * _systemUnitScale }
+    private struct _MetricsCacheKey: Hashable {
+        let family: String
+        let sizeBits: UInt64
+        let weightBits: UInt64
+        let traits: UInt32
+    }
+
+    private nonisolated(unsafe) static var _customVerticalMetricsCache: [_MetricsCacheKey: (ascent: CGFloat, descent: CGFloat)] = [:]
+
+    private var _customVerticalMetrics: (ascent: CGFloat, descent: CGFloat)? {
+        guard !_isSystemFont, _size > 0 else { return nil }
+        let key = _MetricsCacheKey(
+            family: _family,
+            sizeBits: Double(_size).bitPattern,
+            weightBits: Double(_weight).bitPattern,
+            traits: _traits
+        )
+        if let cached = Self._customVerticalMetricsCache[key] {
+            return cached
+        }
+        let paragraph = _CTParagraph(
+            alignment: .natural,
+            lineBreakMode: .byWordWrapping,
+            numberOfLines: 1,
+            lineSpacing: 0,
+            minimumLineHeight: 0,
+            maximumLineHeight: 0,
+            lineHeightMultiple: 0,
+            runs: [
+                _CTTextRun(
+                    text: "Hg",
+                    fontFamily: _family,
+                    fontSize: Double(_size),
+                    fontWeight: Double(_weight),
+                    fontTraits: _traits,
+                    color: _CTParagraph.defaultColor,
+                    kern: 0,
+                    underlineStyle: 0,
+                    strikethroughStyle: 0,
+                    baselineOffset: 0
+                )
+            ]
+        )
+        guard let measured = paragraph.measure(maxWidth: 0), measured.height > 0, measured.firstBaseline > 0 else {
+            return nil
+        }
+        let result = (ascent: CGFloat(measured.firstBaseline), descent: CGFloat(max(0, measured.height - measured.firstBaseline)))
+        Self._customVerticalMetricsCache[key] = result
+        return result
+    }
+
+    public var _ascent: CGFloat {
+        _customVerticalMetrics?.ascent ?? (_CTSystemFontMetrics.ascender * _systemUnitScale)
+    }
+
+    public var _descent: CGFloat {
+        _customVerticalMetrics?.descent ?? (_CTSystemFontMetrics.descender * _systemUnitScale)
+    }
+
     public var _capHeight: CGFloat { _CTSystemFontMetrics.capHeight * _systemUnitScale }
     public var _xHeight: CGFloat { _CTSystemFontMetrics.xHeight * _systemUnitScale }
 }

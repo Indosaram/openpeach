@@ -98,7 +98,13 @@ final class KeyboardNotificationTests: XCTestCase {
         XCTAssertNil(UIKeyboardState.shared.activeResponder)
     }
 
-    func testSwiftUIKeyboardSafeAreaAvoidanceVsIgnoresSafeAreaKeyboard() {
+    func testSwiftUIKeyboardSafeAreaAvoidanceVsIgnoresSafeAreaKeyboard() throws {
+        /// Where the text field is drawn, in the host's coordinates.
+        func field(in host: UIView) throws -> CGRect {
+            func find(_ view: UIView) -> UIView? { view.canBecomeFirstResponder ? view : view.subviews.lazy.compactMap(find).first }
+            let field = try XCTUnwrap(find(host))
+            return field.convert(field.bounds, to: host)
+        }
         struct ComposerView: View {
             @State var draft: String = ""
             var body: some View {
@@ -132,10 +138,10 @@ final class KeyboardNotificationTests: XCTestCase {
         fullBleedHost.frame = viewport
         fullBleedHost.renderNow()
 
-        let restingAvoidRoot = avoidingHost.subviews.first!
-        let restingFullRoot = fullBleedHost.subviews.first!
-        let restingAvoidMaxY = restingAvoidRoot.frame.maxY
-        let restingFullMaxY = restingFullRoot.frame.maxY
+        let restingAvoidRoot = try field(in: avoidingHost)
+        let restingFullRoot = try field(in: fullBleedHost)
+        let restingAvoidMaxY = restingAvoidRoot.maxY
+        let restingFullMaxY = restingFullRoot.maxY
         XCTAssertGreaterThan(restingAvoidMaxY, kbTopY)
         XCTAssertGreaterThan(restingFullMaxY, kbTopY)
 
@@ -144,21 +150,21 @@ final class KeyboardNotificationTests: XCTestCase {
         avoidingHost.layoutIfNeeded()
         fullBleedHost.layoutIfNeeded()
 
-        let shiftedAvoidRoot = avoidingHost.subviews.first!
-        let shiftedFullRoot = fullBleedHost.subviews.first!
+        let shiftedAvoidRoot = try field(in: avoidingHost)
+        let shiftedFullRoot = try field(in: fullBleedHost)
 
-        XCTAssertLessThanOrEqual(shiftedAvoidRoot.frame.maxY, kbTopY + 0.5)
-        XCTAssertLessThan(shiftedAvoidRoot.frame.maxY, restingAvoidMaxY)
+        XCTAssertLessThanOrEqual(shiftedAvoidRoot.maxY, kbTopY + 0.5)
+        XCTAssertLessThan(shiftedAvoidRoot.maxY, restingAvoidMaxY)
 
         // View with .ignoresSafeArea(.keyboard) stays full-bleed
-        XCTAssertEqual(shiftedFullRoot.frame.maxY, restingFullMaxY, accuracy: 0.5)
+        XCTAssertEqual(shiftedFullRoot.maxY, restingFullMaxY, accuracy: 0.5)
 
         // Hide keyboard -> avoidingHost restores to resting layout
         UIKeyboardState.shared.hide(screenBounds: viewport)
         avoidingHost.layoutIfNeeded()
 
-        let restoredAvoidRoot = avoidingHost.subviews.first!
-        XCTAssertEqual(restoredAvoidRoot.frame.maxY, restingAvoidMaxY, accuracy: 0.5)
+        let restoredAvoidRoot = try field(in: avoidingHost)
+        XCTAssertEqual(restoredAvoidRoot.maxY, restingAvoidMaxY, accuracy: 0.5)
     }
 
     func testTextFieldFocusTransferDoesNotEmitSpuriousHideShow() {

@@ -514,7 +514,7 @@ final class SwiftUITests: XCTestCase {
         func sheetFrame(in hostVC: UIHostingController<SheetHost>) -> CGRect? {
             let label = findAllSubviews(ofType: UILabel.self, in: hostVC.view).first { $0.text == "Sheet" }
             var view = label?.superview
-            while let current = view, current.layer.cornerRadius != 34 && current.layer.cornerRadius != 28 { view = current.superview }
+            while let current = view, current.layer.cornerRadius != 34 && current.layer.cornerRadius != 38 { view = current.superview }
             return view?.frame
         }
 
@@ -537,7 +537,10 @@ final class SwiftUITests: XCTestCase {
         XCTAssertEqual(sheetFrame(in: host([.height(250)])), CGRect(x: 8, y: 528, width: 374, height: 264))
 
         let full = host(nil)
-        XCTAssertEqual(sheetFrame(in: full), CGRect(x: 0, y: 0, width: 390, height: 800))
+        // It starts at the top of the safe area, as in iOS 27.2 simulators (47 on an iPhone 12 Pro, 62 on an iPhone 17 Pro).
+        let top = UIScreen.main.safeAreaInsets.top
+        XCTAssertEqual(top, 62)
+        XCTAssertEqual(sheetFrame(in: full), CGRect(x: 0, y: top, width: 390, height: 800 - top))
         XCTAssertTrue(findAllSubviews(ofType: UIView.self, in: full.view).allSatisfy { $0.bounds.size != CGSize(width: 57, height: 4) })
     }
 

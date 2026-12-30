@@ -638,7 +638,7 @@ internal struct _AnyEquatableBox: Hashable, @unchecked Sendable {
 extension _OpenPeachPhaseAnimator: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         guard !phases.isEmpty else {
-            let (empty, _) = context.reuseOrCreateView(as: UIView.self) { UIView(frame: .zero) }
+            let (empty, _) = context.reuseOrCreateView(as: _LayoutView.self) { _LayoutView(frame: .zero) }
             return _RenderedNode(view: empty, size: .zero)
         }
         let path = context.structuralID.pathKey

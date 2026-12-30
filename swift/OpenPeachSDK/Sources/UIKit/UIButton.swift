@@ -1,49 +1,6 @@
 import CoreGraphics
 import Foundation
 
-/// Clean-room UIControl base class for UIKit controls (UIButton, UISwitch, etc.).
-@MainActor
-open class UIControl: UIView {
-    public struct State: OptionSet, Hashable, Sendable {
-        public let rawValue: UInt
-        public init(rawValue: UInt) { self.rawValue = rawValue }
-
-        public static let normal = State([])
-        public static let highlighted = State(rawValue: 1 << 0)
-        public static let disabled = State(rawValue: 1 << 1)
-        public static let selected = State(rawValue: 1 << 2)
-        public static let focused = State(rawValue: 1 << 3)
-    }
-
-    public struct Event: OptionSet, Hashable, Sendable {
-        public let rawValue: UInt
-        public init(rawValue: UInt) { self.rawValue = rawValue }
-
-        public static let touchDown = Event(rawValue: 1 << 0)
-        public static let touchUpInside = Event(rawValue: 1 << 6)
-        public static let touchUpOutside = Event(rawValue: 1 << 7)
-        public static let valueChanged = Event(rawValue: 1 << 12)
-        public static let primaryActionTriggered = Event(rawValue: 1 << 13)
-        public static let editingChanged = Event(rawValue: 1 << 17)
-    }
-
-    open var isEnabled: Bool = true
-    open var isSelected: Bool = false
-    open var isHighlighted: Bool = false
-
-    open func addTarget(_ target: Any?, action: String, for controlEvents: UIControl.Event) {
-        _ = target
-        _ = action
-        _ = controlEvents
-    }
-
-    open func removeTarget(_ target: Any?, action: String?, for controlEvents: UIControl.Event) {
-        _ = target
-        _ = action
-        _ = controlEvents
-    }
-}
-
 /// Clean-room UIButton backed by a UILabel child.
 @MainActor
 open class UIButton: UIControl {
@@ -74,6 +31,16 @@ open class UIButton: UIControl {
         self.titleLabel = label
         super.init(frame: frame)
         addSubview(label)
+    }
+
+    open override var intrinsicContentSize: CGSize { titleLabel?.intrinsicContentSize ?? super.intrinsicContentSize }
+
+    open override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let titleLabel else { return }
+        let size = titleLabel.intrinsicContentSize
+        titleLabel.frame = CGRect(
+            x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
     }
 
     open func setTitle(_ title: String?, for state: UIControl.State) {

@@ -70,14 +70,15 @@ final class ControlParityTests: XCTestCase {
         buttons[0].triggerTap()
         XCTAssertTrue(tapped)
 
-        // Plain/automatic/borderless have clear backgrounds; bordered/prominent/glass have non-clear fills
+        // Plain/automatic/borderless have clear backgrounds; bordered/prominent have fills, glass shows what is behind it
         XCTAssertEqual(buttons[0].backgroundColor, UIColor.clear)
         XCTAssertEqual(buttons[1].backgroundColor, UIColor.clear)
         XCTAssertEqual(buttons[2].backgroundColor, UIColor.clear)
         XCTAssertNotEqual(buttons[3].backgroundColor, UIColor.clear)
         XCTAssertNotEqual(buttons[4].backgroundColor, UIColor.clear)
-        XCTAssertNotEqual(buttons[5].backgroundColor, UIColor.clear)
-        XCTAssertGreaterThan(buttons[5].layer.borderWidth, 0)
+        XCTAssertEqual(buttons[5].layer.backdropBlurSigma, Glass.regular.backdropBlurSigma)
+        XCTAssertNotNil(buttons[5].layer.backdropTint)
+        XCTAssertEqual(buttons[5].layer.glassSpecularOpacity, Glass.regular.glassSpecularOpacity)
 
         // Control sizes: large/extraLarge taller than regular, regular taller than mini/small
         let miniH = buttons[7].bounds.height
@@ -289,6 +290,28 @@ final class ControlParityTests: XCTestCase {
         // At maximum (2): minus enabled, plus disabled
         XCTAssertTrue(buttons[0].isUserInteractionEnabled)
         XCTAssertFalse(buttons[1].isUserInteractionEnabled)
+    }
+
+    /// Read from the screen of an iOS 27.2 simulator while a touch was on a UIStepper.
+    func testStepperIsDarkerUnderATouch() throws {
+        func over(_ ground: CGFloat, _ colors: UIColor?...) -> CGFloat {
+            colors.reduce(ground) { below, color in
+                guard let color = color?.cgColor else { return below }
+                return below * (1 - color.alpha) + color.components![0] * 255 * color.alpha
+            }
+        }
+        for (scheme, ground, pillLevel, pressedLevel) in [(ColorScheme.light, 255, 238, 218), (.dark, 28, 44, 24)] as [(ColorScheme, CGFloat, CGFloat, CGFloat)] {
+            let host = _UIHostingView(rootView: Stepper("Quantity", value: .constant(1), in: 0...2).environment(\.colorScheme, scheme))
+            host.frame = CGRect(x: 0, y: 0, width: 320, height: 44)
+            host.renderNow()
+            let minus = try XCTUnwrap(_collectViews(in: host, as: _OpenPeachInteractiveView.self).first)
+            let pill = try XCTUnwrap(minus.superview)
+            XCTAssertEqual(over(ground, pill.backgroundColor, minus.backgroundColor), pillLevel, accuracy: 1)
+            minus.setPressed(true)
+            XCTAssertEqual(over(ground, pill.backgroundColor, minus.backgroundColor), pressedLevel, accuracy: 1)
+            minus.setPressed(false)
+            XCTAssertEqual(over(ground, pill.backgroundColor, minus.backgroundColor), pillLevel, accuracy: 1)
+        }
     }
 
     // MARK: - ProgressView Linear, Circular, Label & Value Clamping

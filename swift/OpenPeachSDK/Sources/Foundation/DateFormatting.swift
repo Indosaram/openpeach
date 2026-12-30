@@ -117,6 +117,30 @@ open class DateFormatter: Foundation.DateFormatter, @unchecked Sendable {
         set { _customTimeStyle = newValue }
     }
 
+    /// The fields of a template in the order and with the 12-hour clock of the English texts above.
+    open override class func dateFormat(fromTemplate template: String, options: Int, locale: Locale?) -> String? {
+        func field(_ letters: String) -> String? {
+            let run = template.filter { letters.contains($0) }
+            return run.isEmpty ? nil : run
+        }
+        let weekday = field("Eec").map { $0.count > 3 ? "EEEE" : "EEE" }
+        let month = field("ML").map { String(repeating: "M", count: $0.count) }
+        let (day, year) = (field("d"), field("y"))
+        let date: String
+        if let month, month.count < 3 {
+            date = [month, day, year].compactMap { $0 }.joined(separator: "/")
+        } else {
+            let monthAndDay = [month, day].compactMap { $0 }.joined(separator: " ")
+            date = [monthAndDay, year ?? ""].filter { !$0.isEmpty }.joined(separator: day == nil ? " " : ", ")
+        }
+        let is24Hour = template.contains(where: { "Hk".contains($0) })
+        let hour = field("hHkKjJC").map { String(repeating: is24Hour ? "H" : "h", count: is24Hour ? 2 : min($0.count, 2)) }
+        var time = [hour, field("m").map { hour == nil ? $0 : "mm" }, field("s").map { _ in "ss" }].compactMap { $0 }.joined(separator: ":")
+        if hour != nil, !is24Hour, !template.contains("J") { time += " a" }
+        let all = [weekday, date.isEmpty ? nil : date, time.isEmpty ? nil : time].compactMap { $0 }
+        return all.isEmpty ? template : all.joined(separator: ", ")
+    }
+
     open override func date(from string: String) -> Date? {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }

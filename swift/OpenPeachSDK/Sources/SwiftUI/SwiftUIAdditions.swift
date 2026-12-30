@@ -302,11 +302,6 @@ public extension View {
         _TabItemModifierView(content: self, label: label())
     }
 
-    func onOpenURL(perform action: @escaping (URL) -> Void) -> Self {
-        _ = action
-        return self
-    }
-
     func sensoryFeedback<T: Equatable>(
         _ feedback: SensoryFeedback,
         trigger: T
@@ -324,23 +319,9 @@ public extension View {
         return self
     }
 
-    func minimumScaleFactor(_ factor: CGFloat) -> Self {
-        _ = factor
-        return self
-    }
-
-    func contentShape<S: Shape>(_ shape: S, eoFill: Bool = false) -> Self {
-        _ = (shape, eoFill)
-        return self
-    }
-
-    func monospacedDigit() -> Self {
-        self
-    }
-
-    func textSelection<S: TextSelectability>(_ selectability: S) -> Self {
-        _ = selectability
-        return self
+    func textSelection<S: TextSelectability>(_ selectability: S) -> _ContextModifierView<Self> {
+        let isEnabled = selectability is EnabledTextSelectability
+        return _ContextModifierView(content: self) { $0.allowsTextSelection = isEnabled }
     }
 
     func tabViewStyle<S: TabViewStyle>(_ style: S) -> _TabViewStyleModifierView<Self, S> {
@@ -377,11 +358,6 @@ public extension View {
         _ContextModifierView(content: self) { ctx in
             ctx.buttonBorderShape = shape
         }
-    }
-
-    func onSubmit(of triggers: SubmitTriggers = .text, _ action: @escaping () -> Void) -> Self {
-        _ = (triggers, action)
-        return self
     }
 }
 

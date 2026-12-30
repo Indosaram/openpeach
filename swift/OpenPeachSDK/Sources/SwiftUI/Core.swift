@@ -140,6 +140,13 @@ public struct ViewBuilder {
         TupleView((c0, c1, c2, c3, c4, c5, c6, c7, c8, c9))
     }
 
+    /// Any longer list of views.
+    public static func buildBlock<each Content: View>(
+        _ content: repeat each Content, _op: _OpenPeachInitTag = .init()
+    ) -> TupleView<(repeat each Content)> {
+        TupleView((repeat each content))
+    }
+
     public static func buildOptional<Content: View>(_ content: Content?) -> _ConditionalContent<Content, EmptyView> {
         if let content {
             return _ConditionalContent(storage: .trueContent(content))
@@ -286,6 +293,8 @@ extension App {
     @MainActor
     public static func main() {
         let app = Self()
-        _mountSwiftUIScene(app.body)
+        let application = UIApplication.shared
+        _ = application.delegate?.application(application, didFinishLaunchingWithOptions: nil)
+        _mountSwiftUIApp(app)
     }
 }

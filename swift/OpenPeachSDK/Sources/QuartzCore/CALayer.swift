@@ -195,7 +195,7 @@ open class CALayer {
     var contentDirty: Bool = false
     private var needsDisplayFlag: Bool = false
     private var needsLayoutFlag: Bool = false
-    private var isDestroyed: Bool = false
+    internal private(set) var isDestroyed: Bool = false
 
     private var animationsByKey: [String: CAAnimation] = [:]
     private var activeAnimationsByKey: [String: OPActiveAnimationRecord] = [:]
@@ -617,8 +617,31 @@ open class CALayer {
 
     private nonisolated(unsafe) static var _pendingPresentationModel: CALayer?
 
-    public convenience init() {
-        self.init(openPeachKind: UInt32(OP_KIND_LAYER))
+    public init() {
+        let registration = OPTransactionCoordinator.shared.registerNewLayer(kind: UInt32(OP_KIND_LAYER))
+        (openPeachLayerId, openPeachLayerKind, openPeachGeneration) = (registration.id, UInt32(OP_KIND_LAYER), registration.generation)
+        (isPresentationLayer, _modelLayer) = (false, nil)
+        joinTransaction(registration.inActiveTransaction)
+    }
+
+    /// For a copy of a layer: a subclass overrides it to copy its own properties. The copy looks like the
+    /// layer and has no sublayers. Presentation layers here are plain layers, so they do not come this way.
+    public init(layer: Any) {
+        let original = layer as? CALayer
+        let kind = original.map(\.copyKind) ?? UInt32(OP_KIND_LAYER)
+        let registration = OPTransactionCoordinator.shared.registerNewLayer(kind: kind)
+        (openPeachLayerId, openPeachLayerKind, openPeachGeneration) = (registration.id, kind, registration.generation)
+        (isPresentationLayer, _modelLayer) = (false, nil)
+        joinTransaction(registration.inActiveTransaction)
+        if let original { copyLook(of: original) }
+    }
+
+    private var copyKind: UInt32 { openPeachLayerKind == UInt32(OP_KIND_ROOT) ? UInt32(OP_KIND_LAYER) : openPeachLayerKind }
+
+    private func joinTransaction(_ isActive: Bool) {
+        guard isActive else { return }
+        suppressImplicitActionsUntilFlush = true
+        OPTransactionCoordinator.shared.registerInitialTransactionLayer(self)
     }
 
     public init(openPeachKind kind: UInt32) {
@@ -671,10 +694,31 @@ open class CALayer {
         self.openPeachGeneration = registration.generation
         self.isPresentationLayer = false
         self._modelLayer = nil
-        if registration.inActiveTransaction {
-            self.suppressImplicitActionsUntilFlush = true
-            OPTransactionCoordinator.shared.registerInitialTransactionLayer(self)
-        }
+        joinTransaction(registration.inActiveTransaction)
+    }
+
+    fileprivate func copyLook(of other: CALayer) {
+        contents = other.contents
+        openPeachContent = other.openPeachContent
+        (bounds, position, anchorPoint, zPosition) = (other.bounds, other.position, other.anchorPoint, other.zPosition)
+        (transform, sublayerTransform) = (other.transform, other.sublayerTransform)
+        (opacity, isHidden, backgroundColor, masksToBounds) = (other.opacity, other.isHidden, other.backgroundColor, other.masksToBounds)
+        (cornerRadius, cornerCurve, maskedCorners) = (other.cornerRadius, other.cornerCurve, other.maskedCorners)
+        (borderWidth, borderColor) = (other.borderWidth, other.borderColor)
+        (shadowColor, shadowOpacity, shadowRadius) = (other.shadowColor, other.shadowOpacity, other.shadowRadius)
+        (shadowOffset, shadowPath) = (other.shadowOffset, other.shadowPath)
+        (backdropBlurSigma, backdropTint, glassSpecularOpacity) = (other.backdropBlurSigma, other.backdropTint, other.glassSpecularOpacity)
+        (linearGradient, symbolRenderingMode, foregroundPalette) = (other.linearGradient, other.symbolRenderingMode, other.foregroundPalette)
+        (contentsRect, contentsGravity, contentsScale) = (other.contentsRect, other.contentsGravity, other.contentsScale)
+        (isDoubleSided, name) = (other.isDoubleSided, other.name)
+    }
+
+    /// A new layer tree that shows what this one shows now and does not follow it.
+    public func _openPeachStillCopy() -> CALayer {
+        let copy = self is CAShapeLayer ? CAShapeLayer(layer: self) : CALayer(layer: self)
+        copy.mask = mask?._openPeachStillCopy()
+        for sublayer in _sublayers { copy.addSublayer(sublayer._openPeachStillCopy()) }
+        return copy
     }
 
     /// Creates a non-committing presentation snapshot copy of `model`.
@@ -789,8 +833,37 @@ open class CALayer {
         return pt
     }
 
+    /// From this layer's coordinates to those around the topmost layer; nil when nothing on the way
+    /// is transformed, so that plain offsets stay free of rounding.
+    private func transformToRoot() -> CGAffineTransform? {
+        var (matrix, isPlain, next) = (CGAffineTransform.identity, true, Optional(self))
+        while let layer = next {
+            if layer.transform != .identity { isPlain = false }
+            let anchor = CGPoint(
+                x: layer.bounds.origin.x + layer.anchorPoint.x * layer.bounds.width,
+                y: layer.bounds.origin.y + layer.anchorPoint.y * layer.bounds.height)
+            matrix = matrix.concatenating(CGAffineTransform(translationX: -anchor.x, y: -anchor.y))
+                .concatenating(layer.affineTransform())
+                .concatenating(CGAffineTransform(translationX: layer.position.x, y: layer.position.y))
+            next = layer.superlayer
+        }
+        return isPlain ? nil : matrix
+    }
+
+    /// From the coordinates of `layer` to this layer's; nil when that is only an offset.
+    private func transform(from layer: CALayer) -> CGAffineTransform? {
+        let (source, target) = (layer.transformToRoot(), transformToRoot())
+        guard source != nil || target != nil else { return nil }
+        func offset(_ layer: CALayer) -> CGAffineTransform {
+            let origin = layer.originInRoot()
+            return CGAffineTransform(translationX: origin.x - layer.bounds.origin.x, y: origin.y - layer.bounds.origin.y)
+        }
+        return (source ?? offset(layer)).concatenating((target ?? offset(self)).inverted())
+    }
+
     public func convert(_ p: CGPoint, from l: CALayer?) -> CGPoint {
         guard let l else { return p }
+        if let transform = transform(from: l) { return p.applying(transform) }
         let srcOrigin = l.originInRoot()
         let dstOrigin = originInRoot()
         return CGPoint(
@@ -804,14 +877,15 @@ open class CALayer {
         return l.convert(p, from: self)
     }
 
+    /// The smallest upright rectangle around the converted one.
     public func convert(_ r: CGRect, from l: CALayer?) -> CGRect {
+        if let l, let transform = transform(from: l) { return r.applying(transform) }
         let origin = convert(r.origin, from: l)
         return CGRect(origin: origin, size: r.size)
     }
 
     public func convert(_ r: CGRect, to l: CALayer?) -> CGRect {
-        let origin = convert(r.origin, to: l)
-        return CGRect(origin: origin, size: r.size)
+        l?.convert(r, from: self) ?? r
     }
 
     // MARK: Layout & Display
@@ -1455,8 +1529,15 @@ open class CAShapeLayer: CALayer {
     public var lineDashPhase: CGFloat = 0 { didSet { markContentDirty() } }
     public var lineDashPattern: [CGFloat]? = nil { didSet { markContentDirty() } }
 
-    public convenience init() {
-        self.init(openPeachKind: UInt32(OP_KIND_SHAPE))
+    public override init() { super.init(openPeachKind: UInt32(OP_KIND_SHAPE)) }
+
+    public override init(layer: Any) {
+        super.init(layer: layer)
+        guard let other = layer as? CAShapeLayer else { return }
+        (path, fillColor, strokeColor, lineWidth) = (other.path, other.fillColor, other.strokeColor, other.lineWidth)
+        (fillRule, lineCap, lineJoin, miterLimit) = (other.fillRule, other.lineCap, other.lineJoin, other.miterLimit)
+        (strokeStart, strokeEnd) = (other.strokeStart, other.strokeEnd)
+        (lineDashPhase, lineDashPattern) = (other.lineDashPhase, other.lineDashPattern)
     }
 
     public override init(openPeachKind kind: UInt32) {

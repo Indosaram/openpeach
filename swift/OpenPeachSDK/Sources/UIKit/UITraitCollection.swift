@@ -29,6 +29,12 @@ public enum UIUserInterfaceLevel: Int, Sendable {
     case elevated = 1
 }
 
+public enum UIAccessibilityContrast: Int, Sendable {
+    case unspecified = -1
+    case normal = 0
+    case high = 1
+}
+
 public enum UIUserInterfaceSizeClass: Int, Sendable {
     case unspecified = 0
     case compact = 1
@@ -42,6 +48,7 @@ public final class UITraitCollection: Equatable, Hashable, @unchecked Sendable {
     public let displayScale: CGFloat
     public let horizontalSizeClass: UIUserInterfaceSizeClass
     public let verticalSizeClass: UIUserInterfaceSizeClass
+    public let accessibilityContrast: UIAccessibilityContrast
 
     public convenience init() {
         self.init(
@@ -92,6 +99,13 @@ public final class UITraitCollection: Equatable, Hashable, @unchecked Sendable {
         )
     }
 
+    public convenience init(accessibilityContrast: UIAccessibilityContrast) {
+        self.init(
+            style: .unspecified, idiom: .unspecified, level: .unspecified, scale: 0,
+            horizontal: .unspecified, vertical: .unspecified, contrast: accessibilityContrast
+        )
+    }
+
     /// Later collections override the specified traits of earlier ones, as in UIKit.
     public convenience init(traitsFrom collections: [UITraitCollection]) {
         var style = UIUserInterfaceStyle.unspecified
@@ -100,6 +114,7 @@ public final class UITraitCollection: Equatable, Hashable, @unchecked Sendable {
         var scale: CGFloat = 0
         var horizontal = UIUserInterfaceSizeClass.unspecified
         var vertical = UIUserInterfaceSizeClass.unspecified
+        var contrast = UIAccessibilityContrast.unspecified
         for collection in collections {
             if collection.userInterfaceStyle != .unspecified { style = collection.userInterfaceStyle }
             if collection.userInterfaceIdiom != .unspecified { idiom = collection.userInterfaceIdiom }
@@ -107,13 +122,16 @@ public final class UITraitCollection: Equatable, Hashable, @unchecked Sendable {
             if collection.displayScale != 0 { scale = collection.displayScale }
             if collection.horizontalSizeClass != .unspecified { horizontal = collection.horizontalSizeClass }
             if collection.verticalSizeClass != .unspecified { vertical = collection.verticalSizeClass }
+            if collection.accessibilityContrast != .unspecified { contrast = collection.accessibilityContrast }
         }
-        self.init(style: style, idiom: idiom, level: level, scale: scale, horizontal: horizontal, vertical: vertical)
+        self.init(
+            style: style, idiom: idiom, level: level, scale: scale, horizontal: horizontal, vertical: vertical, contrast: contrast)
     }
 
     init(
         style: UIUserInterfaceStyle, idiom: UIUserInterfaceIdiom, level: UIUserInterfaceLevel, scale: CGFloat,
-        horizontal: UIUserInterfaceSizeClass, vertical: UIUserInterfaceSizeClass
+        horizontal: UIUserInterfaceSizeClass, vertical: UIUserInterfaceSizeClass,
+        contrast: UIAccessibilityContrast = .unspecified
     ) {
         userInterfaceStyle = style
         userInterfaceIdiom = idiom
@@ -121,6 +139,7 @@ public final class UITraitCollection: Equatable, Hashable, @unchecked Sendable {
         displayScale = scale
         horizontalSizeClass = horizontal
         verticalSizeClass = vertical
+        accessibilityContrast = contrast
     }
 
     public func containsTraits(in collection: UITraitCollection?) -> Bool {
@@ -131,12 +150,14 @@ public final class UITraitCollection: Equatable, Hashable, @unchecked Sendable {
             && (collection.displayScale == 0 || collection.displayScale == displayScale)
             && (collection.horizontalSizeClass == .unspecified || collection.horizontalSizeClass == horizontalSizeClass)
             && (collection.verticalSizeClass == .unspecified || collection.verticalSizeClass == verticalSizeClass)
+            && (collection.accessibilityContrast == .unspecified || collection.accessibilityContrast == accessibilityContrast)
     }
 
-    /// Dynamic colors resolve from style and level only.
+    /// Dynamic colors resolve from style, level and contrast only.
     public func hasDifferentColorAppearance(comparedTo other: UITraitCollection?) -> Bool {
         guard let other else { return true }
         return userInterfaceStyle != other.userInterfaceStyle || userInterfaceLevel != other.userInterfaceLevel
+            || accessibilityContrast != other.accessibilityContrast
     }
 
     nonisolated(unsafe) private static var currentStack: [UITraitCollection] = []
@@ -161,6 +182,7 @@ public final class UITraitCollection: Equatable, Hashable, @unchecked Sendable {
         lhs.userInterfaceStyle == rhs.userInterfaceStyle && lhs.userInterfaceIdiom == rhs.userInterfaceIdiom
             && lhs.userInterfaceLevel == rhs.userInterfaceLevel && lhs.displayScale == rhs.displayScale
             && lhs.horizontalSizeClass == rhs.horizontalSizeClass && lhs.verticalSizeClass == rhs.verticalSizeClass
+            && lhs.accessibilityContrast == rhs.accessibilityContrast
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -170,6 +192,7 @@ public final class UITraitCollection: Equatable, Hashable, @unchecked Sendable {
         hasher.combine(displayScale)
         hasher.combine(horizontalSizeClass)
         hasher.combine(verticalSizeClass)
+        hasher.combine(accessibilityContrast)
     }
 }
 

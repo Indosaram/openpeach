@@ -72,6 +72,17 @@ open class UIFont: CTFont, Equatable, Hashable, @unchecked Sendable {
         self.init(_family: fontName, size: fontSize, weight: Weight.regular.rawValue, traits: 0)
     }
 
+    /// `Font.custom(_:size:)` with the weight and traits SwiftUI's font modifiers add to it.
+    public class func _openPeachCustomFont(
+        name: String, size: CGFloat, weight: Weight, isItalic: Bool, isMonospacedDigit: Bool
+    ) -> UIFont {
+        UIFont(
+            _family: name, size: size, weight: weight.rawValue,
+            traits: (isItalic ? UInt32(OP_FONT_TRAIT_ITALIC) : 0)
+                | (isMonospacedDigit ? UInt32(OP_FONT_TRAIT_MONOSPACED_DIGIT) : 0)
+        )
+    }
+
     public class func systemFont(ofSize fontSize: CGFloat) -> UIFont {
         UIFont(_family: "", size: fontSize, weight: Weight.regular.rawValue, traits: 0)
     }
@@ -137,22 +148,27 @@ open class UIFont: CTFont, Equatable, Hashable, @unchecked Sendable {
     }
 
     open var fontName: String {
-        if !_family.isEmpty {
-            return _family
+        let design: String
+        switch _family {
+        case "": design = ".SFUI"
+        // Printed by iOS 27.2 for the regular weight.
+        case "SF Mono": design = ".AppleSystemUIFontMonospaced"
+        case "SF Pro Rounded": design = ".AppleSystemUIFontRounded"
+        default: return _family
         }
         if (_traits & UInt32(OP_FONT_TRAIT_ITALIC)) != 0 {
-            return ".SFUI-RegularItalic"
+            return "\(design)-RegularItalic"
         }
         if _weight >= Weight.bold.rawValue {
-            return ".SFUI-Bold"
+            return "\(design)-Bold"
         }
         if _weight >= Weight.semibold.rawValue {
-            return ".SFUI-Semibold"
+            return "\(design)-Semibold"
         }
         if _weight >= Weight.medium.rawValue {
-            return ".SFUI-Medium"
+            return "\(design)-Medium"
         }
-        return ".SFUI-Regular"
+        return "\(design)-Regular"
     }
 
     open var pointSize: CGFloat { _size }

@@ -1,0 +1,4 @@
+module COpenPeachBoringSSL {
+    header "COpenPeachBoringSSL.h"
+    export *
+}

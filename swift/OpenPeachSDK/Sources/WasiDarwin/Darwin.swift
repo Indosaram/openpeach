@@ -1,4 +1,7 @@
 #if os(WASI)
+#if canImport(OpenPeachMach)
+@_exported import OpenPeachMach
+#endif
 @_exported import WASILibc
 import Foundation
 
@@ -8,6 +11,15 @@ public let NI_NUMERICHOST: Int32 = 2
 
 public extension sockaddr {
     var sa_len: UInt8 { 16 }
+}
+
+/// There is no kernel with settings to ask, so every name is unknown (ENOENT).
+public func sysctlbyname(
+    _ name: UnsafePointer<CChar>?, _ oldp: UnsafeMutableRawPointer?, _ oldlenp: UnsafeMutablePointer<Int>?,
+    _ newp: UnsafeMutableRawPointer?, _ newlen: Int
+) -> Int32 {
+    errno = ENOENT
+    return -1
 }
 
 public func getifaddrs(_ ifap: UnsafeMutablePointer<UnsafeMutablePointer<ifaddrs>?>?) -> Int32 {

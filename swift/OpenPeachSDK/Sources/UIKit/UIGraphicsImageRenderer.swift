@@ -50,17 +50,29 @@ open class UIGraphicsImageRenderer {
         self.format = format
     }
 
+    /// Images are drawn by the engine from their files, so a drawing is either one image filling it or
+    /// shapes; an image among other things is left out.
     open func image(actions: (UIGraphicsImageRendererContext) -> Void) -> UIImage {
         let cg = CGContext(openPeachRecordingWithBounds: bounds)
         let ctx = UIGraphicsImageRendererContext(cgContext: cg, format: format)
         UIGraphicsPushContext(cg)
         actions(ctx)
         UIGraphicsPopContext()
+        if cg.recordedShapes.isEmpty, cg._drawnImages.count == 1, let only = cg._drawnImages.first, only.rect == bounds,
+            let image = only.image as? UIImage {
+            return image._resized(to: bounds.size)
+        }
         let resolvedScale = format.scale > 0 ? format.scale : UIScreen.main.scale
         return UIImage(
             openPeachRecordedShapes: cg.recordedShapes,
             size: bounds.size,
             scale: resolvedScale
         )
+    }
+
+    /// Only an image that already is a PNG file has bytes to give: pixels stay on the engine's side.
+    open func pngData(actions: (UIGraphicsImageRendererContext) -> Void) -> Data { image(actions: actions).pngData() ?? Data() }
+    open func jpegData(withCompressionQuality compressionQuality: CGFloat, actions: (UIGraphicsImageRendererContext) -> Void) -> Data {
+        image(actions: actions).jpegData(compressionQuality: compressionQuality) ?? Data()
     }
 }

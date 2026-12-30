@@ -10,6 +10,8 @@ import XCTest
 
 // MARK: - Deterministic Host Commit Capture for Reconciliation Tests
 
+nonisolated(unsafe) private var reconScreen = op_screen_metrics_t()
+
 private final class ReconTestHostState: @unchecked Sendable {
     static let shared = ReconTestHostState()
     var hostTable = op_host_imports_t()
@@ -357,6 +359,85 @@ final class HostingReconciliationTests: XCTestCase {
         CADisplayLink._resetForTesting()
         _OpenPeachAnimationTransactionStack.shared.resetForTesting()
         ReconTestHostState.shared.commits.removeAll()
+    }
+
+    @MainActor
+    func testASwitchOfTheScreenStyleDrawsAgain() {
+        let state = ReconTestHostState.shared
+        defer {
+            state.hostTable.screen_metrics = nil
+            withUnsafePointer(to: &state.hostTable) { op_host_set_imports($0) }
+            op_screen_did_change()
+        }
+        func show(_ style: Int32) {
+            reconScreen = op_screen_metrics_t()
+            (reconScreen.width, reconScreen.height, reconScreen.scale) = (400, 800, 3)
+            reconScreen.user_interface_style = UInt32(style)
+            state.hostTable.screen_metrics = { out in
+                out?.pointee = reconScreen
+                return Int32(OP_STATUS_OK)
+            }
+            withUnsafePointer(to: &state.hostTable) { op_host_set_imports($0) }
+            op_screen_did_change()
+        }
+        show(OP_STYLE_LIGHT)
+        let host = UIHostingController(rootView: Text("Word").foregroundStyle(.secondary))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        for (style, traits) in [(OP_STYLE_LIGHT, UIUserInterfaceStyle.light), (OP_STYLE_DARK, .dark), (OP_STYLE_LIGHT, .light)] {
+            show(style)
+            window.layoutIfNeeded()
+            // A text is drawn with the color of the moment, so only another render changes it.
+            XCTAssertEqual(
+                label("Word", in: host.view)?.textColor,
+                UIColor.secondaryLabel.resolvedColor(with: UITraitCollection(userInterfaceStyle: traits)))
+        }
+    }
+
+    @MainActor
+    func testColorSchemeFollowsTheTraitsAndThePreference() {
+        struct SchemeProbe: View, _OpenPeachPrimitiveRenderable {
+            typealias Body = Never
+            var body: Never { fatalError() }
+            let seen: (ColorScheme, UIView) -> Void
+            @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+                let (view, _) = context.reuseOrCreateView(as: UIView.self) { UIView() }
+                seen(context.environment.colorScheme, view)
+                return _RenderedNode(view: view, size: CGSize(width: 10, height: 10))
+            }
+        }
+        var seen: ColorScheme?
+        var ownView: UIView?
+        func swatch(preferring scheme: ColorScheme?) -> some View {
+            VStack {
+                SchemeProbe { value, _ in seen = value }
+                SchemeProbe { _, view in ownView = view }.environment(\.colorScheme, .dark)
+            }
+            .preferredColorScheme(scheme)
+        }
+        let host = UIHostingController(rootView: swatch(preferring: nil))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        let pass = { for _ in 0..<2 { host.view.setNeedsLayout(); host.view.layoutIfNeeded() } }
+        pass()
+        XCTAssertEqual(seen, .light)
+        // The part of the tree with a scheme of its own resolves its colors for that one.
+        XCTAssertEqual(ownView?.traitCollection.userInterfaceStyle, .dark)
+
+        window.overrideUserInterfaceStyle = .dark
+        pass()
+        XCTAssertEqual(seen, .dark)
+
+        window.overrideUserInterfaceStyle = .light
+        host.rootView = swatch(preferring: .dark)
+        pass()
+        XCTAssertEqual(host.view.traitCollection.userInterfaceStyle, .dark)
+        XCTAssertEqual(seen, .dark)
+        host.rootView = swatch(preferring: nil)
+        pass()
+        XCTAssertEqual(seen, .light)
     }
 
     override func tearDown() {

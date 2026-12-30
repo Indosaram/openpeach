@@ -1020,7 +1020,7 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
 
     public func resolve(_ text: Text) -> ResolvedText {
         var font = text.fontOverride ?? .body
-        if text.isBold { font = font.bold() }
+        if let weight = text.weight { font = font.weight(weight) }
         if text.isItalic { font = font.italic() }
         let color = text.foregroundColorOverride ?? .label
         var traits: UInt32 = 0

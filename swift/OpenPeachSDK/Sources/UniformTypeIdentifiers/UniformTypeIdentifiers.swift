@@ -260,7 +260,9 @@ public extension UTType {
     static let wav = UTType(exportedAs: "com.microsoft.waveform-audio")
     static let mpeg4Audio = UTType(exportedAs: "public.mpeg-4-audio")
 
+    static let audiovisualContent = UTType(exportedAs: "public.audiovisual-content")
     static let movie = UTType(exportedAs: "public.movie")
+    static let video = UTType(exportedAs: "public.video")
     static let mpeg4Movie = UTType(exportedAs: "public.mpeg-4")
     static let quickTimeMovie = UTType(exportedAs: "com.apple.quicktime-movie")
 
@@ -324,12 +326,14 @@ private enum UTTypeRegistry {
 
         UTTypeMetadata(identifier: "com.adobe.pdf", supertypes: ["public.data", "public.composite-content"], filenameExtensions: ["pdf"], mimeTypes: ["application/pdf"], localizedDescription: "PDF Document"),
 
-        UTTypeMetadata(identifier: "public.audio", supertypes: ["public.data", "public.content"], filenameExtensions: [], mimeTypes: [], localizedDescription: "Audio"),
+        UTTypeMetadata(identifier: "public.audiovisual-content", supertypes: ["public.data", "public.content"], filenameExtensions: [], mimeTypes: [], localizedDescription: "Audiovisual Content"),
+        UTTypeMetadata(identifier: "public.video", supertypes: ["public.movie"], filenameExtensions: [], mimeTypes: [], localizedDescription: "video"),
+        UTTypeMetadata(identifier: "public.audio", supertypes: ["public.audiovisual-content"], filenameExtensions: [], mimeTypes: [], localizedDescription: "Audio"),
         UTTypeMetadata(identifier: "public.mp3", supertypes: ["public.audio"], filenameExtensions: ["mp3"], mimeTypes: ["audio/mpeg"], localizedDescription: "MP3 Audio"),
         UTTypeMetadata(identifier: "com.microsoft.waveform-audio", supertypes: ["public.audio"], filenameExtensions: ["wav"], mimeTypes: ["audio/wav"], localizedDescription: "WAV Audio"),
         UTTypeMetadata(identifier: "public.mpeg-4-audio", supertypes: ["public.audio"], filenameExtensions: ["m4a"], mimeTypes: ["audio/mp4"], localizedDescription: "MPEG-4 Audio"),
 
-        UTTypeMetadata(identifier: "public.movie", supertypes: ["public.data", "public.content"], filenameExtensions: [], mimeTypes: [], localizedDescription: "Movie"),
+        UTTypeMetadata(identifier: "public.movie", supertypes: ["public.audiovisual-content"], filenameExtensions: [], mimeTypes: [], localizedDescription: "Movie"),
         UTTypeMetadata(identifier: "public.mpeg-4", supertypes: ["public.movie"], filenameExtensions: ["mp4"], mimeTypes: ["video/mp4"], localizedDescription: "MPEG-4 Movie"),
         UTTypeMetadata(identifier: "com.apple.quicktime-movie", supertypes: ["public.movie"], filenameExtensions: ["mov"], mimeTypes: ["video/quicktime"], localizedDescription: "QuickTime Movie"),
 

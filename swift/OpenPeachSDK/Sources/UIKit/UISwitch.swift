@@ -4,7 +4,7 @@ import QuartzCore
 
 /// Clean-room `UISwitch` backed by a capsule track `CALayer` and circular thumb `CALayer`.
 @MainActor
-open class UISwitch: UIView {
+open class UISwitch: UIControl {
     public static let defaultSize = CGSize(width: 63, height: 28)
     private static let thumbInset: CGFloat = 2
 
@@ -34,7 +34,7 @@ open class UISwitch: UIView {
         didSet { _updateAppearance() }
     }
 
-    open var isEnabled: Bool = true {
+    open override var isEnabled: Bool {
         didSet {
             isUserInteractionEnabled = isEnabled
             alpha = isEnabled ? 1.0 : 0.5
@@ -116,6 +116,7 @@ open class UISwitch: UIView {
         guard isEnabled else { return }
         setOn(!_isOn, animated: animated)
         onValueChanged?(self)
+        sendActions(for: .valueChanged)
     }
 
     // MARK: - Sizing & Layout

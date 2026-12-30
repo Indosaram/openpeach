@@ -1,6 +1,8 @@
-import Foundation
+@_exported import CoreTransferable
+import OpenPeachFoundation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 #if os(WASI)
 import WASILibc
 #endif
@@ -43,7 +45,8 @@ public struct PhotosPickerItem: Equatable, Hashable, Sendable, Identifiable {
     public let mimeType: String
     public let width: Int
     public let height: Int
-    public let supportedContentTypes: [String]
+    /// The item's own type first, then the types it conforms to that were named.
+    public let supportedContentTypes: [UTType]
     private let rawBytes: Data?
 
     public var id: String {
@@ -58,7 +61,7 @@ public struct PhotosPickerItem: Equatable, Hashable, Sendable, Identifiable {
         width: Int = 0,
         height: Int = 0,
         data: Data? = nil,
-        supportedContentTypes: [String] = ["public.png", "public.image"]
+        supportedContentTypes: [String]? = nil
     ) {
         self.itemIdentifier = itemIdentifier
         self.uri = uri
@@ -67,7 +70,11 @@ public struct PhotosPickerItem: Equatable, Hashable, Sendable, Identifiable {
         self.width = width
         self.height = height
         self.rawBytes = data
-        self.supportedContentTypes = supportedContentTypes
+        if let supportedContentTypes {
+            self.supportedContentTypes = supportedContentTypes.compactMap { UTType($0) }
+        } else {
+            self.supportedContentTypes = UTType(mimeType: mimeType).map { [$0] } ?? [mimeType.hasPrefix("video/") ? .movie : .image]
+        }
     }
 
     public func loadTransferableDataSync() -> Data? {
@@ -81,7 +88,12 @@ public struct PhotosPickerItem: Equatable, Hashable, Sendable, Identifiable {
         if T.self == String.self {
             return (uri ?? fileName) as? T
         }
-        return nil
+        guard let type = T.self as? any Transferable.Type, let rawBytes else { return nil }
+        return try await read(type, rawBytes) as? T
+    }
+
+    private func read<Item: Transferable>(_ type: Item.Type, _ data: Data) async throws -> Item? {
+        try await Item._read(data, types: supportedContentTypes, fileName: fileName)
     }
 }
 
@@ -275,5 +287,45 @@ public struct PhotosPicker<LabelView: View>: View {
         } label: {
             label
         }
+    }
+}
+
+// MARK: - View modifiers
+
+public struct PhotosPickerSelectionBehavior: Hashable, Sendable {
+    let isOrdered: Bool
+    public static let `default` = PhotosPickerSelectionBehavior(isOrdered: false)
+    public static let ordered = PhotosPickerSelectionBehavior(isOrdered: true)
+}
+
+private struct PhotosPickerPresenter: ViewModifier {
+    @Binding var isPresented: Bool
+    let limit: Int?
+    let filter: PHPickerFilter?
+    let picked: ([PhotosPickerItem]) -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: isPresented) { _, shows in
+            guard shows else { return }
+            let answer = PhotosPickerHostBridge.pick(matching: filter, maxSelectionCount: limit)
+            isPresented = false
+            if !answer.canceled { picked(answer.items) }
+        }
+    }
+}
+
+public extension View {
+    /// Opens the host's picker. Cancelling leaves the selection as it was.
+    func photosPicker(
+        isPresented: Binding<Bool>, selection: Binding<[PhotosPickerItem]>, maxSelectionCount: Int? = nil,
+        selectionBehavior: PhotosPickerSelectionBehavior = .default, matching filter: PHPickerFilter? = nil
+    ) -> some View {
+        modifier(PhotosPickerPresenter(isPresented: isPresented, limit: maxSelectionCount, filter: filter) { selection.wrappedValue = $0 })
+    }
+
+    func photosPicker(
+        isPresented: Binding<Bool>, selection: Binding<PhotosPickerItem?>, matching filter: PHPickerFilter? = nil
+    ) -> some View {
+        modifier(PhotosPickerPresenter(isPresented: isPresented, limit: 1, filter: filter) { selection.wrappedValue = $0.first })
     }
 }
