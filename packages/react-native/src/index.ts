@@ -1021,16 +1021,49 @@ export interface FlatListProps<ItemT> {
   viewportHeight?: number;
   viewportWidth?: number;
   overscan?: number;
+  windowSize?: number;
+  initialNumToRender?: number;
+  numColumns?: number;
+  inverted?: boolean;
   virtualized?: boolean;
   horizontal?: boolean;
   scrollOffset?: number;
-  onScroll?: (offset: number) => void;
+  onScroll?: (event: any) => void;
   style?: StyleProp<SceneStyle>;
   contentContainerStyle?: StyleProp<SceneStyle>;
   ListHeaderComponent?: SceneNode | (() => SceneNode | null) | null;
   ListFooterComponent?: SceneNode | (() => SceneNode | null) | null;
   ListEmptyComponent?: SceneNode | (() => SceneNode | null) | null;
   ItemSeparatorComponent?: () => SceneNode;
+}
+
+function extractScrollOffsetFromEvent(event: unknown, horizontal: boolean): number | null {
+  if (typeof event === 'number' && Number.isFinite(event)) {
+    return event;
+  }
+  if (event && typeof event === 'object') {
+    const rec = event as {
+      nativeEvent?: { contentOffset?: { x?: unknown; y?: unknown } };
+      contentOffset?: { x?: unknown; y?: unknown };
+    };
+    const co = rec.nativeEvent?.contentOffset ?? rec.contentOffset;
+    if (co && typeof co === 'object') {
+      const val = horizontal ? co.x : co.y;
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+function extractReactElementExtent(node: React.ReactNode, horizontal: boolean): number {
+  if (!React.isValidElement(node)) return 0;
+  const nodeProps = node.props as { style?: StyleProp<SceneStyle> } | null | undefined;
+  if (!nodeProps?.style) return 0;
+  const resolved = resolveStyle(nodeProps.style);
+  const dim = horizontal ? resolved.width : resolved.height;
+  return typeof dim === 'number' && dim > 0 ? dim : 0;
 }
 
 function resolveOptionalComponent(
@@ -1056,16 +1089,98 @@ function resolveOptionalReactComponent(
 
 export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
   if (isInsideReactRender()) {
+    const [scrollOffsetState, setScrollOffset] = React.useState<number>(props.scrollOffset ?? 0);
+    const lastPropScrollOffsetRef = React.useRef<number | undefined>(props.scrollOffset);
+    if (props.scrollOffset !== lastPropScrollOffsetRef.current) {
+      lastPropScrollOffsetRef.current = props.scrollOffset;
+      const nextPropOffset = props.scrollOffset ?? 0;
+      if (nextPropOffset !== scrollOffsetState) {
+        setScrollOffset(nextPropOffset);
+      }
+    }
+    const effectiveScrollOffset = scrollOffsetState;
+
+    const inferredItemSizeRef = React.useRef<number | null>(null);
+    const onScrollRef = React.useRef(props.onScroll);
+    onScrollRef.current = props.onScroll;
+
+    const windowStateRef = React.useRef<{
+      active: boolean;
+      horizontal: boolean;
+      itemCount: number;
+      viewportSize: number;
+      itemSize: number;
+      gap: number;
+      overscan: number;
+      headerSize: number;
+      startIndex: number;
+      endIndex: number;
+    }>({
+      active: false,
+      horizontal: false,
+      itemCount: 0,
+      viewportSize: 0,
+      itemSize: 56,
+      gap: 0,
+      overscan: 128,
+      headerSize: 0,
+      startIndex: 0,
+      endIndex: -1,
+    });
+
+    const handleScroll = React.useCallback((event: unknown) => {
+      onScrollRef.current?.(event);
+      const st = windowStateRef.current;
+      if (!st.active) return;
+      const nextOffset = extractScrollOffsetFromEvent(event, st.horizontal);
+      if (nextOffset === null) return;
+      const nextWin = computeVirtualWindow({
+        itemCount: st.itemCount,
+        scrollOffset: nextOffset,
+        viewportSize: st.viewportSize,
+        itemSize: st.itemSize,
+        gap: st.gap,
+        overscan: st.overscan,
+        headerSize: st.headerSize,
+      });
+      if (nextWin.startIndex !== st.startIndex || nextWin.endIndex !== st.endIndex) {
+        setScrollOffset(nextOffset);
+      }
+    }, []);
+
     const reactChildren: React.ReactNode[] = [];
+    const data = props.data ?? [];
+    const resolvedStyle = resolveStyle(props.style);
+    const resolvedContentStyle = resolveStyle(props.contentContainerStyle);
+    const horizontal = Boolean(props.horizontal);
+    const unsupportedLayout =
+      (props.numColumns != null && props.numColumns > 1) || props.inverted === true;
+    const virtualized = props.virtualized !== false && !unsupportedLayout;
+    const viewportSize = horizontal
+      ? (props.viewportWidth ??
+          (typeof resolvedStyle.width === 'number' && resolvedStyle.width > 0
+            ? resolvedStyle.width
+            : currentWindowSize().width))
+      : (props.viewportHeight ??
+          (typeof resolvedStyle.height === 'number' && resolvedStyle.height > 0
+            ? resolvedStyle.height
+            : currentWindowSize().height));
+    const overscan =
+      props.overscan ??
+      (typeof props.windowSize === 'number' && props.windowSize > 0
+        ? Math.max(0, ((props.windowSize - 1) / 2) * viewportSize)
+        : 128);
 
     const header = resolveOptionalReactComponent(props.ListHeaderComponent, '__header__');
     if (header) reactChildren.push(header);
+    const headerSize = extractReactElementExtent(header, horizontal);
 
-    const data = props.data ?? [];
     if (data.length === 0) {
+      windowStateRef.current.active = false;
       const empty = resolveOptionalReactComponent(props.ListEmptyComponent, '__empty__');
       if (empty) reactChildren.push(empty);
-    } else {
+    } else if (!virtualized) {
+      windowStateRef.current.active = false;
       data.forEach((item, index) => {
         const rendered = props.renderItem({ item, index }) as unknown as React.ReactNode;
         const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
@@ -1084,6 +1199,117 @@ export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
           );
         }
       });
+    } else {
+      let peekedZero: React.ReactNode | undefined;
+      let itemSize: number;
+      if (typeof props.estimatedItemSize === 'number' && props.estimatedItemSize > 0) {
+        itemSize = props.estimatedItemSize;
+      } else if (props.getItemLayout) {
+        const sample0 = props.getItemLayout(data, 0);
+        itemSize = sample0 && sample0.length > 0 ? sample0.length : 56;
+      } else if (inferredItemSizeRef.current !== null) {
+        itemSize = inferredItemSizeRef.current;
+      } else {
+        peekedZero = props.renderItem({ item: data[0]!, index: 0 }) as unknown as React.ReactNode;
+        const dim = extractReactElementExtent(peekedZero, horizontal);
+        itemSize = dim > 0 ? dim : 56;
+        inferredItemSizeRef.current = itemSize;
+      }
+
+      const baseGap = Number(resolvedContentStyle.gap ?? resolvedStyle.gap ?? 0) || 0;
+      const sepSize = props.ItemSeparatorComponent ? 1 : 0;
+      const gap = baseGap + sepSize;
+
+      const win = computeVirtualWindow({
+        itemCount: data.length,
+        scrollOffset: effectiveScrollOffset,
+        viewportSize,
+        itemSize,
+        gap,
+        overscan,
+        headerSize,
+      });
+
+      let startIndex = win.startIndex;
+      let endIndex = win.endIndex;
+      const leadingSpacerSize = win.leadingSpacerSize;
+      let trailingSpacerSize = win.trailingSpacerSize;
+
+      if (
+        typeof props.initialNumToRender === 'number' &&
+        props.initialNumToRender > 0 &&
+        effectiveScrollOffset <= 0 &&
+        startIndex === 0
+      ) {
+        const minEnd = Math.min(data.length - 1, Math.floor(props.initialNumToRender) - 1);
+        if (minEnd > endIndex) {
+          endIndex = minEnd;
+          const stride = itemSize + gap;
+          const totalItemsExtent = data.length * itemSize + Math.max(0, data.length - 1) * gap;
+          const renderedEndOffset = endIndex * stride + itemSize;
+          trailingSpacerSize = Math.max(0, totalItemsExtent - renderedEndOffset);
+        }
+      }
+
+      windowStateRef.current = {
+        active: true,
+        horizontal,
+        itemCount: data.length,
+        viewportSize,
+        itemSize,
+        gap,
+        overscan,
+        headerSize,
+        startIndex,
+        endIndex,
+      };
+
+      if (leadingSpacerSize > 0) {
+        reactChildren.push(
+          React.createElement('View', {
+            key: '__virtual_leading_spacer',
+            style: horizontal
+              ? { width: leadingSpacerSize, height: 1, flexShrink: 0 }
+              : { height: leadingSpacerSize, flexShrink: 0 },
+          })
+        );
+      }
+
+      if (endIndex >= startIndex) {
+        for (let index = startIndex; index <= endIndex; index++) {
+          const item = data[index]!;
+          const rendered =
+            index === 0 && peekedZero !== undefined
+              ? peekedZero
+              : (props.renderItem({ item, index }) as unknown as React.ReactNode);
+          const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
+          if (React.isValidElement(rendered)) {
+            reactChildren.push(
+              rendered.key != null ? rendered : React.cloneElement(rendered, { key })
+            );
+          } else {
+            reactChildren.push(React.createElement(React.Fragment, { key }, rendered));
+          }
+          if (props.ItemSeparatorComponent && index < endIndex) {
+            reactChildren.push(
+              React.createElement(props.ItemSeparatorComponent as unknown as React.ComponentType, {
+                key: `__sep_${key}`,
+              })
+            );
+          }
+        }
+      }
+
+      if (trailingSpacerSize > 0) {
+        reactChildren.push(
+          React.createElement('View', {
+            key: '__virtual_trailing_spacer',
+            style: horizontal
+              ? { width: trailingSpacerSize, height: 1, flexShrink: 0 }
+              : { height: trailingSpacerSize, flexShrink: 0 },
+          })
+        );
+      }
     }
 
     const footer = resolveOptionalReactComponent(props.ListFooterComponent, '__footer__');
@@ -1094,7 +1320,8 @@ export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
       {
         testID: props.testID,
         horizontal: props.horizontal,
-        scrollOffset: props.scrollOffset ?? 0,
+        scrollOffset: effectiveScrollOffset,
+        onScroll: handleScroll,
         accessibilityRole: 'list',
         style: props.style,
         contentContainerStyle: props.contentContainerStyle,
