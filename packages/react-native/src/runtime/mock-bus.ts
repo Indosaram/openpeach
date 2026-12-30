@@ -416,9 +416,9 @@ function createDefaultNetworkState(): MockNetworkState {
 
 function createDefaultSensors(): Record<SensorType, SensorReading> {
   return {
-    accelerometer: { x: 0, y: 0, z: -1, intervalMs: 100, timestamp: 0 },
-    gyroscope: { x: 0, y: 0, z: 0, intervalMs: 100, timestamp: 0 },
-    magnetometer: { x: 0, y: 0, z: 0, intervalMs: 100, timestamp: 0 },
+    accelerometer: Object.freeze({ x: 0, y: 0, z: -1, intervalMs: 100, timestamp: 0 }),
+    gyroscope: Object.freeze({ x: 0, y: 0, z: 0, intervalMs: 100, timestamp: 0 }),
+    magnetometer: Object.freeze({ x: 0, y: 0, z: 0, intervalMs: 100, timestamp: 0 }),
   };
 }
 
@@ -480,45 +480,124 @@ export class MockBridgeBus {
   private blePeripheralListeners = new Set<BlePeripheralListener>();
   private bleNotifyListeners = new Set<BleNotifyListener>();
 
+  // Lazily-built immutable per-channel snapshot caches (structural sharing)
+  private stateSnap: MockBridgeState | null = null;
+  private permissionsSnap: Record<BridgePermissionKey, BridgePermissionValue> | null = null;
+  private locationSnap: MockLocationOverride | null = null;
+  private imagePickerAssetsSnap: ImagePickerAsset[] | null = null;
+  private loadedFontsSnap: string[] | null = null;
+  private cameraFrameSnap: MockCameraFrame | null = null;
+  private mediaSnap: MockMediaState | null = null;
+  private notificationsSnap: MockNotificationPayload[] | null = null;
+  private hapticLogSnap: MockHapticEvent[] | null = null;
+  private shareLogSnap: MockShareEntry[] | null = null;
+  private networkSnap: MockNetworkState | null = null;
+  private sensorsSnap: Record<SensorType, SensorReading> | null = null;
+  private blePeripheralsSnap: MockBlePeripheral[] | null = null;
+  private stateListenersSnap: MockBridgeStateListener[] | null = null;
+
+  private invalidateAllSnapshots(): void {
+    this.stateSnap = null;
+    this.permissionsSnap = null;
+    this.locationSnap = null;
+    this.imagePickerAssetsSnap = null;
+    this.loadedFontsSnap = null;
+    this.cameraFrameSnap = null;
+    this.mediaSnap = null;
+    this.notificationsSnap = null;
+    this.hapticLogSnap = null;
+    this.shareLogSnap = null;
+    this.networkSnap = null;
+    this.sensorsSnap = null;
+    this.blePeripheralsSnap = null;
+  }
+
   getState(): MockBridgeState {
-    return {
-      permissions: { ...this.permissions },
-      location: this.locationOverride ? { ...this.locationOverride } : null,
-      imagePickerAssets: this.imagePickerAssets
-        ? this.imagePickerAssets.map((a) => ({ ...a }))
-        : null,
+    if (this.stateSnap !== null) {
+      return this.stateSnap;
+    }
+
+    const permissions = (this.permissionsSnap ??= Object.freeze({ ...this.permissions }));
+    const location = this.locationOverride
+      ? (this.locationSnap ??= Object.freeze({ ...this.locationOverride }))
+      : null;
+    const imagePickerAssets = this.imagePickerAssets
+      ? (this.imagePickerAssetsSnap ??= Object.freeze(
+          this.imagePickerAssets.map((a) => Object.freeze({ ...a }))
+        ) as ImagePickerAsset[])
+      : null;
+    const loadedFonts = (this.loadedFontsSnap ??= Object.freeze(
+      Array.from(this.loadedFonts)
+    ) as string[]);
+    const cameraFrame = this.cameraFrame
+      ? (this.cameraFrameSnap ??= Object.freeze({ ...this.cameraFrame }))
+      : null;
+    const media = (this.mediaSnap ??= Object.freeze({
+      audio: Object.freeze({ ...this.media.audio }),
+      video: Object.freeze({ ...this.media.video }),
+    }));
+    const notifications = (this.notificationsSnap ??= Object.freeze(
+      this.notificationQueue.map((n) =>
+        Object.freeze({
+          ...n,
+          data: n.data ? Object.freeze({ ...n.data }) : undefined,
+        })
+      )
+    ) as MockNotificationPayload[]);
+    const hapticLog = (this.hapticLogSnap ??= Object.freeze(
+      this.hapticLog.map((h) => Object.freeze({ ...h }))
+    ) as MockHapticEvent[]);
+    const shareLog = (this.shareLogSnap ??= Object.freeze(
+      this.shareLog.map((s) => Object.freeze({ ...s }))
+    ) as MockShareEntry[]);
+    const network = (this.networkSnap ??= Object.freeze({ ...this.networkState }));
+    const sensors = (this.sensorsSnap ??= Object.freeze({
+      accelerometer: this.sensors.accelerometer,
+      gyroscope: this.sensors.gyroscope,
+      magnetometer: this.sensors.magnetometer,
+    }));
+    const blePeripherals = (this.blePeripheralsSnap ??= Object.freeze(
+      Array.from(this.blePeripherals.values(), (p) =>
+        Object.freeze({
+          ...p,
+          services: Object.freeze([...p.services]) as string[],
+          characteristics: Object.freeze(
+            p.characteristics.map((c) => Object.freeze({ ...c }))
+          ) as MockBleCharacteristic[],
+        })
+      )
+    ) as MockBlePeripheral[]);
+
+    this.stateSnap = Object.freeze({
+      permissions,
+      location,
+      imagePickerAssets,
       initialURL: this.initialURL,
       lastDeepLink: this.lastDeepLink,
-      loadedFonts: Array.from(this.loadedFonts),
+      loadedFonts,
       callLogCount: this.callLog.length,
-      cameraFrame: this.cameraFrame ? { ...this.cameraFrame } : null,
-      media: {
-        audio: { ...this.media.audio },
-        video: { ...this.media.video },
-      },
-      notifications: this.notificationQueue.map((n) => ({
-        ...n,
-        data: n.data ? { ...n.data } : undefined,
-      })),
-      hapticLog: this.hapticLog.map((h) => ({ ...h })),
+      cameraFrame,
+      media,
+      notifications,
+      hapticLog,
       clipboardText: this.clipboardText,
-      shareLog: this.shareLog.map((s) => ({ ...s })),
+      shareLog,
       virtualFsRoot: this.virtualFsRoot,
       virtualFileCount: this.virtualFiles.size,
-      network: { ...this.networkState },
-      sensors: {
-        accelerometer: { ...this.sensors.accelerometer },
-        gyroscope: { ...this.sensors.gyroscope },
-        magnetometer: { ...this.sensors.magnetometer },
-      },
-      blePeripherals: Array.from(this.blePeripherals.values()).map(cloneBlePeripheral),
-    };
+      network,
+      sensors,
+      blePeripherals,
+    });
+    return this.stateSnap;
   }
 
   subscribe(listener: MockBridgeStateListener): () => void {
     this.stateListeners.add(listener);
+    this.stateListenersSnap = null;
     return () => {
-      this.stateListeners.delete(listener);
+      if (this.stateListeners.delete(listener)) {
+        this.stateListenersSnap = null;
+      }
     };
   }
 
@@ -548,8 +627,10 @@ export class MockBridgeBus {
     if (this.callLog.length > 500) {
       this.callLog.shift();
     }
-    for (const listener of Array.from(this.callLogListeners)) {
-      listener(fullEntry);
+    if (this.callLogListeners.size > 0) {
+      for (const listener of Array.from(this.callLogListeners)) {
+        listener(fullEntry);
+      }
     }
     this.emitState();
     return fullEntry;
@@ -563,6 +644,7 @@ export class MockBridgeBus {
 
   setPermission(key: BridgePermissionKey, status: BridgePermissionValue): void {
     this.permissions[key] = status;
+    this.permissionsSnap = null;
     this.emitState();
   }
 
@@ -574,6 +656,7 @@ export class MockBridgeBus {
 
   setLocation(override: MockLocationOverride | null): void {
     this.locationOverride = override ? { ...override } : null;
+    this.locationSnap = null;
     this.emitState();
     if (override) {
       const loc = toLocationObject(override);
@@ -598,6 +681,7 @@ export class MockBridgeBus {
 
   setImagePickerAssets(assets: ImagePickerAsset[] | null): void {
     this.imagePickerAssets = assets ? assets.map((a) => ({ ...a })) : null;
+    this.imagePickerAssetsSnap = null;
     this.emitState();
   }
 
@@ -626,6 +710,7 @@ export class MockBridgeBus {
   markFontLoaded(family: string): void {
     this.loadingFonts.delete(family);
     this.loadedFonts.add(family);
+    this.loadedFontsSnap = null;
     this.emitState();
   }
 
@@ -681,6 +766,7 @@ export class MockBridgeBus {
 
   setCameraFrame(frame: MockCameraFrame | null): void {
     this.cameraFrame = frame ? { ...frame, timestamp: frame.timestamp ?? Date.now() } : null;
+    this.cameraFrameSnap = null;
     this.emitState();
   }
 
@@ -707,6 +793,7 @@ export class MockBridgeBus {
       updatedAt: patch.updatedAt ?? Date.now(),
     };
     this.media[kind] = next;
+    this.mediaSnap = null;
     this.emitState();
     return { ...next };
   }
@@ -722,6 +809,7 @@ export class MockBridgeBus {
 
   clearNotifications(): void {
     this.notificationQueue = [];
+    this.notificationsSnap = null;
     this.emitState();
   }
 
@@ -748,6 +836,7 @@ export class MockBridgeBus {
     if (this.notificationQueue.length > 200) {
       this.notificationQueue.shift();
     }
+    this.notificationsSnap = null;
     this.recordCall({
       module: 'expo-notifications',
       method: 'triggerMockNotification',
@@ -774,6 +863,7 @@ export class MockBridgeBus {
     if (this.hapticLog.length > 200) {
       this.hapticLog.shift();
     }
+    this.hapticLogSnap = null;
     this.emitState();
     for (const listener of Array.from(this.hapticListeners)) {
       listener({ ...entry });
@@ -787,6 +877,7 @@ export class MockBridgeBus {
 
   clearHapticLog(): void {
     this.hapticLog = [];
+    this.hapticLogSnap = null;
     this.emitState();
   }
 
@@ -823,6 +914,7 @@ export class MockBridgeBus {
     if (this.shareLog.length > 200) {
       this.shareLog.shift();
     }
+    this.shareLogSnap = null;
     this.emitState();
     return { ...entry };
   }
@@ -833,6 +925,7 @@ export class MockBridgeBus {
 
   clearShareLog(): void {
     this.shareLog = [];
+    this.shareLogSnap = null;
     this.emitState();
   }
 
@@ -899,6 +992,7 @@ export class MockBridgeBus {
       ...patch,
     };
     this.networkState = next;
+    this.networkSnap = null;
     this.emitState();
     for (const listener of Array.from(this.networkListeners)) {
       listener({ ...next });
@@ -921,7 +1015,7 @@ export class MockBridgeBus {
 
   setSensorReading(sensor: SensorType, reading: SensorReadingInput): SensorReading {
     const prev = this.sensors[sensor];
-    const next: SensorReading = {
+    const next: SensorReading = Object.freeze({
       x: reading.x,
       y: reading.y,
       z: reading.z,
@@ -930,21 +1024,25 @@ export class MockBridgeBus {
           ? reading.intervalMs
           : prev.intervalMs,
       timestamp: reading.timestamp ?? Date.now(),
-    };
+    });
     this.sensors[sensor] = next;
+    this.sensorsSnap = null;
     this.emitState();
-    for (const listener of Array.from(this.sensorListeners[sensor])) {
-      listener({ ...next });
+    if (this.sensorListeners[sensor].size > 0) {
+      for (const listener of Array.from(this.sensorListeners[sensor])) {
+        listener({ ...next });
+      }
     }
     return { ...next };
   }
 
   setSensorUpdateInterval(sensor: SensorType, intervalMs: number): void {
     if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
-    this.sensors[sensor] = {
+    this.sensors[sensor] = Object.freeze({
       ...this.sensors[sensor],
       intervalMs,
-    };
+    });
+    this.sensorsSnap = null;
     this.emitState();
   }
 
@@ -964,6 +1062,7 @@ export class MockBridgeBus {
   upsertBlePeripheral(peripheral: MockBlePeripheral): MockBlePeripheral {
     const stored = cloneBlePeripheral(peripheral);
     this.blePeripherals.set(stored.id, stored);
+    this.blePeripheralsSnap = null;
     this.emitState();
     this.emitBlePeripherals();
     return cloneBlePeripheral(stored);
@@ -972,6 +1071,7 @@ export class MockBridgeBus {
   removeBlePeripheral(id: string): boolean {
     const removed = this.blePeripherals.delete(id);
     if (removed) {
+      this.blePeripheralsSnap = null;
       this.emitState();
       this.emitBlePeripherals();
     }
@@ -983,6 +1083,7 @@ export class MockBridgeBus {
     for (const p of peripherals) {
       this.blePeripherals.set(p.id, cloneBlePeripheral(p));
     }
+    this.blePeripheralsSnap = null;
     this.emitState();
     this.emitBlePeripherals();
   }
@@ -1001,6 +1102,7 @@ export class MockBridgeBus {
           char.notifyValue = notifyValue;
         }
       }
+      this.blePeripheralsSnap = null;
     }
     const event: BleNotifyEvent = {
       peripheralId,
@@ -1076,14 +1178,17 @@ export class MockBridgeBus {
     this.sensorListeners.magnetometer.clear();
     this.blePeripheralListeners.clear();
     this.bleNotifyListeners.clear();
+    this.invalidateAllSnapshots();
     this.emitState();
   }
 
   private emitState(): void {
+    this.stateSnap = null;
     if (this.stateListeners.size === 0) return;
     const snapshot = this.getState();
-    for (const listener of Array.from(this.stateListeners)) {
-      listener(snapshot);
+    const listeners = (this.stateListenersSnap ??= Array.from(this.stateListeners));
+    for (let i = 0; i < listeners.length; i++) {
+      listeners[i]!(snapshot);
     }
   }
 }
