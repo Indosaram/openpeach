@@ -266,6 +266,53 @@ export class SceneCommitApplier {
     return this.requireLayer(id).children.map((child) => child.id);
   }
 
+  /** Sublayer count without allocating a copy array (0 if missing). */
+  childCountOf(id: number): number {
+    return this.layers.get(id)?.children.length ?? 0;
+  }
+
+  /** Sublayer id at `index` without allocating an array. */
+  childIdAt(parentId: number, index: number): number {
+    return this.layers.get(parentId)!.children[index]!.id;
+  }
+
+  /** Presentation zPosition at `time` without allocating wrapper objects. */
+  presentationZPosition(id: number, time: number): number {
+    const layer = this.layers.get(id);
+    if (!layer) return 0;
+    const values = this.presentationValues(layer, time);
+    return values[S_Z]!;
+  }
+
+  /**
+   * Zero-allocation read of a layer's presentation hit-test geometry at `time`.
+   * Returns `-1` if missing, hidden, or effectively transparent (`opacity <= 0.001`).
+   * Otherwise writes `[bx, by, w, h, posX, posY, anchorX, anchorY, masksToBounds, m0, m1, m4, m5, m12, m13]`
+   * into `out` and returns the layer's child count.
+   */
+  readHitTestLayer(id: number, time: number, out: Float64Array): number {
+    const layer = this.layers.get(id);
+    if (!layer) return -1;
+    const v = this.presentationValues(layer, time);
+    if (v[S_HIDDEN]! !== 0 || v[S_OPACITY]! <= 0.001) return -1;
+    out[0] = v[S_BOUNDS]!;
+    out[1] = v[S_BOUNDS + 1]!;
+    out[2] = v[S_BOUNDS + 2]!;
+    out[3] = v[S_BOUNDS + 3]!;
+    out[4] = v[S_POSITION]!;
+    out[5] = v[S_POSITION + 1]!;
+    out[6] = v[S_ANCHOR]!;
+    out[7] = v[S_ANCHOR + 1]!;
+    out[8] = v[S_MASKS_TO_BOUNDS]!;
+    out[9] = v[S_TRANSFORM]!;
+    out[10] = v[S_TRANSFORM + 1]!;
+    out[11] = v[S_TRANSFORM + 4]!;
+    out[12] = v[S_TRANSFORM + 5]!;
+    out[13] = v[S_TRANSFORM + 12]!;
+    out[14] = v[S_TRANSFORM + 13]!;
+    return layer.children.length;
+  }
+
   /** Model value of a field (what Swift last committed, or the CALayer default). */
   modelValue(id: number, field: number): CommitValue | null {
     const layer = this.requireLayer(id);
@@ -475,6 +522,16 @@ export class SceneCommitApplier {
   private insert(parentId: number, id: number, index: number): void {
     const parent = this.requireLayer(parentId);
     const layer = this.requireLayer(id);
+    if (
+      layer.parent === parent &&
+      layer.maskHost === null &&
+      (parent.children[index] === layer ||
+        (index >= parent.children.length &&
+          parent.children.length > 0 &&
+          parent.children[parent.children.length - 1] === layer))
+    ) {
+      return;
+    }
     for (let p: LayerState | null = parent; p; p = p.parent ?? p.maskHost) {
       if (p === layer) throw new CommitApplyError(`inserting layer ${id} into ${parentId} would create a cycle`);
     }

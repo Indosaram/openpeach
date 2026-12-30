@@ -26,6 +26,7 @@ import {
 import type { SafeAreaInsets } from '../../core/src/device-presets.ts';
 import {
   createFabricBridge,
+  invalidateFabricNodeHandle,
   type FabricBridge,
   type FabricChildSet,
   type FabricMeasureCallback,
@@ -660,6 +661,7 @@ export class ReactFabricHostComponent {
         targetProps[k] = v;
       }
     }
+    invalidateFabricNodeHandle(this.nodeHandle);
     const evTarget = this.nodeHandle.eventTarget as Partial<FabricEventTargetRecord> | undefined;
     if (evTarget?.container) {
       (evTarget.container as { needsNativePropsCommit?: boolean }).needsNativePropsCommit = true;
@@ -912,6 +914,9 @@ const fabricHostConfig: Record<string, unknown> = {
 
   resetAfterCommit(container: FabricContainer): void {
     container.commitVersion += 1;
+    if (!container.onCommit && container.commitListeners.size === 0) {
+      return;
+    }
     const scene = getEnrichedFabricScene(container);
     if (container.onCommit) {
       container.onCommit(scene, container);
