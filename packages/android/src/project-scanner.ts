@@ -217,7 +217,23 @@ export function parseStringsXml(xmlContent: string): Record<string, string> {
   return result;
 }
 
-function inferPackageName(projectDir: string, kotlinFiles: string[]): string {
+function readKotlinCached(ktPath: string, cache: Map<string, string>): string | null {
+  const cached = cache.get(ktPath);
+  if (cached !== undefined) return cached;
+  try {
+    const content = fs.readFileSync(ktPath, 'utf8');
+    cache.set(ktPath, content);
+    return content;
+  } catch {
+    return null;
+  }
+}
+
+function inferPackageName(
+  projectDir: string,
+  kotlinFiles: string[],
+  ktContents: Map<string, string>
+): string {
   // 1. Check AndroidManifest.xml package attribute
   const manifestCandidates = [
     path.join(projectDir, 'AndroidManifest.xml'),
@@ -257,13 +273,10 @@ function inferPackageName(projectDir: string, kotlinFiles: string[]): string {
 
   // 3. Check first package declaration in Kotlin source files
   for (const ktPath of kotlinFiles) {
-    try {
-      const content = fs.readFileSync(ktPath, 'utf8');
-      const pkgMatch = content.match(/^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)/m);
-      if (pkgMatch?.[1]) return pkgMatch[1];
-    } catch {
-      // Ignore unreadable source
-    }
+    const content = readKotlinCached(ktPath, ktContents);
+    if (content === null) continue;
+    const pkgMatch = content.match(/^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)/m);
+    if (pkgMatch?.[1]) return pkgMatch[1];
   }
 
   return 'com.openpeach.app';
@@ -302,7 +315,11 @@ function kotlinFileToJvmClassName(filePath: string, packageName: string): string
   return packageName ? `${packageName}.${simpleName}` : simpleName;
 }
 
-function detectEntryPoint(projectDir: string, kotlinFiles: string[]): AndroidEntryPoint | null {
+function detectEntryPoint(
+  projectDir: string,
+  kotlinFiles: string[],
+  ktContents: Map<string, string>
+): AndroidEntryPoint | null {
   interface Candidate {
     priority: number;
     entry: AndroidEntryPoint;
@@ -311,10 +328,14 @@ function detectEntryPoint(projectDir: string, kotlinFiles: string[]): AndroidEnt
   const candidates: Candidate[] = [];
 
   for (const ktPath of kotlinFiles) {
-    let content: string;
-    try {
-      content = fs.readFileSync(ktPath, 'utf8');
-    } catch {
+    const content = readKotlinCached(ktPath, ktContents);
+    if (content === null) continue;
+    if (
+      !content.includes('@Composable') &&
+      !content.includes('OpenPeachEntry') &&
+      !content.includes('App') &&
+      !content.includes('MainScreen')
+    ) {
       continue;
     }
 
@@ -468,16 +489,15 @@ export function scanAndroidProject(
   const drawables: AndroidDrawableAsset[] = [];
   collectProjectFiles(resolvedDir, resolvedDir, kotlinFiles, stringsXmlFiles, drawables);
 
+  const ktContents = new Map<string, string>();
   let composeKtMatch: string | null = null;
-  for (const ktPath of kotlinFiles) {
-    try {
-      const content = fs.readFileSync(ktPath, 'utf8');
-      if (content.includes('@Composable') || content.includes('openpeach.compose')) {
+  if (!matchedMarker) {
+    for (const ktPath of kotlinFiles) {
+      const content = readKotlinCached(ktPath, ktContents);
+      if (content !== null && (content.includes('@Composable') || content.includes('openpeach.compose'))) {
         composeKtMatch = path.relative(resolvedDir, ktPath).replace(/\\/g, '/');
         break;
       }
-    } catch {
-      // Ignore unreadable files
     }
   }
 
@@ -505,7 +525,7 @@ export function scanAndroidProject(
     }
   }
 
-  const entryPoint = detectEntryPoint(resolvedDir, kotlinFiles);
+  const entryPoint = detectEntryPoint(resolvedDir, kotlinFiles, ktContents);
   if (options.requireEntryPoint && !entryPoint) {
     throw new AndroidProjectScanError(
       resolvedDir,
@@ -513,7 +533,7 @@ export function scanAndroidProject(
     );
   }
 
-  const packageName = inferPackageName(resolvedDir, kotlinFiles);
+  const packageName = inferPackageName(resolvedDir, kotlinFiles, ktContents);
   const appName = inferAppName(resolvedDir, strings);
   const reason = matchedMarker
     ? `Found ${matchedMarker}`
