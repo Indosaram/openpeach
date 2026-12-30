@@ -2151,6 +2151,39 @@ public enum Publishers {
         }
     }
 
+    private struct _FIFOQueue<Element> {
+        private var storage: [Element?] = []
+        private var head: Int = 0
+
+        var isEmpty: Bool {
+            head >= storage.count
+        }
+
+        mutating func append(_ element: Element) {
+            storage.append(element)
+        }
+
+        mutating func popFirst() -> Element? {
+            guard head < storage.count else { return nil }
+            let element = storage[head]
+            storage[head] = nil
+            head += 1
+            if head >= storage.count {
+                storage.removeAll(keepingCapacity: true)
+                head = 0
+            } else if head >= 1024 && head * 2 >= storage.count {
+                storage.removeFirst(head)
+                head = 0
+            }
+            return element
+        }
+
+        mutating func removeAll() {
+            storage.removeAll(keepingCapacity: false)
+            head = 0
+        }
+    }
+
     // MARK: Zip
     public struct Zip<A: Publisher, B: Publisher>: Publisher where A.Failure == B.Failure {
         public typealias Output = (A.Output, B.Output)
@@ -2161,8 +2194,8 @@ public enum Publishers {
 
         private final class _State: @unchecked Sendable {
             let lock = _CombineLock()
-            var queueA: [A.Output] = []
-            var queueB: [B.Output] = []
+            var queueA = _FIFOQueue<A.Output>()
+            var queueB = _FIFOQueue<B.Output>()
             var aFinished = false
             var bFinished = false
             var terminated = false
@@ -2183,13 +2216,19 @@ public enum Publishers {
             let subscription = _ClosureSubscription(
                 onRequest: { _ in },
                 onCancel: {
+                    var droppedA = _FIFOQueue<A.Output>()
+                    var droppedB = _FIFOQueue<B.Output>()
                     state.lock.lock()
                     state.terminated = true
+                    swap(&droppedA, &state.queueA)
+                    swap(&droppedB, &state.queueB)
                     let aSub = state.subA
                     let bSub = state.subB
                     state.subA = nil
                     state.subB = nil
                     state.lock.unlock()
+                    droppedA.removeAll()
+                    droppedB.removeAll()
                     aSub?.cancel()
                     bSub?.cancel()
                 }
@@ -2204,17 +2243,23 @@ public enum Publishers {
                         return
                     }
                     if !state.queueA.isEmpty && !state.queueB.isEmpty {
-                        let aVal = state.queueA.removeFirst()
-                        let bVal = state.queueB.removeFirst()
+                        let aVal = state.queueA.popFirst()!
+                        let bVal = state.queueB.popFirst()!
                         state.lock.unlock()
                         _ = downstream.receive((aVal, bVal))
                     } else if (state.aFinished && state.queueA.isEmpty) || (state.bFinished && state.queueB.isEmpty) {
+                        var droppedA = _FIFOQueue<A.Output>()
+                        var droppedB = _FIFOQueue<B.Output>()
                         state.terminated = true
+                        swap(&droppedA, &state.queueA)
+                        swap(&droppedB, &state.queueB)
                         let aSub = state.subA
                         let bSub = state.subB
                         state.subA = nil
                         state.subB = nil
                         state.lock.unlock()
+                        droppedA.removeAll()
+                        droppedB.removeAll()
                         aSub?.cancel()
                         bSub?.cancel()
                         downstream.receive(completion: .finished)
@@ -2227,14 +2272,20 @@ public enum Publishers {
             }
 
             func handleFailure(_ err: Failure) {
+                var droppedA = _FIFOQueue<A.Output>()
+                var droppedB = _FIFOQueue<B.Output>()
                 state.lock.lock()
                 if state.terminated { state.lock.unlock(); return }
                 state.terminated = true
+                swap(&droppedA, &state.queueA)
+                swap(&droppedB, &state.queueB)
                 let aSub = state.subA
                 let bSub = state.subB
                 state.subA = nil
                 state.subB = nil
                 state.lock.unlock()
+                droppedA.removeAll()
+                droppedB.removeAll()
                 aSub?.cancel()
                 bSub?.cancel()
                 downstream.receive(completion: .failure(err))
