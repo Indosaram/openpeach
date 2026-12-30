@@ -2869,14 +2869,23 @@ struct op_compositor {
     const double* slots_ptr = reinterpret_cast<const double*>(sab_ptr + OP_COMP_SV_HEADER_BYTES);
     std::vector<double> tmp(count, 0.0);
 
+    auto load_seq_acquire = [seq_ptr]() -> uint32_t {
+#if defined(_MSC_VER)
+      return std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(seq_ptr))
+          .load(std::memory_order_acquire);
+#else
+      return __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+#endif
+    };
+
     for (int attempt = 0; attempt < 64; ++attempt) {
-      const uint32_t seq1 = __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+      const uint32_t seq1 = load_seq_acquire();
       if ((seq1 & 1u) != 0u) {
         continue;
       }
       std::memcpy(tmp.data(), slots_ptr, count * sizeof(double));
-      __atomic_thread_fence(__ATOMIC_ACQUIRE);
-      const uint32_t seq2 = __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const uint32_t seq2 = load_seq_acquire();
       if (seq1 == seq2) {
         sv_snapshot.swap(tmp);
         return;

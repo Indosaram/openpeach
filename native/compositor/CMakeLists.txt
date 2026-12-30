@@ -219,6 +219,7 @@ elseif(UNIX)
   find_path(VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h)
   find_library(EGL_LIB NAMES EGL)
   find_path(EGL_INCLUDE_DIR NAMES EGL/egl.h)
+  find_library(OPENGL_GL_LIB NAMES GL)
   if(PkgConfig_FOUND)
     pkg_check_modules(FREETYPE REQUIRED freetype2)
     pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
@@ -230,17 +231,45 @@ elseif(UNIX)
   endif()
   find_package(Threads REQUIRED)
 
+  # Prebuilt Linux Skia archives (e.g. JetBrains skia-pack) may omit Vulkan/EGL
+  # Ganesh backends; enable each backend only when libskia.a defines its symbol.
+  set(SKIA_HAS_VULKAN FALSE)
+  set(SKIA_HAS_EGL FALSE)
+  find_program(OP_NM_EXECUTABLE nm)
+  if(OP_NM_EXECUTABLE AND SKIA_LIB_SKIA)
+    execute_process(
+      COMMAND "${OP_NM_EXECUTABLE}" -g --defined-only -C "${SKIA_LIB_SKIA}"
+      OUTPUT_VARIABLE _SKIA_DEFINED_SYMS
+      ERROR_QUIET
+      RESULT_VARIABLE _SKIA_NM_RC
+    )
+    if(_SKIA_NM_RC EQUAL 0)
+      string(FIND "${_SKIA_DEFINED_SYMS}" "GrDirectContexts::MakeVulkan(" _VK_SYM_POS)
+      if(NOT _VK_SYM_POS EQUAL -1)
+        set(SKIA_HAS_VULKAN TRUE)
+      endif()
+      string(FIND "${_SKIA_DEFINED_SYMS}" "GrGLInterfaces::MakeEGL(" _EGL_SYM_POS)
+      if(NOT _EGL_SYM_POS EQUAL -1)
+        set(SKIA_HAS_EGL TRUE)
+      endif()
+    endif()
+  endif()
+
   set(LINUX_SYS_LIBS "")
-  if(VULKAN_LIB AND VULKAN_INCLUDE_DIR)
+  if(VULKAN_LIB AND VULKAN_INCLUDE_DIR AND SKIA_HAS_VULKAN)
     target_include_directories(openpeach_compositor PRIVATE "${VULKAN_INCLUDE_DIR}")
     target_compile_definitions(openpeach_compositor PRIVATE SK_VULKAN OP_COMP_HAS_VULKAN)
     list(APPEND LINUX_SYS_LIBS "${VULKAN_LIB}")
   endif()
-  if(EGL_LIB AND EGL_INCLUDE_DIR)
+  if(EGL_LIB AND EGL_INCLUDE_DIR AND SKIA_HAS_EGL)
     target_include_directories(openpeach_compositor PRIVATE "${EGL_INCLUDE_DIR}")
     target_compile_definitions(openpeach_compositor PRIVATE SK_GL OP_COMP_HAS_EGL)
     list(APPEND LINUX_SYS_LIBS "${EGL_LIB}")
   endif()
+  if(OPENGL_GL_LIB)
+    list(APPEND LINUX_SYS_LIBS "${OPENGL_GL_LIB}")
+  endif()
+  message(STATUS "Linux Skia backends: Vulkan=${SKIA_HAS_VULKAN}, EGL=${SKIA_HAS_EGL}")
   target_include_directories(openpeach_compositor PRIVATE
     ${FREETYPE_INCLUDE_DIRS}
     ${FONTCONFIG_INCLUDE_DIRS}
