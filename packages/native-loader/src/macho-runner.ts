@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import {
   DEFAULT_DEVICE_PRESET_ID,
   buildDeviceStatusBar,
@@ -277,6 +278,512 @@ export async function ensureOpenPeachUIKitDylib(outDir?: string): Promise<string
   return dylibPath;
 }
 
+const MH_MAGIC_64 = 0xfeedfacf;
+const MH_DYLIB = 6;
+const CPU_TYPE_X86_64 = 0x01000007;
+const CPU_TYPE_ARM64 = 0x0100000c;
+
+const LC_LOAD_DYLIB = 0x0c;
+const LC_ID_DYLIB = 0x0d;
+const LC_LOAD_WEAK_DYLIB = 0x80000018;
+const LC_REEXPORT_DYLIB = 0x8000001f;
+const LC_LAZY_LOAD_DYLIB = 0x20;
+const LC_ENCRYPTION_INFO = 0x21;
+const LC_LOAD_UPWARD_DYLIB = 0x80000023;
+const LC_VERSION_MIN_MACOSX = 0x24;
+const LC_VERSION_MIN_IPHONEOS = 0x25;
+const LC_ENCRYPTION_INFO_64 = 0x2c;
+const LC_VERSION_MIN_TVOS = 0x2f;
+const LC_VERSION_MIN_WATCHOS = 0x30;
+const LC_BUILD_VERSION = 0x32;
+
+const MACHO_PLATFORM_NAMES: Record<number, string> = {
+  1: 'MACOS',
+  2: 'IOS',
+  3: 'TVOS',
+  4: 'WATCHOS',
+  5: 'BRIDGEOS',
+  6: 'MACCATALYST',
+  7: 'IOSSIMULATOR',
+  8: 'TVOSSIMULATOR',
+  9: 'WATCHOSSIMULATOR',
+  10: 'DRIVERKIT',
+  11: 'VISIONOS',
+  12: 'VISIONOSSIMULATOR',
+};
+
+const SHIMMED_IOS_FRAMEWORKS = [
+  '/System/Library/Frameworks/UIKit.framework/UIKit',
+  '/System/Library/Frameworks/SafariServices.framework/SafariServices',
+] as const;
+
+export interface ParsedMachO64Header {
+  arch: 'arm64' | 'x86_64' | 'unknown';
+  platform: string;
+  minos: string | null;
+  sdk: string | null;
+  isEncrypted: boolean;
+  linkedLibraries: string[];
+}
+
+function formatMachOVersion(packed: number): string {
+  const major = packed >>> 16;
+  const minor = (packed >>> 8) & 0xff;
+  const patch = packed & 0xff;
+  return patch === 0 ? `${major}.${minor}` : `${major}.${minor}.${patch}`;
+}
+
+/**
+ * Parses a 64-bit little-endian Mach-O header and its load commands directly from a byte slice.
+ * Returns `null` for fat/universal binaries (`0xcafebabe`/`0xbebafeca`), 32-bit, big-endian,
+ * truncated, or unknown-magic buffers so callers can fall back cleanly to `otool`/`vtool`.
+ */
+export function parseMachO64Buffer(buf: Uint8Array): ParsedMachO64Header | null {
+  if (buf.byteLength < 32) return null;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const magic = view.getUint32(0, true);
+  if (magic !== MH_MAGIC_64) return null;
+
+  const cputype = view.getUint32(4, true);
+  const filetype = view.getUint32(12, true);
+  const ncmds = view.getUint32(16, true);
+  const sizeofcmds = view.getUint32(20, true);
+
+  if (ncmds > 100_000 || 32 + sizeofcmds > buf.byteLength) return null;
+
+  const arch: ParsedMachO64Header['arch'] =
+    cputype === CPU_TYPE_ARM64 ? 'arm64' : cputype === CPU_TYPE_X86_64 ? 'x86_64' : 'unknown';
+
+  let platform = 'UNKNOWN';
+  let minos: string | null = null;
+  let sdk: string | null = null;
+  let isEncrypted = false;
+  const linkedLibraries: string[] = [];
+
+  const decoder = new TextDecoder('utf-8');
+  let offset = 32;
+  const end = 32 + sizeofcmds;
+
+  for (let i = 0; i < ncmds; i++) {
+    if (offset + 8 > end) return null;
+    const cmd = view.getUint32(offset, true);
+    const cmdsize = view.getUint32(offset + 4, true);
+    if (cmdsize < 8 || offset + cmdsize > end) return null;
+
+    if (cmd === LC_BUILD_VERSION && cmdsize >= 24) {
+      const platId = view.getUint32(offset + 8, true);
+      platform = MACHO_PLATFORM_NAMES[platId] ?? 'UNKNOWN';
+      minos = formatMachOVersion(view.getUint32(offset + 12, true));
+      sdk = formatMachOVersion(view.getUint32(offset + 16, true));
+    } else if (
+      platform === 'UNKNOWN' &&
+      cmdsize >= 16 &&
+      (cmd === LC_VERSION_MIN_MACOSX ||
+        cmd === LC_VERSION_MIN_IPHONEOS ||
+        cmd === LC_VERSION_MIN_TVOS ||
+        cmd === LC_VERSION_MIN_WATCHOS)
+    ) {
+      platform =
+        cmd === LC_VERSION_MIN_MACOSX
+          ? 'MACOS'
+          : cmd === LC_VERSION_MIN_IPHONEOS
+            ? 'IOS'
+            : cmd === LC_VERSION_MIN_TVOS
+              ? 'TVOS'
+              : 'WATCHOS';
+      minos = formatMachOVersion(view.getUint32(offset + 8, true));
+      sdk = formatMachOVersion(view.getUint32(offset + 12, true));
+    } else if (
+      (cmd === LC_ENCRYPTION_INFO_64 || cmd === LC_ENCRYPTION_INFO) &&
+      cmdsize >= 20
+    ) {
+      if (view.getUint32(offset + 16, true) !== 0) {
+        isEncrypted = true;
+      }
+    } else if (
+      cmd === LC_LOAD_DYLIB ||
+      cmd === LC_LOAD_WEAK_DYLIB ||
+      cmd === LC_REEXPORT_DYLIB ||
+      cmd === LC_LAZY_LOAD_DYLIB ||
+      cmd === LC_LOAD_UPWARD_DYLIB ||
+      (filetype === MH_DYLIB && cmd === LC_ID_DYLIB)
+    ) {
+      if (cmdsize >= 24) {
+        const nameOffset = view.getUint32(offset + 8, true);
+        if (nameOffset >= 24 && nameOffset < cmdsize) {
+          const strStart = offset + nameOffset;
+          let strEnd = strStart;
+          const cmdEnd = offset + cmdsize;
+          while (strEnd < cmdEnd && buf[strEnd] !== 0) {
+            strEnd++;
+          }
+          if (strEnd > strStart) {
+            linkedLibraries.push(decoder.decode(buf.subarray(strStart, strEnd)));
+          }
+        }
+      }
+    }
+
+    offset += cmdsize;
+  }
+
+  return { arch, platform, minos, sdk, isEncrypted, linkedLibraries };
+}
+
+/**
+ * Reads only the 64-bit Mach-O header and load-commands slice from disk and parses it directly.
+ * Returns `null` for fat/universal binaries or unsupported formats so callers can fall back.
+ */
+export function parseMachO64Header(binaryPath: string): ParsedMachO64Header | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(binaryPath, 'r');
+    const fileSize = fs.fstatSync(fd).size;
+    if (fileSize < 32) return null;
+
+    const hdrBuf = Buffer.allocUnsafe(32);
+    if (fs.readSync(fd, hdrBuf, 0, 32, 0) < 32) return null;
+
+    const magic = hdrBuf.readUInt32LE(0);
+    if (magic !== MH_MAGIC_64) return null;
+
+    const sizeofcmds = hdrBuf.readUInt32LE(20);
+    const totalNeeded = 32 + sizeofcmds;
+    if (totalNeeded > fileSize || sizeofcmds > 16 * 1024 * 1024) return null;
+
+    const fullBuf = Buffer.allocUnsafe(totalNeeded);
+    hdrBuf.copy(fullBuf, 0, 0, 32);
+    let readTotal = 0;
+    while (readTotal < sizeofcmds) {
+      const n = fs.readSync(fd, fullBuf, 32 + readTotal, sizeofcmds - readTotal, 32 + readTotal);
+      if (n <= 0) return null;
+      readTotal += n;
+    }
+
+    return parseMachO64Buffer(fullBuf);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+function readBigEndianUInt(buf: Uint8Array, offset: number, byteLen: number): number {
+  let val = 0;
+  for (let i = 0; i < byteLen; i++) {
+    val = val * 256 + (buf[offset + i] ?? 0);
+  }
+  return val;
+}
+
+function readBPlistStringObject(buf: Uint8Array, offset: number): string | null {
+  if (offset < 0 || offset >= buf.length) return null;
+  const marker = buf[offset]!;
+  const typeNibble = marker & 0xf0;
+  if (typeNibble !== 0x50 && typeNibble !== 0x60) return null;
+
+  let count = marker & 0x0f;
+  let pos = offset + 1;
+  if (count === 0x0f) {
+    if (pos >= buf.length) return null;
+    const intMarker = buf[pos++]!;
+    if ((intMarker & 0xf0) !== 0x10) return null;
+    const intBytes = 1 << (intMarker & 0x0f);
+    if (pos + intBytes > buf.length) return null;
+    count = readBigEndianUInt(buf, pos, intBytes);
+    pos += intBytes;
+  }
+
+  if (typeNibble === 0x50) {
+    if (pos + count > buf.length) return null;
+    return new TextDecoder('latin1').decode(buf.subarray(pos, pos + count));
+  }
+  const byteLen = count * 2;
+  if (pos + byteLen > buf.length) return null;
+  let out = '';
+  for (let i = 0; i < byteLen; i += 2) {
+    out += String.fromCharCode(((buf[pos + i]! << 8) | buf[pos + i + 1]!) >>> 0);
+  }
+  return out;
+}
+
+function extractCFBundleExecutableFromBPlist(buf: Uint8Array): string | null {
+  if (buf.length < 40) return null;
+  const trailerOff = buf.length - 32;
+  const offsetIntSize = buf[trailerOff + 6]!;
+  const objectRefSize = buf[trailerOff + 7]!;
+  if (
+    (offsetIntSize !== 1 && offsetIntSize !== 2 && offsetIntSize !== 4 && offsetIntSize !== 8) ||
+    (objectRefSize !== 1 && objectRefSize !== 2 && objectRefSize !== 4 && objectRefSize !== 8)
+  ) {
+    return null;
+  }
+  const numObjects = readBigEndianUInt(buf, trailerOff + 8, 8);
+  const topObject = readBigEndianUInt(buf, trailerOff + 16, 8);
+  const offsetTableOffset = readBigEndianUInt(buf, trailerOff + 24, 8);
+  if (
+    topObject >= numObjects ||
+    offsetTableOffset + numObjects * offsetIntSize > trailerOff
+  ) {
+    return null;
+  }
+
+  const getObjOffset = (ref: number): number =>
+    readBigEndianUInt(buf, offsetTableOffset + ref * offsetIntSize, offsetIntSize);
+
+  const rootOff = getObjOffset(topObject);
+  if (rootOff >= offsetTableOffset) return null;
+  const marker = buf[rootOff]!;
+  if ((marker & 0xf0) !== 0xd0) return null;
+
+  let count = marker & 0x0f;
+  let pos = rootOff + 1;
+  if (count === 0x0f) {
+    if (pos >= offsetTableOffset) return null;
+    const intMarker = buf[pos++]!;
+    if ((intMarker & 0xf0) !== 0x10) return null;
+    const intBytes = 1 << (intMarker & 0x0f);
+    if (pos + intBytes > offsetTableOffset) return null;
+    count = readBigEndianUInt(buf, pos, intBytes);
+    pos += intBytes;
+  }
+
+  const keysStart = pos;
+  const valsStart = pos + count * objectRefSize;
+  if (valsStart + count * objectRefSize > offsetTableOffset) return null;
+
+  for (let i = 0; i < count; i++) {
+    const keyRef = readBigEndianUInt(buf, keysStart + i * objectRefSize, objectRefSize);
+    if (keyRef >= numObjects) continue;
+    const key = readBPlistStringObject(buf, getObjOffset(keyRef));
+    if (key === 'CFBundleExecutable') {
+      const valRef = readBigEndianUInt(buf, valsStart + i * objectRefSize, objectRefSize);
+      if (valRef >= numObjects) return null;
+      const val = readBPlistStringObject(buf, getObjOffset(valRef));
+      return val ? val.trim() : null;
+    }
+  }
+  return null;
+}
+
+function extractCFBundleExecutableFromPlistBuffer(buf: Uint8Array): string | null {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x62 &&
+    buf[1] === 0x70 &&
+    buf[2] === 0x6c &&
+    buf[3] === 0x69 &&
+    buf[4] === 0x73 &&
+    buf[5] === 0x74 &&
+    buf[6] === 0x30 &&
+    buf[7] === 0x30
+  ) {
+    return extractCFBundleExecutableFromBPlist(buf);
+  }
+  const text = new TextDecoder('utf-8').decode(buf);
+  const m = text.match(/<key>\s*CFBundleExecutable\s*<\/key>\s*<string>([^<]+)<\/string>/);
+  return m ? m[1].trim() : null;
+}
+
+interface ZipCentralDirEntry {
+  name: string;
+  method: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
+function readZipEntryPrefix(
+  fd: number,
+  fileSize: number,
+  entry: ZipCentralDirEntry,
+  maxCompressedBytes: number,
+): Uint8Array | null {
+  if (entry.localHeaderOffset + 30 > fileSize) return null;
+  const lfh = Buffer.allocUnsafe(30);
+  if (fs.readSync(fd, lfh, 0, 30, entry.localHeaderOffset) < 30) return null;
+  if (lfh.readUInt32LE(0) !== 0x04034b50) return null;
+
+  const nameLen = lfh.readUInt16LE(26);
+  const extraLen = lfh.readUInt16LE(28);
+  const dataOffset = entry.localHeaderOffset + 30 + nameLen + extraLen;
+  if (dataOffset > fileSize) return null;
+
+  const readLen = Math.min(entry.compressedSize, maxCompressedBytes, fileSize - dataOffset);
+  if (readLen <= 0) return null;
+  const raw = Buffer.allocUnsafe(readLen);
+  let got = 0;
+  while (got < readLen) {
+    const n = fs.readSync(fd, raw, got, readLen - got, dataOffset + got);
+    if (n <= 0) return null;
+    got += n;
+  }
+
+  if (entry.method === 0) {
+    return raw;
+  }
+  if (entry.method === 8) {
+    try {
+      if (readLen < entry.compressedSize) {
+        return zlib.inflateRawSync(raw, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+      }
+      return zlib.inflateRawSync(raw);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Inspects an `.ipa` ZIP archive directly via its Central Directory and inflates only
+ * `Info.plist` + the main executable's Mach-O header prefix (zero disk extraction, zero subprocesses).
+ * Returns `null` on ZIP64, unsupported compression, or non-64-bit/fat Mach-O so callers fall back.
+ */
+function tryReadMachO64FromIpa(
+  ipaPath: string,
+): { parsed: ParsedMachO64Header; entryPath: string } | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(ipaPath, 'r');
+    const fileSize = fs.fstatSync(fd).size;
+    if (fileSize < 22) return null;
+
+    const tailSize = Math.min(fileSize, 65557);
+    const tailOffset = fileSize - tailSize;
+    const tail = Buffer.allocUnsafe(tailSize);
+    if (fs.readSync(fd, tail, 0, tailSize, tailOffset) < tailSize) return null;
+
+    let eocdPos = -1;
+    for (let i = tailSize - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50) {
+        eocdPos = i;
+        break;
+      }
+    }
+    if (eocdPos < 0) return null;
+
+    const cdSize = tail.readUInt32LE(eocdPos + 12);
+    const cdOffset = tail.readUInt32LE(eocdPos + 16);
+    if (
+      cdSize === 0xffffffff ||
+      cdOffset === 0xffffffff ||
+      cdSize === 0 ||
+      cdOffset + cdSize > fileSize
+    ) {
+      return null;
+    }
+
+    const cd = Buffer.allocUnsafe(cdSize);
+    let got = 0;
+    while (got < cdSize) {
+      const n = fs.readSync(fd, cd, got, cdSize - got, cdOffset + got);
+      if (n <= 0) return null;
+      got += n;
+    }
+
+    const decoder = new TextDecoder('utf-8');
+    let appPrefix: string | null = null;
+    let infoPlistEntry: ZipCentralDirEntry | null = null;
+    const topLevelEntries = new Map<string, ZipCentralDirEntry>();
+
+    let pos = 0;
+    while (pos + 46 <= cdSize) {
+      if (cd.readUInt32LE(pos) !== 0x02014b50) break;
+      const method = cd.readUInt16LE(pos + 10);
+      const compressedSize = cd.readUInt32LE(pos + 20);
+      const uncompressedSize = cd.readUInt32LE(pos + 24);
+      const nameLen = cd.readUInt16LE(pos + 28);
+      const extraLen = cd.readUInt16LE(pos + 30);
+      const commentLen = cd.readUInt16LE(pos + 32);
+      const localHeaderOffset = cd.readUInt32LE(pos + 42);
+      const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+      if (nextPos > cdSize) break;
+
+      const name = decoder.decode(cd.subarray(pos + 46, pos + 46 + nameLen));
+      if (!appPrefix) {
+        const m = name.match(/^(Payload\/[^/]+\.app\/)/);
+        if (m) appPrefix = m[1]!;
+      }
+
+      if (appPrefix && name.startsWith(appPrefix) && name.length > appPrefix.length) {
+        const rel = name.slice(appPrefix.length);
+        if (!rel.includes('/')) {
+          const entry: ZipCentralDirEntry = {
+            name,
+            method,
+            compressedSize,
+            uncompressedSize,
+            localHeaderOffset,
+          };
+          if (rel === 'Info.plist') {
+            infoPlistEntry = entry;
+          }
+          topLevelEntries.set(rel, entry);
+        }
+      }
+
+      pos = nextPos;
+    }
+
+    if (!appPrefix) return null;
+
+    let exeName: string | null = null;
+    if (infoPlistEntry && infoPlistEntry.compressedSize <= 2 * 1024 * 1024) {
+      const plistBytes = readZipEntryPrefix(fd, fileSize, infoPlistEntry, infoPlistEntry.compressedSize);
+      if (plistBytes) {
+        exeName = extractCFBundleExecutableFromPlistBuffer(plistBytes);
+      }
+      // If Info.plist exists but couldn't be parsed, fall back to full unzip + plutil
+      if (!exeName) return null;
+    } else {
+      const appFolder = appPrefix.slice('Payload/'.length, -1);
+      exeName = appFolder.endsWith('.app') ? appFolder.slice(0, -4) : appFolder;
+    }
+
+    const exeEntry = topLevelEntries.get(exeName);
+    if (!exeEntry || exeEntry.compressedSize === 0xffffffff) return null;
+
+    // First try a 16 KB compressed slice (plenty for typical 2-8 KB Mach-O headers);
+    // retry with 128 KB or full compressed size if sizeofcmds exceeds the inflated prefix.
+    for (const sliceLimit of [16 * 1024, 128 * 1024, exeEntry.compressedSize]) {
+      const prefix = readZipEntryPrefix(fd, fileSize, exeEntry, sliceLimit);
+      if (!prefix || prefix.byteLength < 32) continue;
+      const view = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
+      if (view.getUint32(0, true) !== MH_MAGIC_64) {
+        return null; // Fat binary or non-64-bit Mach-O -> let caller fall back
+      }
+      const needed = 32 + view.getUint32(20, true);
+      if (prefix.byteLength >= needed) {
+        const parsed = parseMachO64Buffer(prefix);
+        if (parsed) {
+          return { parsed, entryPath: `${ipaPath}!/${exeEntry.name}` };
+        }
+        return null;
+      }
+      if (sliceLimit >= exeEntry.compressedSize) break;
+    }
+
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
 /**
  * Resolves an `.ipa`, `.app`, or standalone Mach-O path to a concrete executable file path.
  * Returns `{ binaryPath, cleanupDir }` where `cleanupDir` is set if an `.ipa` was extracted.
@@ -331,6 +838,16 @@ function findAppDir(rootDir: string): string | null {
 function findMainExecutableInApp(appDir: string): string {
   const plistPath = path.join(appDir, 'Info.plist');
   if (fs.existsSync(plistPath)) {
+    try {
+      const plistBuf = fs.readFileSync(plistPath);
+      const parsedExe = extractCFBundleExecutableFromPlistBuffer(plistBuf);
+      if (parsedExe) {
+        const candidate = path.join(appDir, parsedExe);
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    } catch {
+      // fall through to plutil
+    }
     const pl = runSync(['/usr/bin/plutil', '-extract', 'CFBundleExecutable', 'raw', '-o', '-', plistPath]);
     if (pl.exitCode === 0 && pl.stdout.trim()) {
       const candidate = path.join(appDir, pl.stdout.trim());
@@ -366,12 +883,113 @@ function extractFrameworkName(libPath: string): string {
   return path.basename(libPath);
 }
 
+function buildCompatibilityReport(params: {
+  inputPath: string;
+  binaryPath: string;
+  arch: string;
+  platform: string;
+  encrypted: boolean;
+  linkedLibraries: string[];
+  undefinedUiKitSymbolCount: number;
+}): MachOCompatibilityReport {
+  const supportedFrameworks: string[] = [];
+  const unsupportedFrameworks: string[] = [];
+
+  for (const lib of params.linkedLibraries) {
+    const supported = SUPPORTED_FRAMEWORK_PREFIXES.some((prefix) => lib.startsWith(prefix));
+    const name = extractFrameworkName(lib);
+    if (supported) {
+      if (!supportedFrameworks.includes(name)) supportedFrameworks.push(name);
+    } else {
+      if (!unsupportedFrameworks.includes(name)) unsupportedFrameworks.push(name);
+    }
+  }
+
+  let canRunZeroVm = true;
+  let reason = 'Compatible with Zero-VM native macOS execution via libOpenPeachUIKit.dylib.';
+
+  if (params.encrypted) {
+    canRunZeroVm = false;
+    reason = 'Mach-O binary is FairPlay encrypted (cryptid != 0); cannot execute without decryption.';
+  } else if (params.arch !== 'arm64') {
+    canRunZeroVm = false;
+    reason = `Unsupported Mach-O architecture (${params.arch}); Apple Silicon arm64 required.`;
+  } else if (unsupportedFrameworks.length > 0) {
+    canRunZeroVm = false;
+    reason = `Links ${unsupportedFrameworks.length} unshimmed framework(s): ${unsupportedFrameworks.join(', ')}.`;
+  }
+
+  return {
+    inputPath: params.inputPath,
+    binaryPath: params.binaryPath,
+    arch: params.arch,
+    platform: params.platform,
+    encrypted: params.encrypted,
+    linkedLibraries: params.linkedLibraries,
+    supportedFrameworks,
+    unsupportedFrameworks,
+    undefinedUiKitSymbolCount: params.undefinedUiKitSymbolCount,
+    canRunZeroVm,
+    reason,
+  };
+}
+
+function analyzeResolvedMachO(
+  binaryPath: string,
+  inputPath: string,
+  options?: { countUndefinedSymbols?: boolean },
+): MachOCompatibilityReport {
+  const parsed = parseMachO64Header(binaryPath);
+  let arch: string;
+  let platform: string;
+  let encrypted: boolean;
+  let linkedLibraries: string[];
+
+  if (parsed) {
+    arch = parsed.arch;
+    platform = parsed.platform;
+    encrypted = parsed.isEncrypted;
+    linkedLibraries = parsed.linkedLibraries;
+  } else {
+    const fileRes = runSync(['/usr/bin/file', binaryPath]);
+    arch = parseMachOArch(fileRes.stdout);
+    const vtoolRes = runSync(['/usr/bin/vtool', '-show-build', binaryPath]);
+    platform = parseVtoolPlatform(vtoolRes.stdout);
+    encrypted = isEncryptedMachO(binaryPath);
+    const otoolRes = runSync(['/usr/bin/otool', '-L', binaryPath]);
+    linkedLibraries = otoolRes.stdout
+      .split('\n')
+      .slice(1)
+      .map((line) => line.trim().split(' ')[0])
+      .filter((lib) => lib.length > 0);
+  }
+
+  let undefinedUiKitSymbolCount = 0;
+  if (options?.countUndefinedSymbols) {
+    const nmRes = runSync(['/usr/bin/nm', '-u', binaryPath]);
+    undefinedUiKitSymbolCount = nmRes.stdout
+      .split('\n')
+      .filter((l) => l.includes('UI') || l.includes('OBJC_CLASS_$_UI')).length;
+  }
+
+  return buildCompatibilityReport({
+    inputPath,
+    binaryPath,
+    arch,
+    platform,
+    encrypted,
+    linkedLibraries,
+    undefinedUiKitSymbolCount,
+  });
+}
+
 /**
  * Inspects an `.ipa`, `.app`, or Mach-O binary and honestly reports whether it can run
  * directly under OpenPeach's Zero-VM native loader or which Apple frameworks are missing.
  */
 export async function analyzeMachOForNativeLoader(
   binaryOrIpaPath: string,
+  options?: { countUndefinedSymbols?: boolean },
 ): Promise<MachOCompatibilityReport> {
   if (process.platform !== 'darwin') {
     return {
@@ -388,66 +1006,31 @@ export async function analyzeMachOForNativeLoader(
       reason: `Zero-VM Mach-O native loader requires macOS Apple Silicon (darwin/arm64); host is ${process.platform}/${process.arch}.`,
     };
   }
-  const { binaryPath, cleanupDir } = resolveExecutablePath(binaryOrIpaPath);
-  try {
-    const fileRes = runSync(['/usr/bin/file', binaryPath]);
-    const arch = parseMachOArch(fileRes.stdout);
-    const vtoolRes = runSync(['/usr/bin/vtool', '-show-build', binaryPath]);
-    const platform = parseVtoolPlatform(vtoolRes.stdout);
-    const encrypted = isEncryptedMachO(binaryPath);
 
-    const otoolRes = runSync(['/usr/bin/otool', '-L', binaryPath]);
-    const linkedLibraries = otoolRes.stdout
-      .split('\n')
-      .slice(1)
-      .map((line) => line.trim().split(' ')[0])
-      .filter((lib) => lib.length > 0);
-
-    const supportedFrameworks: string[] = [];
-    const unsupportedFrameworks: string[] = [];
-
-    for (const lib of linkedLibraries) {
-      const supported = SUPPORTED_FRAMEWORK_PREFIXES.some((prefix) => lib.startsWith(prefix));
-      const name = extractFrameworkName(lib);
-      if (supported) {
-        if (!supportedFrameworks.includes(name)) supportedFrameworks.push(name);
-      } else {
-        if (!unsupportedFrameworks.includes(name)) unsupportedFrameworks.push(name);
+  const absPath = path.resolve(binaryOrIpaPath);
+  if (!options?.countUndefinedSymbols && absPath.toLowerCase().endsWith('.ipa')) {
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`Input not found: ${absPath}`);
+    }
+    if (fs.statSync(absPath).isFile()) {
+      const fastIpa = tryReadMachO64FromIpa(absPath);
+      if (fastIpa) {
+        return buildCompatibilityReport({
+          inputPath: absPath,
+          binaryPath: fastIpa.entryPath,
+          arch: fastIpa.parsed.arch,
+          platform: fastIpa.parsed.platform,
+          encrypted: fastIpa.parsed.isEncrypted,
+          linkedLibraries: fastIpa.parsed.linkedLibraries,
+          undefinedUiKitSymbolCount: 0,
+        });
       }
     }
+  }
 
-    const nmRes = runSync(['/usr/bin/nm', '-u', binaryPath]);
-    const undefinedUiKitSymbolCount = nmRes.stdout
-      .split('\n')
-      .filter((l) => l.includes('UI') || l.includes('OBJC_CLASS_$_UI')).length;
-
-    let canRunZeroVm = true;
-    let reason = 'Compatible with Zero-VM native macOS execution via libOpenPeachUIKit.dylib.';
-
-    if (encrypted) {
-      canRunZeroVm = false;
-      reason = 'Mach-O binary is FairPlay encrypted (cryptid != 0); cannot execute without decryption.';
-    } else if (arch !== 'arm64') {
-      canRunZeroVm = false;
-      reason = `Unsupported Mach-O architecture (${arch}); Apple Silicon arm64 required.`;
-    } else if (unsupportedFrameworks.length > 0) {
-      canRunZeroVm = false;
-      reason = `Links ${unsupportedFrameworks.length} unshimmed framework(s): ${unsupportedFrameworks.join(', ')}.`;
-    }
-
-    return {
-      inputPath: path.resolve(binaryOrIpaPath),
-      binaryPath,
-      arch,
-      platform,
-      encrypted,
-      linkedLibraries,
-      supportedFrameworks,
-      unsupportedFrameworks,
-      undefinedUiKitSymbolCount,
-      canRunZeroVm,
-      reason,
-    };
+  const { binaryPath, cleanupDir } = resolveExecutablePath(binaryOrIpaPath);
+  try {
+    return analyzeResolvedMachO(binaryPath, absPath, options);
   } finally {
     if (cleanupDir) {
       fs.rmSync(cleanupDir, { recursive: true, force: true });
@@ -721,6 +1304,20 @@ export async function compositeIOSStatusBarOnPng(
   return true;
 }
 
+function stageBundleEntry(src: string, dst: string, canMoveFromEphemeralDir: boolean): void {
+  if (canMoveFromEphemeralDir) {
+    try {
+      fs.renameSync(src, dst);
+      return;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EXDEV') {
+        throw err;
+      }
+    }
+  }
+  fs.cpSync(src, dst, { recursive: true });
+}
+
 export async function rewriteAndRunMachOZeroVm(
   options: NativeZeroVmOptions,
 ): Promise<NativeZeroVmResult> {
@@ -730,9 +1327,9 @@ export async function rewriteAndRunMachOZeroVm(
     );
   }
   const startedAt = Date.now();
+  const absInputPath = path.resolve(options.ipaOrBinaryPath);
   const dylibPath = options.dylibPath || (await ensureOpenPeachUIKitDylib(options.dylibOutDir));
   const dylibDir = path.dirname(dylibPath);
-  const compatibility = await analyzeMachOForNativeLoader(options.ipaOrBinaryPath);
 
   const workDir = options.workDir
     ? path.resolve(options.workDir)
@@ -742,44 +1339,50 @@ export async function rewriteAndRunMachOZeroVm(
   const { binaryPath, appDir, cleanupDir } = resolveExecutablePath(options.ipaOrBinaryPath);
   const exeName = path.basename(binaryPath);
 
-  // When running from an .ipa or .app, package the rewritten executable inside a
-  // proper macOS .app bundle (Contents/MacOS/<exe>, Contents/Info.plist, Contents/Resources/)
-  // so macOS system frameworks (e.g. UNUserNotificationCenter, NSBundle) see a valid
-  // bundleProxyForCurrentProcess instead of throwing NSInternalInconsistencyException.
-  let macAppBundlePath: string | null = null;
-  let rewrittenBinaryPath: string;
-  if (appDir) {
-    macAppBundlePath = path.join(workDir, path.basename(appDir));
-    const contentsDir = path.join(macAppBundlePath, 'Contents');
-    const macOsDir = path.join(contentsDir, 'MacOS');
-    const resourcesDir = path.join(contentsDir, 'Resources');
-    fs.rmSync(macAppBundlePath, { recursive: true, force: true });
-    fs.mkdirSync(macOsDir, { recursive: true });
-    fs.mkdirSync(resourcesDir, { recursive: true });
-
-    const plistSrc = path.join(appDir, 'Info.plist');
-    if (fs.existsSync(plistSrc)) {
-      fs.copyFileSync(plistSrc, path.join(contentsDir, 'Info.plist'));
-    }
-    const pkgInfoSrc = path.join(appDir, 'PkgInfo');
-    if (fs.existsSync(pkgInfoSrc)) {
-      fs.copyFileSync(pkgInfoSrc, path.join(contentsDir, 'PkgInfo'));
-    }
-    for (const entry of fs.readdirSync(appDir)) {
-      if (entry === exeName || entry === 'Info.plist' || entry === 'PkgInfo' || entry === '_CodeSignature') {
-        continue;
-      }
-      fs.cpSync(path.join(appDir, entry), path.join(resourcesDir, entry), { recursive: true });
-    }
-    rewrittenBinaryPath = path.join(macOsDir, exeName);
-  } else {
-    rewrittenBinaryPath = path.join(workDir, `${exeName}_macos_zerovm`);
-  }
-  const sceneOutPath = options.sceneOutPath || path.join(workDir, 'scene.json');
-
   try {
-    const beforeVtool = runSync(['/usr/bin/vtool', '-show-build', binaryPath]);
-    const beforePlatform = parseVtoolPlatform(beforeVtool.stdout);
+    const compatibility = analyzeResolvedMachO(binaryPath, absInputPath, {
+      countUndefinedSymbols: false,
+    });
+
+    // When running from an .ipa or .app, package the rewritten executable inside a
+    // proper macOS .app bundle (Contents/MacOS/<exe>, Contents/Info.plist, Contents/Resources/)
+    // so macOS system frameworks (e.g. UNUserNotificationCenter, NSBundle) see a valid
+    // bundleProxyForCurrentProcess instead of throwing NSInternalInconsistencyException.
+    let macAppBundlePath: string | null = null;
+    let rewrittenBinaryPath: string;
+    if (appDir) {
+      // Only move entries out of our own ephemeral .ipa extraction directory;
+      // NEVER mutate or move files from a user-supplied .app bundle.
+      const canMoveEntries = cleanupDir !== null;
+      macAppBundlePath = path.join(workDir, path.basename(appDir));
+      const contentsDir = path.join(macAppBundlePath, 'Contents');
+      const macOsDir = path.join(contentsDir, 'MacOS');
+      const resourcesDir = path.join(contentsDir, 'Resources');
+      fs.rmSync(macAppBundlePath, { recursive: true, force: true });
+      fs.mkdirSync(macOsDir, { recursive: true });
+      fs.mkdirSync(resourcesDir, { recursive: true });
+
+      const plistSrc = path.join(appDir, 'Info.plist');
+      if (fs.existsSync(plistSrc)) {
+        stageBundleEntry(plistSrc, path.join(contentsDir, 'Info.plist'), canMoveEntries);
+      }
+      const pkgInfoSrc = path.join(appDir, 'PkgInfo');
+      if (fs.existsSync(pkgInfoSrc)) {
+        stageBundleEntry(pkgInfoSrc, path.join(contentsDir, 'PkgInfo'), canMoveEntries);
+      }
+      for (const entry of fs.readdirSync(appDir)) {
+        if (entry === exeName || entry === 'Info.plist' || entry === 'PkgInfo' || entry === '_CodeSignature') {
+          continue;
+        }
+        stageBundleEntry(path.join(appDir, entry), path.join(resourcesDir, entry), canMoveEntries);
+      }
+      rewrittenBinaryPath = path.join(macOsDir, exeName);
+    } else {
+      rewrittenBinaryPath = path.join(workDir, `${exeName}_macos_zerovm`);
+    }
+    const sceneOutPath = options.sceneOutPath || path.join(workDir, 'scene.json');
+
+    const beforePlatform = compatibility.platform;
 
     // 1. Rewrite LC_BUILD_VERSION: IOS (2) -> MACOS (1)
     const vtool = runSync([
@@ -797,7 +1400,7 @@ export async function rewriteAndRunMachOZeroVm(
       return {
         success: false,
         zeroVm: true,
-        inputPath: path.resolve(options.ipaOrBinaryPath),
+        inputPath: absInputPath,
         rewrittenBinaryPath,
         dylibPath,
         beforePlatform,
@@ -816,25 +1419,17 @@ export async function rewriteAndRunMachOZeroVm(
       };
     }
 
-    // 2. Rewrite iOS-only framework load commands -> @rpath/libOpenPeachUIKit.dylib + add rpath
-    for (const iosFw of [
-      '/System/Library/Frameworks/UIKit.framework/UIKit',
-      '/System/Library/Frameworks/SafariServices.framework/SafariServices',
-    ]) {
-      runSync([
-        '/usr/bin/install_name_tool',
-        '-change',
-        iosFw,
-        '@rpath/libOpenPeachUIKit.dylib',
-        rewrittenBinaryPath,
-      ]);
+    // 2. Rewrite linked iOS-only framework load commands -> @rpath/libOpenPeachUIKit.dylib
+    //    and add rpath in a single install_name_tool invocation.
+    const linkedSet = new Set(compatibility.linkedLibraries);
+    const installNameArgs: string[] = [];
+    for (const iosFw of SHIMMED_IOS_FRAMEWORKS) {
+      if (linkedSet.size === 0 || linkedSet.has(iosFw)) {
+        installNameArgs.push('-change', iosFw, '@rpath/libOpenPeachUIKit.dylib');
+      }
     }
-    runSync([
-      '/usr/bin/install_name_tool',
-      '-add_rpath',
-      dylibDir,
-      rewrittenBinaryPath,
-    ]);
+    installNameArgs.push('-add_rpath', dylibDir, rewrittenBinaryPath);
+    runSync(['/usr/bin/install_name_tool', ...installNameArgs]);
 
     // 3. Ad-hoc codesign for Apple Silicon execution
     fs.chmodSync(rewrittenBinaryPath, 0o755);
@@ -844,8 +1439,10 @@ export async function rewriteAndRunMachOZeroVm(
       throw new Error(`codesign failed: ${sign.stderr || sign.stdout}`);
     }
 
-    const afterVtool = runSync(['/usr/bin/vtool', '-show-build', rewrittenBinaryPath]);
-    const afterPlatform = parseVtoolPlatform(afterVtool.stdout);
+    const afterParsed = parseMachO64Header(rewrittenBinaryPath);
+    const afterPlatform = afterParsed
+      ? afterParsed.platform
+      : parseVtoolPlatform(runSync(['/usr/bin/vtool', '-show-build', rewrittenBinaryPath]).stdout);
 
     // 4. Execute directly as a native macOS process (ZERO Xcode, ZERO simctl!)
     const device = resolveDevicePreset(options.device ?? DEFAULT_DEVICE_PRESET_ID);
