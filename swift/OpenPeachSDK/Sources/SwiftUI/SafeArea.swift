@@ -262,6 +262,12 @@ internal final class _ElevatedView: _LayoutView {
     override var traitCollection: UITraitCollection {
         UITraitCollection(traitsFrom: [super.traitCollection, UITraitCollection(userInterfaceLevel: .elevated)])
     }
+
+    override func _openPeachResolveTraitCollection(from parentTraits: UITraitCollection) -> UITraitCollection {
+        let base = super._openPeachResolveTraitCollection(from: parentTraits)
+        if base.userInterfaceLevel == .elevated { return base }
+        return UITraitCollection(traitsFrom: [base, UITraitCollection(userInterfaceLevel: .elevated)])
+    }
 }
 
 /// Holds other views where the layout put them. As in SwiftUI, what goes beyond it takes touches there too.

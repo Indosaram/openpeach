@@ -95,14 +95,22 @@ open class UIViewController: UIResponder, UITraitEnvironment {
                 if overrideUserInterfaceStyle != .unspecified {
                     _view?.overrideUserInterfaceStyle = overrideUserInterfaceStyle
                 }
+                if additionalSafeAreaInsets != .zero {
+                    _view?._updateSafeAreaInsetsIfNeeded()
+                }
                 viewDidLoad()
             }
             return _view
         }
         set {
-            _view?._viewController = nil
+            let oldView = _view
+            oldView?._viewController = nil
             _view = newValue
             _view?._viewController = self
+            if additionalSafeAreaInsets != .zero {
+                oldView?._updateSafeAreaInsetsIfNeeded()
+                _view?._updateSafeAreaInsetsIfNeeded()
+            }
         }
     }
 

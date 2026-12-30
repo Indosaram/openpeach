@@ -86,7 +86,7 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
 
     private var _backgroundColor: UIColor?
     private var _tintColor: UIColor?
-    private var _lastSafeAreaInsets: UIEdgeInsets = .zero
+    internal var _lastSafeAreaInsets: UIEdgeInsets = .zero
 
     open var isUserInteractionEnabled: Bool = true
     open var isOpaque: Bool = true
@@ -191,14 +191,15 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
             let oldFrame = layer.frame
             layer.frame = newValue
             let newSize = layer.bounds.size
-            if newSize != oldSize {
+            let sizeChanged = (newSize != oldSize)
+            if sizeChanged {
                 if autoresizesSubviews {
                     resizeSubviews(withOldSize: oldSize)
                 }
                 setNeedsLayout()
             }
             if newValue != oldFrame {
-                _updateSafeAreaInsetsIfNeeded()
+                _updateSafeAreaInsetsIfNeeded(boundsChanged: sizeChanged)
             }
         }
     }
@@ -213,7 +214,7 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
                     resizeSubviews(withOldSize: oldSize)
                 }
                 setNeedsLayout()
-                _updateSafeAreaInsetsIfNeeded()
+                _updateSafeAreaInsetsIfNeeded(boundsChanged: true)
             }
         }
     }
@@ -290,6 +291,7 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         let movingWithinSameSuperview = (view.superview === self)
         let oldWindow = view.window
         let newWindow = self.window
+        let oldTintColor: UIColor? = (!movingWithinSameSuperview && view._tintColor == nil) ? view.tintColor : nil
 
         if movingWithinSameSuperview {
             if let existing = subviews.firstIndex(where: { $0 === view }) {
@@ -316,10 +318,18 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
                 view._notifyDidMoveToWindow()
             }
             didAddSubview(view)
-            view._propagateTraitCollectionChange(previous: view._cachedTraitCollection)
-            view._updateSafeAreaInsetsIfNeeded()
+            if view.superview === self {
+                view._propagateTraitCollectionChange(parentTraits: traitCollection)
+                view._updateSafeAreaInsetsFromParent(parentSafe: safeAreaInsets, parentBounds: bounds)
+            } else {
+                view._propagateTraitCollectionChange(previous: view._cachedTraitCollection)
+                view._updateSafeAreaInsetsIfNeeded()
+            }
             if view._tintColor == nil {
-                view._propagateTintColorChange()
+                let newTintColor = self.tintColor
+                if oldTintColor !== newTintColor && oldTintColor != newTintColor {
+                    view._propagateTintColorChange()
+                }
             }
         }
         setNeedsLayout()
@@ -532,8 +542,10 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         guard let parent = superview else {
             return _viewController?.additionalSafeAreaInsets ?? .zero
         }
-        let parentSafe = parent.safeAreaInsets
-        let parentBounds = parent.bounds
+        return _computeSafeAreaInsets(parentSafe: parent.safeAreaInsets, parentBounds: parent.bounds)
+    }
+
+    internal func _computeSafeAreaInsets(parentSafe: UIEdgeInsets, parentBounds: CGRect) -> UIEdgeInsets {
         let f = frame
 
         var top = max(0, min(f.height, (parentBounds.minY + parentSafe.top) - f.minY))
@@ -552,16 +564,32 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
 
     open func safeAreaInsetsDidChange() {}
 
-    internal func _updateSafeAreaInsetsIfNeeded() {
+    internal func _updateSafeAreaInsetsIfNeeded(boundsChanged: Bool = false) {
         let current = safeAreaInsets
-        if current != _lastSafeAreaInsets {
+        let changed = (current != _lastSafeAreaInsets)
+        if changed {
             _lastSafeAreaInsets = current
             safeAreaInsetsDidChange()
             _viewController?.viewSafeAreaInsetsDidChange()
             setNeedsLayout()
         }
+        guard changed || boundsChanged else { return }
+        let myBounds = bounds
         for child in subviews {
-            child._updateSafeAreaInsetsIfNeeded()
+            child._updateSafeAreaInsetsFromParent(parentSafe: current, parentBounds: myBounds)
+        }
+    }
+
+    internal func _updateSafeAreaInsetsFromParent(parentSafe: UIEdgeInsets, parentBounds: CGRect) {
+        let current = _computeSafeAreaInsets(parentSafe: parentSafe, parentBounds: parentBounds)
+        guard current != _lastSafeAreaInsets else { return }
+        _lastSafeAreaInsets = current
+        safeAreaInsetsDidChange()
+        _viewController?.viewSafeAreaInsetsDidChange()
+        setNeedsLayout()
+        let myBounds = bounds
+        for child in subviews {
+            child._updateSafeAreaInsetsFromParent(parentSafe: current, parentBounds: myBounds)
         }
     }
 
@@ -569,10 +597,18 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
 
     open var traitCollection: UITraitCollection {
         let base = superview?.traitCollection ?? UIScreen.main.traitCollection
-        if overrideUserInterfaceStyle != .unspecified {
+        if overrideUserInterfaceStyle != .unspecified && base.userInterfaceStyle != overrideUserInterfaceStyle {
             return UITraitCollection(traitsFrom: [base, UITraitCollection(userInterfaceStyle: overrideUserInterfaceStyle)])
         }
         return base
+    }
+
+    /// Resolves this view's effective trait collection from its parent's traits without walking up `superview`.
+    open func _openPeachResolveTraitCollection(from parentTraits: UITraitCollection) -> UITraitCollection {
+        if overrideUserInterfaceStyle != .unspecified && parentTraits.userInterfaceStyle != overrideUserInterfaceStyle {
+            return UITraitCollection(traitsFrom: [parentTraits, UITraitCollection(userInterfaceStyle: overrideUserInterfaceStyle)])
+        }
+        return parentTraits
     }
 
     open func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -582,17 +618,33 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
     internal func _propagateTraitCollectionChange(previous: UITraitCollection?) {
         let current = traitCollection
         _cachedTraitCollection = current
-        if current != previous {
-            current.performAsCurrent {
-                traitCollectionDidChange(previous)
-                _viewController?.traitCollectionDidChange(previous)
-            }
-            // UIKit notes which traits these read and runs them again when one changes.
-            setNeedsLayout()
-            if hasDrawn { setNeedsDisplay() }
+        guard current != previous else { return }
+        current.performAsCurrent {
+            traitCollectionDidChange(previous)
+            _viewController?.traitCollectionDidChange(previous)
         }
+        // UIKit notes which traits these read and runs them again when one changes.
+        setNeedsLayout()
+        if hasDrawn { setNeedsDisplay() }
         for child in subviews {
-            child._propagateTraitCollectionChange(previous: child._cachedTraitCollection)
+            child._propagateTraitCollectionChange(parentTraits: current)
+        }
+    }
+
+    internal func _propagateTraitCollectionChange(parentTraits: UITraitCollection) {
+        let previous = _cachedTraitCollection
+        let current = _openPeachResolveTraitCollection(from: parentTraits)
+        guard current != previous else { return }
+        _cachedTraitCollection = current
+        current.performAsCurrent {
+            traitCollectionDidChange(previous)
+            _viewController?.traitCollectionDidChange(previous)
+        }
+        // UIKit notes which traits these read and runs them again when one changes.
+        setNeedsLayout()
+        if hasDrawn { setNeedsDisplay() }
+        for child in subviews {
+            child._propagateTraitCollectionChange(parentTraits: current)
         }
     }
 
