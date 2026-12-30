@@ -304,6 +304,7 @@ import {
   type ResolvedGitHubOAuthConfig,
 } from './github-dispatch-client.ts';
 import { LatestFrameQueue, LivePreview, encodePreviewImage } from './live-preview.ts';
+import { SceneDeltaEncoder, type SceneDelta } from './scene-delta.ts';
 import { openStudioAccess } from './studio-ui-controller.ts';
 import { mountIosStudioPanel } from './studio-ui-panel.ts';
 
@@ -328,6 +329,7 @@ export {
   NativeBuildController,
   PREVIEW_MANIFEST_FILENAME,
   PreviewHubController,
+  SceneDeltaEncoder,
   WS_TOKEN_SUBPROTOCOL_PREFIX,
   assertSafePreviewNavigationUrl,
   buildPkceAuthUrl,
@@ -406,6 +408,7 @@ export {
   type PreviewManifestEntry,
   type PreviewManifestV1,
   type ResolvedGitHubOAuthConfig,
+  type SceneDelta,
   type ResolvedManifestTarget,
   type WindowDaemonBootstrap,
 };
@@ -7086,6 +7089,7 @@ if (typeof window !== 'undefined') {
     openStudioAccess,
     LivePreview,
     LatestFrameQueue,
+    SceneDeltaEncoder,
     encodePreviewImage,
     GPS_PRESETS,
     NETWORK_PRESETS,

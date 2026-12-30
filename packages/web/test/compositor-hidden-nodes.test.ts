@@ -57,6 +57,6 @@ describe('CALayer style.hidden handling in scene & browser compositor', () => {
     const src = fs.readFileSync(WORKER_PATH, 'utf8');
     expect(src).toMatch(/function paintNodeSkia\([^)]*\)\s*\{\s*if \(!node \|\| \(node\.style && node\.style\.hidden === true\)\) return;/);
     expect(src).toMatch(/function paintNode2D\([^)]*\)\s*\{\s*if \(!node \|\| !ctx \|\| \(node\.style && node\.style\.hidden === true\)\) return;/);
-    expect(src).toMatch(/function walk\(node, isRoot, parentKey, path, ancestorMatrix, ancestorClip\)\s*\{\s*if \(!node \|\| \(node\.style && node\.style\.hidden === true\)\) return;/);
+    expect(src).toMatch(/function walk\(node, isRoot, [^)]*\)\s*\{\s*if \(!node \|\| \(node\.style && node\.style\.hidden === true\)\) return;/);
   });
 });

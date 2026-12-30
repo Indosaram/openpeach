@@ -3779,9 +3779,28 @@
     let worker = null;
     let markCompositorReady = null;
     const compositorReady = new Promise((resolve) => { markCompositorReady = resolve; });
-    const frameQueue = new window.OpenPeachBrowserRuntime.LatestFrameQueue((frame) =>
-      worker.postMessage({ type: 'render', ...frame })
-    );
+    const sceneDeltaEncoder =
+      window.OpenPeachBrowserRuntime &&
+      typeof window.OpenPeachBrowserRuntime.SceneDeltaEncoder === 'function'
+        ? new window.OpenPeachBrowserRuntime.SceneDeltaEncoder()
+        : null;
+    const frameQueue = new window.OpenPeachBrowserRuntime.LatestFrameQueue((frame) => {
+      if (sceneDeltaEncoder) {
+        worker.postMessage({
+          type: 'render',
+          sceneDelta: sceneDeltaEncoder.encode(frame.scene),
+          damageRects: frame.damageRects,
+          frameNumber: frame.frameNumber,
+        });
+      } else {
+        worker.postMessage({
+          type: 'render',
+          scene: cloneSceneForWorker(frame.scene),
+          damageRects: frame.damageRects,
+          frameNumber: frame.frameNumber,
+        });
+      }
+    });
     if (!IS_STATIC_WEBVIEW && typeof Worker !== 'undefined' && typeof canvas.transferControlToOffscreen === 'function') {
       const workerUrl = IS_STATIC_MODE
         ? resolveStaticAssetUrl(STATIC_CONFIG.compositorWorkerUrl || 'compositor-worker.js')
@@ -4802,7 +4821,7 @@
       currentScene = applySceneDiff(currentScene, packet);
       if (worker && currentScene) {
         frameQueue.push({
-          scene: cloneSceneForWorker(currentScene),
+          scene: currentScene,
           damageRects: packet.damageRects || [],
           frameNumber: packet.frameNumber || 0,
         });

@@ -15,6 +15,8 @@ let logicalHeight = 852;
 let dpr = 1;
 
 let currentScene = null;
+// The scene the next `sceneDelta` builds on. A `render` with a whole `scene` does not change it.
+let deltaScene = null;
 let currentDamageRects = [];
 let showHitboxes = false;
 let showDamage = false;
@@ -252,39 +254,44 @@ const NAMED_COLORS = {
 
 function parseColorToRGBA(colorStr, fallback = [0, 0, 0, 0]) {
   if (!colorStr || typeof colorStr !== 'string') return fallback;
+  const cache = parseColorToRGBA._cache || (parseColorToRGBA._cache = new Map());
+  const cached = cache.get(colorStr);
+  if (cached !== undefined) return cached === null ? fallback : cached;
   const s = colorStr.trim().toLowerCase();
-  if (NAMED_COLORS[s]) return NAMED_COLORS[s];
-
-  if (s.startsWith('#')) {
+  let parsed = null;
+  if (NAMED_COLORS[s]) {
+    parsed = NAMED_COLORS[s];
+  } else if (s.startsWith('#')) {
     const hex = s.slice(1);
     if (hex.length === 3 || hex.length === 4) {
-      return [
+      parsed = [
         parseInt(hex[0] + hex[0], 16) / 255,
         parseInt(hex[1] + hex[1], 16) / 255,
         parseInt(hex[2] + hex[2], 16) / 255,
         hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1,
       ];
-    }
-    if (hex.length === 6 || hex.length === 8) {
-      return [
+    } else if (hex.length === 6 || hex.length === 8) {
+      parsed = [
         parseInt(hex.slice(0, 2), 16) / 255,
         parseInt(hex.slice(2, 4), 16) / 255,
         parseInt(hex.slice(4, 6), 16) / 255,
         hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1,
       ];
     }
+  } else {
+    const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+    if (m) {
+      parsed = [
+        Math.min(255, Math.max(0, Number(m[1]))) / 255,
+        Math.min(255, Math.max(0, Number(m[2]))) / 255,
+        Math.min(255, Math.max(0, Number(m[3]))) / 255,
+        m[4] !== undefined ? Math.min(1, Math.max(0, Number(m[4]))) : 1,
+      ];
+    }
   }
-
-  const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
-  if (m) {
-    return [
-      Math.min(255, Math.max(0, Number(m[1]))) / 255,
-      Math.min(255, Math.max(0, Number(m[2]))) / 255,
-      Math.min(255, Math.max(0, Number(m[3]))) / 255,
-      m[4] !== undefined ? Math.min(1, Math.max(0, Number(m[4]))) : 1,
-    ];
-  }
-  return fallback;
+  if (cache.size >= 512) cache.clear();
+  cache.set(colorStr, parsed);
+  return parsed === null ? fallback : parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -297,9 +304,14 @@ let skiaSurfaceWidthPx = 0;
 let skiaSurfaceHeightPx = 0;
 let webglContextLost = false;
 let forceFullRepaint = true;
-let prevNodeRecords = null;
+// The previous frame's root layer record, or null when the next frame must be painted whole.
+let prevRootRecord = null;
 // Content key of each node of the frame being drawn, found while collecting the layer records.
 let frameContentKeys = new WeakMap();
+// Tracks subtrees produced by `moveScene(from, dx, dy)` so layer collection can translate them without re-walking.
+const movedSceneOrigins = new WeakMap();
+// Pending `(dx, dy)` shift lists for lazily-moved subtrees whose children have not yet been materialized.
+const deferredChildMoves = new WeakMap();
 let changingContentSeq = 0;
 let isRecordingPicture = false;
 // The part of the scene the frame being drawn can change, or null outside a frame.
@@ -484,7 +496,7 @@ function createSkiaSurface(ck, targetCanvas) {
     backendName = resolvedBackend;
     skiaLifecycleStats.skSurfaceAllocCount += 1;
     forceFullRepaint = true;
-    prevNodeRecords = null;
+    prevRootRecord = null;
   }
   return surface;
 }
@@ -492,7 +504,7 @@ function createSkiaSurface(ck, targetCanvas) {
 function teardownSkiaResources(options = {}) {
   evictAllSkiaCaches();
   disposeSkiaSurface();
-  prevNodeRecords = null;
+  prevRootRecord = null;
   forceFullRepaint = true;
   if (options.includeFontProvider && skiaFontProvider) {
     try {
@@ -516,7 +528,7 @@ function handleWebGLContextLost(event) {
   // Full SkImage / SkPicture / SkSurface teardown on context loss
   evictAllSkiaCaches();
   disposeSkiaSurface();
-  prevNodeRecords = null;
+  prevRootRecord = null;
   forceFullRepaint = true;
   if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
     self.postMessage({
@@ -534,7 +546,7 @@ function handleWebGLContextRestored() {
     disposeSkiaSurface();
     createSkiaSurface(CanvasKit, canvas);
   }
-  prevNodeRecords = null;
+  prevRootRecord = null;
   forceFullRepaint = true;
   if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
     self.postMessage({
@@ -934,38 +946,197 @@ function sameTransform(a, b) {
   return true;
 }
 
-function collectSceneLayerRecords(rootNode, viewportRect, dt) {
-  const records = new Map();
-  const glassLayers = [];
-  let zCounter = 0;
+function sameRect(a, b) {
+  return a === b || (!!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height);
+}
 
-  function walk(node, isRoot, parentKey, path, ancestorMatrix, ancestorClip) {
+function sameMatrix(a, b) {
+  for (let i = 0; i < 6; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+// Whether two versions of a node hold the very same values in everything its content key is made from.
+function sharesContent(a, b) {
+  for (const key in b) {
+    if (key === 'children' || key === 'modelRect' || key === 'presentationRect' || key === 'presentationTransform') continue;
+    if (a[key] !== b[key]) return false;
+  }
+  for (const key in a) if (!(key in b)) return false;
+  return true;
+}
+
+function findPrevRecordByKey(rec, key) {
+  if (!rec) return null;
+  if (rec.key === key) return rec;
+  for (let i = 0; i < rec.kids.length; i++) {
+    const found = findPrevRecordByKey(rec.kids[i], key);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Records where and how every layer of the scene paints, as a tree. A subtree that is the same object as in
+ * `prevRoot`'s frame, in the same place, keeps its records without being walked. `previous` and `current` hold the
+ * records of the two frames outside such subtrees, which is all that can differ between them.
+ */
+function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
+  const previous = new Map();
+  const current = new Map();
+  const glassLayers = [];
+
+  function forget(rec) {
+    if (rec.allClippedOut) return;
+    previous.set(rec.key, rec);
+    for (let i = 0; i < rec.kids.length; i++) forget(rec.kids[i]);
+  }
+
+  function walk(node, isRoot, parentKey, path, ancestorMatrix, ancestorClip, prev, prevWasClippedOut) {
     if (!node || (node.style && node.style.hidden === true)) return;
     const r = node.presentationRect || node.modelRect;
     if (!r) return;
 
-    const nodeKey = node.testID ? `id:${node.testID}` : `path:${path}`;
-    const tr = resolveNodeTransform(node, node.testID || path, dt);
-    const opacity = tr.opacity ?? 1;
-    const localM9 = computePresentationTransformMatrix(r, tr);
-    const localM6 = [localM9[0], localM9[1], localM9[2], localM9[3], localM9[4], localM9[5]];
-    const worldMatrix = mulMatrix2D(ancestorMatrix, localM6);
+    if (
+      prev &&
+      prev.node === node &&
+      prev.steady &&
+      prev.isRoot === isRoot &&
+      prev.parentKey === parentKey &&
+      prev.path === path &&
+      prev.hitboxes === showHitboxes &&
+      sameMatrix(prev.ancestorMatrix, ancestorMatrix) &&
+      sameRect(prev.ancestorClip, ancestorClip)
+    ) {
+      return prev;
+    }
 
+    const mv = movedSceneOrigins.get(node);
+    const isMovedFromPrev =
+      Boolean(
+        mv &&
+          prev &&
+          mv.from === prev.node &&
+          prev.isRoot === isRoot &&
+          prev.parentKey === parentKey &&
+          prev.path === path &&
+          prev.hitboxes === showHitboxes &&
+          sameMatrix(prev.ancestorMatrix, ancestorMatrix)
+      );
+
+    const wdx = isMovedFromPrev ? ancestorMatrix[0] * mv.dx + ancestorMatrix[1] * mv.dy : 0;
+    const wdy = isMovedFromPrev ? ancestorMatrix[3] * mv.dx + ancestorMatrix[4] * mv.dy : 0;
+
+    if (isMovedFromPrev && prev.steady && !prev.hasClip && prev.reach && ancestorClip) {
+      const newReach = {
+        x: prev.reach.x + wdx,
+        y: prev.reach.y + wdy,
+        width: prev.reach.width,
+        height: prev.reach.height,
+      };
+      const clippedOutNow =
+        newReach.x >= ancestorClip.x + ancestorClip.width + SKIP_MARGIN ||
+        newReach.y >= ancestorClip.y + ancestorClip.height + SKIP_MARGIN ||
+        newReach.x + newReach.width <= ancestorClip.x - SKIP_MARGIN ||
+        newReach.y + newReach.height <= ancestorClip.y - SKIP_MARGIN;
+      if (prev.allClippedOut && clippedOutNow) {
+        frameContentKeys.set(node, { key: prev.localContentHash, changing: false, reach: newReach });
+        const rec = {
+          key: prev.key,
+          parentKey: prev.parentKey,
+          isRoot: prev.isRoot,
+          node,
+          path: prev.path,
+          width: prev.width,
+          height: prev.height,
+          hitboxes: prev.hitboxes,
+          ancestorMatrix,
+          ancestorClip,
+          localVisual: prev.localVisual,
+          worldBounds: null,
+          localContentHash: prev.localContentHash,
+          vec: prev.vec,
+          vecKey: prev.vecKey,
+          changing: false,
+          worldMatrix: [
+            prev.worldMatrix[0],
+            prev.worldMatrix[1],
+            prev.worldMatrix[2] + wdx,
+            prev.worldMatrix[3],
+            prev.worldMatrix[4],
+            prev.worldMatrix[5] + wdy,
+          ],
+          opacity: prev.opacity,
+          glassSigma: prev.glassSigma,
+          reach: newReach,
+          hasClip: false,
+          allClippedOut: true,
+          steady: true,
+          kids: prev.kids,
+        };
+        return rec;
+      }
+    }
+
+    const nodeKey = node.testID ? `id:${node.testID}` : `path:${path}`;
+    let opacity;
+    let worldMatrix;
+    let hasPerspective = false;
+    if (isMovedFromPrev && prev.steady && !isRoot) {
+      opacity = prev.opacity;
+      worldMatrix = [
+        prev.worldMatrix[0],
+        prev.worldMatrix[1],
+        prev.worldMatrix[2] + wdx,
+        prev.worldMatrix[3],
+        prev.worldMatrix[4],
+        prev.worldMatrix[5] + wdy,
+      ];
+    } else {
+      const tr = resolveNodeTransform(node, node.testID || path, dt);
+      opacity = tr.opacity ?? 1;
+      const localM9 = computePresentationTransformMatrix(r, tr);
+      hasPerspective = localM9[6] !== 0 || localM9[7] !== 0;
+      const localM6 = [localM9[0], localM9[1], localM9[2], localM9[3], localM9[4], localM9[5]];
+      worldMatrix = mulMatrix2D(ancestorMatrix, localM6);
+    }
+
+    const sameContent =
+      prev &&
+      !prev.changing &&
+      prev.isRoot === isRoot &&
+      prev.hitboxes === showHitboxes &&
+      (isMovedFromPrev ||
+        (prev.width === r.width && prev.height === r.height && sharesContent(prev.node, node)));
     // Invariants 1 & 3: local visual outsets projected through ancestor transforms & clipped by ancestor clips
-    const localVisual = computeLocalVisualBounds(node, r);
+    const localVisual = sameContent ? prev.localVisual : computeLocalVisualBounds(node, r);
     const rawWorldBounds = transformRect2D(worldMatrix, localVisual);
     const clippedWorldBounds = ancestorClip ? intersectRects(rawWorldBounds, ancestorClip) : rawWorldBounds;
-    const glassSigma = getGlassBlurSigma(node);
-    const vec = vectorOf(node);
-    const { vecKey, changing } = vectorContentKey(vec, prevNodeRecords && prevNodeRecords.get(nodeKey));
-    const localContentHash = computeLocalContentKey(node, r, isRoot, vecKey);
-    const frameKey = { key: localContentHash, changing, reach: null };
+    const glassSigma = sameContent ? prev.glassSigma : getGlassBlurSigma(node);
+    const vec = sameContent ? prev.vec : vectorOf(node);
+    const vecPrev = prev || (vec && prevRoot ? findPrevRecordByKey(prevRoot, nodeKey) : null);
+    const { vecKey, changing } = sameContent ? prev : vectorContentKey(vec, vecPrev);
+    const localContentHash = sameContent ? prev.localContentHash : computeLocalContentKey(node, r, isRoot, vecKey);
+    const textChanging =
+      !sameContent &&
+      !changing &&
+      Boolean(prev && prev.node !== node && prev.node.type === 'Text' && node.type === 'Text' && prev.node.text !== node.text);
+    const frameKey = { key: localContentHash, changing, skipPicture: textChanging, reach: null };
     frameContentKeys.set(node, frameKey);
 
+    const st = node.style || {};
+    const ownClips = st.overflow === 'hidden' || st.overflow === 'scroll' || Boolean(st.masksToBounds);
     const rec = {
       key: nodeKey,
       parentKey,
-      zIndex: zCounter++,
+      isRoot,
+      node,
+      path,
+      width: r.width,
+      height: r.height,
+      hitboxes: showHitboxes,
+      ancestorMatrix,
+      ancestorClip,
+      localVisual,
       worldBounds: clippedWorldBounds,
       localContentHash,
       vec,
@@ -973,36 +1144,132 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt) {
       changing,
       worldMatrix,
       opacity,
-      hasGlass: glassSigma > 0,
       glassSigma,
+      reach: null,
+      hasClip: ownClips,
+      allClippedOut: clippedWorldBounds === null,
+      // No spring to step and no backdrop to resolve, here or below.
+      steady: sameContent ? prev.steady : !changing && !node.spring && !getGlassConfig(node),
+      kids: [],
     };
-    records.set(nodeKey, rec);
+    current.set(nodeKey, rec);
     if (glassSigma > 0 && clippedWorldBounds) {
       glassLayers.push(rec);
     }
 
-    const st = node.style || {};
     const childAncestorMatrix = mulMatrix2D(worldMatrix, [1, 0, -r.x, 0, 1, -r.y]);
     let childClip = ancestorClip;
-    if (st.overflow === 'hidden' || st.overflow === 'scroll' || st.masksToBounds) {
+    if (ownClips) {
       const ownClipWorld = transformRect2D(worldMatrix, { x: 0, y: 0, width: r.width, height: r.height });
       childClip = childClip ? intersectRects(childClip, ownClipWorld) : ownClipWorld;
     }
 
-    const children = node.children || [];
+    const children = ensureMovedChildren(node);
+    const prevKids = prev ? prev.kids : [];
+    const kidsWereClippedOut = prevWasClippedOut || Boolean(prev && prev.allClippedOut);
+    let prevByKey = null;
+    let matched = null;
+    let orderMayDiffer = !kidsWereClippedOut && prevKids.length !== children.length;
+    const changedInPlace = [];
+    const prevKidOf = (child, childPath, i) => {
+      const key = child && child.testID ? `id:${child.testID}` : `path:${childPath}`;
+      let kid = prevKids[i];
+      if (!kid || kid.key !== key) {
+        orderMayDiffer = true;
+        if (!prevByKey) {
+          prevByKey = new Map();
+          for (let j = 0; j < prevKids.length; j++) prevByKey.set(prevKids[j].key, prevKids[j]);
+        }
+        kid = prevByKey.get(key);
+        if (kid) {
+          if (!matched) {
+            matched = new Set();
+            for (let j = 0; j < i; j++) if (j < prevKids.length) matched.add(prevKids[j]);
+          }
+          matched.add(kid);
+        }
+      } else if (matched) {
+        matched.add(kid);
+      }
+      return kid;
+    };
     // Where the subtree can paint; null when some of it is not a recorded picture, or steps a spring as it paints.
     let reach =
-      isRoot || changing || node.spring || getGlassConfig(node) || localM9[6] !== 0 || localM9[7] !== 0 ? null : rawWorldBounds;
+      isRoot || changing || node.spring || (sameContent ? !prev.steady : Boolean(getGlassConfig(node))) || hasPerspective ? null : rawWorldBounds;
     for (let i = 0; i < children.length; i++) {
-      const childReach = walk(children[i], false, nodeKey, `${path}.${i}`, childAncestorMatrix, childClip);
-      reach = reach && childReach ? unionRects(reach, childReach) : reach && childReach === undefined ? reach : null;
+      const childPath = `${path}.${i}`;
+      const prevKid = prevKids.length > 0 ? prevKidOf(children[i], childPath, i) : undefined;
+      const kid = walk(
+        children[i],
+        false,
+        nodeKey,
+        childPath,
+        childAncestorMatrix,
+        childClip,
+        prevKid,
+        kidsWereClippedOut
+      );
+      if (!kid) {
+        if (prevKid) {
+          orderMayDiffer = true;
+          if (!matched) {
+            matched = new Set();
+            for (let j = 0; j < i; j++) if (j < prevKids.length) matched.add(prevKids[j]);
+          }
+          matched.delete(prevKid);
+        }
+        continue;
+      }
+      const inPlaceSame =
+        !orderMayDiffer &&
+        prevKid === prevKids[i] &&
+        (kid === prevKid || (kid.allClippedOut && prevKid && prevKid.allClippedOut));
+      if (!inPlaceSame && !orderMayDiffer && !kidsWereClippedOut && prevKid) {
+        changedInPlace.push(prevKid);
+      }
+      rec.kids.push(kid);
+      if (!kid.steady) rec.steady = false;
+      if (kid.hasClip) rec.hasClip = true;
+      if (!kid.allClippedOut) rec.allClippedOut = false;
+      reach = reach && kid.reach ? unionRects(reach, kid.reach) : null;
+    }
+    if (!kidsWereClippedOut) {
+      if (orderMayDiffer) {
+        for (let i = 0; i < prevKids.length; i++) {
+          const pk = prevKids[i];
+          previous.delete(pk.key);
+          previous.set(pk.key, pk);
+        }
+        for (let i = 0; i < rec.kids.length; i++) {
+          const ckRec = rec.kids[i];
+          current.delete(ckRec.key);
+          current.set(ckRec.key, ckRec);
+        }
+      } else {
+        for (let i = 0; i < changedInPlace.length; i++) {
+          const pk = changedInPlace[i];
+          previous.set(pk.key, pk);
+        }
+      }
+      if (matched) {
+        if (matched.size !== prevKids.length) {
+          for (let i = 0; i < prevKids.length; i++) if (!matched.has(prevKids[i])) forget(prevKids[i]);
+        }
+      } else if (prevKids.length > children.length) {
+        for (let i = children.length; i < prevKids.length; i++) forget(prevKids[i]);
+      }
     }
     frameKey.reach = reach;
-    return reach;
+    rec.reach = reach;
+    return rec;
   }
 
-  walk(rootNode, true, null, '0', IDENTITY_MATRIX_2D, viewportRect);
-  return { records, glassLayers };
+  const root = walk(rootNode, true, null, '0', IDENTITY_MATRIX_2D, viewportRect, prevRoot, false);
+  if (root && root !== prevRoot) {
+    if (prevRoot) previous.set(prevRoot.key, prevRoot);
+    current.set(root.key, root);
+  }
+  return { root: root || null, previous: prevRoot ? previous : null, current, glassLayers };
 }
 
 function computeDirtyUnionForFrame(prevRecords, currRecords, glassLayers, extraDamageRects, viewportRect) {
@@ -1010,12 +1277,57 @@ function computeDirtyUnionForFrame(prevRecords, currRecords, glassLayers, extraD
     return { dirtyUnion: { ...viewportRect }, isFullRepaint: true, isEmpty: false };
   }
 
-  let dirtyUnion = null;
+  const noGlass = glassLayers.length === 0;
+  const vx = viewportRect.x;
+  const vy = viewportRect.y;
+  const vx2 = vx + viewportRect.width;
+  const vy2 = vy + viewportRect.height;
+
+  let hasDirty = false;
+  let dMinX = Infinity;
+  let dMinY = Infinity;
+  let dMaxX = -Infinity;
+  let dMaxY = -Infinity;
+
+  const addRect = (r) => {
+    if (!r || !(r.width > 0) || !(r.height > 0)) return false;
+    const x0 = r.x;
+    const y0 = r.y;
+    const x1 = x0 + r.width;
+    const y1 = y0 + r.height;
+    if (!hasDirty) {
+      dMinX = x0;
+      dMinY = y0;
+      dMaxX = x1;
+      dMaxY = y1;
+      hasDirty = true;
+    } else {
+      if (x0 < dMinX) dMinX = x0;
+      if (y0 < dMinY) dMinY = y0;
+      if (x1 > dMaxX) dMaxX = x1;
+      if (y1 > dMaxY) dMaxY = y1;
+    }
+    return noGlass && dMinX <= vx && dMinY <= vy && dMaxX >= vx2 && dMaxY >= vy2;
+  };
+
+  const fullReturn = () => ({
+    dirtyUnion: { x: vx, y: vy, width: vx2 - vx, height: vy2 - vy },
+    isFullRepaint: true,
+    isEmpty: false,
+  });
+
+  // Fast check on extraDamageRects first when no glass layers: if an already-known damage rect covers
+  // the whole viewport (e.g. a scrolled full-height container), no further Map diffing can change the clamp.
+  if (noGlass && Array.isArray(extraDamageRects)) {
+    for (let i = 0; i < extraDamageRects.length; i++) {
+      if (addRect(extraDamageRects[i])) return fullReturn();
+    }
+  }
 
   // Invariant 4: deleted layers dirty their old world bounds
   for (const [key, prev] of prevRecords.entries()) {
     if (!currRecords.has(key) && prev.worldBounds) {
-      dirtyUnion = unionRects(dirtyUnion, prev.worldBounds);
+      if (addRect(prev.worldBounds)) return fullReturn();
     }
   }
 
@@ -1027,29 +1339,37 @@ function computeDirtyUnionForFrame(prevRecords, currRecords, glassLayers, extraD
     const curr = currRecords.get(key);
     if (curr && prev.parentKey === curr.parentKey) {
       const pKey = prev.parentKey ?? '__root__';
-      if (!survivingByParentPrev.has(pKey)) survivingByParentPrev.set(pKey, []);
-      survivingByParentPrev.get(pKey).push(key);
+      let list = survivingByParentPrev.get(pKey);
+      if (!list) {
+        list = [];
+        survivingByParentPrev.set(pKey, list);
+      }
+      list.push(key);
     }
   }
 
   for (const [key, curr] of currRecords.entries()) {
     const prev = prevRecords.get(key);
     if (!prev) {
-      if (curr.worldBounds) dirtyUnion = unionRects(dirtyUnion, curr.worldBounds);
+      if (curr.worldBounds && addRect(curr.worldBounds)) return fullReturn();
       continue;
     }
     if (prev.parentKey === curr.parentKey) {
       const pKey = curr.parentKey ?? '__root__';
-      if (!survivingByParentCurr.has(pKey)) survivingByParentCurr.set(pKey, []);
-      survivingByParentCurr.get(pKey).push(key);
+      let list = survivingByParentCurr.get(pKey);
+      if (!list) {
+        list = [];
+        survivingByParentCurr.set(pKey, list);
+      }
+      list.push(key);
     }
     if (
       prev.parentKey !== curr.parentKey ||
       prev.localContentHash !== curr.localContentHash ||
       !sameTransform(prev, curr)
     ) {
-      if (prev.worldBounds) dirtyUnion = unionRects(dirtyUnion, prev.worldBounds);
-      if (curr.worldBounds) dirtyUnion = unionRects(dirtyUnion, curr.worldBounds);
+      if (prev.worldBounds && addRect(prev.worldBounds)) return fullReturn();
+      if (curr.worldBounds && addRect(curr.worldBounds)) return fullReturn();
     }
   }
 
@@ -1062,26 +1382,26 @@ function computeDirtyUnionForFrame(prevRecords, currRecords, glassLayers, extraD
         const key = currOrder[i];
         const prev = prevRecords.get(key);
         const curr = currRecords.get(key);
-        if (prev && prev.worldBounds) dirtyUnion = unionRects(dirtyUnion, prev.worldBounds);
-        if (curr && curr.worldBounds) dirtyUnion = unionRects(dirtyUnion, curr.worldBounds);
+        if (prev && prev.worldBounds && addRect(prev.worldBounds)) return fullReturn();
+        if (curr && curr.worldBounds && addRect(curr.worldBounds)) return fullReturn();
       }
     }
   }
 
-  if (Array.isArray(extraDamageRects)) {
-    for (const r of extraDamageRects) {
-      if (r && r.width > 0 && r.height > 0) {
-        dirtyUnion = unionRects(dirtyUnion, r);
-      }
+  if (!noGlass && Array.isArray(extraDamageRects)) {
+    for (let i = 0; i < extraDamageRects.length; i++) {
+      addRect(extraDamageRects[i]);
     }
   }
 
-  if (!dirtyUnion) {
+  if (!hasDirty) {
     return { dirtyUnion: null, isFullRepaint: false, isEmpty: true };
   }
 
+  let dirtyUnion = { x: dMinX, y: dMinY, width: dMaxX - dMinX, height: dMaxY - dMinY };
+
   // Invariant 2: Liquid Glass / backdropFilter dependency propagation (3 * sigma)
-  if (glassLayers.length > 0) {
+  if (!noGlass) {
     const expandedGlass = new Set();
     let changed = true;
     while (changed) {
@@ -1150,7 +1470,7 @@ function getOrRecordLocalSkPicture(ck, node, r, isRoot) {
   if (glassCfg || (isRoot && !st.linearGradient && !st.backgroundColor)) return null;
 
   const frameKey = frameContentKeys.get(node);
-  if (frameKey && frameKey.changing) return null;
+  if (frameKey && (frameKey.changing || frameKey.skipPicture)) return null;
   // A node painted on its own, outside a frame, has no collected key.
   const key = frameKey ? frameKey.key : computeLocalContentKey(node, r, isRoot, vectorContentKey(vectorOf(node), null).vecKey);
   const cached = skiaPictureCache.get(key);
@@ -2271,19 +2591,112 @@ function createWorkerVectorPaint(ck, paintVal, mode, paintStyle, opOpacity, objB
   }
 }
 
-function buildWorkerSkPathForOp(ck, op) {
+const SIMPLE_SVG_BUF = [];
+let lastBuiltPathSmall = false;
+
+function tryBuildSimpleSvgPath(d, pb) {
+  let i = 0;
+  const len = d.length;
+  let n = 0;
+  let pts = 0;
+  let hasMove = false;
+  while (i < len) {
+    while (i < len && (d.charCodeAt(i) <= 32 || d.charCodeAt(i) === 44)) i++;
+    if (i >= len) break;
+    const ch = d.charCodeAt(i);
+    if (ch === 77 || ch === 76) {
+      const verb = ch === 77 ? 0 : 1;
+      if (verb === 0) hasMove = true;
+      else if (!hasMove) return null;
+      i++;
+      while (i < len && (d.charCodeAt(i) <= 32 || d.charCodeAt(i) === 44)) i++;
+      let s0 = i;
+      if (i < len && (d.charCodeAt(i) === 45 || d.charCodeAt(i) === 43)) i++;
+      let digits = 0;
+      while (i < len && d.charCodeAt(i) >= 48 && d.charCodeAt(i) <= 57) {
+        i++;
+        digits++;
+      }
+      if (i < len && d.charCodeAt(i) === 46) {
+        i++;
+        while (i < len && d.charCodeAt(i) >= 48 && d.charCodeAt(i) <= 57) {
+          i++;
+          digits++;
+        }
+      }
+      if (digits === 0) return null;
+      let nextCh = i < len ? d.charCodeAt(i) : 32;
+      if (nextCh === 101 || nextCh === 69) return null;
+      const x = +d.slice(s0, i);
+      while (i < len && (d.charCodeAt(i) <= 32 || d.charCodeAt(i) === 44)) i++;
+      let s1 = i;
+      if (i < len && (d.charCodeAt(i) === 45 || d.charCodeAt(i) === 43)) i++;
+      digits = 0;
+      while (i < len && d.charCodeAt(i) >= 48 && d.charCodeAt(i) <= 57) {
+        i++;
+        digits++;
+      }
+      if (i < len && d.charCodeAt(i) === 46) {
+        i++;
+        while (i < len && d.charCodeAt(i) >= 48 && d.charCodeAt(i) <= 57) {
+          i++;
+          digits++;
+        }
+      }
+      if (digits === 0) return null;
+      nextCh = i < len ? d.charCodeAt(i) : 32;
+      if (nextCh === 101 || nextCh === 69) return null;
+      const y = +d.slice(s1, i);
+      SIMPLE_SVG_BUF[n++] = verb;
+      SIMPLE_SVG_BUF[n++] = x;
+      SIMPLE_SVG_BUF[n++] = y;
+      pts++;
+    } else if (ch === 90 || ch === 122) {
+      if (!hasMove) return null;
+      i++;
+      SIMPLE_SVG_BUF[n++] = 2;
+    } else {
+      return null;
+    }
+  }
+  if (n === 0) return null;
+  for (let j = 0; j < n; ) {
+    const v = SIMPLE_SVG_BUF[j++];
+    if (v === 0) pb.moveTo(SIMPLE_SVG_BUF[j++], SIMPLE_SVG_BUF[j++]);
+    else if (v === 1) pb.lineTo(SIMPLE_SVG_BUF[j++], SIMPLE_SVG_BUF[j++]);
+    else pb.close();
+  }
+  lastBuiltPathSmall = pts <= 12;
+  return pb.detach();
+}
+
+function buildWorkerSkPathForOp(ck, op, scratchPathBuilder) {
+  lastBuiltPathSmall = false;
   try {
     switch (op.type) {
       case 'path': {
         if (!op.d || op.d.length === 0) return null;
-        let skPath = typeof op.d === 'string' ? ck.Path.MakeFromSVGString(op.d) : ck.Path.MakeFromCmds(op.d);
+        let skPath = null;
+        if (typeof op.d === 'string') {
+          if (scratchPathBuilder) {
+            skPath = tryBuildSimpleSvgPath(op.d, scratchPathBuilder);
+          }
+          if (!skPath) {
+            skPath = ck.Path.MakeFromSVGString(op.d);
+          }
+        } else {
+          skPath = ck.Path.MakeFromCmds(op.d);
+        }
         if (!skPath) {
           console.warn(`[OpenPeach VectorDrawList] Skipping malformed SVG path: "${op.d.slice(0, 80)}"`);
           return null;
         }
         const fillRule = op.fillRule || (op.paint && op.paint.fillRule);
-        skPath.setFillType(fillRule === 'evenodd' ? ck.FillType.EvenOdd : ck.FillType.Winding);
+        if (fillRule === 'evenodd') {
+          skPath.setFillType(ck.FillType.EvenOdd);
+        }
         if (op.trimStart != null || op.trimEnd != null) {
+          lastBuiltPathSmall = false;
           const start = clampUnit(op.trimStart, 0);
           const end = Math.max(start, clampUnit(op.trimEnd, 1));
           if (start > 0 || end < 1) {
@@ -2580,7 +2993,7 @@ function drawPathByCells(skCanvas, ck, path, paint) {
   return true;
 }
 
-function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPaint) {
+function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPaint, scratchCtx) {
   if (!op || typeof op !== 'object') return;
   const opOpacity = op.opacity != null ? clampUnit(op.opacity, 1) : 1;
   if (opOpacity <= 0.001) return;
@@ -2602,7 +3015,7 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
       applyVectorTransformToCanvas(skCanvas, op.transform, coordBounds);
       const children = Array.isArray(op.children) ? op.children : [];
       for (const child of children) {
-        drawWorkerVectorOp(skCanvas, ck, child, coordBounds, provider, mergedPaint);
+        drawWorkerVectorOp(skCanvas, ck, child, coordBounds, provider, mergedPaint, scratchCtx);
       }
       skCanvas.restore();
       if (useLayer) {
@@ -2658,7 +3071,7 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
       skCanvas.clipPath(combinedClip, clipOp, true);
       const children = Array.isArray(op.children) ? op.children : [];
       for (const child of children) {
-        drawWorkerVectorOp(skCanvas, ck, child, coordBounds, provider, inheritedPaint);
+        drawWorkerVectorOp(skCanvas, ck, child, coordBounds, provider, inheritedPaint, scratchCtx);
       }
       skCanvas.restore();
       if (useLayer) {
@@ -2761,40 +3174,93 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
     return;
   }
 
-  const skPath = buildWorkerSkPathForOp(ck, op);
+  const skPath = buildWorkerSkPathForOp(ck, op, scratchCtx ? scratchCtx.pb : null);
   if (!skPath) return;
+  const skipCellSplit = lastBuiltPathSmall;
 
-  const mergedPaint = { ...(inheritedPaint || {}), ...(op.paint || {}) };
+  const mergedPaint = inheritedPaint ? { ...inheritedPaint, ...(op.paint || {}) } : op.paint || {};
+  const fillVal = mergedPaint.fill;
+  const strokeVal = mergedPaint.stroke;
+  const hasTransform = Boolean(op.transform);
+  const fillNeedsBounds = Boolean(fillVal && typeof fillVal === 'object' && fillVal.kind !== 'solid');
+  const strokeNeedsBounds = Boolean(strokeVal && typeof strokeVal === 'object' && strokeVal.kind !== 'solid');
+
   let fillBundle = null;
   let strokeBundle = null;
+  let usedScratchFill = false;
   try {
-    const tight = skPath.computeTightBounds();
-    const objBounds = {
-      x: Number.isFinite(tight[0]) ? tight[0] : coordBounds.x,
-      y: Number.isFinite(tight[1]) ? tight[1] : coordBounds.y,
-      width:
-        Number.isFinite(tight[2]) && Number.isFinite(tight[0]) && tight[2] > tight[0]
-          ? tight[2] - tight[0]
-          : coordBounds.width,
-      height:
-        Number.isFinite(tight[3]) && Number.isFinite(tight[1]) && tight[3] > tight[1]
-          ? tight[3] - tight[1]
-          : coordBounds.height,
-    };
+    let objBounds = coordBounds;
+    if (hasTransform || fillNeedsBounds || strokeNeedsBounds) {
+      const tight = skPath.computeTightBounds();
+      objBounds = {
+        x: Number.isFinite(tight[0]) ? tight[0] : coordBounds.x,
+        y: Number.isFinite(tight[1]) ? tight[1] : coordBounds.y,
+        width:
+          Number.isFinite(tight[2]) && Number.isFinite(tight[0]) && tight[2] > tight[0]
+            ? tight[2] - tight[0]
+            : coordBounds.width,
+        height:
+          Number.isFinite(tight[3]) && Number.isFinite(tight[1]) && tight[3] > tight[1]
+            ? tight[3] - tight[1]
+            : coordBounds.height,
+      };
+    }
 
-    fillBundle = createWorkerVectorPaint(ck, mergedPaint.fill, 'fill', mergedPaint, opOpacity, objBounds);
-    strokeBundle = createWorkerVectorPaint(ck, mergedPaint.stroke, 'stroke', mergedPaint, opOpacity, objBounds);
+    if (
+      scratchCtx &&
+      scratchCtx.paint &&
+      fillVal != null &&
+      fillVal !== 'none' &&
+      fillVal !== 'transparent' &&
+      (typeof fillVal === 'string' || fillVal.kind === 'solid')
+    ) {
+      const baseAlpha =
+        clampUnit(opOpacity, 1) * clampUnit(mergedPaint.opacity, 1) * clampUnit(mergedPaint.fillOpacity, 1);
+      if (baseAlpha > 0.001) {
+        const colorStr = typeof fillVal === 'string' ? fillVal : fillVal.color;
+        if (scratchCtx.lastColorStr === colorStr && scratchCtx.lastBaseAlpha === baseAlpha) {
+          usedScratchFill = scratchCtx.lastVisible;
+        } else {
+          const [cr, cg, cb, ca] = parseColorToRGBA(colorStr, [0, 0, 0, 1]);
+          scratchCtx.lastColorStr = colorStr;
+          scratchCtx.lastBaseAlpha = baseAlpha;
+          if (ca * baseAlpha > 0.001) {
+            scratchCtx.paint.setColor(ck.Color4f(cr, cg, cb, ca * baseAlpha));
+            scratchCtx.lastVisible = true;
+            usedScratchFill = true;
+          } else {
+            scratchCtx.lastVisible = false;
+          }
+        }
+      }
+    } else {
+      fillBundle = createWorkerVectorPaint(ck, fillVal, 'fill', mergedPaint, opOpacity, objBounds);
+    }
 
-    if (fillBundle || strokeBundle) {
-      skCanvas.save();
-      applyVectorTransformToCanvas(skCanvas, op.transform, objBounds);
-      if (fillBundle) {
-        if (!drawPathByCells(skCanvas, ck, skPath, fillBundle.paint)) skCanvas.drawPath(skPath, fillBundle.paint);
+    if (strokeVal != null && strokeVal !== 'none' && strokeVal !== 'transparent') {
+      strokeBundle = createWorkerVectorPaint(ck, strokeVal, 'stroke', mergedPaint, opOpacity, objBounds);
+    }
+
+    if (usedScratchFill || fillBundle || strokeBundle) {
+      if (hasTransform) {
+        skCanvas.save();
+        applyVectorTransformToCanvas(skCanvas, op.transform, objBounds);
+      }
+      if (usedScratchFill) {
+        if (skipCellSplit || !drawPathByCells(skCanvas, ck, skPath, scratchCtx.paint)) {
+          skCanvas.drawPath(skPath, scratchCtx.paint);
+        }
+      } else if (fillBundle) {
+        if (skipCellSplit || !drawPathByCells(skCanvas, ck, skPath, fillBundle.paint)) {
+          skCanvas.drawPath(skPath, fillBundle.paint);
+        }
       }
       if (strokeBundle) {
         skCanvas.drawPath(skPath, strokeBundle.paint);
       }
-      skCanvas.restore();
+      if (hasTransform) {
+        skCanvas.restore();
+      }
     }
   } finally {
     if (fillBundle) {
@@ -2904,8 +3370,28 @@ function drawVectorDrawList(skCanvas, ck, drawList, bounds, provider = skiaFontP
       }
     }
 
-    for (const op of drawList.ops) {
-      drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider);
+    let scratchFillPaint = null;
+    let scratchPathBuilder = null;
+    try {
+      scratchFillPaint = new ck.Paint();
+      scratchFillPaint.setAntiAlias(true);
+      scratchFillPaint.setStyle(ck.PaintStyle.Fill);
+      if (typeof ck.PathBuilder === 'function') {
+        scratchPathBuilder = new ck.PathBuilder();
+      }
+      const scratchCtx = {
+        paint: scratchFillPaint,
+        pb: scratchPathBuilder,
+        lastColorStr: undefined,
+        lastBaseAlpha: -1,
+        lastVisible: false,
+      };
+      for (const op of drawList.ops) {
+        drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, undefined, scratchCtx);
+      }
+    } finally {
+      if (scratchPathBuilder) scratchPathBuilder.delete();
+      if (scratchFillPaint) scratchFillPaint.delete();
     }
   } finally {
     skCanvas.restore();
@@ -3362,12 +3848,15 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
 
         try {
           if (display) {
-            ensureWorkerCjkFonts(display);
-            const cjkInfo = detectWorkerCjkScripts(display);
-            const cjkOrder =
-              cjkInfo.needsJapanese && !cjkInfo.needsKorean
-                ? ['Noto Sans JP', 'Noto Sans KR']
-                : ['Noto Sans KR', 'Noto Sans JP'];
+            const hasNonAscii = /[^\x00-\x7f]/.test(display);
+            let cjkOrder = ['Noto Sans KR', 'Noto Sans JP'];
+            if (hasNonAscii) {
+              ensureWorkerCjkFonts(display);
+              const cjkInfo = detectWorkerCjkScripts(display);
+              if (cjkInfo.needsJapanese && !cjkInfo.needsKorean) {
+                cjkOrder = ['Noto Sans JP', 'Noto Sans KR'];
+              }
+            }
             const baseFamilies = st.fontFamily
               ? [st.fontFamily, 'SF Pro', 'sans-serif', ...cjkOrder]
               : ['SF Pro', 'SF Pro Text', 'sans-serif', ...cjkOrder];
@@ -3418,7 +3907,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
                 builder.addText(run.text || '');
                 builder.pop();
               }
-            } else if (/[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(display)) {
+            } else if (hasNonAscii && /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(display)) {
               const cjkRe = /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+|[^\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+/g;
               let m;
               while ((m = cjkRe.exec(display)) !== null) {
@@ -3457,7 +3946,9 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
             if (
               !display.includes('\n') &&
               paragraph.getMaxIntrinsicWidth() <= innerW &&
-              paragraph.getLineMetrics().length > 1
+              (typeof paragraph.getNumberOfLines === 'function'
+                ? paragraph.getNumberOfLines() > 1
+                : paragraph.getLineMetrics().length > 1)
             ) {
               const breakerSlack = fontSize / 4;
               paragraph.layout(innerW + breakerSlack);
@@ -3533,7 +4024,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
     }
 }
 
-function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
+function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt, plainMatrix = true) {
   if (!node || (node.style && node.style.hidden === true)) return;
   if (isOutsideFramePaint(node)) return;
   const r = node.presentationRect || node.modelRect;
@@ -3556,48 +4047,77 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
       skCanvas.saveLayer(opacityPaint);
     }
 
-    skCanvas.save();
-    applyPresentationTransform(skCanvas, r, tr);
+    const children = ensureMovedChildren(node);
+    const isIntIdentityNode =
+      (!tr ||
+        ((!tr.translateX || tr.translateX === 0) &&
+          (!tr.translateY || tr.translateY === 0) &&
+          (tr.scale === undefined || tr.scale === 1) &&
+          (tr.scaleX === undefined || tr.scaleX === 1) &&
+          (tr.scaleY === undefined || tr.scaleY === 1) &&
+          (!tr.rotate || Math.abs(tr.rotate) <= 1e-9) &&
+          (tr.anchorX === undefined || tr.anchorX === 0.5 || tr.anchorX === 0 || tr.anchorX === 1) &&
+          (tr.anchorY === undefined || tr.anchorY === 0.5 || tr.anchorY === 0 || tr.anchorY === 1))) &&
+      (r.x | 0) === r.x &&
+      (r.y | 0) === r.y &&
+      (r.width | 0) === r.width &&
+      (r.height | 0) === r.height;
+    const nextPlain = plainMatrix && isIntIdentityNode;
 
-    // Invariant 6: Replay cached local-space SkPicture when available (transform/opacity independent)
-    const cachedPicture = getOrRecordLocalSkPicture(ck, node, r, isRoot);
-    if (cachedPicture && typeof skCanvas.drawPicture === 'function') {
-      skCanvas.drawPicture(cachedPicture);
-    } else {
-      paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot);
-    }
-
-    // Children keep root-space rects but inherit this node's transform (about its anchor):
-    // undo only the local origin shift so the canvas maps root space through the parent matrix.
-    skCanvas.translate(-r.x, -r.y);
-
-    const children = node.children || [];
-    if (children.length > 0) {
-      if (st.overflow === 'hidden' || st.overflow === 'scroll') {
-        skCanvas.save();
-        skiaClipRRectOrRect(
-          ck,
-          skCanvas,
-          r.x,
-          r.y,
-          r.width,
-          r.height,
-          radius,
-          st.cornerCurve,
-          st.maskedCorners ?? 15
-        );
-        for (let i = 0; i < children.length; i++) {
-          paintNodeSkia(ck, skCanvas, children[i], false, `${path}.${i}`, dt);
-        }
-        skCanvas.restore();
+    if (nextPlain && children.length === 0) {
+      const hasOffset = r.x !== 0 || r.y !== 0;
+      if (hasOffset) skCanvas.translate(r.x, r.y);
+      const cachedPicture = getOrRecordLocalSkPicture(ck, node, r, isRoot);
+      if (cachedPicture && typeof skCanvas.drawPicture === 'function') {
+        skCanvas.drawPicture(cachedPicture);
       } else {
-        for (let i = 0; i < children.length; i++) {
-          paintNodeSkia(ck, skCanvas, children[i], false, `${path}.${i}`, dt);
+        paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot);
+      }
+      if (hasOffset) skCanvas.translate(-r.x, -r.y);
+    } else {
+      skCanvas.save();
+      applyPresentationTransform(skCanvas, r, tr);
+
+      // Invariant 6: Replay cached local-space SkPicture when available (transform/opacity independent)
+      const cachedPicture = getOrRecordLocalSkPicture(ck, node, r, isRoot);
+      if (cachedPicture && typeof skCanvas.drawPicture === 'function') {
+        skCanvas.drawPicture(cachedPicture);
+      } else {
+        paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot);
+      }
+
+      if (children.length > 0) {
+        // Children keep root-space rects but inherit this node's transform (about its anchor):
+        // undo only the local origin shift so the canvas maps root space through the parent matrix.
+        skCanvas.translate(-r.x, -r.y);
+        if (st.overflow === 'hidden' || st.overflow === 'scroll') {
+          skCanvas.save();
+          skiaClipRRectOrRect(
+            ck,
+            skCanvas,
+            r.x,
+            r.y,
+            r.width,
+            r.height,
+            radius,
+            st.cornerCurve,
+            st.maskedCorners ?? 15
+          );
+          for (let i = 0; i < children.length; i++) {
+            const ch = children[i];
+            if (ch && !isOutsideFramePaint(ch)) paintNodeSkia(ck, skCanvas, ch, false, `${path}.${i}`, dt, nextPlain);
+          }
+          skCanvas.restore();
+        } else {
+          for (let i = 0; i < children.length; i++) {
+            const ch = children[i];
+            if (ch && !isOutsideFramePaint(ch)) paintNodeSkia(ck, skCanvas, ch, false, `${path}.${i}`, dt, nextPlain);
+          }
         }
       }
-    }
 
-    skCanvas.restore();
+      skCanvas.restore();
+    }
 
     if (usedOpacityLayer) {
       skCanvas.restore();
@@ -3620,15 +4140,15 @@ function renderFrameSkia(frameNumber, dt, options = {}) {
   skiaLifecycleStats.surfaceReuseCount += 1;
 
   // Collect current layer world bounds & compute 6-invariant dirty union
-  const { records: currRecords, glassLayers } = collectSceneLayerRecords(currentScene, viewportRect, dt);
+  const { root, previous, current, glassLayers } = collectSceneLayerRecords(currentScene, viewportRect, dt, prevRootRecord);
   const { dirtyUnion, isFullRepaint, isEmpty } = computeDirtyUnionForFrame(
-    prevNodeRecords,
-    currRecords,
+    previous,
+    current,
     glassLayers,
     currentDamageRects,
     viewportRect
   );
-  prevNodeRecords = currRecords;
+  prevRootRecord = root;
   forceFullRepaint = false;
 
   const dirtyAreaRatio = isEmpty
@@ -3875,7 +4395,7 @@ function paintNode2D(node, isRoot = false, path = '0', dt = 1 / 60) {
 
   // Children inherit this node's transform and opacity (their rects are in root space)
   ctx.translate(-r.x, -r.y);
-  const children = node.children || [];
+  const children = ensureMovedChildren(node);
   for (let i = 0; i < children.length; i++) {
     paintNode2D(children[i], false, `${path}.${i}`, dt);
   }
@@ -3951,6 +4471,113 @@ function bindShellPort(port) {
       shellPort.start();
     }
   }
+}
+
+function applyShiftList(node, shifts) {
+  let mx = node.modelRect.x;
+  let my = node.modelRect.y;
+  let px = node.presentationRect.x;
+  let py = node.presentationRect.y;
+  for (let i = 0; i < shifts.length; i++) {
+    const s = shifts[i];
+    mx += s[0];
+    my += s[1];
+    px += s[0];
+    py += s[1];
+  }
+  const moved = {
+    ...node,
+    modelRect: { x: mx, y: my, width: node.modelRect.width, height: node.modelRect.height },
+    presentationRect: { x: px, y: py, width: node.presentationRect.width, height: node.presentationRect.height },
+  };
+  const prevPending = deferredChildMoves.get(node);
+  if (node.children && node.children.length > 0) {
+    if (prevPending) {
+      const combined = prevPending.concat(shifts);
+      if (combined.length > 32) {
+        const kids = node.children;
+        const nextKids = new Array(kids.length);
+        for (let i = 0; i < kids.length; i++) nextKids[i] = applyShiftList(kids[i], combined);
+        moved.children = nextKids;
+      } else {
+        deferredChildMoves.set(moved, combined);
+      }
+    } else {
+      deferredChildMoves.set(moved, shifts);
+    }
+  }
+  if (shifts.length === 1) {
+    movedSceneOrigins.delete(node);
+    movedSceneOrigins.set(moved, { from: node, dx: shifts[0][0], dy: shifts[0][1] });
+  }
+  return moved;
+}
+
+function ensureMovedChildren(node) {
+  const pending = deferredChildMoves.get(node);
+  if (!pending) return node.children || [];
+  const oldKids = node.children || [];
+  const nextKids = new Array(oldKids.length);
+  for (let i = 0; i < oldKids.length; i++) {
+    nextKids[i] = applyShiftList(oldKids[i], pending);
+  }
+  node.children = nextKids;
+  deferredChildMoves.delete(node);
+  return nextKids;
+}
+
+function moveScene(node, dx, dy, sharedSingleShift) {
+  // Break any prior frame's origin link so continuous scrolling never chains old frames.
+  movedSceneOrigins.delete(node);
+  const m = node.modelRect;
+  const p = node.presentationRect;
+  const moved = {
+    ...node,
+    modelRect: { x: m.x + dx, y: m.y + dy, width: m.width, height: m.height },
+    presentationRect: { x: p.x + dx, y: p.y + dy, width: p.width, height: p.height },
+  };
+  const oldKids = node.children;
+  if (oldKids && oldKids.length > 0) {
+    const prevPending = deferredChildMoves.get(node);
+    if (prevPending) {
+      const combined = prevPending.concat([[dx, dy]]);
+      if (combined.length > 32) {
+        const nextKids = new Array(oldKids.length);
+        for (let i = 0; i < oldKids.length; i++) nextKids[i] = applyShiftList(oldKids[i], combined);
+        moved.children = nextKids;
+      } else {
+        deferredChildMoves.set(moved, combined);
+      }
+    } else {
+      deferredChildMoves.set(moved, sharedSingleShift || [[dx, dy]]);
+    }
+  }
+  movedSceneOrigins.set(moved, { from: node, dx, dy });
+  return moved;
+}
+
+// Applies a SceneDelta (packages/web/src/scene-delta.ts) without changing `before`: a node that did not change,
+// in itself or below, stays the same object.
+function applySceneDelta(before, delta) {
+  if (delta === 0) return before;
+  if (delta.node) return delta.node;
+  if (delta.move) return moveScene(before, delta.move[0], delta.move[1]);
+  const prevChildren = ensureMovedChildren(before);
+  let children = prevChildren;
+  if (delta.kidsMove) {
+    const dx = delta.kidsMove[0];
+    const dy = delta.kidsMove[1];
+    const sharedShift = [[dx, dy]];
+    children = new Array(prevChildren.length);
+    for (let i = 0; i < prevChildren.length; i++) children[i] = moveScene(prevChildren[i], dx, dy, sharedShift);
+  } else {
+    if (delta.order) children = delta.order.map((source) => (source === -1 ? null : prevChildren[source]));
+    else if (delta.kids) children = prevChildren.slice();
+    if (delta.kids) for (const [i, kid] of delta.kids) children[i] = applySceneDelta(children[i], kid);
+  }
+  const node = { ...before, ...delta.own, children };
+  if (delta.gone) for (const key of delta.gone) delete node[key];
+  return node;
 }
 
 async function handleCompositorMessage(msg, ports) {
@@ -4044,7 +4671,8 @@ async function handleCompositorMessage(msg, ports) {
   }
 
   if (msg.type === 'render') {
-    currentScene = msg.scene;
+    if (msg.sceneDelta !== undefined) deltaScene = applySceneDelta(deltaScene, msg.sceneDelta);
+    currentScene = msg.sceneDelta !== undefined ? deltaScene : msg.scene;
     currentDamageRects = Array.isArray(msg.damageRects) ? msg.damageRects : [];
     try {
       renderFrame(msg.frameNumber || 0, { encodePng: msg.encodePng === true });
@@ -4239,8 +4867,9 @@ if (typeof self !== 'undefined') {
       skiaLoaded = Boolean(ck);
       webglContextLost = false;
       currentScene = null;
+      deltaScene = null;
       currentDamageRects = [];
-      prevNodeRecords = null;
+      prevRootRecord = null;
       forceFullRepaint = true;
       createSkiaSurface(ck, targetCanvas);
       attachWebGLContextListeners(targetCanvas);
@@ -4248,6 +4877,12 @@ if (typeof self !== 'undefined') {
     },
     renderSceneForTest(scene, options = {}) {
       currentScene = scene;
+      currentDamageRects = Array.isArray(options.damageRects) ? options.damageRects : [];
+      return renderFrame(options.frameNumber ?? 0, { encodePng: options.encodePng === true });
+    },
+    renderDeltaForTest(sceneDelta, options = {}) {
+      deltaScene = applySceneDelta(deltaScene, sceneDelta);
+      currentScene = deltaScene;
       currentDamageRects = Array.isArray(options.damageRects) ? options.damageRects : [];
       return renderFrame(options.frameNumber ?? 0, { encodePng: options.encodePng === true });
     },

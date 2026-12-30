@@ -1446,11 +1446,22 @@ function hashStr(h: number, s: string): number {
   return h;
 }
 
+const KEY_HASH_CACHE: Record<string, number> = Object.create(null);
+
+function hashKey(k: string): number {
+  let kh = KEY_HASH_CACHE[k];
+  if (kh === undefined) {
+    kh = hashStr(2166136261 | 0, k);
+    KEY_HASH_CACHE[k] = kh;
+  }
+  return kh;
+}
+
 function hashRecord(h: number, rec: Record<string, unknown>): number {
   let count = 0;
   for (const k in rec) {
     count++;
-    h = hashStr(h, k);
+    h = Math.imul(h ^ hashKey(k), 16777619);
     const v = rec[k];
     if (typeof v === 'number') {
       h = hashNum(h, v);
@@ -1474,7 +1485,7 @@ function hashRecord(h: number, rec: Record<string, unknown>): number {
     } else if (typeof v === 'object') {
       const sub = v as Record<string, unknown>;
       for (const sk in sub) {
-        h = hashStr(h, sk);
+        h = Math.imul(h ^ hashKey(sk), 16777619);
         const sv = sub[sk];
         if (typeof sv === 'number') h = hashNum(h, sv);
         else if (typeof sv === 'string') h = hashStr(h, sv);
@@ -1544,6 +1555,8 @@ interface CrossFrameLayoutEntry {
 }
 
 interface CrossFrameNodeCache {
+  inputRef: SceneNodeInput;
+  lastMatchedNode: SceneNodeInput | null;
   type: string;
   testID: string | undefined;
   text: string | undefined;
@@ -1581,7 +1594,220 @@ interface CrossFrameNodeCache {
 const EMPTY_SCENE_CHILDREN: SceneNodeInput[] = [];
 const CROSS_FRAME_EXTRA_ENTRY_LIMIT = 7;
 const crossFrameLayoutCache = new WeakMap<SceneNodeInput, CrossFrameNodeCache>();
+const recentRootLayouts: Array<{ input: SceneNodeInput; entry: CrossFrameNodeCache }> = [];
+let passMatchedEntries: Map<SceneNodeInput, CrossFrameNodeCache> | null = null;
 let layoutPassCounter = 0;
+
+function sameInputValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a === 'function' || typeof b === 'function') return false;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!sameInputValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  if (a instanceof Uint8Array || b instanceof Uint8Array) {
+    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  let extra = 0;
+  for (const k in objB) {
+    const vb = objB[k];
+    if (!sameInputValue(objA[k], vb) || (vb === undefined && !(k in objA))) return false;
+    extra--;
+  }
+  for (const _ in objA) extra++;
+  return extra === 0;
+}
+
+function sameInputOwnAndHash(node: SceneNodeInput, prevEntry: CrossFrameNodeCache): boolean {
+  const prevInput = prevEntry.inputRef;
+  if (
+    node.type !== prevEntry.type ||
+    node.testID !== prevEntry.testID ||
+    node.text !== prevEntry.text ||
+    node.key !== prevInput.key ||
+    prevInput.style !== prevEntry.styleRef ||
+    prevInput.props !== prevEntry.propsRef
+  ) {
+    return false;
+  }
+
+  let h = 2166136261 | 0;
+  if (node.placeholder !== undefined) h = hashStr(h ^ 0x33, node.placeholder);
+  if (node.scrollOffset !== undefined) h = hashNum(h ^ 0x44, node.scrollOffset);
+  if (node.allowFontScaling !== undefined) h = Math.imul(h ^ (node.allowFontScaling ? 0x55 : 0x56), 16777619);
+  if (node.svgPath !== undefined) h = hashStr(h ^ 0x66, node.svgPath);
+  if (node.sfSymbol !== undefined) h = hashStr(h ^ 0x77, node.sfSymbol);
+  if (node.systemImage !== undefined) h = hashStr(h ^ 0x88, node.systemImage);
+
+  const s = node.style as Record<string, unknown> | undefined;
+  const ps = prevInput.style as Record<string, unknown> | undefined;
+  if (s === ps) {
+    if (s !== undefined) {
+      h = hashRecord(h ^ 0x99, s);
+    }
+  } else if (
+    s !== null &&
+    ps !== null &&
+    typeof s === 'object' &&
+    typeof ps === 'object' &&
+    !Array.isArray(s) &&
+    !Array.isArray(ps)
+  ) {
+    let sh = h ^ 0x99;
+    let countB = 0;
+    for (const k in s) {
+      countB++;
+      const vb = s[k];
+      const va = ps[k];
+      sh = Math.imul(sh ^ hashKey(k), 16777619);
+      if (typeof vb === 'number') {
+        if (va !== vb && !(va !== va && vb !== vb)) return false;
+        if (vb === 0 && !Object.is(va, vb)) return false;
+        sh = hashNum(sh, vb);
+      } else if (typeof vb === 'string') {
+        if (va !== vb) return false;
+        sh = hashStr(sh, vb);
+      } else if (vb === undefined) {
+        if (va !== undefined || !(k in ps)) return false;
+        sh = Math.imul(sh ^ 0x101, 16777619);
+      } else if (vb === null) {
+        if (va !== null) return false;
+        sh = Math.imul(sh ^ 0x202, 16777619);
+      } else if (typeof vb === 'boolean') {
+        if (va !== vb) return false;
+        sh = Math.imul(sh ^ (vb ? 0x303 : 0x404), 16777619);
+      } else {
+        if (!sameInputValue(va, vb)) return false;
+        if (Array.isArray(vb)) {
+          const len = vb.length;
+          sh = Math.imul(sh ^ (len + 0x505), 16777619);
+          for (let i = 0; i < len; i++) {
+            const item = vb[i];
+            if (typeof item === 'number') sh = hashNum(sh, item);
+            else if (typeof item === 'string') sh = hashStr(sh, item);
+            else sh = Math.imul(sh ^ 0x606, 16777619);
+          }
+        } else if (typeof vb === 'object') {
+          const sub = vb as Record<string, unknown>;
+          for (const sk in sub) {
+            sh = Math.imul(sh ^ hashKey(sk), 16777619);
+            const sv = sub[sk];
+            if (typeof sv === 'number') sh = hashNum(sh, sv);
+            else if (typeof sv === 'string') sh = hashStr(sh, sv);
+            else if (typeof sv === 'boolean') sh = Math.imul(sh ^ (sv ? 0x707 : 0x808), 16777619);
+            else if (Array.isArray(sv)) {
+              const slen = sv.length;
+              sh = Math.imul(sh ^ slen, 16777619);
+              for (let i = 0; i < slen; i++) {
+                const si = sv[i];
+                if (typeof si === 'number') sh = hashNum(sh, si);
+                else if (typeof si === 'string') sh = hashStr(sh, si);
+              }
+            }
+          }
+        }
+      }
+    }
+    let countA = 0;
+    for (const _ in ps) countA++;
+    if (countA !== countB) return false;
+    h = Math.imul(sh ^ countB, 16777619);
+  } else {
+    return false;
+  }
+
+  const a = prevInput as unknown as Record<string, unknown>;
+  const b = node as unknown as Record<string, unknown>;
+  let extra = 0;
+  for (const k in b) {
+    if (k === 'children') continue;
+    extra--;
+    const vb = b[k];
+    if (k === 'style') {
+      if (vb === undefined && !(k in a)) return false;
+      continue;
+    }
+    if (k === 'type' || k === 'testID' || k === 'text' || k === 'key') {
+      if (vb === undefined && !(k in a)) return false;
+      continue;
+    }
+    if (!sameInputValue(a[k], vb) || (vb === undefined && !(k in a))) return false;
+  }
+  for (const k in a) {
+    if (k === 'children') continue;
+    extra++;
+  }
+  if (extra !== 0) return false;
+
+  const t = node.theme;
+  if (t !== undefined) {
+    h = Math.imul(h ^ 0xaa, 16777619);
+    if (t.colorScheme !== undefined) h = hashStr(h, t.colorScheme);
+    if (t.dynamicTypeScale !== undefined) h = hashNum(h, t.dynamicTypeScale);
+  }
+  const g = node.glassEffect;
+  if (g !== undefined) {
+    h = Math.imul(h ^ 0xbb, 16777619);
+    if (g.material !== undefined) h = hashStr(h, g.material);
+    if (g.blurRadius !== undefined) h = hashNum(h, g.blurRadius);
+    if (g.tintColor !== undefined) h = hashStr(h, g.tintColor);
+    if (g.refraction !== undefined) h = hashNum(h, g.refraction);
+  }
+  const p = node.props;
+  if (p !== undefined) {
+    h = hashRecord(h ^ 0xcc, p as Record<string, unknown>);
+  }
+  const virt = node.virtualization;
+  if (virt !== undefined) {
+    h = Math.imul(h ^ 0xdd, 16777619);
+    if (virt.totalContentSize !== undefined) h = hashNum(h, virt.totalContentSize);
+  }
+  const vdl = node.vectorDrawList ?? p?.vectorDrawList;
+  if (vdl !== undefined) {
+    h = Math.imul(h ^ (Array.isArray(vdl.ops) ? vdl.ops.length + 0xee : 0xed), 16777619);
+  }
+  return h === prevEntry.selfHash;
+}
+
+function matchesPrevEntry(
+  node: SceneNodeInput,
+  prevEntry: CrossFrameNodeCache,
+  passId: number
+): boolean {
+  if (passMatchedEntries?.get(node) === prevEntry) return true;
+  if (prevEntry.inputRef === node) {
+    return isEntryValid(node, prevEntry, passId);
+  }
+  if ((prevEntry.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) !== 0) return false;
+  if (!isNodeCacheable(node)) return false;
+  if (!sameInputOwnAndHash(node, prevEntry)) return false;
+
+  const children = node.children;
+  const childEntries = prevEntry.childEntries;
+  const childCount = children ? children.length : 0;
+  const snapCount = childEntries ? childEntries.length : 0;
+  if (childCount !== snapCount) return false;
+  for (let i = 0; i < childCount; i++) {
+    if (!matchesPrevEntry(children![i]!, childEntries![i]!, passId)) {
+      if (passMatchedEntries) {
+        for (let j = 0; j < i; j++) {
+          passMatchedEntries.set(children![j]!, childEntries![j]!);
+        }
+      }
+      return false;
+    }
+  }
+  return true;
+}
 
 function isNodeCacheable(node: SceneNodeInput): boolean {
   // Style masks hold nested SceneNodeInput trees that are laid out lazily during painting.
@@ -1616,8 +1842,8 @@ function createTrackingEntry(node: SceneNodeInput, passId: number, registerIfMis
     childEntries = new Array<CrossFrameNodeCache>(childCount);
     for (let i = 0; i < childCount; i++) {
       const child = children![i]!;
-      let childEntry = crossFrameLayoutCache.get(child);
-      if (!childEntry || childEntry.lastValidatedPassId !== passId) {
+      let childEntry = passMatchedEntries?.get(child) ?? crossFrameLayoutCache.get(child);
+      if (!childEntry || (childEntry.lastValidatedPassId !== passId && !passMatchedEntries?.has(child))) {
         childEntry = createTrackingEntry(child, passId, true);
       }
       childEntries[i] = childEntry;
@@ -1627,6 +1853,8 @@ function createTrackingEntry(node: SceneNodeInput, passId: number, registerIfMis
 
   const p = node.props;
   const entry: CrossFrameNodeCache = {
+    inputRef: node,
+    lastMatchedNode: null,
     type: node.type,
     testID: node.testID,
     text: node.text,
@@ -1674,8 +1902,8 @@ function populateEntryMetadata(entry: CrossFrameNodeCache, node: SceneNodeInput,
     childEntries = new Array<CrossFrameNodeCache>(childCount);
     for (let i = 0; i < childCount; i++) {
       const child = children![i]!;
-      let childEntry = crossFrameLayoutCache.get(child);
-      if (!childEntry || childEntry.lastValidatedPassId !== passId) {
+      let childEntry = passMatchedEntries?.get(child) ?? crossFrameLayoutCache.get(child);
+      if (!childEntry || (childEntry.lastValidatedPassId !== passId && !passMatchedEntries?.has(child))) {
         childEntry = createTrackingEntry(child, passId, true);
       }
       childEntries[i] = childEntry;
@@ -1684,6 +1912,8 @@ function populateEntryMetadata(entry: CrossFrameNodeCache, node: SceneNodeInput,
   }
 
   const p = node.props;
+  entry.inputRef = node;
+  entry.lastMatchedNode = null;
   entry.type = node.type;
   entry.testID = node.testID;
   entry.text = node.text;
@@ -1736,25 +1966,111 @@ function isEntryValid(node: SceneNodeInput, entry: CrossFrameNodeCache, passId: 
   return true;
 }
 
-function cloneLayoutShifted(node: LayoutNode, dx: number, dy: number): LayoutNode {
+const layoutShiftOrigins = new WeakMap<LayoutNode, { from: LayoutNode; dx: number; dy: number }>();
+const immutableLayoutNodes = new WeakSet<LayoutNode>();
+const reusableLayoutNodes = new WeakSet<LayoutNode>();
+const a11yNodeCache = new WeakMap<LayoutNode, AccessibilityNode | null>();
+const EMPTY_LAYOUT_CHILDREN: LayoutNode[] = [];
+let shiftCloneExact = true;
+
+/**
+ * If `node` was produced by shifting another `LayoutNode` subtree by an exact `(dx, dy)`
+ * without changing any other property, returns that source node and shift.
+ */
+export function getLayoutShiftOrigin(
+  node: LayoutNode
+): { from: LayoutNode; dx: number; dy: number } | undefined {
+  return layoutShiftOrigins.get(node);
+}
+
+function cloneLayoutShiftedInner(
+  node: LayoutNode,
+  dx: number,
+  dy: number,
+  shift: boolean,
+  shareImmutable: boolean,
+  intDx: boolean,
+  intDy: boolean
+): LayoutNode {
+  const m = node.modelRect;
+  const p = node.presentationRect;
+  let modelRect: Rect;
+  let presentationRect: Rect;
+  if (shift) {
+    const mx = intDx && (m.x | 0) === m.x ? m.x + dx : Math.round((m.x + dx) * 100) / 100;
+    const my = intDy && (m.y | 0) === m.y ? m.y + dy : Math.round((m.y + dy) * 100) / 100;
+    modelRect = { x: mx, y: my, width: m.width, height: m.height };
+    if (m === p || (m.x === p.x && m.y === p.y && m.width === p.width && m.height === p.height)) {
+      presentationRect = shareImmutable ? modelRect : { x: mx, y: my, width: p.width, height: p.height };
+      if (!Object.is(m.x + dx, mx) || !Object.is(m.y + dy, my)) {
+        shiftCloneExact = false;
+      }
+    } else {
+      const px = intDx && (p.x | 0) === p.x ? p.x + dx : Math.round((p.x + dx) * 100) / 100;
+      const py = intDy && (p.y | 0) === p.y ? p.y + dy : Math.round((p.y + dy) * 100) / 100;
+      presentationRect = { x: px, y: py, width: p.width, height: p.height };
+      if (
+        !Object.is(m.x + dx, mx) ||
+        !Object.is(m.y + dy, my) ||
+        !Object.is(p.x + dx, px) ||
+        !Object.is(p.y + dy, py)
+      ) {
+        shiftCloneExact = false;
+      }
+    }
+  } else {
+    modelRect = { x: m.x, y: m.y, width: m.width, height: m.height };
+    presentationRect = { x: p.x, y: p.y, width: p.width, height: p.height };
+  }
+  const srcChildren = node.children;
+  const len = srcChildren.length;
+  let children: LayoutNode[];
+  if (len === 0) {
+    children = shareImmutable ? EMPTY_LAYOUT_CHILDREN : [];
+  } else {
+    children = new Array<LayoutNode>(len);
+    for (let i = 0; i < len; i++) {
+      children[i] = cloneLayoutShiftedInner(srcChildren[i]!, dx, dy, shift, shareImmutable, intDx, intDy);
+    }
+  }
+  return shareImmutable
+    ? {
+        ...node,
+        modelRect,
+        presentationRect,
+        children,
+      }
+    : {
+        ...node,
+        modelRect,
+        presentationRect,
+        presentationTransform: { ...node.presentationTransform },
+        ...(node.scrollMetrics ? { scrollMetrics: { ...node.scrollMetrics } } : {}),
+        glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
+        children,
+      };
+}
+
+function cloneLayoutShifted(node: LayoutNode, dx: number, dy: number, shareImmutable = false): LayoutNode {
   const shift = !(Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6);
-  const moveRect = (r: Rect): Rect =>
-    shift
-      ? {
-          ...r,
-          x: Math.round((r.x + dx) * 100) / 100,
-          y: Math.round((r.y + dy) * 100) / 100,
-        }
-      : { ...r };
-  return {
-    ...node,
-    modelRect: moveRect(node.modelRect),
-    presentationRect: moveRect(node.presentationRect),
-    presentationTransform: { ...node.presentationTransform },
-    ...(node.scrollMetrics ? { scrollMetrics: { ...node.scrollMetrics } } : {}),
-    glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
-    children: node.children.map((child) => cloneLayoutShifted(child, dx, dy)),
-  };
+  shiftCloneExact = true;
+  const out = cloneLayoutShiftedInner(
+    node,
+    dx,
+    dy,
+    shift,
+    shareImmutable,
+    (dx | 0) === dx,
+    (dy | 0) === dy
+  );
+  if (shareImmutable && shift) {
+    // Break any prior frame's shift link so continuous scrolling never chains old frames.
+    layoutShiftOrigins.delete(node);
+    if (shiftCloneExact) {
+      layoutShiftOrigins.set(out, { from: node, dx, dy });
+    }
+  }
+  return out;
 }
 
 function buildLayoutCacheKey(available: Rect, options: ComputeLayoutOptions): string {
@@ -1825,14 +2141,34 @@ function slot0Matches(
   return true;
 }
 
+function bindPrevEntryTree(node: SceneNodeInput, entry: CrossFrameNodeCache, passId: number): void {
+  const p = node.props;
+  entry.inputRef = node;
+  entry.lastMatchedNode = null;
+  entry.styleRef = node.style;
+  entry.propsRef = p;
+  entry.vdlRef = node.vectorDrawList ?? p?.vectorDrawList;
+  entry.childrenRef = node.children;
+  entry.lastValidatedPassId = passId;
+  crossFrameLayoutCache.set(node, entry);
+  const children = node.children;
+  const childEntries = entry.childEntries;
+  if (children && childEntries) {
+    for (let i = 0; i < children.length; i++) {
+      bindPrevEntryTree(children[i]!, childEntries[i]!, passId);
+    }
+  }
+}
+
 function layoutCached(
   passId: number,
   node: SceneNodeInput,
   available: Rect,
-  options: ComputeLayoutOptions
+  options: ComputeLayoutOptions,
+  prevMatch: CrossFrameNodeCache | null = null
 ): LayoutNode {
   if (!isNodeCacheable(node)) {
-    return layoutNode(node, available, options, passId);
+    return layoutNode(node, available, options, passId, null);
   }
 
   const kbFrame =
@@ -1891,9 +2227,10 @@ function layoutCached(
         const zeroShift = Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6;
         if ((existing.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) === 0) {
           if (zeroShift) {
+            reusableLayoutNodes.add(hitResult);
             return hitResult;
           }
-          const shifted = cloneLayoutShifted(hitResult, dx, dy);
+          const shifted = cloneLayoutShifted(hitResult, dx, dy, true);
           // Re-anchor cached entry at the latest origin so subsequent frames at this origin
           // become 0-shift reference hits.
           if (hitSlotIndex === 0) {
@@ -1919,9 +2256,28 @@ function layoutCached(
       existing.result1 = null;
       existing.extra?.clear();
     }
+  } else if (
+    prevMatch &&
+    prevMatch.result0 !== null &&
+    (prevMatch.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) === 0 &&
+    slot0Matches(prevMatch, available, options, optMask, kbFrame, kbH) &&
+    Math.abs(available.x - prevMatch.x0) < 1e-6 &&
+    Math.abs(available.y - prevMatch.y0) < 1e-6 &&
+    matchesPrevEntry(node, prevMatch, passId)
+  ) {
+    const hitResult = prevMatch.result0;
+    reusableLayoutNodes.add(hitResult);
+    passMatchedEntries?.set(node, prevMatch);
+    if (prevMatch.lastMatchedNode === node) {
+      // Seen the exact same object twice in a row: bind it into crossFrameLayoutCache so future frames skip structural compare.
+      bindPrevEntryTree(node, prevMatch, passId);
+    } else {
+      prevMatch.lastMatchedNode = node;
+    }
+    return hitResult;
   }
 
-  const result = layoutNode(node, available, options, passId);
+  const result = layoutNode(node, available, options, passId, prevMatch);
 
   const nodeCache = crossFrameLayoutCache.get(node);
   if (!nodeCache) {
@@ -1930,6 +2286,9 @@ function layoutCached(
       (entry.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) !== 0
         ? cloneLayoutShifted(result, 0, 0)
         : result;
+    if ((entry.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) === 0) {
+      immutableLayoutNodes.add(result);
+    }
     entry.mv0 = textMeasurerVersion;
     entry.aw0 = available.width;
     entry.ah0 = available.height;
@@ -1950,6 +2309,9 @@ function layoutCached(
       (nodeCache.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) !== 0
         ? cloneLayoutShifted(result, 0, 0)
         : result;
+    if ((nodeCache.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) === 0) {
+      immutableLayoutNodes.add(result);
+    }
     if (
       nodeCache.result0 === null ||
       slot0Matches(nodeCache, available, options, optMask, kbFrame, kbH)
@@ -2002,14 +2364,50 @@ export function computeLayout(
   options: ComputeLayoutOptions = {}
 ): LayoutNode {
   layoutPassCounter++;
-  return layoutCached(layoutPassCounter, node, available, options);
+  const passId = layoutPassCounter;
+  let prevRootMatch: CrossFrameNodeCache | null = null;
+  for (let i = 0; i < recentRootLayouts.length; i++) {
+    const rec = recentRootLayouts[i]!;
+    if (rec.input.type === node.type && rec.input.testID === node.testID) {
+      prevRootMatch = rec.entry;
+      break;
+    }
+  }
+  const prevPassMap = passMatchedEntries;
+  passMatchedEntries = new Map();
+  let result: LayoutNode;
+  try {
+    result = layoutCached(passId, node, available, options, prevRootMatch);
+    const rootEntry = passMatchedEntries.get(node) ?? crossFrameLayoutCache.get(node);
+    if (rootEntry) {
+      let replaced = false;
+      for (let i = 0; i < recentRootLayouts.length; i++) {
+        if (
+          recentRootLayouts[i]!.input.type === node.type &&
+          recentRootLayouts[i]!.input.testID === node.testID
+        ) {
+          recentRootLayouts[i] = { input: rootEntry.inputRef, entry: rootEntry };
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        if (recentRootLayouts.length >= 2) recentRootLayouts.shift();
+        recentRootLayouts.push({ input: rootEntry.inputRef, entry: rootEntry });
+      }
+    }
+  } finally {
+    passMatchedEntries = prevPassMap;
+  }
+  return result;
 }
 
 function layoutNode(
   node: SceneNodeInput,
   available: Rect,
   options: ComputeLayoutOptions,
-  passId: number
+  passId: number,
+  prevMatch: CrossFrameNodeCache | null = null
 ): LayoutNode {
   const stretchCrossAxis = options.stretchCrossAxis ?? true;
   const activeTheme: ThemeEnvironment | undefined =
@@ -2386,30 +2784,55 @@ function layoutNode(
     }
   } else if (direction === 'row') {
     const isHugWidth = style.width == null && (style.flex ?? 0) === 0 && !stretchCrossAxis;
-    const totalGap = gap * Math.max(0, flowChildren.length - 1);
-    const flexChildren = flowChildren.filter((c) => (c.style?.flex ?? 0) > 0);
-    const totalFlex = flexChildren.reduce((sum, c) => sum + (c.style?.flex ?? 0), 0);
-
+    const fcLen = flowChildren.length;
+    const totalGap = gap * Math.max(0, fcLen - 1);
+    let totalFlex = 0;
     let fixedWidth = 0;
-    const preMeasureWidth = innerWidth;
     // Yoga sizes a row by its children's margin boxes.
-    for (const child of flowChildren) {
-      const cs = child.style ?? {};
-      fixedWidth += (cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0) + (cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0);
+    for (let i = 0; i < fcLen; i++) {
+      const cs = flowChildren[i]!.style;
+      if (cs) {
+        const fl = cs.flex ?? 0;
+        if (fl > 0) totalFlex += fl;
+        fixedWidth +=
+          (cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0) +
+          (cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0);
+      }
     }
-    const preMeasured = flowChildren.map((child) => {
-      if ((child.style?.flex ?? 0) > 0) return null;
-      if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
-        const fontSize = child.style?.fontSize ?? 16;
+    const rowOptsFalse: ComputeLayoutOptions = {
+      stretchCrossAxis: false,
+      theme: activeTheme,
+      borderBox: options.borderBox,
+      keyboardFrame: options.keyboardFrame,
+      keyboardHeight: options.keyboardHeight,
+    };
+    const justify = style.justifyContent ?? 'flex-start';
+    const canPrePlace = !isHugWidth && justify === 'flex-start';
+    let preCursorX = innerX;
+    let seenRowFlex = false;
+    const preMeasured = new Array<LayoutNode | null>(fcLen);
+    const preMeasureWidths = new Array<number>(fcLen);
+    const prevChildEntries = !hasAbsChildren ? prevMatch?.childEntries ?? null : null;
+    for (let i = 0; i < fcLen; i++) {
+      const child = flowChildren[i]!;
+      const cs = child.style;
+      if ((cs?.flex ?? 0) > 0) {
+        seenRowFlex = true;
+        preMeasured[i] = null;
+        preMeasureWidths[i] = innerWidth;
+        continue;
+      }
+      if (isHugWidth && child.type === 'Text' && cs?.width == null) {
+        const fontSize = cs?.fontSize ?? 16;
         const textStyle: NodeStyle = {
-          ...child.style,
-          letterSpacing: child.style?.letterSpacing ?? (fontSize === 16 ? -0.31 : undefined),
-          maxLines: child.style?.maxLines ?? 1,
+          ...cs,
+          letterSpacing: cs?.letterSpacing ?? (fontSize === 16 ? -0.31 : undefined),
+          maxLines: cs?.maxLines ?? 1,
         };
         const measured = layoutNode(
           { ...child, style: textStyle },
           { x: 0, y: 0, width: 1000, height: 1000 },
-          { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight },
+          rowOptsFalse,
           passId
         );
         const exactW = measured.modelRect.width;
@@ -2418,22 +2841,37 @@ function layoutNode(
         measured.modelRect.height = exactH;
         measured.presentationRect = { ...measured.modelRect, width: exactW + 6 };
         fixedWidth += exactW;
-        return measured;
+        preMeasured[i] = measured;
+        preMeasureWidths[i] = 1000;
+        continue;
       }
+      const explicitNumW =
+        cs &&
+        typeof cs.width === 'number' &&
+        Number.isFinite(cs.width) &&
+        cs.minWidth == null &&
+        cs.maxWidth == null
+          ? cs.width
+          : innerWidth;
       const measured = layoutCached(
         passId,
         child,
         {
-          x: 0,
-          y: 0,
-          width: innerWidth,
+          x: canPrePlace && !seenRowFlex ? preCursorX : 0,
+          y: canPrePlace && !seenRowFlex ? innerY : 0,
+          width: explicitNumW,
           height: innerHeight,
         },
-        { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
+        rowOptsFalse,
+        prevChildEntries && i < prevChildEntries.length ? prevChildEntries[i]! : null
       );
       fixedWidth += measured.modelRect.width;
-      return measured;
-    });
+      if (canPrePlace && !seenRowFlex) {
+        preCursorX += measured.modelRect.width + gap;
+      }
+      preMeasured[i] = measured;
+      preMeasureWidths[i] = explicitNumW;
+    }
 
     if (isHugWidth && totalFlex === 0) {
       innerWidth = fixedWidth + totalGap;
@@ -2444,26 +2882,38 @@ function layoutNode(
     const contentW =
       (totalFlex > 0 ? innerWidth - totalGap : fixedWidth) + totalGap;
     const freeW = Math.max(0, innerWidth - contentW);
-    const justify = style.justifyContent ?? 'flex-start';
 
     let cursorX = innerX;
     let extraGap = 0;
     if (justify === 'center') cursorX = innerX + freeW / 2;
     else if (justify === 'flex-end') cursorX = innerX + freeW;
-    else if (justify === 'space-between' && flowChildren.length > 1) {
-      extraGap = freeW / (flowChildren.length - 1);
-    } else if (justify === 'space-around' && flowChildren.length > 0) {
-      extraGap = freeW / flowChildren.length;
+    else if (justify === 'space-between' && fcLen > 1) {
+      extraGap = freeW / (fcLen - 1);
+    } else if (justify === 'space-around' && fcLen > 0) {
+      extraGap = freeW / fcLen;
       cursorX = innerX + extraGap / 2;
-    } else if (justify === 'space-evenly' && flowChildren.length > 0) {
-      extraGap = freeW / (flowChildren.length + 1);
+    } else if (justify === 'space-evenly' && fcLen > 0) {
+      extraGap = freeW / (fcLen + 1);
       cursorX = innerX + extraGap;
     }
 
+    const rowFlexOpts: ComputeLayoutOptions =
+      (style.alignItems ?? 'stretch') === 'stretch'
+        ? {
+            stretchCrossAxis: true,
+            theme: activeTheme,
+            borderBox: options.borderBox,
+            keyboardFrame: options.keyboardFrame,
+            keyboardHeight: options.keyboardHeight,
+          }
+        : rowOptsFalse;
+
     let maxChildHeight = 0;
 
-    flowChildren.forEach((child, idx) => {
-      const flex = child.style?.flex ?? 0;
+    for (let idx = 0; idx < fcLen; idx++) {
+      const child = flowChildren[idx]!;
+      const cs = child.style;
+      const flex = cs?.flex ?? 0;
       let laid: LayoutNode;
       if (flex > 0) {
         const childW = (remainingWidth * flex) / totalFlex;
@@ -2475,26 +2925,21 @@ function layoutNode(
             y: innerY,
             width: childW,
             // A non-numeric height (e.g. '50%') is resolved by the child against this box.
-            height: typeof child.style?.height === 'number' ? child.style.height : innerHeight,
+            height: typeof cs?.height === 'number' ? cs.height : innerHeight,
           },
-          { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch', theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
+          rowFlexOpts,
+          prevChildEntries && idx < prevChildEntries.length ? prevChildEntries[idx]! : null
         );
-      } else if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
-        laid = shiftLayoutNode(
-          preMeasured[idx]!,
-          cursorX - preMeasured[idx]!.modelRect.x,
-          innerY - preMeasured[idx]!.modelRect.y
-        );
+      } else if (isHugWidth && child.type === 'Text' && cs?.width == null) {
+        const pre = preMeasured[idx]!;
+        laid = shiftLayoutNode(pre, cursorX - pre.modelRect.x, innerY - pre.modelRect.y);
       } else {
-        const isPctW = typeof child.style?.width === 'string' && child.style.width.trim().endsWith('%');
-        const childW = isPctW ? innerWidth : preMeasured[idx]!.modelRect.width;
-        if (childW === preMeasureWidth) {
+        const isPctW = typeof cs?.width === 'string' && cs.width.trim().endsWith('%');
+        const pre = preMeasured[idx]!;
+        const childW = isPctW ? innerWidth : pre.modelRect.width;
+        if (childW === preMeasureWidths[idx]) {
           // Same constraints as the pre-measure pass: reuse it instead of laying out again.
-          laid = shiftLayoutNode(
-            preMeasured[idx]!,
-            cursorX - preMeasured[idx]!.modelRect.x,
-            innerY - preMeasured[idx]!.modelRect.y
-          );
+          laid = shiftLayoutNode(pre, cursorX - pre.modelRect.x, innerY - pre.modelRect.y);
         } else {
           laid = layoutCached(
             passId,
@@ -2505,20 +2950,19 @@ function layoutNode(
               width: childW,
               height: innerHeight,
             },
-            { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
+            rowOptsFalse
           );
         }
       }
       laidOutFlow.push(laid);
       cursorX += laid.modelRect.width + gap + extraGap;
-      const cs = child.style ?? {};
       maxChildHeight = Math.max(
         maxChildHeight,
-        (cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0) +
+        (cs?.marginTop ?? cs?.marginVertical ?? cs?.margin ?? 0) +
           laid.modelRect.height +
-          (cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0)
+          (cs?.marginBottom ?? cs?.marginVertical ?? cs?.margin ?? 0)
       );
-    });
+    }
 
     if (height == null) {
       height = maxChildHeight + padTop + padBottom;
@@ -2544,98 +2988,152 @@ function layoutNode(
   } else {
     const align = style.alignItems ?? 'stretch';
     const childStretch = stretchCrossAxis && align === 'stretch';
-    const totalGap = gap * Math.max(0, flowChildren.length - 1);
-    const flexChildren = flowChildren.filter((c) => (c.style?.flex ?? 0) > 0);
-    const totalFlex = flexChildren.reduce((sum, c) => sum + (c.style?.flex ?? 0), 0);
+    const fcLen = flowChildren.length;
+    const totalGap = gap * Math.max(0, fcLen - 1);
+    let totalFlex = 0;
+    for (let i = 0; i < fcLen; i++) {
+      const fl = flowChildren[i]!.style?.flex ?? 0;
+      if (fl > 0) totalFlex += fl;
+    }
 
-    const flexBasisY = (cs: NodeStyle | undefined): number => {
-      if (!options.borderBox || !cs) return 0;
-      const b = 2 * (cs.borderWidth ?? 0);
-      const pt = cs.paddingTop ?? cs.paddingVertical ?? cs.padding ?? 0;
-      const pb = cs.paddingBottom ?? cs.paddingVertical ?? cs.padding ?? 0;
-      return b + pt + pb;
+    const colOpts: ComputeLayoutOptions = {
+      stretchCrossAxis: childStretch,
+      theme: activeTheme,
+      borderBox: options.borderBox,
+      keyboardFrame: options.keyboardFrame,
+      keyboardHeight: options.keyboardHeight,
     };
 
-    let fixedHeight = 0;
-    let preCursorY = innerY - (node.scrollOffset ?? 0);
-    let seenFlexChild = false;
-    const preMeasured = flowChildren.map((child) => {
-      if ((child.style?.flex ?? 0) > 0) {
-        fixedHeight += flexBasisY(child.style);
-        seenFlexChild = true;
-        return null;
-      }
-      const measured = layoutCached(
-        passId,
-        child,
-        {
-          x: innerX,
-          y: seenFlexChild ? 0 : preCursorY,
-          width: innerWidth,
-          height: innerHeight,
-        },
-        { stretchCrossAxis: childStretch, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
-      );
-      fixedHeight += measured.modelRect.height;
-      if (!seenFlexChild) {
-        preCursorY += measured.modelRect.height + gap;
-      }
-      return measured;
-    });
-
-    const remainingHeight = Math.max(0, innerHeight - fixedHeight - totalGap);
-    let cursorY = innerY - (node.scrollOffset ?? 0);
-
-    flowChildren.forEach((child, idx) => {
-      const flex = child.style?.flex ?? 0;
-      const childH =
-        flex > 0
-          ? flexBasisY(child.style) + (remainingHeight * flex) / totalFlex
-          : preMeasured[idx]!.modelRect.height;
-      // A non-numeric width (e.g. '50%') is resolved by the child against the box it is given.
-      const ownW = child.style?.width;
-      const childW =
-        typeof ownW === 'number'
-          ? ownW
-          : ownW != null || childStretch || flex > 0
-            ? innerWidth
-            : preMeasured[idx]!.modelRect.width;
-
-      let laid: LayoutNode;
-      if (flex > 0) {
-        laid = layoutCached(
+    const prevChildEntries = !hasAbsChildren ? prevMatch?.childEntries ?? null : null;
+    let contentH = totalGap;
+    let hasCustomAlignSelf = false;
+    if (totalFlex === 0) {
+      let cursorY = innerY - (node.scrollOffset ?? 0);
+      for (let i = 0; i < fcLen; i++) {
+        const child = flowChildren[i]!;
+        const laid = layoutCached(
           passId,
           child,
           {
             x: innerX,
             y: cursorY,
-            width: childW,
-            height: childH,
+            width: innerWidth,
+            height: innerHeight,
           },
-          { stretchCrossAxis: childStretch, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
+          colOpts,
+          prevChildEntries && i < prevChildEntries.length ? prevChildEntries[i]! : null
         );
-        // Ensure proportional flex height is honored when child has no explicit height
-        if (child.style?.height == null && Math.abs(laid.modelRect.height - childH) > 0.5) {
-          laid = withModelHeight(laid, childH);
+        const as = laid.style?.alignSelf;
+        if (as && as !== 'auto') hasCustomAlignSelf = true;
+        laidOutFlow.push(laid);
+        const h = laid.modelRect.height;
+        contentH += h;
+        cursorY += h + gap;
+      }
+    } else {
+      const flexBasisY = (cs: NodeStyle | undefined): number => {
+        if (!options.borderBox || !cs) return 0;
+        const b = 2 * (cs.borderWidth ?? 0);
+        const pt = cs.paddingTop ?? cs.paddingVertical ?? cs.padding ?? 0;
+        const pb = cs.paddingBottom ?? cs.paddingVertical ?? cs.padding ?? 0;
+        return b + pt + pb;
+      };
+
+      let fixedHeight = 0;
+      let preCursorY = innerY - (node.scrollOffset ?? 0);
+      let seenFlexChild = false;
+      const preMeasured = new Array<LayoutNode | null>(fcLen);
+      for (let i = 0; i < fcLen; i++) {
+        const child = flowChildren[i]!;
+        if ((child.style?.flex ?? 0) > 0) {
+          fixedHeight += flexBasisY(child.style);
+          seenFlexChild = true;
+          preMeasured[i] = null;
+          continue;
         }
-      } else {
-        const pre = preMeasured[idx]!;
-        laid = shiftLayoutNode(pre, innerX - pre.modelRect.x, cursorY - pre.modelRect.y);
+        const measured = layoutCached(
+          passId,
+          child,
+          {
+            x: innerX,
+            y: seenFlexChild ? 0 : preCursorY,
+            width: innerWidth,
+            height: innerHeight,
+          },
+          colOpts
+        );
+        fixedHeight += measured.modelRect.height;
+        if (!seenFlexChild) {
+          preCursorY += measured.modelRect.height + gap;
+        }
+        preMeasured[i] = measured;
       }
 
-      laidOutFlow.push(laid);
-      cursorY += laid.modelRect.height + gap;
-    });
+      const remainingHeight = Math.max(0, innerHeight - fixedHeight - totalGap);
+      let cursorY = innerY - (node.scrollOffset ?? 0);
+
+      for (let idx = 0; idx < fcLen; idx++) {
+        const child = flowChildren[idx]!;
+        const flex = child.style?.flex ?? 0;
+        const childH =
+          flex > 0
+            ? flexBasisY(child.style) + (remainingHeight * flex) / totalFlex
+            : preMeasured[idx]!.modelRect.height;
+        // A non-numeric width (e.g. '50%') is resolved by the child against the box it is given.
+        const ownW = child.style?.width;
+        const childW =
+          typeof ownW === 'number'
+            ? ownW
+            : ownW != null || childStretch || flex > 0
+              ? innerWidth
+              : preMeasured[idx]!.modelRect.width;
+
+        let laid: LayoutNode;
+        if (flex > 0) {
+          laid = layoutCached(
+            passId,
+            child,
+            {
+              x: innerX,
+              y: cursorY,
+              width: childW,
+              height: childH,
+            },
+            colOpts
+          );
+          // Ensure proportional flex height is honored when child has no explicit height
+          if (child.style?.height == null && Math.abs(laid.modelRect.height - childH) > 0.5) {
+            laid = withModelHeight(laid, childH);
+          }
+        } else {
+          const pre = preMeasured[idx]!;
+          laid = shiftLayoutNode(pre, innerX - pre.modelRect.x, cursorY - pre.modelRect.y);
+        }
+
+        const as = laid.style?.alignSelf;
+        if (as && as !== 'auto') hasCustomAlignSelf = true;
+        laidOutFlow.push(laid);
+        const h = laid.modelRect.height;
+        contentH += h;
+        cursorY += h + gap;
+      }
+    }
 
     // Shrink-to-fit width for non-stretched column containers without explicit width (Yoga: the
     // widest child margin box; an empty view is only its padding and border). A Text keeps its
     // measured paragraph: nested Text children are inline runs of it.
     if (!stretchCrossAxis && style.width == null && laidOutFlow.length > 0 && node.type !== 'Text') {
-      const maxChildW = laidOutFlow.reduce((m, c) => {
-        const cs = c.style ?? {};
-        const mx = (cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0) + (cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0);
-        return Math.max(m, c.modelRect.width + mx);
-      }, 0);
+      let maxChildW = 0;
+      for (let i = 0; i < laidOutFlow.length; i++) {
+        const c = laidOutFlow[i]!;
+        const cs = c.style;
+        const mx = cs
+          ? (cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0) +
+            (cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0)
+          : 0;
+        const w = c.modelRect.width + mx;
+        if (w > maxChildW) maxChildW = w;
+      }
       if (maxChildW > 0) {
         innerWidth = maxChildW;
         width = maxChildW + padLeft + padRight;
@@ -2654,8 +3152,6 @@ function layoutNode(
       width = padLeft + padRight;
     }
 
-    const contentH =
-      laidOutFlow.reduce((s, c) => s + c.modelRect.height, 0) + totalGap;
     if (height == null) {
       height = contentH + padTop + padBottom;
     }
@@ -2678,20 +3174,22 @@ function layoutNode(
       yOffset = extraGap;
     }
 
-    for (let idx = 0; idx < laidOutFlow.length; idx++) {
-      const laid = laidOutFlow[idx]!;
-      const childAlign =
-        laid.style?.alignSelf && laid.style.alignSelf !== 'auto'
-          ? laid.style.alignSelf
-          : align;
-      let targetX = innerX;
-      if (childAlign === 'center') {
-        targetX = innerX + (innerWidth - laid.modelRect.width) / 2;
-      } else if (childAlign === 'flex-end') {
-        targetX = innerX + (innerWidth - laid.modelRect.width);
+    if (yOffset !== 0 || extraGap !== 0 || align === 'center' || align === 'flex-end' || hasCustomAlignSelf) {
+      for (let idx = 0; idx < laidOutFlow.length; idx++) {
+        const laid = laidOutFlow[idx]!;
+        const childAlign =
+          laid.style?.alignSelf && laid.style.alignSelf !== 'auto'
+            ? laid.style.alignSelf
+            : align;
+        let targetX = innerX;
+        if (childAlign === 'center') {
+          targetX = innerX + (innerWidth - laid.modelRect.width) / 2;
+        } else if (childAlign === 'flex-end') {
+          targetX = innerX + (innerWidth - laid.modelRect.width);
+        }
+        const dy = yOffset + idx * extraGap;
+        laidOutFlow[idx] = shiftLayoutNode(laid, targetX - laid.modelRect.x, dy);
       }
-      const dy = yOffset + idx * extraGap;
-      laidOutFlow[idx] = shiftLayoutNode(laid, targetX - laid.modelRect.x, dy);
     }
   }
 
@@ -2850,6 +3348,18 @@ function layoutNode(
   };
 }
 
+function isIdentityPresentationTransform(tr: Partial<PresentationTransform> | undefined): boolean {
+  if (!tr) return true;
+  return (
+    (tr.translateX === 0 || tr.translateX === undefined) &&
+    (tr.translateY === 0 || tr.translateY === undefined) &&
+    (tr.scale === 1 || tr.scale === undefined) &&
+    (tr.scaleX === 1 || tr.scaleX === undefined) &&
+    (tr.scaleY === 1 || tr.scaleY === undefined) &&
+    (tr.rotate === 0 || tr.rotate === undefined)
+  );
+}
+
 /**
  * Computes the screen-space visual bounding rect (AABB) of a node in the Presentation Layer,
  * accounting for translateX/Y, scale, scaleX/Y, rotate (radians), and anchorX/Y (default 0.5).
@@ -2857,6 +3367,22 @@ function layoutNode(
 export function getVisualRect(node: PresentedNodeLike): Rect {
   const rect = (node.presentationRect ?? node.modelRect)!;
   const tr = node.presentationTransform;
+  if (isIdentityPresentationTransform(tr)) {
+    const x0 = rect.x;
+    const x1 = rect.x + rect.width;
+    const y0 = rect.y;
+    const y1 = rect.y + rect.height;
+    const minX = x0 < x1 ? x0 : x1;
+    const maxX = x0 < x1 ? x1 : x0;
+    const minY = y0 < y1 ? y0 : y1;
+    const maxY = y0 < y1 ? y1 : y0;
+    return {
+      x: Math.round(minX * 100) / 100,
+      y: Math.round(minY * 100) / 100,
+      width: Math.round((maxX - minX) * 100) / 100,
+      height: Math.round((maxY - minY) * 100) / 100,
+    };
+  }
   const tx = finiteOr(tr?.translateX, 0);
   const ty = finiteOr(tr?.translateY, 0);
   const scale = finiteOr(tr?.scale, 1);
@@ -2938,6 +3464,7 @@ export interface PresentedNodeLike {
 /** The node's own presentation transform as a root-space matrix, or `null` when it is the identity. */
 function presentationMatrix(node: PresentedNodeLike): AffineMatrix2D | null {
   const tr = node.presentationTransform;
+  if (isIdentityPresentationTransform(tr)) return null;
   const tx = finiteOr(tr?.translateX, 0);
   const ty = finiteOr(tr?.translateY, 0);
   const scale = finiteOr(tr?.scale, 1);
@@ -3155,10 +3682,27 @@ const VISUAL_STYLE_KEYS = [
 
 function visualStylesEqual(a?: NodeStyle, b?: NodeStyle): boolean {
   if (a === b) return true;
-  for (const key of VISUAL_STYLE_KEYS) {
-    if (a?.[key] !== b?.[key]) return false;
+  if (!a || !b) {
+    const s = a ?? b!;
+    return (
+      s.backgroundColor === undefined &&
+      s.color === undefined &&
+      s.borderRadius === undefined &&
+      s.borderColor === undefined &&
+      s.borderWidth === undefined &&
+      s.fontSize === undefined &&
+      s.fontWeight === undefined
+    );
   }
-  return true;
+  return (
+    a.backgroundColor === b.backgroundColor &&
+    a.color === b.color &&
+    a.borderRadius === b.borderRadius &&
+    a.borderColor === b.borderColor &&
+    a.borderWidth === b.borderWidth &&
+    a.fontSize === b.fontSize &&
+    a.fontWeight === b.fontWeight
+  );
 }
 
 function affineMatricesEqual(a: AffineMatrix2D | null, b: AffineMatrix2D | null): boolean {
@@ -3324,10 +3868,53 @@ export function computeDamageRects(
     return nextOnly;
   };
 
+  const emitMovedSubtree = (
+    prevNode: LayoutNode,
+    nextNode: LayoutNode,
+    parentPath: string,
+    childIdx: number
+  ): boolean => {
+    if (!isIdentityPresentationTransform(prevNode.presentationTransform)) return false;
+    const prevRect = prevNode.presentationRect;
+    const nextRect = nextNode.presentationRect;
+    const key = nextNode.testID
+      ? `id:${nextNode.testID}`
+      : childIdx < 0
+        ? parentPath
+        : `${parentPath}.${childIdx}`;
+    const minX = prevRect.x < nextRect.x ? prevRect.x : nextRect.x;
+    const minY = prevRect.y < nextRect.y ? prevRect.y : nextRect.y;
+    const px1 = prevRect.x + prevRect.width;
+    const nx1 = nextRect.x + nextRect.width;
+    const py1 = prevRect.y + prevRect.height;
+    const ny1 = nextRect.y + nextRect.height;
+    damage.push({
+      x: minX,
+      y: minY,
+      width: (px1 > nx1 ? px1 : nx1) - minX,
+      height: (py1 > ny1 ? py1 : ny1) - minY,
+      nodeKey: key,
+      reason: 'moved',
+    });
+    const prevChildren = prevNode.children;
+    const nextChildren = nextNode.children;
+    const len = nextChildren.length;
+    if (len === 0) return true;
+    const curPath = childIdx < 0 ? parentPath : `${parentPath}.${childIdx}`;
+    for (let i = 0; i < len; i++) {
+      if (!emitMovedSubtree(prevChildren[i]!, nextChildren[i]!, curPath, i)) {
+        // Fallback for non-identity transformed descendant
+        walkPair(prevChildren[i]!, nextChildren[i]!, curPath, i, null, null);
+      }
+    }
+    return true;
+  };
+
   const walkPair = (
     prevNode: LayoutNode,
     nextNode: LayoutNode,
-    path: string,
+    parentPath: string,
+    childIdx: number,
     prevParentMatrix: AffineMatrix2D | null,
     nextParentMatrix: AffineMatrix2D | null
   ): void => {
@@ -3336,45 +3923,100 @@ export function computeDamageRects(
       return;
     }
 
-    const prevKey = prevNode.testID ? `id:${prevNode.testID}` : path;
-    const nextKey = nextNode.testID ? `id:${nextNode.testID}` : path;
+    if (prevParentMatrix === null && nextParentMatrix === null) {
+      const shifted = layoutShiftOrigins.get(nextNode);
+      if (shifted && shifted.from === prevNode && (shifted.dx !== 0 || shifted.dy !== 0)) {
+        if (emitMovedSubtree(prevNode, nextNode, parentPath, childIdx)) return;
+      }
+    }
 
-    if (prevKey !== nextKey) {
-      flattenSceneByKey(prevNode, path, ensurePrevOnly(), prevParentMatrix);
-      flattenSceneByKey(nextNode, path, ensureNextOnly(), nextParentMatrix);
+    const prevId = prevNode.testID;
+    const nextId = nextNode.testID;
+    const path = childIdx < 0 ? parentPath : !prevId || !nextId ? `${parentPath}.${childIdx}` : '';
+
+    if (prevId !== nextId) {
+      const fullPath = path || `${parentPath}.${childIdx}`;
+      flattenSceneByKey(prevNode, fullPath, ensurePrevOnly(), prevParentMatrix);
+      flattenSceneByKey(nextNode, fullPath, ensureNextOnly(), nextParentMatrix);
       return;
     }
 
-    const prevVis = getVisualRectWithAncestors(prevNode, prevParentMatrix);
-    const nextVis = getVisualRectWithAncestors(nextNode, nextParentMatrix);
-    diffNodePair(nextKey, prevNode, prevVis, nextNode, nextVis, damage);
+    const bothIdentity =
+      prevParentMatrix === null &&
+      nextParentMatrix === null &&
+      isIdentityPresentationTransform(prevNode.presentationTransform) &&
+      isIdentityPresentationTransform(nextNode.presentationTransform);
 
-    const prevChildMatrix = composeNodeTransform(prevNode, prevParentMatrix);
-    const nextChildMatrix = composeNodeTransform(nextNode, nextParentMatrix);
+    let prevChildMatrix: AffineMatrix2D | null;
+    let nextChildMatrix: AffineMatrix2D | null;
+    if (bothIdentity && immutableLayoutNodes.has(prevNode) && immutableLayoutNodes.has(nextNode)) {
+      const prevRect = prevNode.presentationRect;
+      const nextRect = nextNode.presentationRect;
+      const pProps = prevNode.props;
+      const nProps = nextNode.props;
+      const prevVdl = prevNode.vectorDrawList ?? pProps?.vectorDrawList ?? null;
+      const nextVdl = nextNode.vectorDrawList ?? nProps?.vectorDrawList ?? null;
+      const sameBasics =
+        prevRect.x === nextRect.x &&
+        prevRect.y === nextRect.y &&
+        prevRect.width === nextRect.width &&
+        prevRect.height === nextRect.height &&
+        prevNode.presentationTransform.opacity === nextNode.presentationTransform.opacity &&
+        prevNode.presentationTransform.anchorX === nextNode.presentationTransform.anchorX &&
+        prevNode.presentationTransform.anchorY === nextNode.presentationTransform.anchorY &&
+        (prevNode.text ?? null) === (nextNode.text ?? null) &&
+        Boolean(prevNode.focused) === Boolean(nextNode.focused) &&
+        (prevNode.selectionStart ?? null) === (nextNode.selectionStart ?? null) &&
+        (prevNode.selectionEnd ?? null) === (nextNode.selectionEnd ?? null) &&
+        Boolean(prevNode.caretVisible) === Boolean(nextNode.caretVisible) &&
+        (prevNode.composingText ?? '') === (nextNode.composingText ?? '') &&
+        glassEffectsEqual(prevNode.glassEffect, nextNode.glassEffect) &&
+        visualStylesEqual(prevNode.style, nextNode.style) &&
+        (prevNode.svgPath ?? pProps?.svgPath ?? null) === (nextNode.svgPath ?? nProps?.svgPath ?? null) &&
+        (prevNode.sfSymbol ?? prevNode.systemImage ?? pProps?.sfSymbol ?? pProps?.systemImage ?? null) ===
+          (nextNode.sfSymbol ?? nextNode.systemImage ?? nProps?.sfSymbol ?? nProps?.systemImage ?? null) &&
+        (prevVdl === nextVdl || structuralEqual(prevVdl, nextVdl));
+      if (!sameBasics) {
+        const nextKey = nextId ? `id:${nextId}` : path;
+        diffNodePair(nextKey, prevNode, prevRect, nextNode, nextRect, damage);
+      }
+      prevChildMatrix = null;
+      nextChildMatrix = null;
+    } else {
+      const nextKey = nextId ? `id:${nextId}` : path;
+      const prevVis = getVisualRectWithAncestors(prevNode, prevParentMatrix);
+      const nextVis = getVisualRectWithAncestors(nextNode, nextParentMatrix);
+      diffNodePair(nextKey, prevNode, prevVis, nextNode, nextVis, damage);
+      prevChildMatrix = composeNodeTransform(prevNode, prevParentMatrix);
+      nextChildMatrix = composeNodeTransform(nextNode, nextParentMatrix);
+    }
+
     const prevChildren = prevNode.children;
     const nextChildren = nextNode.children;
     const pLen = prevChildren.length;
     const nLen = nextChildren.length;
+    if (pLen === 0 && nLen === 0) return;
     const minLen = pLen < nLen ? pLen : nLen;
+    const curPath = path || (childIdx < 0 ? parentPath : `${parentPath}.${childIdx}`);
 
     for (let i = 0; i < minLen; i++) {
-      walkPair(prevChildren[i]!, nextChildren[i]!, `${path}.${i}`, prevChildMatrix, nextChildMatrix);
+      walkPair(prevChildren[i]!, nextChildren[i]!, curPath, i, prevChildMatrix, nextChildMatrix);
     }
     if (pLen > minLen) {
       const pMap = ensurePrevOnly();
       for (let i = minLen; i < pLen; i++) {
-        flattenSceneByKey(prevChildren[i]!, `${path}.${i}`, pMap, prevChildMatrix);
+        flattenSceneByKey(prevChildren[i]!, `${curPath}.${i}`, pMap, prevChildMatrix);
       }
     }
     if (nLen > minLen) {
       const nMap = ensureNextOnly();
       for (let i = minLen; i < nLen; i++) {
-        flattenSceneByKey(nextChildren[i]!, `${path}.${i}`, nMap, nextChildMatrix);
+        flattenSceneByKey(nextChildren[i]!, `${curPath}.${i}`, nMap, nextChildMatrix);
       }
     }
   };
 
-  walkPair(prevScene!, nextScene!, 'root', null, null);
+  walkPair(prevScene!, nextScene!, 'root', -1, null, null);
 
   const unmatchedPrev = prevOnly as Map<string, FlattenedSceneNode> | null;
   const unmatchedNext = nextOnly as Map<string, FlattenedSceneNode> | null;
@@ -3505,16 +4147,29 @@ export interface AccessibilitySourceNode extends PresentedNodeLike {
 }
 
 export function buildAccessibilityTree(node: AccessibilitySourceNode | null): AccessibilityNode | null {
-  return buildAccessibilityNode(node, null);
+  return buildAccessibilityNode(node, null, false);
 }
 
 function buildAccessibilityNode(
   node: AccessibilitySourceNode | null,
-  parentMatrix: AffineMatrix2D | null
+  parentMatrix: AffineMatrix2D | null,
+  parentRounded: boolean
 ): AccessibilityNode | null {
   if (!node || (node.style as { hidden?: boolean } | undefined)?.hidden === true) return null;
-  const vis = getVisualRectWithAncestors(node, parentMatrix);
-  const childMatrix = composeNodeTransform(node, parentMatrix);
+  const layoutNode = node as LayoutNode;
+  const isReusable = parentMatrix === null && reusableLayoutNodes.has(layoutNode);
+  if (isReusable) {
+    const cached = a11yNodeCache.get(layoutNode);
+    if (cached !== undefined) return cached;
+  }
+  const rounded = parentRounded || immutableLayoutNodes.has(layoutNode) || layoutShiftOrigins.has(layoutNode);
+  const isPlainIdentity =
+    parentMatrix === null && isIdentityPresentationTransform(node.presentationTransform);
+  const vis =
+    isPlainIdentity && rounded
+      ? (node.presentationRect ?? node.modelRect)!
+      : getVisualRectWithAncestors(node, parentMatrix);
+  const childMatrix = isPlainIdentity ? null : composeNodeTransform(node, parentMatrix);
   const role = node.accessibilityRole ?? inferRole(node.type);
   const isInteractive = Boolean(
     node.interactive ||
@@ -3529,25 +4184,52 @@ function buildAccessibilityNode(
       role === 'checkbox'
   );
 
-  return {
-    type: node.type,
-    testID: node.testID ?? null,
-    role,
-    label: node.accessibilityLabel ?? node.text ?? node.placeholder ?? null,
-    value: node.type === 'TextInput' ? (node.text ?? '') : undefined,
-    ...(node.focused ? { focused: true } : {}),
-    ...(isInteractive ? { interactive: true } : {}),
-    bounds: {
-      x: Math.round(vis.x),
-      y: Math.round(vis.y),
-      width: Math.round(vis.width),
-      height: Math.round(vis.height),
-    },
-    ...(node.glassEffect ? { glassEffect: { ...node.glassEffect } } : {}),
-    children: (node.children ?? [])
-      .map((child) => buildAccessibilityNode(child, childMatrix))
-      .filter((child): child is AccessibilityNode => child !== null),
+  const srcChildren = node.children;
+  const children: AccessibilityNode[] = [];
+  if (srcChildren && srcChildren.length > 0) {
+    for (let i = 0; i < srcChildren.length; i++) {
+      const built = buildAccessibilityNode(srcChildren[i]!, childMatrix, rounded);
+      if (built !== null) children.push(built);
+    }
+  }
+
+  const bounds = {
+    x: Math.round(vis.x),
+    y: Math.round(vis.y),
+    width: Math.round(vis.width),
+    height: Math.round(vis.height),
   };
+  const label = node.accessibilityLabel ?? node.text ?? node.placeholder ?? null;
+  const value = node.type === 'TextInput' ? (node.text ?? '') : undefined;
+  let out: AccessibilityNode;
+  if (!node.focused && !isInteractive && !node.glassEffect) {
+    out = {
+      type: node.type,
+      testID: node.testID ?? null,
+      role,
+      label,
+      value,
+      bounds,
+      children,
+    };
+  } else {
+    out = {
+      type: node.type,
+      testID: node.testID ?? null,
+      role,
+      label,
+      value,
+      ...(node.focused ? { focused: true } : {}),
+      ...(isInteractive ? { interactive: true } : {}),
+      bounds,
+      ...(node.glassEffect ? { glassEffect: { ...node.glassEffect } } : {}),
+      children,
+    };
+  }
+  if (isReusable) {
+    a11yNodeCache.set(layoutNode, out);
+  }
+  return out;
 }
 
 function inferRole(type: string): string {
