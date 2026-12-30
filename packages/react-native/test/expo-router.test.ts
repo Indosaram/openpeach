@@ -824,4 +824,161 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     expect(['#8E8E8F', 'rgba(142, 142, 143, 1)']).toContain(inactiveIcon?.style.color ?? '');
     root.unmount();
   });
+
+  describe('Protected', () => {
+    const screen = (testID: string) => () => React.createElement('View', { testID });
+
+    function renderGuarded(files: string[], layout: (signedIn: boolean) => React.ReactElement, initialUrl = '/') {
+      const projectDir = makeTempDir('openpeach-protected-');
+      for (const file of ['_layout', ...files]) {
+        const abs = path.join(projectDir, 'app', `${file}.tsx`);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, 'export default () => null;');
+      }
+      const manifest = scanExpoRouterAppDir(projectDir, path.join(projectDir, 'app'));
+      const store = createExpoRouterStore({ manifest, initialUrl, syncLinking: false });
+      const root = createOpenPeachRoot();
+      let setSignedIn: (value: boolean) => void = () => {};
+      function Layout() {
+        const [signedIn, set] = React.useState(false);
+        setSignedIn = set;
+        return layout(signedIn);
+      }
+      const components: ExpoRouterComponentMap = { _layout: Layout };
+      for (const file of files) components[file] = screen(file);
+      root.flushSync(() => {
+        root.render(React.createElement(ExpoRouterProvider, { manifest, store, components, initialUrl }));
+      });
+      const settle = async () => {
+        for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      };
+      return {
+        root,
+        store,
+        shows: (file: string) => findByTestID(root.getSceneTree(), file) !== null,
+        push: async (href: string) => {
+          root.flushSync(() => store.push(href));
+          await settle();
+        },
+        signIn: async (value: boolean) => {
+          root.flushSync(() => setSignedIn(value));
+          await settle();
+        },
+        settle,
+      };
+    }
+
+    const signInStack = (signedIn: boolean) =>
+      React.createElement(
+        Stack,
+        null,
+        React.createElement(
+          Stack.Protected,
+          { guard: signedIn },
+          React.createElement(Stack.Screen, { name: 'index' }),
+          React.createElement(Stack.Screen, { name: 'account' })
+        ),
+        React.createElement(
+          Stack.Protected,
+          { guard: !signedIn },
+          React.createElement(Stack.Screen, { name: 'sign-in' }),
+          React.createElement(Stack.Screen, { name: 'help' })
+        )
+      );
+
+    test('opens the first allowed screen and follows the guard when it changes', async () => {
+      const app = renderGuarded(['index', 'account', 'sign-in', 'help'], signInStack);
+      await app.settle();
+      expect(app.shows('sign-in')).toBe(true);
+      expect(app.shows('index')).toBe(false);
+
+      await app.signIn(true);
+      expect(app.shows('index')).toBe(true);
+      expect(app.shows('sign-in')).toBe(false);
+
+      await app.push('/account');
+      expect(app.shows('account')).toBe(true);
+      await app.signIn(false);
+      expect(app.shows('sign-in')).toBe(true);
+      expect(app.store.canGoBack()).toBe(false);
+      app.root.unmount();
+    });
+
+    test('a push to a blocked screen stays on the current screen', async () => {
+      const app = renderGuarded(['index', 'account', 'sign-in', 'help'], signInStack, '/help');
+      await app.settle();
+      await app.push('/account');
+      expect(app.shows('help')).toBe(true);
+      expect(app.shows('account')).toBe(false);
+      app.root.unmount();
+    });
+
+    test('switches between two groups that share the URL "/"', async () => {
+      const app = renderGuarded(['(app)/index', '(auth)/index'], (signedIn) =>
+        React.createElement(
+          Stack,
+          null,
+          React.createElement(
+            Stack.Protected,
+            { guard: signedIn },
+            React.createElement(Stack.Screen, { name: '(app)' })
+          ),
+          React.createElement(
+            Stack.Protected,
+            { guard: !signedIn },
+            React.createElement(Stack.Screen, { name: '(auth)' })
+          )
+        )
+      );
+      await app.settle();
+      expect(app.shows('(auth)/index')).toBe(true);
+      await app.signIn(true);
+      expect(app.shows('(app)/index')).toBe(true);
+      expect(app.shows('(auth)/index')).toBe(false);
+      app.root.unmount();
+    });
+
+    test('uses redirectTo of the outermost failing guard', async () => {
+      const app = renderGuarded(['index', 'account', 'sign-in'], (signedIn) =>
+        React.createElement(
+          Stack,
+          null,
+          React.createElement(Stack.Screen, { name: 'index' }),
+          React.createElement(Stack.Screen, { name: 'sign-in' }),
+          React.createElement(
+            Stack.Protected,
+            { guard: signedIn, redirectTo: '/sign-in' },
+            React.createElement(
+              Stack.Protected,
+              { guard: false, redirectTo: '/' },
+              React.createElement(Stack.Screen, { name: 'account' })
+            )
+          )
+        )
+      );
+      await app.push('/account');
+      expect(app.shows('sign-in')).toBe(true);
+      app.root.unmount();
+    });
+
+    test('hides the tab of a blocked screen', async () => {
+      const app = renderGuarded(['index', 'admin'], (signedIn) =>
+        React.createElement(
+          Tabs,
+          null,
+          React.createElement(Tabs.Screen, { name: 'index', options: { title: 'Home' } }),
+          React.createElement(
+            Tabs.Protected,
+            { guard: signedIn },
+            React.createElement(Tabs.Screen, { name: 'admin', options: { title: 'Admin' } })
+          )
+        )
+      );
+      await app.settle();
+      expect(collectAllText(app.root.getSceneTree())).not.toContain('Admin');
+      await app.signIn(true);
+      expect(collectAllText(app.root.getSceneTree())).toContain('Admin');
+      app.root.unmount();
+    });
+  });
 });
