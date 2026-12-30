@@ -26,6 +26,7 @@ import {
 import type { SafeAreaInsets } from '../../core/src/device-presets.ts';
 import {
   createFabricBridge,
+  invalidateFabricNodeHandle,
   type FabricBridge,
   type FabricChildSet,
   type FabricMeasureCallback,
@@ -651,15 +652,20 @@ export class ReactFabricHostComponent {
     const targetProps = this.nodeHandle.props as Record<string, unknown>;
     for (const [k, v] of Object.entries(normalized)) {
       if (k === 'style' && v && typeof v === 'object') {
-        const prevStyle =
-          targetProps.style && typeof targetProps.style === 'object'
-            ? (targetProps.style as Record<string, unknown>)
+        const prevRaw = targetProps.style;
+        const prevStyle = Array.isArray(prevRaw)
+          ? ((StyleSheet.flatten(prevRaw as Parameters<typeof StyleSheet.flatten>[0]) as
+              | Record<string, unknown>
+              | undefined) ?? {})
+          : prevRaw && typeof prevRaw === 'object'
+            ? (prevRaw as Record<string, unknown>)
             : {};
         targetProps.style = { ...prevStyle, ...(v as Record<string, unknown>) };
       } else {
         targetProps[k] = v;
       }
     }
+    invalidateFabricNodeHandle(this.nodeHandle);
     const evTarget = this.nodeHandle.eventTarget as Partial<FabricEventTargetRecord> | undefined;
     if (evTarget?.container) {
       (evTarget.container as { needsNativePropsCommit?: boolean }).needsNativePropsCommit = true;
@@ -912,6 +918,9 @@ const fabricHostConfig: Record<string, unknown> = {
 
   resetAfterCommit(container: FabricContainer): void {
     container.commitVersion += 1;
+    if (!container.onCommit && container.commitListeners.size === 0) {
+      return;
+    }
     const scene = getEnrichedFabricScene(container);
     if (container.onCommit) {
       container.onCommit(scene, container);

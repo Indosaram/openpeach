@@ -249,6 +249,10 @@ export interface FabricNodeHandle {
   readonly props: Record<string, unknown>;
   readonly eventTarget: unknown;
   readonly children: FabricNodeHandle[];
+  /** @internal Precomputed pointerEvents value for zero-alloc hitTest. */
+  _pointerEvents?: FabricPointerEvents;
+  /** @internal Bumped on in-place imperative mutations (e.g. setNativeProps). */
+  _mutationVersion?: number;
 }
 
 export interface FabricChildSet {
@@ -940,13 +944,45 @@ function parseRNTransformToCATransform3D(rawTransform: unknown): number[] | null
   return applied ? acc : null;
 }
 
-function resolvePointerEvents(node: FabricNodeHandle | undefined): FabricPointerEvents {
-  if (!node) return 'auto';
-  const raw = node.props.pointerEvents ?? flattenStyle(node.props.style).pointerEvents;
+function computePointerEvents(props: Record<string, unknown>): FabricPointerEvents {
+  let raw = props.pointerEvents;
+  if (raw === undefined && props.style != null) {
+    raw = flattenStyle(props.style).pointerEvents;
+  }
   if (raw === 'none' || raw === 'box-none' || raw === 'box-only' || raw === 'auto') {
     return raw;
   }
   return 'auto';
+}
+
+function resolvePointerEvents(node: FabricNodeHandle | undefined): FabricPointerEvents {
+  if (!node) return 'auto';
+  const cached = node._pointerEvents;
+  if (cached !== undefined) return cached;
+  const computed = computePointerEvents(node.props);
+  node._pointerEvents = computed;
+  return computed;
+}
+
+interface CachedShadowSceneBuild {
+  readonly contextKey: string;
+  readonly isTopLevelRoot: boolean;
+  readonly input: SceneNodeInput;
+  readonly entry: ShadowLayoutEntry;
+}
+
+const shadowSceneBuildCache = new WeakMap<FabricNodeHandle, CachedShadowSceneBuild>();
+let fabricNodeMutationEpoch = 0;
+
+/**
+ * Invalidates cached shadow scene input, precomputed `pointerEvents`, and incremental
+ * commit state after an in-place imperative mutation (such as `setNativeProps`).
+ */
+export function invalidateFabricNodeHandle(node: FabricNodeHandle): void {
+  node._pointerEvents = computePointerEvents(node.props);
+  node._mutationVersion = (node._mutationVersion ?? 0) + 1;
+  shadowSceneBuildCache.delete(node);
+  fabricNodeMutationEpoch += 1;
 }
 
 function resolveTagFromNodeOrTag(
@@ -991,6 +1027,7 @@ interface ShadowLayoutEntry {
   foldedTextChildren: FabricNodeHandle[];
   childEntries: ShadowLayoutEntry[];
   safeAreaOverlap?: SafeAreaOverlapSpec;
+  hasSafeAreaOverlapSubtree?: boolean;
   hasScrollContentWrapper?: boolean;
 }
 
@@ -1086,6 +1123,16 @@ function computeHeaderConfigMetrics(
   });
 }
 
+function makeShadowContextKey(
+  viewport: { width: number; height: number },
+  safeArea: SafeAreaEdges,
+  deviceId: DevicePresetId | ReferenceDeviceId | undefined,
+  presentation: NavigationHeaderPresentation,
+  mutationEpoch: number,
+): string {
+  return `${viewport.width}x${viewport.height}|${safeArea.top},${safeArea.right},${safeArea.bottom},${safeArea.left}|${deviceId ?? ''}|${presentation}|${mutationEpoch}`;
+}
+
 function buildShadowSceneInput(
   node: FabricNodeHandle,
   viewport: { width: number; height: number },
@@ -1093,7 +1140,26 @@ function buildShadowSceneInput(
   isTopLevelRoot: boolean,
   deviceId?: DevicePresetId | ReferenceDeviceId,
   screenPresentation: NavigationHeaderPresentation = 'card',
+  contextKey?: string,
 ): { input: SceneNodeInput; entry: ShadowLayoutEntry } {
+  const effectiveContextKey =
+    contextKey ??
+    makeShadowContextKey(
+      viewport,
+      remainingSafeArea,
+      deviceId,
+      screenPresentation,
+      fabricNodeMutationEpoch,
+    );
+  const cached = shadowSceneBuildCache.get(node);
+  if (
+    cached !== undefined &&
+    cached.contextKey === effectiveContextKey &&
+    cached.isTopLevelRoot === isTopLevelRoot
+  ) {
+    return { input: cached.input, entry: cached.entry };
+  }
+
   const rawStyle = flattenStyle(node.props.style);
   const style: Record<string, unknown> = { ...rawStyle };
 
@@ -1308,6 +1374,27 @@ function buildShadowSceneInput(
     }
   }
 
+  const contentContextKey =
+    contentSafeArea === remainingSafeArea && childPresentation === screenPresentation
+      ? effectiveContextKey
+      : makeShadowContextKey(
+          viewport,
+          contentSafeArea,
+          deviceId,
+          childPresentation,
+          fabricNodeMutationEpoch,
+        );
+  const headerContextKey =
+    headerSafeArea === contentSafeArea
+      ? contentContextKey
+      : makeShadowContextKey(
+          viewport,
+          headerSafeArea,
+          deviceId,
+          childPresentation,
+          fabricNodeMutationEpoch,
+        );
+
   if (node.componentView === 'RCTParagraphComponentView' || node.componentView === 'Text') {
     for (const child of node.children) {
       if (isFoldableRawTextChild(child)) {
@@ -1320,6 +1407,7 @@ function buildShadowSceneInput(
           false,
           deviceId,
           childPresentation,
+          contentContextKey,
         );
         childInputs.push(built.input);
         childEntries.push(built.entry);
@@ -1327,18 +1415,17 @@ function buildShadowSceneInput(
     }
   } else {
     for (const child of node.children) {
-      const childSafeArea =
+      const isHeader =
         node.componentView === 'RNSScreen' &&
-        child.componentView === 'RNSScreenStackHeaderConfig'
-          ? headerSafeArea
-          : contentSafeArea;
+        child.componentView === 'RNSScreenStackHeaderConfig';
       const built = buildShadowSceneInput(
         child,
         viewport,
-        childSafeArea,
+        isHeader ? headerSafeArea : contentSafeArea,
         false,
         deviceId,
         childPresentation,
+        isHeader ? headerContextKey : contentContextKey,
       );
       childInputs.push(built.input);
       childEntries.push(built.entry);
@@ -1385,16 +1472,35 @@ function buildShadowSceneInput(
     children: effectiveChildren,
   };
 
-  return {
-    input,
-    entry: {
-      node,
-      foldedTextChildren,
-      childEntries,
-      safeAreaOverlap,
-      hasScrollContentWrapper: hasScrollContentWrapper || undefined,
-    },
+  let hasSafeAreaOverlapSubtree = safeAreaOverlap !== undefined;
+  if (!hasSafeAreaOverlapSubtree) {
+    for (let i = 0; i < childEntries.length; i++) {
+      if (childEntries[i]!.hasSafeAreaOverlapSubtree) {
+        hasSafeAreaOverlapSubtree = true;
+        break;
+      }
+    }
+  }
+
+  const entry: ShadowLayoutEntry = {
+    node,
+    foldedTextChildren,
+    childEntries,
+    safeAreaOverlap,
+    hasSafeAreaOverlapSubtree: hasSafeAreaOverlapSubtree || undefined,
+    hasScrollContentWrapper: hasScrollContentWrapper || undefined,
   };
+
+  if (!hasSafeAreaOverlapSubtree) {
+    shadowSceneBuildCache.set(node, {
+      contextKey: effectiveContextKey,
+      isTopLevelRoot,
+      input,
+      entry,
+    });
+  }
+
+  return { input, entry };
 }
 
 function refineSafeAreaOverlap(
@@ -1403,6 +1509,7 @@ function refineSafeAreaOverlap(
   layout: LayoutNode,
   windowRect: { x: number; y: number; width: number; height: number },
 ): boolean {
+  if (entry && !entry.hasSafeAreaOverlapSubtree) return false;
   let changed = false;
   if (entry?.safeAreaOverlap && input.style) {
     const spec = entry.safeAreaOverlap;
@@ -1533,6 +1640,47 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
   const mountedTagsByRoot = new Map<number, Set<number>>();
   const mountedLayerIdsByRoot = new Map<number, Set<number>>();
 
+  // Incremental commit state keyed by layerId (cleared on purgeTag & reset)
+  interface CommittedFrameState {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    pageX: number;
+    pageY: number;
+    bx: number;
+    by: number;
+    opticalDy: number;
+  }
+  const lastCommittedNodeByLayerId = new Map<number, FabricNodeHandle>();
+  const lastCommittedMutationVersionByLayerId = new Map<number, number>();
+  const lastCommittedFrameByLayerId = new Map<number, CommittedFrameState>();
+  const lastChildrenByParentLayerId = new Map<number, number[]>();
+  const lastParentByLayerId = new Map<number, number | null>();
+  const lastContentSigByLayerId = new Map<number, string>();
+
+  const purgeLayerCaches = (layerId: number): void => {
+    lastCommittedNodeByLayerId.delete(layerId);
+    lastCommittedMutationVersionByLayerId.delete(layerId);
+    lastCommittedFrameByLayerId.delete(layerId);
+    lastChildrenByParentLayerId.delete(layerId);
+    lastParentByLayerId.delete(layerId);
+    lastContentSigByLayerId.delete(layerId);
+  };
+
+  const computeFoldedMutationVersion = (folded: FabricNodeHandle[]): number => {
+    if (folded.length === 0) return 0;
+    let total = 0;
+    for (let i = 0; i < folded.length; i++) {
+      const child = folded[i]!;
+      total += child._mutationVersion ?? 0;
+      if (child.children.length > 0) {
+        total += computeFoldedMutationVersion(child.children);
+      }
+    }
+    return total;
+  };
+
   // JS Responder & dispatched command tracking
   let jsResponder: FabricJSResponderState | null = null;
   const dispatchedCommands: FabricCommandRecord[] = [];
@@ -1553,6 +1701,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       layerIdToTag.delete(layerId);
       mountedLayerIds.delete(layerId);
       mountedViewTypeByLayerId.delete(layerId);
+      purgeLayerCaches(layerId);
     }
     mountedShadowNodesByTag.delete(tag);
     layoutMetricsByTag.delete(tag);
@@ -1660,7 +1809,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     return turboModules.get(name) ?? null;
   };
 
-  // Register shadow nodes + Yoga layout metrics and emit binary CommitOps
+  // Register shadow nodes + Yoga layout metrics and emit incremental binary CommitOps
   const emitShadowEntryOps = (
     entry: ShadowLayoutEntry,
     layoutNode: LayoutNode | null,
@@ -1671,6 +1820,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     nextMountedLayers: Set<number>,
     nextCommittedTags: Set<number>,
     ops: CommitOp[],
+    forceInsert = true,
   ): void => {
     const { node } = entry;
     const layerId = ensureLayerIdForTag(node.reactTag);
@@ -1686,39 +1836,53 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       mountedLayerIds.add(layerId);
     }
 
-    if (parentLayerId !== null) {
+    const prevParent = lastParentByLayerId.get(layerId);
+    const parentChanged = prevParent !== parentLayerId;
+    if (parentLayerId !== null && (!isExistingLayer || forceInsert || parentChanged)) {
       ops.push({ op: 'insert', parent: parentLayerId, id: layerId, index: childIndex });
     }
+    lastParentByLayerId.set(layerId, parentLayerId);
 
-    const style = flattenStyle(node.props.style);
-    const merged: Record<string, unknown> = { ...node.props, ...style };
+    const nodeMutVer =
+      (node._mutationVersion ?? 0) + computeFoldedMutationVersion(entry.foldedTextChildren);
+    const sameNode =
+      isExistingLayer &&
+      lastCommittedNodeByLayerId.get(layerId) === node &&
+      lastCommittedMutationVersionByLayerId.get(layerId) === nodeMutVer;
 
-    const isRoot = node.componentView === 'RCTRootComponentView';
-    const isHeaderConfig = node.componentView === 'RNSScreenStackHeaderConfig';
-    const defaultW = isRoot ? viewport.width : isHeaderConfig ? viewport.width : 0;
-    const defaultH = isRoot
-      ? viewport.height
-      : isHeaderConfig
-        ? computeHeaderConfigMetrics(node, viewport, safeAreaInsets.top, options.deviceId)
-            .totalHeightPt
-        : 0;
+    let pageX: number;
+    let pageY: number;
+    let x: number;
+    let y: number;
+    let w: number;
+    let h: number;
+    let merged: Record<string, unknown> | null = null;
 
-    // Prefer Yoga ShadowTree computed layout metrics; fall back to explicit style coords if unavailable
-    const pageX = layoutNode ? roundCoord(layoutNode.modelRect.x) : numOr(merged.left ?? merged.x, 0) + parentOriginX;
-    const pageY = layoutNode ? roundCoord(layoutNode.modelRect.y) : numOr(merged.top ?? merged.y, 0) + parentOriginY;
-    const x = layoutNode ? roundCoord(layoutNode.modelRect.x - parentOriginX) : numOr(merged.left ?? merged.x, 0);
-    const y = layoutNode ? roundCoord(layoutNode.modelRect.y - parentOriginY) : numOr(merged.top ?? merged.y, 0);
-    const w = layoutNode ? Math.max(0, roundCoord(layoutNode.modelRect.width)) : numOr(merged.width, defaultW);
-    const h = layoutNode ? Math.max(0, roundCoord(layoutNode.modelRect.height)) : numOr(merged.height, defaultH);
-
-    const metrics: FabricLayoutMetrics = { x, y, width: w, height: h, pageX, pageY };
-    layoutMetricsByTag.set(node.reactTag, metrics);
-
-    // Track folded raw-text child tags so findShadowNodeByTag_DEPRECATED & cleanup stay consistent
-    for (const folded of entry.foldedTextChildren) {
-      nextCommittedTags.add(folded.reactTag);
-      mountedShadowNodesByTag.set(folded.reactTag, folded);
-      layoutMetricsByTag.set(folded.reactTag, metrics);
+    if (layoutNode) {
+      pageX = roundCoord(layoutNode.modelRect.x);
+      pageY = roundCoord(layoutNode.modelRect.y);
+      x = roundCoord(layoutNode.modelRect.x - parentOriginX);
+      y = roundCoord(layoutNode.modelRect.y - parentOriginY);
+      w = Math.max(0, roundCoord(layoutNode.modelRect.width));
+      h = Math.max(0, roundCoord(layoutNode.modelRect.height));
+    } else {
+      const style = flattenStyle(node.props.style);
+      merged = { ...node.props, ...style };
+      const isRoot = node.componentView === 'RCTRootComponentView';
+      const isHeaderConfig = node.componentView === 'RNSScreenStackHeaderConfig';
+      const defaultW = isRoot ? viewport.width : isHeaderConfig ? viewport.width : 0;
+      const defaultH = isRoot
+        ? viewport.height
+        : isHeaderConfig
+          ? computeHeaderConfigMetrics(node, viewport, safeAreaInsets.top, options.deviceId)
+              .totalHeightPt
+          : 0;
+      pageX = numOr(merged.left ?? merged.x, 0) + parentOriginX;
+      pageY = numOr(merged.top ?? merged.y, 0) + parentOriginY;
+      x = numOr(merged.left ?? merged.x, 0);
+      y = numOr(merged.top ?? merged.y, 0);
+      w = numOr(merged.width, defaultW);
+      h = numOr(merged.height, defaultH);
     }
 
     // ScrollView contentOffset maps to CALayer bounds origin.
@@ -1726,7 +1890,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     let boundsX = 0;
     let boundsY = 0;
     if (isScrollView(node.componentView)) {
-      const offset = merged.contentOffset as { x?: unknown; y?: unknown } | undefined;
+      const offset = node.props.contentOffset as { x?: unknown; y?: unknown } | undefined;
       if (offset && typeof offset === 'object') {
         boundsX = numOr(offset.x, 0);
         boundsY = numOr(offset.y, 0);
@@ -1739,316 +1903,448 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       }
     }
 
-    const textInputOpticalDy =
-      isTextInputView(node.componentView) &&
-      merged.lineHeight == null &&
-      merged.translateY == null
-        ? -Math.round(numOr(merged.fontSize, 17) * 0.03 * 3) / 3
-        : 0;
+    if (sameNode) {
+      const lastFrame = lastCommittedFrameByLayerId.get(layerId);
+      const localFrameChanged =
+        !lastFrame ||
+        lastFrame.x !== x ||
+        lastFrame.y !== y ||
+        lastFrame.w !== w ||
+        lastFrame.h !== h ||
+        lastFrame.bx !== boundsX ||
+        lastFrame.by !== boundsY;
+      const pageOriginChanged =
+        !lastFrame || lastFrame.pageX !== pageX || lastFrame.pageY !== pageY;
 
-    const fields: LayerFieldValue[] = [
-      { field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [boundsX, boundsY, w, h] } },
-      {
-        field: OP_FIELD.POSITION.id,
-        value: { type: OP_VT.VEC2, value: [x + w * 0.5, y + h * 0.5 + textInputOpticalDy] },
-      },
-    ];
-
-    const transform3D = parseRNTransformToCATransform3D(merged.transform);
-    if (transform3D) {
-      fields.push({
-        field: OP_FIELD.TRANSFORM.id,
-        value: { type: OP_VT.TRANSFORM3D, value: transform3D },
-      });
-    } else if (isExistingLayer) {
-      fields.push({
-        field: OP_FIELD.TRANSFORM.id,
-        value: { type: OP_VT.TRANSFORM3D, value: IDENTITY_TRANSFORM_3D.slice() },
-      });
-    }
-
-    if (typeof merged.opacity === 'number' && Number.isFinite(merged.opacity)) {
-      fields.push({
-        field: OP_FIELD.OPACITY.id,
-        value: { type: OP_VT.F64, value: merged.opacity },
-      });
-    } else if (isExistingLayer) {
-      fields.push({
-        field: OP_FIELD.OPACITY.id,
-        value: { type: OP_VT.F64, value: 1 },
-      });
-    }
-
-    if (typeof merged.zIndex === 'number' && Number.isFinite(merged.zIndex)) {
-      fields.push({
-        field: OP_FIELD.Z_POSITION.id,
-        value: { type: OP_VT.F64, value: merged.zIndex },
-      });
-    } else if (isExistingLayer) {
-      fields.push({
-        field: OP_FIELD.Z_POSITION.id,
-        value: { type: OP_VT.F64, value: 0 },
-      });
-    }
-
-    const isHiddenModal = node.componentView === 'ModalHostView' && merged.visible === false;
-    const isHiddenHeader =
-      isHeaderConfig && (merged.hidden === true || merged.headerShown === false);
-    const isHiddenSpinner =
-      node.componentView === 'ActivityIndicator' &&
-      merged.animating === false &&
-      merged.hidesWhenStopped !== false;
-    if (
-      merged.hidden === true ||
-      merged.display === 'none' ||
-      isHiddenModal ||
-      isHiddenHeader ||
-      isHiddenSpinner
-    ) {
-      fields.push({ field: OP_FIELD.HIDDEN.id, value: { type: OP_VT.U32, value: 1 } });
-    } else if (
-      merged.hidden === false ||
-      merged.display === 'flex' ||
-      node.componentView === 'ModalHostView' ||
-      node.componentView === 'ActivityIndicator' ||
-      isExistingLayer
-    ) {
-      fields.push({ field: OP_FIELD.HIDDEN.id, value: { type: OP_VT.U32, value: 0 } });
-    }
-
-    const bgColor =
-      parseRgbaColor(merged.backgroundColor) ??
-      (node.componentView === 'ExpoLinearGradient' &&
-      Array.isArray(merged.colors) &&
-      merged.colors.length > 0
-        ? parseRgbaColor(merged.colors[0])
-        : null);
-    if (bgColor) {
-      fields.push({
-        field: OP_FIELD.BACKGROUND_COLOR.id,
-        value: { type: OP_VT.COLOR, value: bgColor },
-      });
-    } else if (isExistingLayer) {
-      fields.push({
-        field: OP_FIELD.BACKGROUND_COLOR.id,
-        value: { type: OP_VT.COLOR, value: [0, 0, 0, 0] },
-      });
-    }
-
-    if (typeof merged.borderRadius === 'number' && Number.isFinite(merged.borderRadius)) {
-      fields.push({
-        field: OP_FIELD.CORNER_RADIUS.id,
-        value: { type: OP_VT.F64, value: merged.borderRadius },
-      });
-      fields.push({
-        field: OP_FIELD.CORNER_CURVE.id,
-        value: { type: OP_VT.U32, value: OP_CORNER_CURVE.CONTINUOUS },
-      });
-    } else if (isExistingLayer) {
-      fields.push({
-        field: OP_FIELD.CORNER_RADIUS.id,
-        value: { type: OP_VT.F64, value: 0 },
-      });
-    }
-
-    if (typeof merged.borderWidth === 'number' && Number.isFinite(merged.borderWidth)) {
-      fields.push({
-        field: OP_FIELD.BORDER_WIDTH.id,
-        value: { type: OP_VT.F64, value: merged.borderWidth },
-      });
-    } else if (isExistingLayer) {
-      fields.push({
-        field: OP_FIELD.BORDER_WIDTH.id,
-        value: { type: OP_VT.F64, value: 0 },
-      });
-    }
-
-    const borderColor = parseRgbaColor(merged.borderColor);
-    if (borderColor) {
-      fields.push({
-        field: OP_FIELD.BORDER_COLOR.id,
-        value: { type: OP_VT.COLOR, value: borderColor },
-      });
-    } else if (isExistingLayer) {
-      fields.push({
-        field: OP_FIELD.BORDER_COLOR.id,
-        value: { type: OP_VT.COLOR, value: [0, 0, 0, 1] },
-      });
-    }
-
-    if (
-      merged.overflow === 'hidden' ||
-      isScrollView(node.componentView) ||
-      node.componentView === 'RNSScreen'
-    ) {
-      fields.push({
-        field: OP_FIELD.MASKS_TO_BOUNDS.id,
-        value: { type: OP_VT.U32, value: 1 },
-      });
-    } else if (isExistingLayer) {
-      fields.push({
-        field: OP_FIELD.MASKS_TO_BOUNDS.id,
-        value: { type: OP_VT.U32, value: 0 },
-      });
-    }
-
-    if (isImageView(node.componentView)) {
-      fields.push({
-        field: OP_FIELD.CONTENTS_GRAVITY.id,
-        value: {
-          type: OP_VT.U32,
-          value: mapResizeModeToGravity(merged.contentFit ?? merged.resizeMode),
-        },
-      });
-    }
-
-    ops.push({ op: 'setLayer', id: layerId, fields });
-
-    // Content payload for text / image / header-config component views
-    if (
-      isParagraphView(node.componentView) ||
-      isTextInputView(node.componentView) ||
-      (node.componentView === 'RNSScreenStackHeaderConfig' && typeof merged.title === 'string')
-    ) {
-      const textStr = extractTextValue(node, merged, node.componentView) ?? '';
-      const isShowingPlaceholder =
-        isTextInputView(node.componentView) &&
-        (merged.__preferPlaceholder === true || (!merged.value && !merged.defaultValue)) &&
-        typeof merged.placeholder === 'string';
-      const textColor =
-        parseRgbaColor(
-          isShowingPlaceholder
-            ? merged.__placeholderColor ?? merged.placeholderTextColor ?? merged.color
-            : merged.color ?? merged.titleColor ?? merged.fill,
-        ) ?? ([0, 0, 0, 1] as Rgba);
-      const defaultFontSize =
-        node.componentView === 'RNSScreenStackHeaderConfig'
-          ? 17
-          : isTextInputView(node.componentView)
-            ? 15
-            : 14;
-      const fontSize = numOr(merged.fontSize ?? merged.titleFontSize, defaultFontSize);
-      const fontFamily =
-        typeof merged.fontFamily === 'string'
-          ? merged.fontFamily
-          : typeof merged.titleFontFamily === 'string'
-            ? merged.titleFontFamily
-            : '';
-      const fontWeight = mapFontWeightToUiKit(merged.fontWeight ?? merged.titleFontWeight);
-      const lineHeight = numOr(merged.lineHeight, 0);
-      const isSingleLineInput =
-        isTextInputView(node.componentView) && merged.multiline !== true;
-      const numberOfLines = isSingleLineInput
-        ? 1
-        : Math.max(0, Math.floor(numOr(merged.numberOfLines, 0)));
-
-      const baseRun = {
-        fontFamily,
-        fontSize,
-        fontWeight,
-        fontTraits: 0,
-        color: textColor,
-        kern: numOr(merged.letterSpacing, 0),
-        underlineStyle: 0,
-        strikethroughStyle: 0,
-        baselineOffset: 0,
-      };
-      const runs: CommitText['runs'] = [];
-      const collectRuns = (childNode: FabricNodeHandle, inherited: typeof baseRun): void => {
-        const childStyle = flattenStyle(childNode.props.style);
-        const childMerged: Record<string, unknown> = { ...childNode.props, ...childStyle };
-        const nextStyle: typeof baseRun = {
-          fontFamily:
-            typeof childMerged.fontFamily === 'string'
-              ? childMerged.fontFamily
-              : inherited.fontFamily,
-          fontSize:
-            typeof childMerged.fontSize === 'number'
-              ? childMerged.fontSize
-              : inherited.fontSize,
-          fontWeight:
-            childMerged.fontWeight !== undefined
-              ? mapFontWeightToUiKit(childMerged.fontWeight)
-              : inherited.fontWeight,
-          fontTraits: inherited.fontTraits,
-          color: parseRgbaColor(childMerged.color) ?? inherited.color,
-          kern:
-            typeof childMerged.letterSpacing === 'number'
-              ? childMerged.letterSpacing
-              : inherited.kern,
-          underlineStyle: inherited.underlineStyle,
-          strikethroughStyle: inherited.strikethroughStyle,
-          baselineOffset: inherited.baselineOffset,
-        };
-        if (typeof childNode.props.text === 'string' && childNode.props.text.length > 0) {
-          runs.push({ text: childNode.props.text, ...nextStyle });
-          return;
+      if (localFrameChanged || pageOriginChanged) {
+        const metrics: FabricLayoutMetrics = { x, y, width: w, height: h, pageX, pageY };
+        layoutMetricsByTag.set(node.reactTag, metrics);
+        for (let f = 0; f < entry.foldedTextChildren.length; f++) {
+          const folded = entry.foldedTextChildren[f]!;
+          nextCommittedTags.add(folded.reactTag);
+          mountedShadowNodesByTag.set(folded.reactTag, folded);
+          layoutMetricsByTag.set(folded.reactTag, metrics);
         }
-        if (typeof childNode.props.children === 'string' && childNode.props.children.length > 0) {
-          runs.push({ text: childNode.props.children, ...nextStyle });
-          return;
-        }
-        if (typeof childNode.props.children === 'number') {
-          runs.push({ text: String(childNode.props.children), ...nextStyle });
-          return;
-        }
-        for (const grand of childNode.children) {
-          collectRuns(grand, nextStyle);
-        }
-      };
-      if (isParagraphView(node.componentView) && entry.foldedTextChildren.length > 0) {
-        for (const folded of entry.foldedTextChildren) {
-          collectRuns(folded, baseRun);
+      } else if (entry.foldedTextChildren.length > 0) {
+        for (let f = 0; f < entry.foldedTextChildren.length; f++) {
+          nextCommittedTags.add(entry.foldedTextChildren[f]!.reactTag);
         }
       }
-      if (runs.length === 0) {
-        runs.push({ text: textStr, ...baseRun });
-      }
 
-      const commitText: CommitText = {
-        alignment: mapTextAlign(merged.textAlign),
-        lineBreakMode: isSingleLineInput
-          ? OP_LINE_BREAK.CLIP
-          : numberOfLines > 0
-            ? OP_LINE_BREAK.TRUNCATE_TAIL
-            : OP_LINE_BREAK.WORD_WRAP,
-        numberOfLines,
-        lineSpacing: 0,
-        minimumLineHeight: lineHeight,
-        maximumLineHeight: lineHeight,
-        lineHeightMultiple: 0,
-        runs,
-      };
-
-      ops.push({
-        op: 'setContent',
-        id: layerId,
-        content: { kind: OP_CONTENT.TEXT, text: commitText },
-      });
-    } else if (isImageView(node.componentView)) {
-      const uri = extractImageSourceUri(merged);
-      if (uri) {
-        const imageId = registerImageUri(uri);
-        const tint = parseRgbaColor(merged.tintColor);
+      if (localFrameChanged) {
+        const opticalDy = lastFrame?.opticalDy ?? 0;
         ops.push({
-          op: 'setContent',
+          op: 'setLayer',
           id: layerId,
-          content: {
-            kind: OP_CONTENT.IMAGE,
-            imageId,
-            renderingMode: tint ? OP_IMAGE_RENDERING.TEMPLATE : OP_IMAGE_RENDERING.ORIGINAL,
-            tint: tint ?? [0, 0, 0, 0],
+          fields: [
+            { field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [boundsX, boundsY, w, h] } },
+            {
+              field: OP_FIELD.POSITION.id,
+              value: { type: OP_VT.VEC2, value: [x + w * 0.5, y + h * 0.5 + opticalDy] },
+            },
+          ],
+        });
+        lastCommittedFrameByLayerId.set(layerId, {
+          x,
+          y,
+          w,
+          h,
+          pageX,
+          pageY,
+          bx: boundsX,
+          by: boundsY,
+          opticalDy,
+        });
+      } else if (pageOriginChanged && lastFrame) {
+        lastFrame.pageX = pageX;
+        lastFrame.pageY = pageY;
+      }
+    } else {
+      const metrics: FabricLayoutMetrics = { x, y, width: w, height: h, pageX, pageY };
+      layoutMetricsByTag.set(node.reactTag, metrics);
+
+      // Track folded raw-text child tags so findShadowNodeByTag_DEPRECATED & cleanup stay consistent
+      for (let f = 0; f < entry.foldedTextChildren.length; f++) {
+        const folded = entry.foldedTextChildren[f]!;
+        nextCommittedTags.add(folded.reactTag);
+        mountedShadowNodesByTag.set(folded.reactTag, folded);
+        layoutMetricsByTag.set(folded.reactTag, metrics);
+      }
+      if (!merged) {
+        const style = flattenStyle(node.props.style);
+        merged = { ...node.props, ...style };
+      }
+      const isHeaderConfig = node.componentView === 'RNSScreenStackHeaderConfig';
+
+      const textInputOpticalDy =
+        isTextInputView(node.componentView) &&
+        merged.lineHeight == null &&
+        merged.translateY == null
+          ? -Math.round(numOr(merged.fontSize, 17) * 0.03 * 3) / 3
+          : 0;
+
+      const fields: LayerFieldValue[] = [
+        { field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [boundsX, boundsY, w, h] } },
+        {
+          field: OP_FIELD.POSITION.id,
+          value: { type: OP_VT.VEC2, value: [x + w * 0.5, y + h * 0.5 + textInputOpticalDy] },
+        },
+      ];
+
+      const transform3D = parseRNTransformToCATransform3D(merged.transform);
+      if (transform3D) {
+        fields.push({
+          field: OP_FIELD.TRANSFORM.id,
+          value: { type: OP_VT.TRANSFORM3D, value: transform3D },
+        });
+      } else if (isExistingLayer) {
+        fields.push({
+          field: OP_FIELD.TRANSFORM.id,
+          value: { type: OP_VT.TRANSFORM3D, value: IDENTITY_TRANSFORM_3D.slice() },
+        });
+      }
+
+      if (typeof merged.opacity === 'number' && Number.isFinite(merged.opacity)) {
+        fields.push({
+          field: OP_FIELD.OPACITY.id,
+          value: { type: OP_VT.F64, value: merged.opacity },
+        });
+      } else if (isExistingLayer) {
+        fields.push({
+          field: OP_FIELD.OPACITY.id,
+          value: { type: OP_VT.F64, value: 1 },
+        });
+      }
+
+      if (typeof merged.zIndex === 'number' && Number.isFinite(merged.zIndex)) {
+        fields.push({
+          field: OP_FIELD.Z_POSITION.id,
+          value: { type: OP_VT.F64, value: merged.zIndex },
+        });
+      } else if (isExistingLayer) {
+        fields.push({
+          field: OP_FIELD.Z_POSITION.id,
+          value: { type: OP_VT.F64, value: 0 },
+        });
+      }
+
+      const isHiddenModal = node.componentView === 'ModalHostView' && merged.visible === false;
+      const isHiddenHeader =
+        isHeaderConfig && (merged.hidden === true || merged.headerShown === false);
+      const isHiddenSpinner =
+        node.componentView === 'ActivityIndicator' &&
+        merged.animating === false &&
+        merged.hidesWhenStopped !== false;
+      if (
+        merged.hidden === true ||
+        merged.display === 'none' ||
+        isHiddenModal ||
+        isHiddenHeader ||
+        isHiddenSpinner
+      ) {
+        fields.push({ field: OP_FIELD.HIDDEN.id, value: { type: OP_VT.U32, value: 1 } });
+      } else if (
+        merged.hidden === false ||
+        merged.display === 'flex' ||
+        node.componentView === 'ModalHostView' ||
+        node.componentView === 'ActivityIndicator' ||
+        isExistingLayer
+      ) {
+        fields.push({ field: OP_FIELD.HIDDEN.id, value: { type: OP_VT.U32, value: 0 } });
+      }
+
+      const bgColor =
+        parseRgbaColor(merged.backgroundColor) ??
+        (node.componentView === 'ExpoLinearGradient' &&
+        Array.isArray(merged.colors) &&
+        merged.colors.length > 0
+          ? parseRgbaColor(merged.colors[0])
+          : null);
+      if (bgColor) {
+        fields.push({
+          field: OP_FIELD.BACKGROUND_COLOR.id,
+          value: { type: OP_VT.COLOR, value: bgColor },
+        });
+      } else if (isExistingLayer) {
+        fields.push({
+          field: OP_FIELD.BACKGROUND_COLOR.id,
+          value: { type: OP_VT.COLOR, value: [0, 0, 0, 0] },
+        });
+      }
+
+      if (typeof merged.borderRadius === 'number' && Number.isFinite(merged.borderRadius)) {
+        fields.push({
+          field: OP_FIELD.CORNER_RADIUS.id,
+          value: { type: OP_VT.F64, value: merged.borderRadius },
+        });
+        fields.push({
+          field: OP_FIELD.CORNER_CURVE.id,
+          value: { type: OP_VT.U32, value: OP_CORNER_CURVE.CONTINUOUS },
+        });
+      } else if (isExistingLayer) {
+        fields.push({
+          field: OP_FIELD.CORNER_RADIUS.id,
+          value: { type: OP_VT.F64, value: 0 },
+        });
+      }
+
+      if (typeof merged.borderWidth === 'number' && Number.isFinite(merged.borderWidth)) {
+        fields.push({
+          field: OP_FIELD.BORDER_WIDTH.id,
+          value: { type: OP_VT.F64, value: merged.borderWidth },
+        });
+      } else if (isExistingLayer) {
+        fields.push({
+          field: OP_FIELD.BORDER_WIDTH.id,
+          value: { type: OP_VT.F64, value: 0 },
+        });
+      }
+
+      const borderColor = parseRgbaColor(merged.borderColor);
+      if (borderColor) {
+        fields.push({
+          field: OP_FIELD.BORDER_COLOR.id,
+          value: { type: OP_VT.COLOR, value: borderColor },
+        });
+      } else if (isExistingLayer) {
+        fields.push({
+          field: OP_FIELD.BORDER_COLOR.id,
+          value: { type: OP_VT.COLOR, value: [0, 0, 0, 1] },
+        });
+      }
+
+      if (
+        merged.overflow === 'hidden' ||
+        isScrollView(node.componentView) ||
+        node.componentView === 'RNSScreen'
+      ) {
+        fields.push({
+          field: OP_FIELD.MASKS_TO_BOUNDS.id,
+          value: { type: OP_VT.U32, value: 1 },
+        });
+      } else if (isExistingLayer) {
+        fields.push({
+          field: OP_FIELD.MASKS_TO_BOUNDS.id,
+          value: { type: OP_VT.U32, value: 0 },
+        });
+      }
+
+      if (isImageView(node.componentView)) {
+        fields.push({
+          field: OP_FIELD.CONTENTS_GRAVITY.id,
+          value: {
+            type: OP_VT.U32,
+            value: mapResizeModeToGravity(merged.contentFit ?? merged.resizeMode),
           },
         });
       }
+
+      ops.push({ op: 'setLayer', id: layerId, fields });
+
+      lastCommittedNodeByLayerId.set(layerId, node);
+      lastCommittedMutationVersionByLayerId.set(layerId, nodeMutVer);
+      lastCommittedFrameByLayerId.set(layerId, {
+        x,
+        y,
+        w,
+        h,
+        pageX,
+        pageY,
+        bx: boundsX,
+        by: boundsY,
+        opticalDy: textInputOpticalDy,
+      });
+
+      // Content payload for text / image / header-config component views
+      if (
+        isParagraphView(node.componentView) ||
+        isTextInputView(node.componentView) ||
+        (node.componentView === 'RNSScreenStackHeaderConfig' && typeof merged.title === 'string')
+      ) {
+        const textStr = extractTextValue(node, merged, node.componentView) ?? '';
+        const isShowingPlaceholder =
+          isTextInputView(node.componentView) &&
+          (merged.__preferPlaceholder === true || (!merged.value && !merged.defaultValue)) &&
+          typeof merged.placeholder === 'string';
+        const textColor =
+          parseRgbaColor(
+            isShowingPlaceholder
+              ? merged.__placeholderColor ?? merged.placeholderTextColor ?? merged.color
+              : merged.color ?? merged.titleColor ?? merged.fill,
+          ) ?? ([0, 0, 0, 1] as Rgba);
+        const defaultFontSize =
+          node.componentView === 'RNSScreenStackHeaderConfig'
+            ? 17
+            : isTextInputView(node.componentView)
+              ? 15
+              : 14;
+        const fontSize = numOr(merged.fontSize ?? merged.titleFontSize, defaultFontSize);
+        const fontFamily =
+          typeof merged.fontFamily === 'string'
+            ? merged.fontFamily
+            : typeof merged.titleFontFamily === 'string'
+              ? merged.titleFontFamily
+              : '';
+        const fontWeight = mapFontWeightToUiKit(merged.fontWeight ?? merged.titleFontWeight);
+        const lineHeight = numOr(merged.lineHeight, 0);
+        const isSingleLineInput =
+          isTextInputView(node.componentView) && merged.multiline !== true;
+        const numberOfLines = isSingleLineInput
+          ? 1
+          : Math.max(0, Math.floor(numOr(merged.numberOfLines, 0)));
+
+        const baseRun = {
+          fontFamily,
+          fontSize,
+          fontWeight,
+          fontTraits: 0,
+          color: textColor,
+          kern: numOr(merged.letterSpacing, 0),
+          underlineStyle: 0,
+          strikethroughStyle: 0,
+          baselineOffset: 0,
+        };
+        const runs: CommitText['runs'] = [];
+        const collectRuns = (childNode: FabricNodeHandle, inherited: typeof baseRun): void => {
+          const childStyle = flattenStyle(childNode.props.style);
+          const childMerged: Record<string, unknown> = { ...childNode.props, ...childStyle };
+          const nextStyle: typeof baseRun = {
+            fontFamily:
+              typeof childMerged.fontFamily === 'string'
+                ? childMerged.fontFamily
+                : inherited.fontFamily,
+            fontSize:
+              typeof childMerged.fontSize === 'number'
+                ? childMerged.fontSize
+                : inherited.fontSize,
+            fontWeight:
+              childMerged.fontWeight !== undefined
+                ? mapFontWeightToUiKit(childMerged.fontWeight)
+                : inherited.fontWeight,
+            fontTraits: inherited.fontTraits,
+            color: parseRgbaColor(childMerged.color) ?? inherited.color,
+            kern:
+              typeof childMerged.letterSpacing === 'number'
+                ? childMerged.letterSpacing
+                : inherited.kern,
+            underlineStyle: inherited.underlineStyle,
+            strikethroughStyle: inherited.strikethroughStyle,
+            baselineOffset: inherited.baselineOffset,
+          };
+          if (typeof childNode.props.text === 'string' && childNode.props.text.length > 0) {
+            runs.push({ text: childNode.props.text, ...nextStyle });
+            return;
+          }
+          if (typeof childNode.props.children === 'string' && childNode.props.children.length > 0) {
+            runs.push({ text: childNode.props.children, ...nextStyle });
+            return;
+          }
+          if (typeof childNode.props.children === 'number') {
+            runs.push({ text: String(childNode.props.children), ...nextStyle });
+            return;
+          }
+          for (const grand of childNode.children) {
+            collectRuns(grand, nextStyle);
+          }
+        };
+        if (isParagraphView(node.componentView) && entry.foldedTextChildren.length > 0) {
+          for (const folded of entry.foldedTextChildren) {
+            collectRuns(folded, baseRun);
+          }
+        }
+        if (runs.length === 0) {
+          runs.push({ text: textStr, ...baseRun });
+        }
+
+        const commitText: CommitText = {
+          alignment: mapTextAlign(merged.textAlign),
+          lineBreakMode: isSingleLineInput
+            ? OP_LINE_BREAK.CLIP
+            : numberOfLines > 0
+              ? OP_LINE_BREAK.TRUNCATE_TAIL
+              : OP_LINE_BREAK.WORD_WRAP,
+          numberOfLines,
+          lineSpacing: 0,
+          minimumLineHeight: lineHeight,
+          maximumLineHeight: lineHeight,
+          lineHeightMultiple: 0,
+          runs,
+        };
+
+        let contentSig = `T|${commitText.alignment}|${commitText.lineBreakMode}|${numberOfLines}|${lineHeight}`;
+        for (let r = 0; r < runs.length; r++) {
+          const run = runs[r]!;
+          contentSig += `|${run.text.length}:${run.text}|${run.fontFamily}|${run.fontSize}|${run.fontWeight}|${run.kern}|${run.color[0]},${run.color[1]},${run.color[2]},${run.color[3]}`;
+        }
+        if (!isExistingLayer || lastContentSigByLayerId.get(layerId) !== contentSig) {
+          ops.push({
+            op: 'setContent',
+            id: layerId,
+            content: { kind: OP_CONTENT.TEXT, text: commitText },
+          });
+          lastContentSigByLayerId.set(layerId, contentSig);
+        }
+      } else if (isImageView(node.componentView)) {
+        const uri = extractImageSourceUri(merged);
+        if (uri) {
+          const imageId = registerImageUri(uri);
+          const tint = parseRgbaColor(merged.tintColor);
+          const tintVal: Rgba = tint ?? [0, 0, 0, 0];
+          const renderingMode = tint
+            ? OP_IMAGE_RENDERING.TEMPLATE
+            : OP_IMAGE_RENDERING.ORIGINAL;
+          const contentSig = `I|${imageId}|${renderingMode}|${tintVal[0]},${tintVal[1]},${tintVal[2]},${tintVal[3]}`;
+          if (!isExistingLayer || lastContentSigByLayerId.get(layerId) !== contentSig) {
+            ops.push({
+              op: 'setContent',
+              id: layerId,
+              content: {
+                kind: OP_CONTENT.IMAGE,
+                imageId,
+                renderingMode,
+                tint: tintVal,
+              },
+            });
+            lastContentSigByLayerId.set(layerId, contentSig);
+          }
+        }
+      }
+    }
+
+    const childCount = entry.childEntries.length;
+    if (childCount === 0) {
+      if (lastChildrenByParentLayerId.has(layerId)) {
+        lastChildrenByParentLayerId.delete(layerId);
+      }
+      return;
     }
 
     const childLayouts = entry.hasScrollContentWrapper
       ? (layoutNode?.children?.[0]?.children ?? [])
       : (layoutNode?.children ?? []);
-    for (let i = 0; i < entry.childEntries.length; i++) {
+
+    const prevChildIds = lastChildrenByParentLayerId.get(layerId);
+    let firstDiff = 0;
+    if (prevChildIds) {
+      const common = Math.min(prevChildIds.length, childCount);
+      while (
+        firstDiff < common &&
+        prevChildIds[firstDiff] === ensureLayerIdForTag(entry.childEntries[firstDiff]!.node.reactTag)
+      ) {
+        firstDiff++;
+      }
+    }
+    const childrenChanged =
+      !prevChildIds || prevChildIds.length !== childCount || firstDiff < childCount;
+    const nextChildIds = childrenChanged ? new Array<number>(childCount) : null;
+
+    for (let i = 0; i < childCount; i++) {
+      const childEntry = entry.childEntries[i]!;
+      if (nextChildIds) {
+        nextChildIds[i] = ensureLayerIdForTag(childEntry.node.reactTag);
+      }
       emitShadowEntryOps(
-        entry.childEntries[i]!,
+        childEntry,
         childLayouts[i] ?? null,
         layerId,
         pageX,
@@ -2057,7 +2353,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         nextMountedLayers,
         nextCommittedTags,
         ops,
+        i >= firstDiff,
       );
+    }
+    if (nextChildIds) {
+      lastChildrenByParentLayerId.set(layerId, nextChildIds);
     }
   };
 
@@ -2092,14 +2392,16 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
   const nativeFabricUIManager: NativeFabricUIManager = {
     createNode(reactTag, viewName, rootTag, props, eventTarget) {
+      const clonedProps = props ? { ...props } : {};
       return {
         reactTag,
         viewName,
         componentView: resolveFabricComponentView(viewName),
         rootTag,
-        props: props ? { ...props } : {},
+        props: clonedProps,
         eventTarget: eventTarget ?? null,
         children: [],
+        _pointerEvents: computePointerEvents(clonedProps),
       };
     },
 
@@ -2108,6 +2410,8 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         ...node,
         props: { ...node.props },
         children: [...node.children],
+        _pointerEvents: node._pointerEvents ?? computePointerEvents(node.props),
+        _mutationVersion: 0,
       };
     },
 
@@ -2116,27 +2420,38 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         ...node,
         props: { ...node.props },
         children: [],
+        _pointerEvents: node._pointerEvents ?? computePointerEvents(node.props),
+        _mutationVersion: 0,
       };
     },
 
     cloneNodeWithNewProps(node, newProps) {
+      const mergedProps = mergeClonedProps(node.props, newProps);
       return {
         ...node,
-        props: mergeClonedProps(node.props, newProps),
+        props: mergedProps,
         children: [...node.children],
+        _pointerEvents: computePointerEvents(mergedProps),
+        _mutationVersion: 0,
       };
     },
 
     cloneNodeWithNewChildrenAndProps(node, newProps) {
+      const mergedProps = mergeClonedProps(node.props, newProps);
       return {
         ...node,
-        props: mergeClonedProps(node.props, newProps),
+        props: mergedProps,
         children: [],
+        _pointerEvents: computePointerEvents(mergedProps),
+        _mutationVersion: 0,
       };
     },
 
     appendChild(parentNode, childNode) {
       parentNode.children.push(childNode);
+      if (shadowSceneBuildCache.has(parentNode)) {
+        invalidateFabricNodeHandle(parentNode);
+      }
     },
 
     createChildSet(rootTag) {
@@ -2157,7 +2472,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
       // Empty child set = full root teardown (zero leaked Fabric node IDs)
       if (children.length === 0) {
-        for (const oldLayerId of Array.from(prevRootLayers)) {
+        for (const oldLayerId of prevRootLayers) {
           if (mountedLayerIds.has(oldLayerId)) {
             ops.push({ op: 'destroy', id: oldLayerId });
           }
@@ -2167,9 +2482,10 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           } else {
             mountedLayerIds.delete(oldLayerId);
             mountedViewTypeByLayerId.delete(oldLayerId);
+            purgeLayerCaches(oldLayerId);
           }
         }
-        for (const oldTag of Array.from(prevRootTags)) {
+        for (const oldTag of prevRootTags) {
           purgeTag(oldTag);
         }
         rootLayerIdByRootTag.delete(rootTag);
@@ -2182,6 +2498,13 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
       const layoutViewport = { x: 0, y: 0, width: viewport.width, height: viewport.height };
       const initialSafeArea: SafeAreaEdges = { ...safeAreaInsets };
+      const rootContextKey = makeShadowContextKey(
+        viewport,
+        initialSafeArea,
+        options.deviceId,
+        'card',
+        fabricNodeMutationEpoch,
+      );
 
       // If the single top-level child is already an explicit RCTRootComponentView, use it as root.
       // Otherwise ensure an implicit OP_KIND.ROOT layer for `rootTag`.
@@ -2197,6 +2520,8 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           initialSafeArea,
           true,
           options.deviceId,
+          'card',
+          rootContextKey,
         );
         const laidOut = layoutShadowTree(built.input, built.entry, layoutViewport);
         emitShadowEntryOps(
@@ -2209,6 +2534,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           nextRootLayers,
           nextRootTags,
           ops,
+          false,
         );
         rootLayerIdByRootTag.set(rootTag, ensureLayerIdForTag(singleExplicitRoot.reactTag));
       } else {
@@ -2250,7 +2576,15 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
         // Build Yoga ShadowTree rooted at the implicit root container
         const builtChildren = children.map((child) =>
-          buildShadowSceneInput(child, viewport, initialSafeArea, false, options.deviceId),
+          buildShadowSceneInput(
+            child,
+            viewport,
+            initialSafeArea,
+            false,
+            options.deviceId,
+            'card',
+            rootContextKey,
+          ),
         );
         const rootInput: SceneNodeInput = {
           type: 'View',
@@ -2273,12 +2607,37 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           },
           foldedTextChildren: [],
           childEntries: builtChildren.map((b) => b.entry),
+          hasSafeAreaOverlapSubtree: builtChildren.some((b) => b.entry.hasSafeAreaOverlapSubtree) || undefined,
         };
         const laidOutRoot = layoutShadowTree(rootInput, syntheticEntry, layoutViewport);
 
+        const prevRootChildIds = lastChildrenByParentLayerId.get(rootLayerId);
+        let rootFirstDiff = 0;
+        if (prevRootChildIds) {
+          const common = Math.min(prevRootChildIds.length, builtChildren.length);
+          while (
+            rootFirstDiff < common &&
+            prevRootChildIds[rootFirstDiff] ===
+              ensureLayerIdForTag(builtChildren[rootFirstDiff]!.entry.node.reactTag)
+          ) {
+            rootFirstDiff++;
+          }
+        }
+        const rootChildrenChanged =
+          !prevRootChildIds ||
+          prevRootChildIds.length !== builtChildren.length ||
+          rootFirstDiff < builtChildren.length;
+        const nextRootChildIds = rootChildrenChanged
+          ? new Array<number>(builtChildren.length)
+          : null;
+
         for (let i = 0; i < builtChildren.length; i++) {
+          const builtChild = builtChildren[i]!;
+          if (nextRootChildIds) {
+            nextRootChildIds[i] = ensureLayerIdForTag(builtChild.entry.node.reactTag);
+          }
           emitShadowEntryOps(
-            builtChildren[i]!.entry,
+            builtChild.entry,
             laidOutRoot.children[i] ?? null,
             rootLayerId,
             0,
@@ -2287,12 +2646,16 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
             nextRootLayers,
             nextRootTags,
             ops,
+            i >= rootFirstDiff,
           );
+        }
+        if (nextRootChildIds) {
+          lastChildrenByParentLayerId.set(rootLayerId, nextRootChildIds);
         }
       }
 
       // Destroy layers removed from this root's committed tree & purge orphaned tags
-      for (const existingLayerId of Array.from(prevRootLayers)) {
+      for (const existingLayerId of prevRootLayers) {
         if (!nextRootLayers.has(existingLayerId)) {
           if (mountedLayerIds.has(existingLayerId)) {
             ops.push({ op: 'destroy', id: existingLayerId });
@@ -2303,10 +2666,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           } else {
             mountedLayerIds.delete(existingLayerId);
             mountedViewTypeByLayerId.delete(existingLayerId);
+            purgeLayerCaches(existingLayerId);
           }
         }
       }
-      for (const existingTag of Array.from(prevRootTags)) {
+      for (const existingTag of prevRootTags) {
         if (!nextRootTags.has(existingTag)) {
           purgeTag(existingTag);
         }
@@ -2347,6 +2711,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         if (layerId !== undefined && metrics) {
           const sx = numOr(record.args[0], 0);
           const sy = numOr(record.args[1], 0);
+          const prevFrame = lastCommittedFrameByLayerId.get(layerId);
+          if (prevFrame) {
+            prevFrame.bx = sx;
+            prevFrame.by = sy;
+          }
           emitCommitBytes([
             {
               op: 'setLayer',
@@ -2475,40 +2844,6 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     ];
   };
 
-  const readPresentedRect = (layerId: number, time: number): [number, number, number, number] => {
-    const v = applier.presentationValue(layerId, OP_FIELD.BOUNDS.id, time);
-    if (v && v.type === OP_VT.RECT) return v.value as [number, number, number, number];
-    return [0, 0, 0, 0];
-  };
-
-  const readPresentedVec2 = (
-    layerId: number,
-    fieldId: number,
-    time: number,
-    fallback: [number, number],
-  ): [number, number] => {
-    const v = applier.presentationValue(layerId, fieldId, time);
-    if (v && v.type === OP_VT.VEC2) return v.value as [number, number];
-    return fallback;
-  };
-
-  const readPresentedTransform = (layerId: number, time: number): readonly number[] => {
-    const v = applier.presentationValue(layerId, OP_FIELD.TRANSFORM.id, time);
-    if (v && v.type === OP_VT.TRANSFORM3D) return v.value;
-    return IDENTITY_TRANSFORM_3D;
-  };
-
-  const readPresentedScalar = (
-    layerId: number,
-    fieldId: number,
-    time: number,
-    fallback: number,
-  ): number => {
-    const v = applier.presentationValue(layerId, fieldId, time);
-    if (v && (v.type === OP_VT.F64 || v.type === OP_VT.U32)) return v.value;
-    return fallback;
-  };
-
   interface MutableHitResult {
     reactTag: number;
     layerId: number;
@@ -2523,6 +2858,8 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     ancestorTags: number[];
   }
 
+  const hitGeomBuf = new Float64Array(15);
+
   const hitTestLayerRecursive = (
     layerId: number,
     sx: number,
@@ -2532,86 +2869,165 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     worldFromSuper: Affine2D,
     time: number,
   ): MutableHitResult | null => {
-    if (!applier.has(layerId)) return null;
-
-    const hidden = readPresentedScalar(layerId, OP_FIELD.HIDDEN.id, time, 0);
-    const opacity = readPresentedScalar(layerId, OP_FIELD.OPACITY.id, time, 1);
-    if (hidden !== 0 || opacity <= 0.001) return null;
+    const childCount = applier.readHitTestLayer(layerId, time, hitGeomBuf);
+    if (childCount < 0) return null;
 
     const reactTag = layerIdToTag.get(layerId);
     const shadowNode = reactTag !== undefined ? mountedShadowNodesByTag.get(reactTag) : undefined;
     const pointerEvents = resolvePointerEvents(shadowNode);
     if (pointerEvents === 'none') return null;
 
-    const [bx, by, w, h] = readPresentedRect(layerId, time);
-    const [posX, posY] = readPresentedVec2(layerId, OP_FIELD.POSITION.id, time, [0, 0]);
-    const [anchorX, anchorY] = readPresentedVec2(layerId, OP_FIELD.ANCHOR_POINT.id, time, [0.5, 0.5]);
-    const m = readPresentedTransform(layerId, time);
-    const masksToBounds = readPresentedScalar(layerId, OP_FIELD.MASKS_TO_BOUNDS.id, time, 0);
+    const bx = hitGeomBuf[0]!;
+    const by = hitGeomBuf[1]!;
+    const w = hitGeomBuf[2]!;
+    const h = hitGeomBuf[3]!;
+    const posX = hitGeomBuf[4]!;
+    const posY = hitGeomBuf[5]!;
+    const anchorX = hitGeomBuf[6]!;
+    const anchorY = hitGeomBuf[7]!;
+    const masksToBounds = hitGeomBuf[8]!;
+    const m0 = hitGeomBuf[9]!;
+    const m1 = hitGeomBuf[10]!;
+    const m4 = hitGeomBuf[11]!;
+    const m5 = hitGeomBuf[12]!;
+    const m12 = hitGeomBuf[13]!;
+    const m13 = hitGeomBuf[14]!;
 
     const ax = anchorX * w;
     const ay = anchorY * h;
+    const isIdentityTransform =
+      m0 === 1 && m1 === 0 && m4 === 0 && m5 === 1 && m12 === 0 && m13 === 0;
 
-    // Invert row-vector CATransform3D from superlayer coordinates into local bounds coordinates
-    const m0 = m[0]!;
-    const m1 = m[1]!;
-    const m4 = m[4]!;
-    const m5 = m[5]!;
-    const m12 = m[12]!;
-    const m13 = m[13]!;
+    let lx: number;
+    let ly: number;
+    if (isIdentityTransform) {
+      // Untransformed AABB fast path (no determinant or division)
+      lx = sx - posX + ax + bx;
+      ly = sy - posY + ay + by;
+    } else {
+      // Invert row-vector CATransform3D from superlayer coordinates into local bounds coordinates
+      const det = m0 * m5 - m1 * m4;
+      if (Math.abs(det) < 1e-9) return null;
 
-    const det = m0 * m5 - m1 * m4;
-    if (Math.abs(det) < 1e-9) return null;
-
-    const dx = sx - posX - m12;
-    const dy = sy - posY - m13;
-    const cx = (dx * m5 - dy * m4) / det;
-    const cy = (-dx * m1 + dy * m0) / det;
-    const lx = cx + ax + bx;
-    const ly = cy + ay + by;
+      const dx = sx - posX - m12;
+      const dy = sy - posY - m13;
+      const cx = (dx * m5 - dy * m4) / det;
+      const cy = (-dx * m1 + dy * m0) / det;
+      lx = cx + ax + bx;
+      ly = cy + ay + by;
+    }
 
     const inside = w > 0 && h > 0 && lx >= bx && lx <= bx + w && ly >= by && ly <= by + h;
     if (masksToBounds !== 0 && !inside) return null;
 
+    const canHitChildren = pointerEvents !== 'box-only' && childCount > 0;
+    if (!canHitChildren && (!inside || pointerEvents === 'box-none' || reactTag === undefined)) {
+      return null;
+    }
+
     // Compose local-bounds -> superlayer -> root affine transform
     const ox = -(bx + ax);
     const oy = -(by + ay);
-    const localToSuper: Affine2D = [
-      m0,
-      m1,
-      m4,
-      m5,
-      ox * m0 + oy * m4 + m12 + posX,
-      ox * m1 + oy * m5 + m13 + posY,
-    ];
-    const worldFromLocal = concatAffine2D(localToSuper, worldFromSuper);
+    let worldFromLocal: Affine2D;
+    if (
+      isIdentityTransform &&
+      worldFromSuper[0] === 1 &&
+      worldFromSuper[1] === 0 &&
+      worldFromSuper[2] === 0 &&
+      worldFromSuper[3] === 1
+    ) {
+      worldFromLocal = [
+        1,
+        0,
+        0,
+        1,
+        ox + posX + worldFromSuper[4],
+        oy + posY + worldFromSuper[5],
+      ];
+    } else {
+      const localToSuper: Affine2D = [
+        m0,
+        m1,
+        m4,
+        m5,
+        ox * m0 + oy * m4 + m12 + posX,
+        ox * m1 + oy * m5 + m13 + posY,
+      ];
+      worldFromLocal = concatAffine2D(localToSuper, worldFromSuper);
+    }
 
     // Hit-test children front-to-back (higher zPosition first, then later sibling index first)
-    if (pointerEvents !== 'box-only') {
-      const childIds = applier.childrenOf(layerId);
-      if (childIds.length > 0) {
-        const ordered = childIds.map((id, idx) => ({
-          id,
-          idx,
-          z: readPresentedScalar(id, OP_FIELD.Z_POSITION.id, time, 0),
-        }));
-        ordered.sort((a, b) => (b.z !== a.z ? b.z - a.z : b.idx - a.idx));
-
-        for (const child of ordered) {
-          const childHit = hitTestLayerRecursive(
-            child.id,
-            lx,
-            ly,
-            pageX,
-            pageY,
-            worldFromLocal,
-            time,
-          );
-          if (childHit !== null) {
-            if (reactTag !== undefined) {
-              childHit.ancestorTags.push(reactTag);
+    if (canHitChildren) {
+      if (childCount === 1) {
+        const childHit = hitTestLayerRecursive(
+          applier.childIdAt(layerId, 0),
+          lx,
+          ly,
+          pageX,
+          pageY,
+          worldFromLocal,
+          time,
+        );
+        if (childHit !== null) {
+          if (reactTag !== undefined) {
+            childHit.ancestorTags.push(reactTag);
+          }
+          return childHit;
+        }
+      } else {
+        let hasNonZeroZ = false;
+        for (let i = 0; i < childCount; i++) {
+          if (applier.presentationZPosition(applier.childIdAt(layerId, i), time) !== 0) {
+            hasNonZeroZ = true;
+            break;
+          }
+        }
+        if (!hasNonZeroZ) {
+          for (let i = childCount - 1; i >= 0; i--) {
+            const childHit = hitTestLayerRecursive(
+              applier.childIdAt(layerId, i),
+              lx,
+              ly,
+              pageX,
+              pageY,
+              worldFromLocal,
+              time,
+            );
+            if (childHit !== null) {
+              if (reactTag !== undefined) {
+                childHit.ancestorTags.push(reactTag);
+              }
+              return childHit;
             }
-            return childHit;
+          }
+        } else {
+          const ordered: Array<{ id: number; idx: number; z: number }> = new Array(childCount);
+          for (let i = 0; i < childCount; i++) {
+            const cid = applier.childIdAt(layerId, i);
+            ordered[i] = {
+              id: cid,
+              idx: i,
+              z: applier.presentationZPosition(cid, time),
+            };
+          }
+          ordered.sort((a, b) => (b.z !== a.z ? b.z - a.z : b.idx - a.idx));
+
+          for (let i = 0; i < childCount; i++) {
+            const childHit = hitTestLayerRecursive(
+              ordered[i]!.id,
+              lx,
+              ly,
+              pageX,
+              pageY,
+              worldFromLocal,
+              time,
+            );
+            if (childHit !== null) {
+              if (reactTag !== undefined) {
+                childHit.ancestorTags.push(reactTag);
+              }
+              return childHit;
+            }
           }
         }
       }
@@ -2623,22 +3039,34 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
     // Compute live presentation-layer bounding box in window/root coordinates
     const [wa, wb, wc, wd, wtx, wty] = worldFromLocal;
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const [ux, uy] of [
-      [bx, by],
-      [bx + w, by],
-      [bx, by + h],
-      [bx + w, by + h],
-    ] as const) {
-      const rx = wa * ux + wc * uy + wtx;
-      const ry = wb * ux + wd * uy + wty;
-      if (rx < minX) minX = rx;
-      if (ry < minY) minY = ry;
-      if (rx > maxX) maxX = rx;
-      if (ry > maxY) maxY = ry;
+    let minX: number;
+    let minY: number;
+    let maxX: number;
+    let maxY: number;
+    if (wa === 1 && wb === 0 && wc === 0 && wd === 1) {
+      minX = bx + wtx;
+      minY = by + wty;
+      maxX = minX + w;
+      maxY = minY + h;
+    } else {
+      minX = Infinity;
+      minY = Infinity;
+      maxX = -Infinity;
+      maxY = -Infinity;
+      const x1 = bx + w;
+      const y1 = by + h;
+      const r0x = wa * bx + wc * by + wtx;
+      const r0y = wb * bx + wd * by + wty;
+      const r1x = wa * x1 + wc * by + wtx;
+      const r1y = wb * x1 + wd * by + wty;
+      const r2x = wa * bx + wc * y1 + wtx;
+      const r2y = wb * bx + wd * y1 + wty;
+      const r3x = wa * x1 + wc * y1 + wtx;
+      const r3y = wb * x1 + wd * y1 + wty;
+      minX = Math.min(r0x, r1x, r2x, r3x);
+      minY = Math.min(r0y, r1y, r2y, r3y);
+      maxX = Math.max(r0x, r1x, r2x, r3x);
+      maxY = Math.max(r0y, r1y, r2y, r3y);
     }
 
     return {
@@ -2924,6 +3352,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
     // Update live ScrollView CALayer bounds origin so subsequent hit-tests see the scrolled content
     if (layerId !== undefined) {
+      const prevFrame = lastCommittedFrameByLayerId.get(layerId);
+      if (prevFrame) {
+        prevFrame.bx = offset.x;
+        prevFrame.by = offset.y;
+      }
       emitCommitBytes([
         {
           op: 'setLayer',
@@ -3132,6 +3565,27 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       return tagToLayerId.size;
     },
     commitAnimationOps(ops) {
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i]!;
+        if (op.op === 'setLayer') {
+          lastCommittedNodeByLayerId.delete(op.id);
+          lastCommittedFrameByLayerId.delete(op.id);
+        } else if (op.op === 'setContent') {
+          lastCommittedNodeByLayerId.delete(op.id);
+          lastContentSigByLayerId.delete(op.id);
+        } else if (op.op === 'insert') {
+          lastChildrenByParentLayerId.delete(op.parent);
+          lastParentByLayerId.set(op.id, op.parent);
+        } else if (op.op === 'remove') {
+          const prevParent = lastParentByLayerId.get(op.id);
+          if (prevParent !== undefined && prevParent !== null) {
+            lastChildrenByParentLayerId.delete(prevParent);
+          }
+          lastParentByLayerId.delete(op.id);
+        } else if (op.op === 'destroy') {
+          purgeLayerCaches(op.id);
+        }
+      }
       return emitCommitBytes(ops);
     },
     getStats() {
@@ -3168,6 +3622,12 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       layoutMetricsByTag.clear();
       mountedTagsByRoot.clear();
       mountedLayerIdsByRoot.clear();
+      lastCommittedNodeByLayerId.clear();
+      lastCommittedMutationVersionByLayerId.clear();
+      lastCommittedFrameByLayerId.clear();
+      lastChildrenByParentLayerId.clear();
+      lastParentByLayerId.clear();
+      lastContentSigByLayerId.clear();
       jsResponder = null;
       dispatchedCommands.length = 0;
       eventHandler = null;
