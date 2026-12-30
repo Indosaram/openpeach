@@ -709,6 +709,8 @@ internal struct _OpenPeachRenderContext {
     var structuralID: StructuralID
     var proposedSize: CGSize
     var proposedViewSize: ProposedViewSize? = nil
+    var layoutSizingPass: _LayoutSizingPass? = nil
+    var deferLayoutChildPreferences: Bool = false
     var font: Font
     var foregroundColor: UIColor
     var foregroundPalette: [UIColor]? = nil
@@ -2384,10 +2386,18 @@ internal func _collectLayoutChildrenOf<V: View>(
     }
     let idx = out.count
     let childBase = context
-    let initialCtx = _makeProposalContext(base: childBase, proposal: .unspecified)
-    let initialNode = _renderAnyView(view, context: initialCtx)
-    let proxy = _LayoutSubviewProxy(index: idx, initialNode: initialNode) { proposal in
-        let propCtx = _makeProposalContext(base: childBase, proposal: proposal)
+    let capturesPreferences = childBase.deferLayoutChildPreferences && childBase.preferenceSink != nil
+    let proxy = _LayoutSubviewProxy(
+        index: idx,
+        stateStore: childBase.stateStore,
+        capturesPreferences: capturesPreferences
+    ) { proposal, sizingPass, prefSink in
+        var propCtx = _makeProposalContext(base: childBase, proposal: proposal)
+        propCtx.layoutSizingPass = sizingPass
+        propCtx.deferLayoutChildPreferences = false
+        if capturesPreferences {
+            propCtx.preferenceSink = prefSink
+        }
         return _renderAnyView(view, context: propCtx)
     }
     out.append(proxy)
@@ -2488,7 +2498,9 @@ extension _LayoutContainerView: _OpenPeachPrimitiveRenderable {
         }
 
         var proxies: [_LayoutSubviewProxy] = []
-        _collectLayoutChildrenOf(content, context: context.child("Layout"), into: &proxies)
+        var collectCtx = context.child("Layout")
+        collectCtx.deferLayoutChildPreferences = (context.preferenceSink != nil)
+        _collectLayoutChildrenOf(content, context: collectCtx, into: &proxies)
         let subviews = LayoutSubviews(proxies.map { LayoutSubview(proxy: $0) })
 
         let proposal: ProposedViewSize
@@ -2514,6 +2526,14 @@ extension _LayoutContainerView: _OpenPeachPrimitiveRenderable {
         let safeH = rawSize.height.isFinite ? max(0, rawSize.height) : 0
         let finalSize = CGSize(width: safeW, height: safeH)
 
+        container.layoutCache = cache
+        container.hasLayoutCache = true
+
+        if let sizingPass = context.layoutSizingPass {
+            sizingPass.didSkipPlacement = true
+            return _RenderedNode(view: container, size: finalSize)
+        }
+
         let bounds = CGRect(origin: .zero, size: finalSize)
         layout.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
 
@@ -2523,6 +2543,14 @@ extension _LayoutContainerView: _OpenPeachPrimitiveRenderable {
         // Ensure any unplaced child still has a valid finite frame at bounds.origin
         for proxy in proxies where !proxy.wasPlaced {
             proxy.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+        }
+
+        if let parentSink = context.preferenceSink {
+            for proxy in proxies {
+                if let childSink = proxy.lastPreferenceSink {
+                    parentSink.merge(from: childSink)
+                }
+            }
         }
 
         _reconcileSubviews(of: container, desired: proxies.map(\.liveView))

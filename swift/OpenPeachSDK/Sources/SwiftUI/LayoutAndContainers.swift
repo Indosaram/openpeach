@@ -106,40 +106,151 @@ public struct ViewDimensions: Equatable, Sendable {
     }
 }
 
+private enum _ProposalDimensionKey: Hashable {
+    case unspecified
+    case nan
+    case value(CGFloat)
+
+    init(_ raw: CGFloat?) {
+        guard let raw else {
+            self = .unspecified
+            return
+        }
+        if raw.isNaN {
+            self = .nan
+        } else if raw == 0 {
+            self = .value(0)
+        } else {
+            self = .value(raw)
+        }
+    }
+}
+
+private struct _ProposalCacheKey: Hashable {
+    let width: _ProposalDimensionKey
+    let height: _ProposalDimensionKey
+
+    init(_ proposal: ProposedViewSize) {
+        self.width = _ProposalDimensionKey(proposal.width)
+        self.height = _ProposalDimensionKey(proposal.height)
+    }
+}
+
+@MainActor
+internal final class _LayoutSizingPass {
+    var didSkipPlacement: Bool = false
+}
+
 @MainActor
 internal final class _LayoutSubviewProxy {
+    private struct _CachedEntry {
+        let node: _RenderedNode
+        let wasMeasuring: Bool
+        let didSkipPlacement: Bool
+        let preferenceSink: _PreferenceRenderSink?
+    }
+
+    @MainActor private static var sizingPassPool: [_LayoutSizingPass] = []
+    @MainActor private static var preferenceSinkPool: [_PreferenceRenderSink] = []
+
     let index: Int
-    var priority: Double
-    var spacing: ViewSpacing
-    var layoutValues: [ObjectIdentifier: Any]
-    private let renderForProposal: @MainActor (ProposedViewSize) -> _RenderedNode
+    private var _priority: Double = 0
+    private var _spacing: ViewSpacing = ViewSpacing()
+    private var _layoutValues: [ObjectIdentifier: Any] = [:]
+    private var hasMetadata: Bool = false
+
+    private let renderForProposal: @MainActor (ProposedViewSize, _LayoutSizingPass?, _PreferenceRenderSink?) -> _RenderedNode
+    private let stateStore: _OpenPeachStateStore?
+    private let capturesPreferences: Bool
+
     /// What the modifiers around the child do each time it is drawn.
     var beforeRender: [@MainActor () -> Void] = []
+    private var didRunBeforeRender: Bool = false
+
+    // Fast single-slot inline cache; spills to overflowCache only on a 2nd distinct proposal.
+    private var singleKey: _ProposalCacheKey?
+    private var singleEntry: _CachedEntry?
+    private var overflowCache: [_ProposalCacheKey: _CachedEntry]?
     private var lastNode: _RenderedNode?
-    private var lastProposal: ProposedViewSize?
+    private var lastKey: _ProposalCacheKey?
+    internal private(set) var lastPreferenceSink: _PreferenceRenderSink?
     internal private(set) var wasPlaced: Bool = false
     internal private(set) var placedFrame: CGRect = .zero
 
     init(
         index: Int,
-        initialNode: _RenderedNode,
-        renderForProposal: @escaping @MainActor (ProposedViewSize) -> _RenderedNode
+        stateStore: _OpenPeachStateStore? = nil,
+        capturesPreferences: Bool = false,
+        renderForProposal: @escaping @MainActor (ProposedViewSize, _LayoutSizingPass?, _PreferenceRenderSink?) -> _RenderedNode
     ) {
         self.index = index
-        self.priority = initialNode.layoutPriority
-        self.spacing = initialNode.viewSpacing
-        self.layoutValues = initialNode.layoutValues
-        self.lastNode = initialNode
+        self.stateStore = stateStore
+        self.capturesPreferences = capturesPreferences
         self.renderForProposal = renderForProposal
+    }
+
+    private var isMeasuringNow: Bool {
+        stateStore?.isMeasuring ?? false
+    }
+
+    private func lookupCache(_ key: _ProposalCacheKey) -> _CachedEntry? {
+        if let sk = singleKey, sk == key {
+            return singleEntry
+        }
+        return overflowCache?[key]
+    }
+
+    private static func isExistingBetter(_ existing: _CachedEntry, than candidate: _CachedEntry) -> Bool {
+        (!existing.wasMeasuring && candidate.wasMeasuring)
+            || (!existing.wasMeasuring && !existing.didSkipPlacement && candidate.didSkipPlacement)
+    }
+
+    private func storeCache(_ key: _ProposalCacheKey, entry: _CachedEntry) {
+        if let sk = singleKey {
+            if sk == key {
+                if let existing = singleEntry, Self.isExistingBetter(existing, than: entry) {
+                    return
+                }
+                singleEntry = entry
+                return
+            }
+            var overflow = overflowCache ?? [:]
+            if let existing = overflow[key], Self.isExistingBetter(existing, than: entry) {
+                return
+            }
+            overflow[key] = entry
+            overflowCache = overflow
+        } else {
+            singleKey = key
+            singleEntry = entry
+        }
+    }
+
+    private func ensureMetadata() {
+        guard !hasMetadata else { return }
+        _ = sizeThatFits(.unspecified)
+    }
+
+    var priority: Double {
+        ensureMetadata()
+        return _priority
+    }
+
+    var spacing: ViewSpacing {
+        ensureMetadata()
+        return _spacing
+    }
+
+    var layoutValues: [ObjectIdentifier: Any] {
+        ensureMetadata()
+        return _layoutValues
     }
 
     var liveView: UIView {
         if let node = lastNode {
             return node.view
         }
-        let node = renderForProposal(.unspecified)
-        lastNode = node
-        return node.view
+        return executeRender(.unspecified, sizingOnly: false).node.view
     }
 
     private static func sanitizeSize(_ size: CGSize) -> CGSize {
@@ -148,29 +259,119 @@ internal final class _LayoutSubviewProxy {
         return CGSize(width: w, height: h)
     }
 
-    func renderNode(_ proposal: ProposedViewSize) -> _RenderedNode {
-        for action in beforeRender { action() }
-        let node = renderForProposal(proposal)
+    private func executeRender(_ proposal: ProposedViewSize, sizingOnly: Bool) -> _CachedEntry {
+        let measuringNow = isMeasuringNow
+        if !measuringNow {
+            if !didRunBeforeRender {
+                for action in beforeRender { action() }
+                didRunBeforeRender = true
+            }
+        } else {
+            for action in beforeRender { action() }
+        }
+        let sizingPass: _LayoutSizingPass?
+        if sizingOnly {
+            let pass = Self.sizingPassPool.popLast() ?? _LayoutSizingPass()
+            pass.didSkipPlacement = false
+            sizingPass = pass
+        } else {
+            sizingPass = nil
+        }
+        defer {
+            if let sizingPass {
+                sizingPass.didSkipPlacement = false
+                if Self.sizingPassPool.count < 64 {
+                    Self.sizingPassPool.append(sizingPass)
+                }
+            }
+        }
+
+        let borrowSink: _PreferenceRenderSink?
+        if capturesPreferences && !measuringNow {
+            borrowSink = Self.preferenceSinkPool.popLast() ?? _PreferenceRenderSink()
+        } else {
+            borrowSink = nil
+        }
+
+        let node = renderForProposal(proposal, sizingPass, borrowSink)
+        let key = _ProposalCacheKey(proposal)
+        let skippedPlacement = sizingPass?.didSkipPlacement ?? false
+
+        let retainedSink: _PreferenceRenderSink?
+        if let borrowSink {
+            if borrowSink.entries.isEmpty {
+                if Self.preferenceSinkPool.count < 64 {
+                    Self.preferenceSinkPool.append(borrowSink)
+                }
+                retainedSink = nil
+            } else {
+                retainedSink = borrowSink
+            }
+        } else {
+            retainedSink = nil
+        }
+
+        _priority = node.layoutPriority
+        _spacing = node.viewSpacing
+        _layoutValues = node.layoutValues
+        hasMetadata = true
+
+        let entry = _CachedEntry(
+            node: node,
+            wasMeasuring: measuringNow,
+            didSkipPlacement: skippedPlacement,
+            preferenceSink: retainedSink
+        )
+        storeCache(key, entry: entry)
         lastNode = node
-        lastProposal = proposal
-        return node
+        lastKey = key
+        lastPreferenceSink = retainedSink
+        return entry
+    }
+
+    func renderNode(_ proposal: ProposedViewSize) -> _RenderedNode {
+        let key = _ProposalCacheKey(proposal)
+        let measuringNow = isMeasuringNow
+        if let cached = lookupCache(key),
+           lastKey == key,
+           (measuringNow || !cached.wasMeasuring),
+           (measuringNow || !cached.didSkipPlacement)
+        {
+            lastPreferenceSink = cached.preferenceSink
+            return cached.node
+        }
+        return executeRender(proposal, sizingOnly: measuringNow).node
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize {
-        let node = renderNode(for: proposal)
-        return Self.sanitizeSize(node.size)
+        let key = _ProposalCacheKey(proposal)
+        let measuringNow = isMeasuringNow
+        if let cached = lookupCache(key), (measuringNow || !cached.wasMeasuring) {
+            return Self.sanitizeSize(cached.node.size)
+        }
+        let entry = executeRender(proposal, sizingOnly: true)
+        return Self.sanitizeSize(entry.node.size)
     }
 
     func renderNode(for proposal: ProposedViewSize) -> _RenderedNode {
-        let node = renderNode(proposal)
-        priority = node.layoutPriority
-        spacing = node.viewSpacing
-        layoutValues = node.layoutValues
-        return node
+        renderNode(proposal)
     }
 
     func place(at position: CGPoint, anchor: UnitPoint, proposal: ProposedViewSize) {
-        let size = sizeThatFits(proposal)
+        let key = _ProposalCacheKey(proposal)
+        let measuringNow = isMeasuringNow
+        let node: _RenderedNode
+        if let cached = lookupCache(key),
+           lastKey == key,
+           (measuringNow || !cached.wasMeasuring),
+           !cached.didSkipPlacement
+        {
+            node = cached.node
+            lastPreferenceSink = cached.preferenceSink
+        } else {
+            node = executeRender(proposal, sizingOnly: false).node
+        }
+        let size = Self.sanitizeSize(node.size)
         let px = position.x.isFinite ? position.x : 0
         let py = position.y.isFinite ? position.y : 0
         let ax = anchor.x.isFinite ? anchor.x : 0
@@ -179,18 +380,30 @@ internal final class _LayoutSubviewProxy {
         let frame = CGRect(origin: origin, size: size)
         placedFrame = frame
         wasPlaced = true
-        if let node = lastNode {
-            _setFrameIfChanged(node.view, to: frame)
-        }
+        _setFrameIfChanged(node.view, to: frame)
     }
 }
 
 public struct LayoutSubview: Equatable, @unchecked Sendable {
-    public let priority: Double
-    public let spacing: ViewSpacing
+    private let staticPriority: Double
+    private let staticSpacing: ViewSpacing
     private let intrinsicSize: CGSize
     internal let _proxy: _LayoutSubviewProxy?
     internal let _index: Int
+
+    public var priority: Double {
+        if let proxy = _proxy {
+            return MainActor.assumeIsolated { proxy.priority }
+        }
+        return staticPriority
+    }
+
+    public var spacing: ViewSpacing {
+        if let proxy = _proxy {
+            return MainActor.assumeIsolated { proxy.spacing }
+        }
+        return staticSpacing
+    }
 
     public init(
         intrinsicSize: CGSize = CGSize(width: 44, height: 44),
@@ -198,8 +411,8 @@ public struct LayoutSubview: Equatable, @unchecked Sendable {
         spacing: ViewSpacing = ViewSpacing()
     ) {
         self.intrinsicSize = intrinsicSize
-        self.priority = priority
-        self.spacing = spacing
+        self.staticPriority = priority
+        self.staticSpacing = spacing
         self._proxy = nil
         self._index = -1
     }
@@ -207,8 +420,8 @@ public struct LayoutSubview: Equatable, @unchecked Sendable {
     @MainActor
     internal init(proxy: _LayoutSubviewProxy) {
         self.intrinsicSize = .zero
-        self.priority = proxy.priority
-        self.spacing = proxy.spacing
+        self.staticPriority = 0
+        self.staticSpacing = ViewSpacing()
         self._proxy = proxy
         self._index = proxy.index
     }
@@ -219,8 +432,8 @@ public struct LayoutSubview: Equatable, @unchecked Sendable {
         }
         return lhs._proxy == nil && rhs._proxy == nil
             && lhs.intrinsicSize == rhs.intrinsicSize
-            && lhs.priority == rhs.priority
-            && lhs.spacing == rhs.spacing
+            && lhs.staticPriority == rhs.staticPriority
+            && lhs.staticSpacing == rhs.staticSpacing
     }
 
     public func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize {

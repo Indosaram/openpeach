@@ -50,6 +50,7 @@ internal final class _PreferenceRenderSink {
     }
 
     internal func merge(from other: _PreferenceRenderSink, excluding excludedKey: ObjectIdentifier? = nil) {
+        guard !other.entries.isEmpty else { return }
         for (id, entry) in other.entries {
             if let excludedKey, id == excludedKey { continue }
             if var existing = entries[id] {
@@ -587,8 +588,8 @@ public struct _OpenPeachVStackLayout: Layout, Equatable, Hashable, Sendable {
             let s = subviews[idx].sizeThatFits(childProposal)
             maxW = max(maxW, s.width)
             totalH += s.height
-            if idx + 1 < subviews.endIndex {
-                totalH += gap(between: subviews[idx], and: subviews[idx + 1])
+            if idx > subviews.startIndex {
+                totalH += gap(between: subviews[idx - 1], and: subviews[idx])
             }
         }
         return CGSize(width: maxW, height: totalH)
@@ -618,15 +619,15 @@ public struct _OpenPeachVStackLayout: Layout, Equatable, Hashable, Sendable {
         }
         for idx in subviews.indices {
             let s = subviews[idx].sizeThatFits(childProposal)
+            if idx > subviews.startIndex {
+                y += gap(between: subviews[idx - 1], and: subviews[idx])
+            }
             subviews[idx].place(
                 at: CGPoint(x: xPos, y: y),
                 anchor: anchor,
-                proposal: ProposedViewSize(width: s.width, height: s.height)
+                proposal: childProposal
             )
             y += s.height
-            if idx + 1 < subviews.endIndex {
-                y += gap(between: subviews[idx], and: subviews[idx + 1])
-            }
         }
     }
 }
@@ -660,8 +661,8 @@ public struct _OpenPeachHStackLayout: Layout, Equatable, Hashable, Sendable {
             let s = subviews[idx].sizeThatFits(childProposal)
             totalW += s.width
             maxH = max(maxH, s.height)
-            if idx + 1 < subviews.endIndex {
-                totalW += gap(between: subviews[idx], and: subviews[idx + 1])
+            if idx > subviews.startIndex {
+                totalW += gap(between: subviews[idx - 1], and: subviews[idx])
             }
         }
         return CGSize(width: totalW, height: maxH)
@@ -691,15 +692,15 @@ public struct _OpenPeachHStackLayout: Layout, Equatable, Hashable, Sendable {
         }
         for idx in subviews.indices {
             let s = subviews[idx].sizeThatFits(childProposal)
+            if idx > subviews.startIndex {
+                x += gap(between: subviews[idx - 1], and: subviews[idx])
+            }
             subviews[idx].place(
                 at: CGPoint(x: x, y: yPos),
                 anchor: anchor,
-                proposal: ProposedViewSize(width: s.width, height: s.height)
+                proposal: childProposal
             )
             x += s.width
-            if idx + 1 < subviews.endIndex {
-                x += gap(between: subviews[idx], and: subviews[idx + 1])
-            }
         }
     }
 }
