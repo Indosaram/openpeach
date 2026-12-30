@@ -3497,15 +3497,16 @@ async function runServe(
         return Boolean(relDir && relDir.split('/').some((s) => ignoredSwiftSegments.has(s)));
       };
       const evictDirAndDescendants = (dirAbs: string): void => {
+        if (!dirWatchers.has(dirAbs)) return;
         const prefix = dirAbs.endsWith(path.sep) ? dirAbs : dirAbs + path.sep;
-        for (const [k, entry] of Array.from(dirWatchers.entries())) {
+        for (const [k, entry] of dirWatchers) {
           if (k === dirAbs || k.startsWith(prefix)) {
+            dirWatchers.delete(k);
             try {
               entry.watcher.close();
             } catch {
               // ignore
             }
-            dirWatchers.delete(k);
           }
         }
       };
@@ -3541,7 +3542,7 @@ async function runServe(
             handleSwiftChange(rel);
           });
           w.on('error', (err) => {
-            dirWatchers.delete(dirAbs);
+            evictDirAndDescendants(dirAbs);
             const code = (err as NodeJS.ErrnoException)?.code;
             if (code === 'ENOENT' || code === 'ENOTDIR') return;
             handleSwiftWatchError(err);
