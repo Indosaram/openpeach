@@ -245,6 +245,27 @@ interface DeferredFlush {
   reject: (err: unknown) => void;
 }
 
+type StoreUndoOp =
+  | {
+      kind: 'key';
+      ns: StorageNamespace;
+      key: string;
+      hadPrev: boolean;
+      prevValue: string | undefined;
+      nextKind: 'set' | 'delete';
+      nextValue?: string;
+    }
+  | {
+      kind: 'clear';
+      ns: StorageNamespace;
+      prevEntries: [string, string][];
+    }
+  | {
+      kind: 'clearAll';
+      prevAsync: [string, string][];
+      prevSecure: [string, string][];
+    };
+
 class MemoryFileDriver implements StorageDriver {
   private stores: Record<StorageNamespace, Map<string, string>> = {
     asyncStorage: new Map(),
@@ -255,7 +276,9 @@ class MemoryFileDriver implements StorageDriver {
   private hydrationGeneration = 0;
   private activeFlush: Promise<void> | null = null;
   private queuedFlush: DeferredFlush | null = null;
+  private queuedOps: StoreUndoOp[] = [];
   private flushScheduled = false;
+  private flushEpoch = 0;
   private dirty = false;
   private persistPath?: string;
 
@@ -263,11 +286,63 @@ class MemoryFileDriver implements StorageDriver {
     this.persistPath = persistPath;
   }
 
-  setPersistPath(persistPath?: string): void {
-    this.persistPath = persistPath;
-    this.hydrated = false;
-    this.hydrationPromise = null;
+  dispose(): void {
+    this.persistPath = undefined;
+    this.flushEpoch++;
     this.hydrationGeneration++;
+    this.hydrationPromise = null;
+    this.queuedOps = [];
+    this.dirty = false;
+  }
+
+  private undoOps(ops: readonly StoreUndoOp[]): void {
+    for (let i = ops.length - 1; i >= 0; i--) {
+      const op = ops[i]!;
+      if (op.kind === 'key') {
+        const store = this.stores[op.ns];
+        if (op.hadPrev) {
+          store.set(op.key, op.prevValue!);
+        } else {
+          store.delete(op.key);
+        }
+      } else if (op.kind === 'clear') {
+        this.stores[op.ns] = new Map(op.prevEntries);
+      } else {
+        this.stores.asyncStorage = new Map(op.prevAsync);
+        this.stores.secureStore = new Map(op.prevSecure);
+      }
+    }
+  }
+
+  private reapplyOps(ops: readonly StoreUndoOp[]): StoreUndoOp[] {
+    const fresh: StoreUndoOp[] = [];
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
+      if (op.kind === 'key') {
+        const store = this.stores[op.ns];
+        const hadPrev = store.has(op.key);
+        const prevValue = hadPrev ? store.get(op.key) : undefined;
+        fresh.push({ ...op, hadPrev, prevValue });
+        if (op.nextKind === 'set') {
+          store.set(op.key, op.nextValue!);
+        } else {
+          store.delete(op.key);
+        }
+      } else if (op.kind === 'clear') {
+        const store = this.stores[op.ns];
+        fresh.push({ kind: 'clear', ns: op.ns, prevEntries: Array.from(store.entries()) });
+        store.clear();
+      } else {
+        fresh.push({
+          kind: 'clearAll',
+          prevAsync: Array.from(this.stores.asyncStorage.entries()),
+          prevSecure: Array.from(this.stores.secureStore.entries()),
+        });
+        this.stores.asyncStorage.clear();
+        this.stores.secureStore.clear();
+      }
+    }
+    return fresh;
   }
 
   private ensureHydrated(): Promise<void> {
@@ -312,13 +387,13 @@ class MemoryFileDriver implements StorageDriver {
     return promise;
   }
 
-  private async writeSnapshotAtomic(persistPath: string): Promise<void> {
+  private async writeSnapshotAtomic(persistPath: string, epoch: number): Promise<void> {
     const bunRuntime = (globalThis as { Bun?: typeof Bun }).Bun;
     if (!bunRuntime) return;
-    if (this.persistPath !== persistPath) return;
+    if (this.persistPath !== persistPath || this.flushEpoch !== epoch) return;
 
     const { fs, path } = await getNodeFsAndPath();
-    if (this.persistPath !== persistPath) return;
+    if (this.persistPath !== persistPath || this.flushEpoch !== epoch) return;
 
     const snapshot: PersistedStorageSnapshot = {
       asyncStorage: Object.fromEntries(this.stores.asyncStorage.entries()),
@@ -332,7 +407,7 @@ class MemoryFileDriver implements StorageDriver {
 
     try {
       await bunRuntime.write(tmpPath, payload);
-      if (this.persistPath !== persistPath) {
+      if (this.persistPath !== persistPath || this.flushEpoch !== epoch) {
         try {
           fs.unlinkSync(tmpPath);
         } catch {
@@ -354,23 +429,46 @@ class MemoryFileDriver implements StorageDriver {
   private kickFlush(): void {
     if (this.activeFlush || !this.queuedFlush) return;
     const batch = this.queuedFlush;
+    const batchOps = this.queuedOps;
     this.queuedFlush = null;
+    this.queuedOps = [];
     this.dirty = false;
 
     const persistPath = this.persistPath;
+    const epoch = this.flushEpoch;
     const run = (async () => {
+      let failed = false;
+      let flushError: unknown = null;
       try {
-        if (persistPath) {
-          await this.writeSnapshotAtomic(persistPath);
+        if (persistPath && epoch === this.flushEpoch) {
+          await this.writeSnapshotAtomic(persistPath, epoch);
         }
-        batch.resolve();
       } catch (err) {
-        batch.reject(err);
+        failed = true;
+        flushError = err;
+        // Roll back this failed batch's uncommitted in-memory mutations while preserving
+        // any newer queued mutations that arrived while this flush was in-flight.
+        if (epoch === this.flushEpoch && batchOps.length > 0) {
+          const pendingQueued = this.queuedOps;
+          if (pendingQueued.length > 0) {
+            this.undoOps(pendingQueued);
+          }
+          this.undoOps(batchOps);
+          if (pendingQueued.length > 0) {
+            this.queuedOps = this.reapplyOps(pendingQueued);
+          }
+        }
       } finally {
         this.activeFlush = null;
         if (this.queuedFlush) {
           this.kickFlush();
         }
+      }
+
+      if (failed) {
+        batch.reject(flushError);
+      } else {
+        batch.resolve();
       }
     })();
 
@@ -388,8 +486,8 @@ class MemoryFileDriver implements StorageDriver {
     if (!this.persistPath) return Promise.resolve();
     const bunRuntime = (globalThis as { Bun?: typeof Bun }).Bun;
     if (!bunRuntime) return Promise.resolve();
-    if (!this.dirty && !this.activeFlush && !this.queuedFlush) {
-      return Promise.resolve();
+    if (!this.dirty) {
+      return this.queuedFlush ? this.queuedFlush.promise : Promise.resolve();
     }
 
     if (!this.queuedFlush) {
@@ -420,25 +518,54 @@ class MemoryFileDriver implements StorageDriver {
   }
 
   private async waitForIdleFlush(): Promise<void> {
-    this.flushIfPending();
+    if (this.queuedFlush && !this.activeFlush) {
+      this.kickFlush();
+    }
     while (this.activeFlush || this.queuedFlush) {
-      const pending = this.queuedFlush?.promise ?? this.activeFlush;
+      const pending = this.activeFlush ?? this.queuedFlush?.promise;
       if (pending) {
         await pending.catch(() => {});
       }
-      this.flushIfPending();
+      if (this.queuedFlush && !this.activeFlush) {
+        this.kickFlush();
+      }
     }
   }
 
   async setNoFlush(ns: StorageNamespace, key: string, value: string): Promise<void> {
     if (!this.hydrated) await this.ensureHydrated();
-    this.stores[ns].set(key, value);
+    const store = this.stores[ns];
+    if (this.persistPath) {
+      const hadPrev = store.has(key);
+      this.queuedOps.push({
+        kind: 'key',
+        ns,
+        key,
+        hadPrev,
+        prevValue: hadPrev ? store.get(key) : undefined,
+        nextKind: 'set',
+        nextValue: value,
+      });
+    }
+    store.set(key, value);
     this.dirty = true;
   }
 
   async removeNoFlush(ns: StorageNamespace, key: string): Promise<void> {
     if (!this.hydrated) await this.ensureHydrated();
-    this.stores[ns].delete(key);
+    const store = this.stores[ns];
+    if (this.persistPath) {
+      const hadPrev = store.has(key);
+      this.queuedOps.push({
+        kind: 'key',
+        ns,
+        key,
+        hadPrev,
+        prevValue: hadPrev ? store.get(key) : undefined,
+        nextKind: 'delete',
+      });
+    }
+    store.delete(key);
     this.dirty = true;
   }
 
@@ -446,8 +573,21 @@ class MemoryFileDriver implements StorageDriver {
     if (!this.hydrated) await this.ensureHydrated();
     if (entries.length === 0) return;
     const store = this.stores[ns];
+    const trackUndo = Boolean(this.persistPath);
     for (let i = 0; i < entries.length; i++) {
       const [key, value] = entries[i]!;
+      if (trackUndo) {
+        const hadPrev = store.has(key);
+        this.queuedOps.push({
+          kind: 'key',
+          ns,
+          key,
+          hadPrev,
+          prevValue: hadPrev ? store.get(key) : undefined,
+          nextKind: 'set',
+          nextValue: value,
+        });
+      }
       store.set(key, value);
     }
     this.dirty = true;
@@ -457,20 +597,44 @@ class MemoryFileDriver implements StorageDriver {
     if (!this.hydrated) await this.ensureHydrated();
     if (keys.length === 0) return;
     const store = this.stores[ns];
+    const trackUndo = Boolean(this.persistPath);
     for (let i = 0; i < keys.length; i++) {
-      store.delete(keys[i]!);
+      const key = keys[i]!;
+      if (trackUndo) {
+        const hadPrev = store.has(key);
+        this.queuedOps.push({
+          kind: 'key',
+          ns,
+          key,
+          hadPrev,
+          prevValue: hadPrev ? store.get(key) : undefined,
+          nextKind: 'delete',
+        });
+      }
+      store.delete(key);
     }
     this.dirty = true;
   }
 
   async clearNoFlush(ns: StorageNamespace): Promise<void> {
     if (!this.hydrated) await this.ensureHydrated();
-    this.stores[ns].clear();
+    const store = this.stores[ns];
+    if (this.persistPath) {
+      this.queuedOps.push({
+        kind: 'clear',
+        ns,
+        prevEntries: Array.from(store.entries()),
+      });
+    }
+    store.clear();
     this.dirty = true;
   }
 
   async get(ns: StorageNamespace, key: string): Promise<string | null> {
     if (!this.hydrated) await this.ensureHydrated();
+    if (this.persistPath && (this.activeFlush || this.queuedFlush)) {
+      await this.waitForIdleFlush();
+    }
     const val = this.stores[ns].get(key);
     return val === undefined ? null : val;
   }
@@ -490,6 +654,9 @@ class MemoryFileDriver implements StorageDriver {
     keys: readonly string[]
   ): Promise<readonly [string, string | null][]> {
     if (!this.hydrated) await this.ensureHydrated();
+    if (this.persistPath && (this.activeFlush || this.queuedFlush)) {
+      await this.waitForIdleFlush();
+    }
     const store = this.stores[ns];
     const out: [string, string | null][] = new Array(keys.length);
     for (let i = 0; i < keys.length; i++) {
@@ -516,6 +683,9 @@ class MemoryFileDriver implements StorageDriver {
 
   async keys(ns: StorageNamespace): Promise<string[]> {
     if (!this.hydrated) await this.ensureHydrated();
+    if (this.persistPath && (this.activeFlush || this.queuedFlush)) {
+      await this.waitForIdleFlush();
+    }
     return Array.from(this.stores[ns].keys());
   }
 
@@ -527,6 +697,13 @@ class MemoryFileDriver implements StorageDriver {
   async clearAll(): Promise<void> {
     this.hydrationGeneration++;
     this.hydrationPromise = null;
+    if (this.persistPath) {
+      this.queuedOps.push({
+        kind: 'clearAll',
+        prevAsync: Array.from(this.stores.asyncStorage.entries()),
+        prevSecure: Array.from(this.stores.secureStore.entries()),
+      });
+    }
     this.stores.asyncStorage.clear();
     this.stores.secureStore.clear();
     this.hydrated = true;
@@ -542,6 +719,8 @@ class MemoryFileDriver implements StorageDriver {
     this.hydrationPromise = null;
     this.stores.asyncStorage.clear();
     this.stores.secureStore.clear();
+    this.queuedOps = [];
+    this.dirty = false;
     this.hydrated = false;
     await this.ensureHydrated();
   }
@@ -666,6 +845,28 @@ class LocalStorageDriver implements StorageDriver {
 // Browser IndexedDB Driver (with automatic localStorage fallback)
 // ============================================================================
 
+function isRetryableIdbError(err: unknown): boolean {
+  if (!err) return false;
+  const name =
+    typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message)
+        : String(err);
+  return (
+    name === 'InvalidStateError' ||
+    name === 'TransactionInactiveError' ||
+    msg.includes('InvalidStateError') ||
+    msg.includes('closing') ||
+    msg.includes('closed')
+  );
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyIDBRequest = IDBRequest<any>;
+
 class IndexedDBDriver implements StorageDriver {
   private readonly dbName: string;
   private readonly fallback: LocalStorageDriver;
@@ -683,6 +884,16 @@ class IndexedDBDriver implements StorageDriver {
         db.close();
       } catch {
         // Ignore close errors
+      }
+    }
+  }
+
+  private abortTxQuietly(tx: IDBTransaction | null): void {
+    if (tx && typeof tx.abort === 'function') {
+      try {
+        tx.abort();
+      } catch {
+        // Ignore abort errors on already-finished or inactive transactions
       }
     }
   }
@@ -750,13 +961,17 @@ class IndexedDBDriver implements StorageDriver {
   private async runBatchTx<T>(
     ns: StorageNamespace,
     mode: IDBTransactionMode,
-    op: (store: IDBObjectStore) => { requests: IDBRequest<unknown>[]; collect: () => T },
-    retried = false
+    op: (store: IDBObjectStore) => { requests: readonly AnyIDBRequest[]; collect: () => T },
+    retried = false,
+    reloadRetries = 0
   ): Promise<{ ok: true; value: T } | { ok: false }> {
     const generation = this.generation;
     const dbPromise = this.openDB();
     const db = await dbPromise;
-    if (generation !== this.generation) return this.runBatchTx(ns, mode, op, retried);
+    if (generation !== this.generation) {
+      if (reloadRetries >= 8) return { ok: false };
+      return this.runBatchTx(ns, mode, op, retried, reloadRetries + 1);
+    }
     if (!db) return { ok: false };
 
     const outcome = await new Promise<
@@ -802,7 +1017,13 @@ class IndexedDBDriver implements StorageDriver {
               }
             }
           };
-          req.onerror = () => finish({ ok: false });
+          req.onerror = () => {
+            const reqErr = (req as { error?: unknown }).error ?? tx.error;
+            if (mode === 'readwrite') {
+              this.abortTxQuietly(tx);
+            }
+            finish({ ok: false, retryable: isRetryableIdbError(reqErr) });
+          };
         }
 
         if (supportsTxLifecycle) {
@@ -813,11 +1034,21 @@ class IndexedDBDriver implements StorageDriver {
               finish({ ok: false });
             }
           };
-          tx.onabort = () => finish({ ok: false });
-          tx.onerror = () => finish({ ok: false });
+          tx.onabort = () => {
+            finish({ ok: false, retryable: isRetryableIdbError(tx.error) });
+          };
+          tx.onerror = () => {
+            if (mode === 'readwrite') {
+              this.abortTxQuietly(tx);
+            }
+            finish({ ok: false, retryable: isRetryableIdbError(tx.error) });
+          };
         }
-      } catch {
-        finish({ ok: false });
+      } catch (err) {
+        if (mode === 'readwrite') {
+          this.abortTxQuietly(tx);
+        }
+        finish({ ok: false, retryable: isRetryableIdbError(err) });
       }
     });
 
@@ -826,7 +1057,7 @@ class IndexedDBDriver implements StorageDriver {
         this.dbPromise = null;
       }
       this.closeDbQuietly(db);
-      return this.runBatchTx(ns, mode, op, true);
+      return this.runBatchTx(ns, mode, op, true, reloadRetries);
     }
 
     return outcome.ok ? { ok: true, value: outcome.value } : { ok: false };
@@ -840,7 +1071,7 @@ class IndexedDBDriver implements StorageDriver {
     return this.runBatchTx<T>(ns, mode, (store) => {
       const req = op(store);
       return {
-        requests: [req as IDBRequest<unknown>],
+        requests: [req],
         collect: () => req.result,
       };
     });
@@ -868,7 +1099,7 @@ class IndexedDBDriver implements StorageDriver {
   ): Promise<readonly [string, string | null][]> {
     if (keys.length === 0) return [];
     const res = await this.runBatchTx<[string, string | null][]>(ns, 'readonly', (store) => {
-      const requests: IDBRequest<unknown>[] = new Array(keys.length);
+      const requests: AnyIDBRequest[] = new Array(keys.length);
       for (let i = 0; i < keys.length; i++) {
         requests[i] = store.get(keys[i]!);
       }
@@ -891,7 +1122,7 @@ class IndexedDBDriver implements StorageDriver {
   async multiSet(ns: StorageNamespace, entries: readonly [string, string][]): Promise<void> {
     if (entries.length === 0) return;
     const res = await this.runBatchTx<void>(ns, 'readwrite', (store) => {
-      const requests: IDBRequest<unknown>[] = new Array(entries.length);
+      const requests: AnyIDBRequest[] = new Array(entries.length);
       for (let i = 0; i < entries.length; i++) {
         const [key, value] = entries[i]!;
         requests[i] = store.put(value, key);
@@ -907,7 +1138,7 @@ class IndexedDBDriver implements StorageDriver {
   async multiRemove(ns: StorageNamespace, keys: readonly string[]): Promise<void> {
     if (keys.length === 0) return;
     const res = await this.runBatchTx<void>(ns, 'readwrite', (store) => {
-      const requests: IDBRequest<unknown>[] = new Array(keys.length);
+      const requests: AnyIDBRequest[] = new Array(keys.length);
       for (let i = 0; i < keys.length; i++) {
         requests[i] = store.delete(keys[i]!);
       }
@@ -1322,7 +1553,8 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async getItemAsync(key: string, options?: SecureStoreOptions): Promise<string | null> {
       validateSecureStoreKey(key);
-      return driver.get('secureStore', formatSecureStoreKey(key, options));
+      const formattedKey = formatSecureStoreKey(key, options);
+      return serial(() => driver.get('secureStore', formattedKey));
     },
 
     async setItemAsync(
@@ -1336,12 +1568,26 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
           `Invalid value provided to SecureStore. Values must be strings; consider JSON-encoding your values if they are serializable.`
         );
       }
-      await driver.set('secureStore', formatSecureStoreKey(key, options), value);
+      const formattedKey = formatSecureStoreKey(key, options);
+      await serialWrite(async (activeDriver) => {
+        if (activeDriver instanceof MemoryFileDriver) {
+          await activeDriver.setNoFlush('secureStore', formattedKey, value);
+        } else {
+          await activeDriver.set('secureStore', formattedKey, value);
+        }
+      });
     },
 
     async deleteItemAsync(key: string, options?: SecureStoreOptions): Promise<void> {
       validateSecureStoreKey(key);
-      await driver.remove('secureStore', formatSecureStoreKey(key, options));
+      const formattedKey = formatSecureStoreKey(key, options);
+      await serialWrite(async (activeDriver) => {
+        if (activeDriver instanceof MemoryFileDriver) {
+          await activeDriver.removeNoFlush('secureStore', formattedKey);
+        } else {
+          await activeDriver.remove('secureStore', formattedKey);
+        }
+      });
     },
   };
 
@@ -1358,11 +1604,21 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
     AsyncStorage: asyncStorage,
     SecureStore: secureStore,
     async reload(): Promise<void> {
-      await driver.reload();
+      if (driver instanceof MemoryFileDriver) {
+        await serial(async () => {
+          await driver.reload();
+        });
+      } else {
+        await driver.reload();
+      }
     },
     async reset(): Promise<void> {
       await serial(async () => {
-        await driver.clearAll();
+        const prevDriver = driver;
+        await prevDriver.clearAll();
+        if (prevDriver instanceof MemoryFileDriver) {
+          prevDriver.dispose();
+        }
         resolved = resolveDriver(config);
         driver = resolved.driver;
       });
