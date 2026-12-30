@@ -446,7 +446,7 @@ export { SvgXml };
 
     const bundled = await bundleReactNativeApp({ entryPath: entryFile });
     expect(bundled.bytes).toBeGreaterThan(0);
-    expect(bundled.code).toContain(svgHostPath);
+    expect(bundled.code).toContain(JSON.stringify(svgHostPath));
     expect(bundled.code).not.toContain('openpeach-rn-community-stub');
     expect(bundled.diagnostics.length).toBe(0);
     const warned = (globalThis as { __openpeachCommunityStubWarned?: Set<string> })
