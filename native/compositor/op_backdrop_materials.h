@@ -310,8 +310,9 @@ inline void appendCorner(std::vector<float>& values, float w, float h, float rad
       }
     }
   } else {
+    constexpr float kPi = 3.14159265358979323846f;
     for (int i = 0; i <= kSteps; ++i) {
-      const float angle = static_cast<float>(i) / kSteps * static_cast<float>(M_PI) / 2.0f;
+      const float angle = static_cast<float>(i) / kSteps * kPi / 2.0f;
       values.insert(values.end(), {radius * (1.0f - std::cos(angle)), radius * (1.0f - std::sin(angle))});
     }
   }
@@ -438,7 +439,8 @@ inline float glassShadowOpacity(const GlassRim& rim, float width, float height) 
   return rim.shadow * std::clamp((std::min(width, height) - kNone) / (kFull - kNone), 0.0f, 1.0f);
 }
 
-// Four floats, as GCC and Clang both have them.
+// Four floats: GCC/Clang vector extension where available, portable fallback for MSVC.
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 using Float4 __attribute__((vector_size(16))) = float;
 
 inline Float4 loadFloats(const float* at) {
@@ -454,6 +456,62 @@ inline Float4 clamped(Float4 values) {
   values = values > zero ? values : zero;
   return values < one ? values : one;
 }
+inline Float4 selectPositive(Float4 cond, float pos, float neg) {
+  return cond > 0.0f ? Float4{} + pos : Float4{} + neg;
+}
+#else
+struct alignas(16) Float4 {
+  float v[4];
+  float operator[](int i) const { return v[i]; }
+  float& operator[](int i) { return v[i]; }
+  Float4& operator+=(const Float4& rhs) {
+    for (int i = 0; i < 4; ++i) v[i] += rhs.v[i];
+    return *this;
+  }
+};
+inline Float4 operator+(const Float4& a, const Float4& b) {
+  return {{a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2], a.v[3] + b.v[3]}};
+}
+inline Float4 operator-(const Float4& a, const Float4& b) {
+  return {{a.v[0] - b.v[0], a.v[1] - b.v[1], a.v[2] - b.v[2], a.v[3] - b.v[3]}};
+}
+inline Float4 operator*(const Float4& a, const Float4& b) {
+  return {{a.v[0] * b.v[0], a.v[1] * b.v[1], a.v[2] * b.v[2], a.v[3] * b.v[3]}};
+}
+inline Float4 operator+(const Float4& a, float s) {
+  return {{a.v[0] + s, a.v[1] + s, a.v[2] + s, a.v[3] + s}};
+}
+inline Float4 operator+(float s, const Float4& a) { return a + s; }
+inline Float4 operator-(const Float4& a, float s) {
+  return {{a.v[0] - s, a.v[1] - s, a.v[2] - s, a.v[3] - s}};
+}
+inline Float4 operator-(float s, const Float4& a) {
+  return {{s - a.v[0], s - a.v[1], s - a.v[2], s - a.v[3]}};
+}
+inline Float4 operator*(const Float4& a, float s) {
+  return {{a.v[0] * s, a.v[1] * s, a.v[2] * s, a.v[3] * s}};
+}
+inline Float4 operator*(float s, const Float4& a) { return a * s; }
+inline Float4 operator/(const Float4& a, float s) {
+  return {{a.v[0] / s, a.v[1] / s, a.v[2] / s, a.v[3] / s}};
+}
+inline Float4 loadFloats(const float* at) {
+  Float4 values{};
+  std::memcpy(&values, at, sizeof(values));
+  return values;
+}
+inline Float4 loadBytes(const uint8_t* at) {
+  return Float4{{static_cast<float>(at[0]), static_cast<float>(at[1]), static_cast<float>(at[2]), static_cast<float>(at[3])}} * (1.0f / 255.0f);
+}
+inline Float4 clamped(Float4 values) {
+  return {{std::clamp(values.v[0], 0.0f, 1.0f), std::clamp(values.v[1], 0.0f, 1.0f),
+           std::clamp(values.v[2], 0.0f, 1.0f), std::clamp(values.v[3], 0.0f, 1.0f)}};
+}
+inline Float4 selectPositive(Float4 cond, float pos, float neg) {
+  return {{cond.v[0] > 0.0f ? pos : neg, cond.v[1] > 0.0f ? pos : neg,
+           cond.v[2] > 0.0f ? pos : neg, cond.v[3] > 0.0f ? pos : neg}};
+}
+#endif
 inline void storeOpaque(Float4 color, uint8_t* to) {
   color = color * 255.0f + 0.5f;
   for (int i = 0; i < 3; ++i) to[i] = static_cast<uint8_t>(color[i]);
@@ -791,7 +849,8 @@ inline bool paintBackdropMaterialRaster(
   // 2. Skia's raster blur, three running averages this wide on each axis, so that all painters without a GPU agree. The
   // fourth channel is the share of the ground that lies within the source.
   // The cells and the enlarging blur by a quarter of a cell squared themselves, which is one off the square of the width.
-  const float width = std::floor(sigma * 3.0f * std::sqrt(2.0f * static_cast<float>(M_PI)) / 4.0f + 0.5f) / cell;
+  constexpr float kPi = 3.14159265358979323846f;
+  const float width = std::floor(sigma * 3.0f * std::sqrt(2.0f * kPi) / 4.0f + 0.5f) / cell;
   const float half = std::sqrt(width * width - 1.0f) / 2.0f;
   std::vector<float> sums;
   const auto blur = [&](int lines, int length, int line_step, int step) {
@@ -869,7 +928,7 @@ inline bool paintBackdropMaterialRaster(
       Float4 color = shown(line[col] + (line[col + 1] - line[col]) * along);
       if (has_sharp) {
         const Float4 step = shown(loadBytes(ground)) - color;
-        color += step * (step > 0.0f ? Float4{} + material.sharp[0] : Float4{} + material.sharp[1]);
+        color += step * selectPositive(step, material.sharp[0], material.sharp[1]);
       }
       storeOpaque(color, to);
       ground += 4;

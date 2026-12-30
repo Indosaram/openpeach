@@ -88,8 +88,12 @@ op_find_skia_lib(SKIA_LIB_SKUNICODE_ICU  skunicode_icu  TRUE)
 op_find_skia_lib(SKIA_LIB_SKUNICODE_CORE skunicode_core FALSE)
 op_find_skia_lib(SKIA_LIB_ICU            icu            TRUE)
 op_find_skia_lib(SKIA_LIB_HARFBUZZ       harfbuzz       TRUE)
+op_find_skia_lib(SKIA_LIB_FREETYPE2      freetype2      FALSE)
 
 set(SKIA_EXTRA_LIBS "")
+if(SKIA_LIB_FREETYPE2)
+  list(APPEND SKIA_EXTRA_LIBS "${SKIA_LIB_FREETYPE2}")
+endif()
 foreach(_extra IN ITEMS
   skcms
   png
@@ -222,20 +226,26 @@ elseif(UNIX)
   find_path(EGL_INCLUDE_DIR NAMES EGL/egl.h)
   find_library(OPENGL_GL_LIB NAMES GL)
   if(PkgConfig_FOUND)
-    pkg_check_modules(FREETYPE REQUIRED freetype2)
+    if(NOT SKIA_LIB_FREETYPE2)
+      pkg_check_modules(FREETYPE REQUIRED freetype2)
+    endif()
     pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
   else()
-    find_library(FREETYPE_LIBRARIES NAMES freetype REQUIRED)
-    find_path(FREETYPE_INCLUDE_DIRS NAMES ft2build.h PATH_SUFFIXES freetype2 REQUIRED)
+    if(NOT SKIA_LIB_FREETYPE2)
+      find_library(FREETYPE_LIBRARIES NAMES freetype REQUIRED)
+      find_path(FREETYPE_INCLUDE_DIRS NAMES ft2build.h PATH_SUFFIXES freetype2 REQUIRED)
+    endif()
     find_library(FONTCONFIG_LIBRARIES NAMES fontconfig REQUIRED)
     find_path(FONTCONFIG_INCLUDE_DIRS NAMES fontconfig/fontconfig.h REQUIRED)
   endif()
   find_package(Threads REQUIRED)
 
   # Prebuilt Linux Skia archives (e.g. JetBrains skia-pack) may omit Vulkan/EGL
-  # Ganesh backends; enable each backend only when libskia.a defines its symbol.
+  # Ganesh backends and compile with `_GLIBCXX_USE_CXX11_ABI=0 -fno-rtti`.
+  # Probe actual symbols so our C++ ABI and enabled backends match libskia.a.
   set(SKIA_HAS_VULKAN FALSE)
   set(SKIA_HAS_EGL FALSE)
+  set(SKIA_NEEDS_OLD_CXX_ABI FALSE)
   find_program(OP_NM_EXECUTABLE nm)
   if(OP_NM_EXECUTABLE AND SKIA_LIB_SKIA)
     execute_process(
@@ -255,6 +265,26 @@ elseif(UNIX)
       endif()
     endif()
   endif()
+  if(OP_NM_EXECUTABLE AND SKIA_LIB_SKPARAGRAPH)
+    execute_process(
+      COMMAND "${OP_NM_EXECUTABLE}" -g "${SKIA_LIB_SKPARAGRAPH}"
+      OUTPUT_VARIABLE _SKIA_PARA_SYMS
+      ERROR_QUIET
+      RESULT_VARIABLE _SKIA_PARA_NM_RC
+    )
+    if(_SKIA_PARA_NM_RC EQUAL 0)
+      string(FIND "${_SKIA_PARA_SYMS}" "__cxx11" _SKIA_CXX11_POS)
+      string(REGEX MATCH "(NSs|RKSs|PSs|St6vectorISs)" _SKIA_OLD_SS_MATCH "${_SKIA_PARA_SYMS}")
+      if(_SKIA_CXX11_POS EQUAL -1 AND _SKIA_OLD_SS_MATCH)
+        set(SKIA_NEEDS_OLD_CXX_ABI TRUE)
+      endif()
+    endif()
+  endif()
+
+  if(SKIA_NEEDS_OLD_CXX_ABI)
+    target_compile_definitions(openpeach_compositor PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+    target_compile_options(openpeach_compositor PRIVATE -fno-rtti)
+  endif()
 
   set(LINUX_SYS_LIBS "")
   if(VULKAN_LIB AND VULKAN_INCLUDE_DIR AND SKIA_HAS_VULKAN)
@@ -270,13 +300,17 @@ elseif(UNIX)
   if(OPENGL_GL_LIB)
     list(APPEND LINUX_SYS_LIBS "${OPENGL_GL_LIB}")
   endif()
-  message(STATUS "Linux Skia backends: Vulkan=${SKIA_HAS_VULKAN}, EGL=${SKIA_HAS_EGL}")
+  message(STATUS "Linux Skia config: old_cxx_abi=${SKIA_NEEDS_OLD_CXX_ABI}, bundled_freetype=${SKIA_LIB_FREETYPE2}, Vulkan=${SKIA_HAS_VULKAN}, EGL=${SKIA_HAS_EGL}")
   target_include_directories(openpeach_compositor PRIVATE
-    ${FREETYPE_INCLUDE_DIRS}
     ${FONTCONFIG_INCLUDE_DIRS}
   )
-  list(APPEND LINUX_SYS_LIBS ${FREETYPE_LIBRARIES} ${FONTCONFIG_LIBRARIES})
+  if(NOT SKIA_LIB_FREETYPE2)
+    target_include_directories(openpeach_compositor PRIVATE ${FREETYPE_INCLUDE_DIRS})
+    list(APPEND LINUX_SYS_LIBS ${FREETYPE_LIBRARIES})
+  endif()
+  list(APPEND LINUX_SYS_LIBS ${FONTCONFIG_LIBRARIES})
 
+  target_link_options(openpeach_compositor PRIVATE "-Wl,--exclude-libs,ALL")
   target_link_libraries(openpeach_compositor PRIVATE
     "-Wl,--start-group"
     ${SKIA_CORE_LINK_LIBS}
@@ -289,6 +323,10 @@ elseif(UNIX)
 endif()
 
 if(MSVC)
+  # JetBrains prebuilt skia.lib on Windows is compiled with /MT (MT_StaticRelease).
+  set_target_properties(openpeach_compositor PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded"
+  )
   target_compile_options(openpeach_compositor PRIVATE
     $<$<NOT:$<CONFIG:Debug>>:/O2>
     /utf-8
@@ -319,6 +357,11 @@ set_target_properties(op_compositor_tests PROPERTIES
   BUILD_RPATH "${CMAKE_BINARY_DIR}"
   RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>"
 )
+if(MSVC)
+  set_target_properties(op_compositor_tests PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded"
+  )
+endif()
 
 add_test(NAME compositor_happy_path COMMAND op_compositor_tests)
 
