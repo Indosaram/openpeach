@@ -2387,10 +2387,9 @@ internal func _collectLayoutChildrenOf<V: View>(
     let idx = out.count
     let childBase = context
     let capturesPreferences = childBase.deferLayoutChildPreferences && childBase.preferenceSink != nil
-    let stateStore = childBase.stateStore
     let proxy = _LayoutSubviewProxy(
         index: idx,
-        isMeasuring: { stateStore.isMeasuring },
+        stateStore: childBase.stateStore,
         capturesPreferences: capturesPreferences
     ) { proposal, sizingPass, prefSink in
         var propCtx = _makeProposalContext(base: childBase, proposal: proposal)

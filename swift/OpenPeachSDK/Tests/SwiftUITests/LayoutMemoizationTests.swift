@@ -403,4 +403,268 @@ final class LayoutMemoizationTests: XCTestCase {
         XCTAssertEqual(rec.sums, [35])
         XCTAssertEqual(rec.appearCount, 1)
     }
+
+    func testStateMutationAcrossConsecutiveRenderPassesNeverLeaksStaleCache() {
+        final class MutationModel: @unchecked Sendable {
+            var width: CGFloat = 60
+            var height: CGFloat = 20
+            var prefValue: Int = 10
+            var renderCount: Int = 0
+        }
+
+        final class PrefLog: @unchecked Sendable {
+            var values: [Int] = []
+        }
+
+        struct MutableLayoutRoot: View {
+            let model: MutationModel
+            let prefLog: PrefLog
+            var body: some View {
+                VStackLayout(alignment: .leading, spacing: 4) {
+                    PaddedCustomLayout(inset: 5) {
+                        let _ = { model.renderCount += 1 }()
+                        Color.green
+                            .frame(width: model.width, height: model.height)
+                            .preference(key: MemoSumPreferenceKey.self, value: model.prefValue)
+                    }
+                }
+                .onPreferenceChange(MemoSumPreferenceKey.self) { val in
+                    prefLog.values.append(val)
+                }
+            }
+        }
+
+        let model = MutationModel()
+        let prefLog = PrefLog()
+        let host = _UIHostingView(rootView: MutableLayoutRoot(model: model, prefLog: prefLog))
+        host.frame = CGRect(x: 0, y: 0, width: 320, height: 320)
+
+        // Pass 1: 60x20 + 5pt inset on each side = 70x30
+        host.renderNow()
+        let pass1Renders = model.renderCount
+        XCTAssertGreaterThanOrEqual(pass1Renders, 1)
+        XCTAssertEqual(host.subviews.first?.frame.size, CGSize(width: 70, height: 30))
+        XCTAssertEqual(prefLog.values, [10])
+
+        // Mutate state between frames: 140x48 + 5pt inset on each side = 150x58
+        model.width = 140
+        model.height = 48
+        model.prefValue = 99
+        host.renderNow()
+
+        // Must re-evaluate fresh (no stale cached nodes or preferences from pass 1)
+        XCTAssertGreaterThan(model.renderCount, pass1Renders)
+        XCTAssertEqual(host.subviews.first?.frame.size, CGSize(width: 150, height: 58))
+        XCTAssertEqual(prefLog.values, [10, 99])
+
+        // Mutate back to original size to ensure no cross-frame proposal key collision
+        model.width = 60
+        model.height = 20
+        model.prefValue = 42
+        host.renderNow()
+        XCTAssertEqual(host.subviews.first?.frame.size, CGSize(width: 70, height: 30))
+        XCTAssertEqual(prefLog.values, [10, 99, 42])
+    }
+
+    func testCustomLayoutProbingZeroInfinityAndFixedWithPartialUnplacedSubview() {
+        struct PartialPlaceProbeLayout: Layout {
+            let fixedProposal: ProposedViewSize
+            let probedSizes: ProposalCapturingLeaf.RenderBox<[[CGSize]]>
+
+            func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+                _ = (proposal, cache)
+                var all: [[CGSize]] = []
+                for sub in subviews {
+                    let sZero = sub.sizeThatFits(.zero)
+                    let sInf = sub.sizeThatFits(.infinity)
+                    let sFixed = sub.sizeThatFits(fixedProposal)
+                    all.append([sZero, sInf, sFixed])
+                }
+                probedSizes.value = all
+                return CGSize(width: 200, height: 100)
+            }
+
+            func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+                _ = (proposal, cache)
+                // Place only the first subview with the fixed proposal; leave the second subview unplaced.
+                if let first = subviews.first {
+                    first.place(
+                        at: CGPoint(x: bounds.minX + 10, y: bounds.minY + 12),
+                        anchor: .topLeading,
+                        proposal: fixedProposal
+                    )
+                }
+            }
+        }
+
+        let probed = ProposalCapturingLeaf.RenderBox<[[CGSize]]>([])
+        let firstWidths = ProposalCapturingLeaf.RenderBox<[CGFloat]>([])
+        let prefLog = ProposalCapturingLeaf.RenderBox<[Int]>([])
+        let fixedProp = ProposedViewSize(width: 120, height: 36)
+
+        let root = PartialPlaceProbeLayout(fixedProposal: fixedProp, probedSizes: probed) {
+            ProposalCapturingLeaf(widths: firstWidths)
+                .preference(key: MemoSumPreferenceKey.self, value: 7)
+            Color.orange
+                .frame(width: 50, height: 22)
+                .preference(key: MemoSumPreferenceKey.self, value: 13)
+        }
+        .onPreferenceChange(MemoSumPreferenceKey.self) { sum in
+            prefLog.value.append(sum)
+        }
+
+        let host = _UIHostingView(rootView: root)
+        host.frame = CGRect(x: 0, y: 0, width: 240, height: 140)
+        host.renderNow()
+
+        // Both subviews were probed across .zero, .infinity, and fixedProposal
+        XCTAssertEqual(probed.value.count, 2)
+        for subSizes in probed.value {
+            XCTAssertEqual(subSizes.count, 3)
+            for sz in subSizes {
+                XCTAssertTrue(sz.width.isFinite && !sz.width.isNaN && sz.width >= 0)
+                XCTAssertTrue(sz.height.isFinite && !sz.height.isNaN && sz.height >= 0)
+            }
+        }
+        XCTAssertEqual(probed.value[0][2], CGSize(width: 120, height: 36))
+        XCTAssertEqual(probed.value[1][2], CGSize(width: 50, height: 22))
+
+        // First subview placed with fixedProposal at (10, 12)
+        XCTAssertEqual(firstWidths.value.last, 120)
+        guard let container = host.subviews.first else {
+            XCTFail("Expected layout container view")
+            return
+        }
+        XCTAssertEqual(container.subviews.count, 2)
+        XCTAssertEqual(container.subviews[0].frame, CGRect(x: 10, y: 12, width: 120, height: 36))
+
+        // Second subview (unplaced by layout) receives fallback placement at bounds.origin with valid finite frame
+        let unplacedFrame = container.subviews[1].frame
+        XCTAssertEqual(unplacedFrame.origin, .zero)
+        XCTAssertTrue(unplacedFrame.width.isFinite && unplacedFrame.height.isFinite)
+        XCTAssertEqual(unplacedFrame.size, CGSize(width: 50, height: 22))
+
+        // Preferences from both placed and fallback-placed subviews propagate once without duplication
+        XCTAssertEqual(prefLog.value, [20])
+    }
+
+    func testNestedCustomLayoutPreferencesPriorityAndSpacingReads() {
+        final class NestedMetaRecorder: @unchecked Sendable {
+            var outerPriorities: [Double] = []
+            var outerWeights: [Int] = []
+            var outerSpacingGaps: [CGFloat] = []
+            var innerPriorities: [[Double]] = []
+            var innerSpacingGaps: [[CGFloat]] = []
+            var preferenceSums: [Int] = []
+            var appearCount: Int = 0
+        }
+
+        struct SpacingAndPriorityLayout: Layout {
+            let onMeta: @Sendable ([Double], [Int], [CGFloat]) -> Void
+
+            func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+                _ = cache
+                let priorities = subviews.map(\.priority)
+                let weights = subviews.map { $0[MemoLayoutWeightKey.self] }
+                var gaps: [CGFloat] = []
+                var maxW: CGFloat = 0
+                var totalH: CGFloat = 0
+                for idx in subviews.indices {
+                    let s = subviews[idx].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+                    maxW = max(maxW, s.width)
+                    totalH += s.height
+                    if idx > subviews.startIndex {
+                        let gap = subviews[idx - 1].spacing.distance(to: subviews[idx].spacing, along: .vertical)
+                        gaps.append(gap)
+                        totalH += gap
+                    }
+                }
+                onMeta(priorities, weights, gaps)
+                return CGSize(width: maxW, height: totalH)
+            }
+
+            func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+                _ = (proposal, cache)
+                var y = bounds.minY
+                let childProp = ProposedViewSize(width: bounds.width, height: nil)
+                for idx in subviews.indices {
+                    let s = subviews[idx].sizeThatFits(childProp)
+                    if idx > subviews.startIndex {
+                        y += subviews[idx - 1].spacing.distance(to: subviews[idx].spacing, along: .vertical)
+                    }
+                    subviews[idx].place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading, proposal: childProp)
+                    y += s.height
+                }
+            }
+        }
+
+        let rec = NestedMetaRecorder()
+
+        struct NestedMetaRoot: View {
+            let rec: NestedMetaRecorder
+            var body: some View {
+                SpacingAndPriorityLayout(onMeta: { p, w, g in
+                    rec.outerPriorities = p
+                    rec.outerWeights = w
+                    rec.outerSpacingGaps = g
+                }) {
+                    SpacingAndPriorityLayout(onMeta: { p, _, g in
+                        rec.innerPriorities.append(p)
+                        rec.innerSpacingGaps.append(g)
+                    }) {
+                        Color.red
+                            .frame(width: 60, height: 20)
+                            .layoutPriority(4)
+                            .preference(key: MemoSumPreferenceKey.self, value: 10)
+                            .onAppear { rec.appearCount += 1 }
+                        Color.blue
+                            .frame(width: 80, height: 24)
+                            .layoutPriority(1)
+                            .preference(key: MemoSumPreferenceKey.self, value: 15)
+                    }
+                    .layoutPriority(5)
+                    .layoutValue(key: MemoLayoutWeightKey.self, value: 101)
+
+                    SpacingAndPriorityLayout(onMeta: { p, _, g in
+                        rec.innerPriorities.append(p)
+                        rec.innerSpacingGaps.append(g)
+                    }) {
+                        Color.green
+                            .frame(width: 70, height: 18)
+                            .layoutPriority(2)
+                            .preference(key: MemoSumPreferenceKey.self, value: 25)
+                    }
+                    .layoutPriority(2)
+                    .layoutValue(key: MemoLayoutWeightKey.self, value: 202)
+                }
+                .onPreferenceChange(MemoSumPreferenceKey.self) { sum in
+                    rec.preferenceSums.append(sum)
+                }
+            }
+        }
+
+        let host = _UIHostingView(rootView: NestedMetaRoot(rec: rec))
+        host.frame = CGRect(x: 0, y: 0, width: 240, height: 240)
+        host.renderNow()
+
+        // Outer layout read nested layout priorities, layout values, and finite non-negative spacing
+        XCTAssertEqual(rec.outerPriorities, [5.0, 2.0])
+        XCTAssertEqual(rec.outerWeights, [101, 202])
+        XCTAssertEqual(rec.outerSpacingGaps.count, 1)
+        XCTAssertTrue(rec.outerSpacingGaps[0].isFinite && rec.outerSpacingGaps[0] >= 0)
+
+        // Inner layouts read leaf priorities and finite non-negative spacing
+        XCTAssertTrue(rec.innerPriorities.contains([4.0, 1.0]))
+        XCTAssertTrue(rec.innerPriorities.contains([2.0]))
+        XCTAssertTrue(rec.innerSpacingGaps.contains { $0.count == 1 && $0[0].isFinite && $0[0] >= 0 })
+
+        // Preferences from all leaves across both nested layouts sum cleanly to 10 + 15 + 25 = 50 (no duplication)
+        XCTAssertEqual(rec.preferenceSums, [50])
+        XCTAssertEqual(rec.appearCount, 1)
+
+        // Second render pass must not duplicate onAppear or onPreferenceChange
+        host.renderNow()
+        XCTAssertEqual(rec.preferenceSums, [50])
+        XCTAssertEqual(rec.appearCount, 1)
+    }
 }

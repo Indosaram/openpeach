@@ -50,6 +50,7 @@ internal final class _PreferenceRenderSink {
     }
 
     internal func merge(from other: _PreferenceRenderSink, excluding excludedKey: ObjectIdentifier? = nil) {
+        guard !other.entries.isEmpty else { return }
         for (id, entry) in other.entries {
             if let excludedKey, id == excludedKey { continue }
             if var existing = entries[id] {

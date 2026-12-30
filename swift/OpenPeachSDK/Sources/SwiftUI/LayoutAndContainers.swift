@@ -150,6 +150,9 @@ internal final class _LayoutSubviewProxy {
         let preferenceSink: _PreferenceRenderSink?
     }
 
+    @MainActor private static var sizingPassPool: [_LayoutSizingPass] = []
+    @MainActor private static var preferenceSinkPool: [_PreferenceRenderSink] = []
+
     let index: Int
     private var _priority: Double = 0
     private var _spacing: ViewSpacing = ViewSpacing()
@@ -157,14 +160,17 @@ internal final class _LayoutSubviewProxy {
     private var hasMetadata: Bool = false
 
     private let renderForProposal: @MainActor (ProposedViewSize, _LayoutSizingPass?, _PreferenceRenderSink?) -> _RenderedNode
-    private let isMeasuring: @MainActor () -> Bool
+    private let stateStore: _OpenPeachStateStore?
     private let capturesPreferences: Bool
 
     /// What the modifiers around the child do each time it is drawn.
     var beforeRender: [@MainActor () -> Void] = []
     private var didRunBeforeRender: Bool = false
 
-    private var cache: [_ProposalCacheKey: _CachedEntry] = [:]
+    // Fast single-slot inline cache; spills to overflowCache only on a 2nd distinct proposal.
+    private var singleKey: _ProposalCacheKey?
+    private var singleEntry: _CachedEntry?
+    private var overflowCache: [_ProposalCacheKey: _CachedEntry]?
     private var lastNode: _RenderedNode?
     private var lastKey: _ProposalCacheKey?
     internal private(set) var lastPreferenceSink: _PreferenceRenderSink?
@@ -173,14 +179,51 @@ internal final class _LayoutSubviewProxy {
 
     init(
         index: Int,
-        isMeasuring: @escaping @MainActor () -> Bool = { false },
+        stateStore: _OpenPeachStateStore? = nil,
         capturesPreferences: Bool = false,
         renderForProposal: @escaping @MainActor (ProposedViewSize, _LayoutSizingPass?, _PreferenceRenderSink?) -> _RenderedNode
     ) {
         self.index = index
-        self.isMeasuring = isMeasuring
+        self.stateStore = stateStore
         self.capturesPreferences = capturesPreferences
         self.renderForProposal = renderForProposal
+    }
+
+    private var isMeasuringNow: Bool {
+        stateStore?.isMeasuring ?? false
+    }
+
+    private func lookupCache(_ key: _ProposalCacheKey) -> _CachedEntry? {
+        if let sk = singleKey, sk == key {
+            return singleEntry
+        }
+        return overflowCache?[key]
+    }
+
+    private static func isExistingBetter(_ existing: _CachedEntry, than candidate: _CachedEntry) -> Bool {
+        (!existing.wasMeasuring && candidate.wasMeasuring)
+            || (!existing.wasMeasuring && !existing.didSkipPlacement && candidate.didSkipPlacement)
+    }
+
+    private func storeCache(_ key: _ProposalCacheKey, entry: _CachedEntry) {
+        if let sk = singleKey {
+            if sk == key {
+                if let existing = singleEntry, Self.isExistingBetter(existing, than: entry) {
+                    return
+                }
+                singleEntry = entry
+                return
+            }
+            var overflow = overflowCache ?? [:]
+            if let existing = overflow[key], Self.isExistingBetter(existing, than: entry) {
+                return
+            }
+            overflow[key] = entry
+            overflowCache = overflow
+        } else {
+            singleKey = key
+            singleEntry = entry
+        }
     }
 
     private func ensureMetadata() {
@@ -217,7 +260,7 @@ internal final class _LayoutSubviewProxy {
     }
 
     private func executeRender(_ proposal: ProposedViewSize, sizingOnly: Bool) -> _CachedEntry {
-        let measuringNow = isMeasuring()
+        let measuringNow = isMeasuringNow
         if !measuringNow {
             if !didRunBeforeRender {
                 for action in beforeRender { action() }
@@ -226,11 +269,47 @@ internal final class _LayoutSubviewProxy {
         } else {
             for action in beforeRender { action() }
         }
-        let sizingPass: _LayoutSizingPass? = sizingOnly ? _LayoutSizingPass() : nil
-        let prefSink: _PreferenceRenderSink? = (capturesPreferences && !measuringNow) ? _PreferenceRenderSink() : nil
-        let node = renderForProposal(proposal, sizingPass, prefSink)
+        let sizingPass: _LayoutSizingPass?
+        if sizingOnly {
+            let pass = Self.sizingPassPool.popLast() ?? _LayoutSizingPass()
+            pass.didSkipPlacement = false
+            sizingPass = pass
+        } else {
+            sizingPass = nil
+        }
+        defer {
+            if let sizingPass {
+                sizingPass.didSkipPlacement = false
+                if Self.sizingPassPool.count < 64 {
+                    Self.sizingPassPool.append(sizingPass)
+                }
+            }
+        }
+
+        let borrowSink: _PreferenceRenderSink?
+        if capturesPreferences && !measuringNow {
+            borrowSink = Self.preferenceSinkPool.popLast() ?? _PreferenceRenderSink()
+        } else {
+            borrowSink = nil
+        }
+
+        let node = renderForProposal(proposal, sizingPass, borrowSink)
         let key = _ProposalCacheKey(proposal)
         let skippedPlacement = sizingPass?.didSkipPlacement ?? false
+
+        let retainedSink: _PreferenceRenderSink?
+        if let borrowSink {
+            if borrowSink.entries.isEmpty {
+                if Self.preferenceSinkPool.count < 64 {
+                    Self.preferenceSinkPool.append(borrowSink)
+                }
+                retainedSink = nil
+            } else {
+                retainedSink = borrowSink
+            }
+        } else {
+            retainedSink = nil
+        }
 
         _priority = node.layoutPriority
         _spacing = node.viewSpacing
@@ -241,28 +320,19 @@ internal final class _LayoutSubviewProxy {
             node: node,
             wasMeasuring: measuringNow,
             didSkipPlacement: skippedPlacement,
-            preferenceSink: prefSink
+            preferenceSink: retainedSink
         )
-        if let existing = cache[key] {
-            let existingIsBetter =
-                (!existing.wasMeasuring && measuringNow)
-                || (!existing.wasMeasuring && !existing.didSkipPlacement && skippedPlacement)
-            if !existingIsBetter {
-                cache[key] = entry
-            }
-        } else {
-            cache[key] = entry
-        }
+        storeCache(key, entry: entry)
         lastNode = node
         lastKey = key
-        lastPreferenceSink = prefSink
+        lastPreferenceSink = retainedSink
         return entry
     }
 
     func renderNode(_ proposal: ProposedViewSize) -> _RenderedNode {
         let key = _ProposalCacheKey(proposal)
-        let measuringNow = isMeasuring()
-        if let cached = cache[key],
+        let measuringNow = isMeasuringNow
+        if let cached = lookupCache(key),
            lastKey == key,
            (measuringNow || !cached.wasMeasuring),
            (measuringNow || !cached.didSkipPlacement)
@@ -275,8 +345,8 @@ internal final class _LayoutSubviewProxy {
 
     func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize {
         let key = _ProposalCacheKey(proposal)
-        let measuringNow = isMeasuring()
-        if let cached = cache[key], (measuringNow || !cached.wasMeasuring) {
+        let measuringNow = isMeasuringNow
+        if let cached = lookupCache(key), (measuringNow || !cached.wasMeasuring) {
             return Self.sanitizeSize(cached.node.size)
         }
         let entry = executeRender(proposal, sizingOnly: true)
@@ -289,9 +359,9 @@ internal final class _LayoutSubviewProxy {
 
     func place(at position: CGPoint, anchor: UnitPoint, proposal: ProposedViewSize) {
         let key = _ProposalCacheKey(proposal)
-        let measuringNow = isMeasuring()
+        let measuringNow = isMeasuringNow
         let node: _RenderedNode
-        if let cached = cache[key],
+        if let cached = lookupCache(key),
            lastKey == key,
            (measuringNow || !cached.wasMeasuring),
            !cached.didSkipPlacement
