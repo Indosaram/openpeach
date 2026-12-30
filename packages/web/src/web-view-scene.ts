@@ -47,10 +47,20 @@ export const mapPoint = ([a, b, c, d, e, f]: AffineMatrix2D, x: number, y: numbe
 
 /** The box around a rectangle once it is transformed. */
 export function boxAround({ x, y, width, height }: Rect, matrix: AffineMatrix2D): Rect {
-  const corners = [mapPoint(matrix, x, y), mapPoint(matrix, x + width, y), mapPoint(matrix, x, y + height), mapPoint(matrix, x + width, y + height)];
-  const [xs, ys] = [corners.map(([at]) => at), corners.map(([, at]) => at)];
-  const [left, top] = [Math.min(...xs), Math.min(...ys)];
-  return { x: left, y: top, width: Math.max(...xs) - left, height: Math.max(...ys) - top };
+  const [a, b, c, d, e, f] = matrix;
+  const right = x + width;
+  const bottom = y + height;
+  const x0 = a * x + b * y + c;
+  const y0 = d * x + e * y + f;
+  const x1 = a * right + b * y + c;
+  const y1 = d * right + e * y + f;
+  const x2 = a * x + b * bottom + c;
+  const y2 = d * x + e * bottom + f;
+  const x3 = a * right + b * bottom + c;
+  const y3 = d * right + e * bottom + f;
+  const left = Math.min(x0, x1, x2, x3);
+  const top = Math.min(y0, y1, y2, y3);
+  return { x: left, y: top, width: Math.max(x0, x1, x2, x3) - left, height: Math.max(y0, y1, y2, y3) - top };
 }
 
 /** Path data as scene-commit.ts writes it (SVG string or flat VECTOR_PATH_VERB command list), once it is moved and transformed. */
@@ -87,17 +97,29 @@ function mapPath(path: string | number[], matrix: AffineMatrix2D, x = 0, y = 0):
 
 /** CACornerMask bits: 1 top left, 2 top right, 4 bottom left, 8 bottom right. */
 export function outlineOf({ x, y, width, height }: Rect, matrix: AffineMatrix2D, radius = 0, corners = 15): string {
+  const [a, b, c, d, e, f] = matrix;
   const most = Math.min(radius, width / 2, height / 2);
-  const [right, bottom] = [x + width, y + height];
-  if (most <= 0) return mapPath(`M ${x} ${y} L ${right} ${y} L ${right} ${bottom} L ${x} ${bottom} Z`, matrix);
-  const [tl, tr, bl, br] = [1, 2, 4, 8].map((bit) => (corners & bit ? most : 0)) as [number, number, number, number];
+  const right = x + width;
+  const bottom = y + height;
+  if (most <= 0) {
+    return (
+      `M ${a * x + b * y + c} ${d * x + e * y + f}` +
+      ` L ${a * right + b * y + c} ${d * right + e * y + f}` +
+      ` L ${a * right + b * bottom + c} ${d * right + e * bottom + f}` +
+      ` L ${a * x + b * bottom + c} ${d * x + e * bottom + f} Z`
+    );
+  }
+  const tl = corners & 1 ? most : 0;
+  const tr = corners & 2 ? most : 0;
+  const bl = corners & 4 ? most : 0;
+  const br = corners & 8 ? most : 0;
   const near = CIRCLE_TO_CORNER;
-  return mapPath(
-    `M ${x + tl} ${y} L ${right - tr} ${y} C ${right - tr * near} ${y} ${right} ${y + tr * near} ${right} ${y + tr} ` +
-      `L ${right} ${bottom - br} C ${right} ${bottom - br * near} ${right - br * near} ${bottom} ${right - br} ${bottom} ` +
-      `L ${x + bl} ${bottom} C ${x + bl * near} ${bottom} ${x} ${bottom - bl * near} ${x} ${bottom - bl} ` +
-      `L ${x} ${y + tl} C ${x} ${y + tl * near} ${x + tl * near} ${y} ${x + tl} ${y} Z`,
-    matrix
+  const pt = (px: number, py: number) => `${a * px + b * py + c} ${d * px + e * py + f}`;
+  return (
+    `M ${pt(x + tl, y)} L ${pt(right - tr, y)} C ${pt(right - tr * near, y)} ${pt(right, y + tr * near)} ${pt(right, y + tr)} ` +
+    `L ${pt(right, bottom - br)} C ${pt(right, bottom - br * near)} ${pt(right - br * near, bottom)} ${pt(right - br, bottom)} ` +
+    `L ${pt(x + bl, bottom)} C ${pt(x + bl * near, bottom)} ${pt(x, bottom - bl * near)} ${pt(x, bottom - bl)} ` +
+    `L ${pt(x, y + tl)} C ${pt(x, y + tl * near)} ${pt(x + tl * near, y)} ${pt(x + tl, y)} Z`
   );
 }
 
@@ -222,12 +244,19 @@ export function partScene(root: LayoutNode, placed: readonly PlacedWebView[]): P
   };
   visit(root, false, null);
 
+  const seenRects = order.map((key) => byKey.get(key)!.seen);
   let firstCovered = order.length;
+  const covering = new Set<LayoutNode>();
   for (const [node, depth] of depths) {
     if (depth === 0 || !paints(node)) continue;
     const box = boxAround(node.presentationRect, matrices.get(node)!);
-    const covered = order.findIndex((key, index) => index < depth && overlaps(byKey.get(key)!.seen, box));
-    if (covered >= 0) firstCovered = Math.min(firstCovered, covered);
+    for (let index = 0; index < depth; index += 1) {
+      if (overlaps(seenRects[index]!, box)) {
+        covering.add(node);
+        if (index < firstCovered) firstCovered = index;
+        break;
+      }
+    }
   }
   const above = new Map<string, SceneAbove>();
   if (firstCovered === order.length) return { base: root, above, order };
@@ -247,7 +276,11 @@ export function partScene(root: LayoutNode, placed: readonly PlacedWebView[]): P
     if (!scene) continue;
     // The compositor gives a root without a background one of its own.
     const style = { ...scene.style, backgroundColor: scene.style?.backgroundColor ?? 'rgba(0, 0, 0, 0)' };
-    const outline = painted.map((node) => outlineOf(node.presentationRect, matrices.get(node)!)).join(' ');
+    const outlineParts: string[] = [];
+    for (const node of painted) {
+      if (covering.has(node)) outlineParts.push(outlineOf(node.presentationRect, matrices.get(node)!));
+    }
+    const outline = outlineParts.join(' ');
     above.set(order[index]!, { scene: { ...scene, style }, painted, outline });
   }
 

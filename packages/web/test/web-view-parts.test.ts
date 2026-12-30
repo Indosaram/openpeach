@@ -5,7 +5,8 @@ import { onCapture, pageCompositor } from '../src/served-page.ts';
 import { PageMaker } from '../src/web-view-page.ts';
 import { pagePolicy, policySandbox } from '../src/web-view-policy.ts';
 import { ContentRules } from '../src/web-view-rules.ts';
-import { findWebViews, mapPoint, partScene } from '../src/web-view-scene.ts';
+import { findWebViews, IDENTITY, mapPoint, outlineOf, partScene } from '../src/web-view-scene.ts';
+import { WebViewStage } from '../src/web-view-stage.ts';
 import { rewriteScript } from '../src/web-view-script.ts';
 
 describe('scripts of a page, whose frame has no address of the app', () => {
@@ -158,6 +159,256 @@ describe('the drawing around a web view', () => {
   test('does not part for a clear node', () => {
     const root = node('layer:1', at(0, 0, 300), [node('layer:2', web.seen), node('layer:3', at(5, 5), [], 'rgba(0, 0, 0, 0)')]);
     expect(partScene(root, [web]).above.size).toBe(0);
+  });
+
+  test('direct affine outlineOf matches reference transform across rects, rounded corners, partial masks, scale, and rotation', () => {
+    const CIRCLE_TO_CORNER = 1 - (4 / 3) * (Math.SQRT2 - 1);
+    const refOutline = ({ x, y, width, height }: Rect, matrix: [number, number, number, number, number, number], radius = 0, corners = 15): string => {
+      const most = Math.min(radius, width / 2, height / 2);
+      const [right, bottom] = [x + width, y + height];
+      const raw =
+        most <= 0
+          ? `M ${x} ${y} L ${right} ${y} L ${right} ${bottom} L ${x} ${bottom} Z`
+          : (() => {
+              const [tl, tr, bl, br] = [1, 2, 4, 8].map((bit) => (corners & bit ? most : 0)) as [number, number, number, number];
+              const near = CIRCLE_TO_CORNER;
+              return (
+                `M ${x + tl} ${y} L ${right - tr} ${y} C ${right - tr * near} ${y} ${right} ${y + tr * near} ${right} ${y + tr} ` +
+                `L ${right} ${bottom - br} C ${right} ${bottom - br * near} ${right - br * near} ${bottom} ${right - br} ${bottom} ` +
+                `L ${x + bl} ${bottom} C ${x + bl * near} ${bottom} ${x} ${bottom - bl * near} ${x} ${bottom - bl} ` +
+                `L ${x} ${y + tl} C ${x} ${y + tl * near} ${x + tl * near} ${y} ${x + tl} ${y} Z`
+              );
+            })();
+      return raw.replace(/(-?[\d.]+(?:e[-+]?\d+)?) (-?[\d.]+(?:e[-+]?\d+)?)/gi, (_, l: string, t: string) =>
+        mapPoint(matrix, Number(l), Number(t)).join(' ')
+      );
+    };
+
+    const theta = Math.PI / 6;
+    const cos = Math.cos(theta);
+    const sin = Math.sin(theta);
+    const matrices: Array<[number, number, number, number, number, number]> = [
+      IDENTITY,
+      [2, 0, 15.5, 0, 1.5, -22.25],
+      [cos, -sin, 100, sin, cos, 50],
+      [cos * 1.25, -sin * 0.75, -12.3, sin * 1.25, cos * 0.75, 44.7],
+    ];
+    const rects: Rect[] = [
+      { x: 10, y: 20, width: 100, height: 60 },
+      { x: -15.5, y: 0.25, width: 40, height: 40 },
+    ];
+    const cases: Array<[number, number]> = [
+      [0, 15],
+      [12, 15],
+      [50, 15],
+      [12, 1 | 8],
+      [12, 2 | 4],
+      [12, 0],
+    ];
+    for (const rect of rects) {
+      for (const matrix of matrices) {
+        for (const [radius, corners] of cases) {
+          expect(outlineOf(rect, matrix, radius, corners)).toBe(refOutline(rect, matrix, radius, corners));
+        }
+      }
+    }
+  });
+
+  test('partScene culls disjoint nodes from outline while keeping overlapping and rotated boundary-crossing overlays', () => {
+    const overlapping = node('layer:3', at(20, 20, 30));
+    const disjoint = node('layer:4', at(200, 200, 30));
+    // Starts outside [0..100, 0..100] at x=98..118, y=45..55, rotated 45deg around its center so a corner crosses x<100
+    const rotatedCrossing = node('layer:5', { x: 98, y: 45, width: 20, height: 10 });
+    rotatedCrossing.presentationTransform!.rotate = Math.PI / 4;
+    const offscreen = node('layer:6', at(500, 500, 20));
+    const root = node('layer:1', at(0, 0, 600), [node('layer:2', web.seen), overlapping, disjoint, rotatedCrossing, offscreen]);
+
+    const { base, above } = partScene(root, [web]);
+    const part = above.get('layer:2')!;
+    // All nodes above the web view remain in painted & scene (hidden in base) so rendering & z-layering stay intact.
+    expect(part.painted).toEqual([overlapping, disjoint, rotatedCrossing, offscreen]);
+    expect(base.children[1]!.style).toHaveProperty('hidden', true);
+    expect(base.children[2]!.style).toHaveProperty('hidden', true);
+    expect(base.children[3]!.style).toHaveProperty('hidden', true);
+    expect(base.children[4]!.style).toHaveProperty('hidden', true);
+    // Outline contains ONLY the nodes whose transformed bounds overlap web.seen (overlapping + rotatedCrossing).
+    const segments = part.outline.split(' Z').filter(Boolean);
+    expect(segments).toHaveLength(2);
+    expect(part.outline).toContain(outlineOf(overlapping.presentationRect, IDENTITY));
+    expect(part.outline).not.toContain('200 200');
+    expect(part.outline).not.toContain('500 500');
+  });
+
+  test('partScene preserves outline for a higher-depth node overlapping an earlier web view', () => {
+    const web1 = { key: 'layer:2', seen: at(0, 0, 100) };
+    const web2 = { key: 'layer:4', seen: at(200, 200, 100) };
+    const overWeb1AtDepth1 = node('layer:3', at(10, 10, 20));
+    const overWeb1AtDepth2 = node('layer:5', at(50, 50, 20)); // covers web1, disjoint from web2
+    const disjointAtDepth2 = node('layer:6', at(400, 400, 20)); // covers neither
+    const root = node('layer:1', at(0, 0, 500), [
+      node('layer:2', web1.seen),
+      overWeb1AtDepth1,
+      node('layer:4', web2.seen),
+      overWeb1AtDepth2,
+      disjointAtDepth2,
+    ]);
+    const { above } = partScene(root, [web1, web2]);
+    expect(above.get('layer:4')!.painted).toEqual([overWeb1AtDepth2, disjointAtDepth2]);
+    expect(above.get('layer:4')!.outline).toBe(outlineOf(overWeb1AtDepth2.presentationRect, IDENTITY));
+  });
+
+  test('partScene handles 4,002-node scene with 1 web view and 1 floating overlay with tiny outline', () => {
+    const children: LayoutNode[] = [node('layer:2', at(0, 0, 390))];
+    // 1 overlapping floating overlay
+    const floating = node('layer:overlay', { x: 16, y: 24, width: 120, height: 44 });
+    children.push(floating);
+    // 4,000 disjoint off-webview nodes
+    for (let i = 0; i < 4000; i += 1) {
+      children.push(node(`layer:item:${i}`, { x: 0, y: 500 + i * 40, width: 390, height: 32 }));
+    }
+    const root = node('layer:1', { x: 0, y: 0, width: 390, height: 200000 }, children);
+    const { above } = partScene(root, [{ key: 'layer:2', seen: { x: 0, y: 0, width: 390, height: 400 } }]);
+    const part = above.get('layer:2')!;
+    expect(part.painted).toHaveLength(4001);
+    expect(part.outline).toBe('M 16 24 L 136 24 L 136 68 L 16 68 Z');
+    expect(part.outline.length).toBeLessThan(100);
+  });
+});
+
+describe('WebViewStage overlay SceneDeltaEncoder transport', () => {
+  const g = globalThis as Record<string, unknown>;
+  const keys = ['document', 'ResizeObserver', 'getComputedStyle', 'Worker', 'devicePixelRatio', 'HTMLDivElement'];
+  const saved = new Map(keys.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+
+  afterEach(() => {
+    for (const [k, desc] of saved) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else Reflect.deleteProperty(globalThis, k);
+    }
+  });
+
+  test('sends sceneDelta on overlay updates and resets on resize, remove/recreate, and close', () => {
+    const makeEl = (tag: string) => {
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(),
+        style: {} as Record<string, string>,
+        dataset: {} as Record<string, string>,
+        children: [] as unknown[],
+        offsetLeft: 0,
+        offsetTop: 0,
+        offsetWidth: 300,
+        offsetHeight: 300,
+        append(...nodes: unknown[]) {
+          (this.children as unknown[]).push(...nodes);
+        },
+        after() {},
+        remove() {},
+        setAttribute() {},
+        addEventListener() {},
+        getContext() {
+          return { isPointInPath: () => false };
+        },
+        transferControlToOffscreen() {
+          return {};
+        },
+      };
+      return el;
+    };
+
+    const workers: Array<{ messages: Array<Record<string, unknown>>; terminated: boolean }> = [];
+    class FakeWorker {
+      messages: Array<Record<string, unknown>> = [];
+      terminated = false;
+      constructor(_url: string) {
+        workers.push(this);
+      }
+      postMessage(msg: Record<string, unknown>) {
+        this.messages.push(msg);
+      }
+      terminate() {
+        this.terminated = true;
+      }
+    }
+
+    g['document'] = {
+      createElement: (tag: string) => makeEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+    };
+    g['ResizeObserver'] = class {
+      observe() {}
+      disconnect() {}
+    };
+    g['getComputedStyle'] = () => ({ borderRadius: '0px' });
+    g['Worker'] = FakeWorker;
+    g['devicePixelRatio'] = 2;
+    g['HTMLDivElement'] = class {};
+
+    const canvas = makeEl('canvas') as unknown as HTMLCanvasElement;
+    const stage = new WebViewStage({
+      canvas,
+      size: { width: 300, height: 300 },
+      compositor: { url: '/compositor-worker.js', baseUrl: 'http://localhost/' },
+      images: new Map(),
+      picture: async () => null,
+    });
+
+    const place = {
+      x: 0, y: 0, width: 100, height: 100,
+      clip: { x: 0, y: 0, width: 100, height: 100 },
+      alpha: 1, hidden: false, radius: 0, opaque: true, layer: 2,
+    };
+    const makeNode = (key: string, rect: Rect, children: LayoutNode[] = [], backgroundColor = 'red'): LayoutNode => ({
+      type: 'View', key, style: { backgroundColor }, modelRect: rect, presentationRect: rect, children,
+      presentationTransform: { translateX: 0, translateY: 0, scale: 1, scaleX: 1, scaleY: 1, rotate: 0, anchorX: 0.5, anchorY: 0.5, opacity: 1 },
+    });
+    const makeScene = (bg = 'blue') =>
+      makeNode('layer:1', { x: 0, y: 0, width: 300, height: 300 }, [
+        makeNode('layer:2', { x: 0, y: 0, width: 100, height: 100 }),
+        makeNode('layer:3', { x: 20, y: 20, width: 40, height: 40 }, [], bg),
+      ]);
+
+    stage.place(1, place);
+
+    // Frame 1: initial full node snapshot via sceneDelta
+    stage.part(makeScene('blue'));
+    expect(workers).toHaveLength(1);
+    const w1 = workers[0]!;
+    const render1 = w1.messages.find((m) => m.type === 'render')!;
+    expect(render1.scene).toBeUndefined();
+    expect(render1.sceneDelta).toHaveProperty('node');
+
+    // Frame 2: identical scene sends delta 0
+    stage.part(makeScene('blue'));
+    const rendersAfter2 = w1.messages.filter((m) => m.type === 'render');
+    expect(rendersAfter2).toHaveLength(2);
+    expect(rendersAfter2[1]!.sceneDelta).toBe(0);
+
+    // Frame 3: changed overlay color sends compact incremental delta (not full node)
+    stage.part(makeScene('green'));
+    const rendersAfter3 = w1.messages.filter((m) => m.type === 'render');
+    expect(rendersAfter3).toHaveLength(3);
+    expect(rendersAfter3[2]!.sceneDelta).not.toBe(0);
+    expect(rendersAfter3[2]!.sceneDelta).not.toHaveProperty('node');
+
+    // setSize resets encoder -> next render sends full { node } snapshot again
+    stage.setSize(320, 480);
+    stage.part(makeScene('green'));
+    const rendersAfterResize = w1.messages.filter((m) => m.type === 'render');
+    expect(rendersAfterResize).toHaveLength(4);
+    expect(rendersAfterResize[3]!.sceneDelta).toHaveProperty('node');
+
+    // remove + recreate spawns a new worker with a fresh encoder
+    stage.remove(1);
+    expect(w1.terminated).toBe(true);
+    stage.place(1, place);
+    stage.part(makeScene('green'));
+    expect(workers).toHaveLength(2);
+    const w2 = workers[1]!;
+    const w2Render1 = w2.messages.find((m) => m.type === 'render')!;
+    expect(w2Render1.sceneDelta).toHaveProperty('node');
+
+    stage.close();
+    expect(w2.terminated).toBe(true);
   });
 });
 

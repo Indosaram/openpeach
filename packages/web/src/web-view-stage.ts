@@ -2,6 +2,7 @@
 
 import { parseColorRGBA } from '../../core/src/color.ts';
 import type { AccessibilityNode, AffineMatrix2D, LayoutNode, Rect } from '../../core/src/scene.ts';
+import { SceneDeltaEncoder } from './scene-delta.ts';
 import { captureCompositor, onCapture, type PageCompositor } from './served-page.ts';
 import type { FramePicture, FrameText, TouchPhase } from './web-view-agent.ts';
 import { boxAround, findWebViews, IDENTITY, mapPoint, outlineOf, overlaps, partScene, type PlacedWebView, type WebViewGeometry } from './web-view-scene.ts';
@@ -66,6 +67,7 @@ interface Above {
   shield: HTMLElement;
   outline: string;
   worker: Worker;
+  sceneDelta: SceneDeltaEncoder;
   glass: Glass[];
 }
 
@@ -158,7 +160,11 @@ export class WebViewStage {
   close(): void {
     this.resized.disconnect();
     this.stopCaptures();
-    for (const { worker } of this.aboves.values()) worker.terminate();
+    for (const { worker, sceneDelta } of this.aboves.values()) {
+      sceneDelta.reset();
+      worker.terminate();
+    }
+    this.aboves.clear();
     this.root.remove();
   }
 
@@ -168,7 +174,10 @@ export class WebViewStage {
 
   setSize(width: number, height: number): void {
     this.size = { width, height };
-    for (const { worker } of this.aboves.values()) worker.postMessage({ type: 'resize', width, height, dpr: devicePixelRatio });
+    for (const { worker, sceneDelta } of this.aboves.values()) {
+      sceneDelta.reset();
+      worker.postMessage({ type: 'resize', width, height, dpr: devicePixelRatio });
+    }
     this.align();
   }
 
@@ -351,7 +360,7 @@ export class WebViewStage {
     if (!geometry || !isIn(outlineOf(geometry.rect, geometry.matrix)) || !geometry.clips.every(isIn)) return false;
     return this.order.slice(this.order.indexOf(view)).every((other, index) => {
       const above = this.aboves.get(other);
-      if (above && above.root.style.display !== 'none' && isIn(above.outline)) return false;
+      if (above && above.root.style.display !== 'none' && above.outline && isIn(above.outline)) return false;
       const page = this.shown.get(other)?.geometry;
       return index === 0 || !page || !isIn(outlineOf(page.rect, page.matrix)) || !page.clips.every(isIn);
     });
@@ -405,16 +414,17 @@ export class WebViewStage {
       this.shown.get(view)!.window.style.zIndex = String(index * 3);
       const drawn = this.aboves.get(view) ?? (part && this.makeAbove(view));
       if (!drawn) return;
-      const { root, shield, worker } = drawn;
-      root.style.display = shield.style.display = part ? '' : 'none';
+      const { root, shield, worker, sceneDelta } = drawn;
+      root.style.display = part ? '' : 'none';
+      shield.style.display = part && part.outline ? '' : 'none';
       if (!part) return;
       root.style.zIndex = String(index * 3 + 1);
       shield.style.zIndex = String(index * 3 + 2);
-      shield.style.clipPath = `path("${part.outline}")`;
+      if (part.outline) shield.style.clipPath = `path("${part.outline}")`;
       drawn.outline = part.outline;
       drawn.glass = part.painted.flatMap((node) => glassOf(node) ?? []);
       this.showGlass(drawn);
-      worker.postMessage({ type: 'render', scene: part.scene, damageRects: [], frameNumber: 0 });
+      worker.postMessage({ type: 'render', sceneDelta: sceneDelta.encode(part.scene), damageRects: [], frameNumber: 0 });
     });
     return base;
   }
@@ -434,13 +444,14 @@ export class WebViewStage {
     const { baseUrl, assets } = compositor;
     worker.postMessage({ type: 'init', canvas: surface, width, height, dpr: devicePixelRatio, baseUrl, assets, transparent: true }, [surface]);
     for (const [imageId, bytes] of images) worker.postMessage({ type: 'register_image', imageId, bytes });
-    const above = { root, shield, outline: '', worker, glass: [] };
+    const above: Above = { root, shield, outline: '', worker, sceneDelta: new SceneDeltaEncoder(), glass: [] };
     this.aboves.set(view, above);
     return above;
   }
 
   private dropAbove(view: number): void {
     const above = this.aboves.get(view);
+    above?.sceneDelta.reset();
     above?.worker.terminate();
     above?.root.remove();
     above?.shield.remove();
