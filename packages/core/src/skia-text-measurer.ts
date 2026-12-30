@@ -18,9 +18,15 @@ import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-
 import { projectFontLineHeightRatio } from './project-fonts.ts';
 import { addTextWithSystemGlyphs, textIndexFromParagraph, type SystemGlyphPiece } from './system-glyphs.ts';
 
-const MEASURE_CACHE_MAX = 2048;
+export const DEFAULT_MEASURE_CACHE_MAX = 16_384;
+
+export interface SkiaTextMeasurerOptions {
+  /** Maximum number of cached measurements retained in the O(1) LRU cache (default: 16_384). Pass 0 to disable caching. */
+  maxEntries?: number;
+}
 
 let preferredLanguagesState: string[] = [];
+let preferredLanguagesKey = '';
 
 export function getPreferredLanguages(): readonly string[] {
   return preferredLanguagesState;
@@ -28,6 +34,7 @@ export function getPreferredLanguages(): readonly string[] {
 
 export function setPreferredLanguages(languages: readonly string[]): void {
   preferredLanguagesState = languages.map((l) => l.trim()).filter((l) => l.length > 0);
+  preferredLanguagesKey = preferredLanguagesState.join(',');
 }
 
 function preferJapaneseFallback(): boolean {
@@ -499,45 +506,98 @@ function measureWithParagraph(
   }
 }
 
+function freezeTextMetrics(metrics: TextMetrics): TextMetrics {
+  Object.freeze(metrics.lines);
+  if (metrics.lineMetrics) {
+    for (let i = 0; i < metrics.lineMetrics.length; i++) {
+      Object.freeze(metrics.lineMetrics[i]);
+    }
+    Object.freeze(metrics.lineMetrics);
+  }
+  return Object.freeze(metrics);
+}
+
+function buildRunsKey(style: NodeStyle): string {
+  const runs = style.textRuns;
+  if (!Array.isArray(runs) || runs.length <= 1) return '';
+  return runs
+    .map(
+      (r) =>
+        `${r.fontFamily ?? ''}:${r.fontSize ?? ''}:${r.fontWeight ?? ''}:${r.letterSpacing ?? ''}:${r.fontTraits ?? ''}:${r.text.length}`
+    )
+    .join(',');
+}
+
 /**
  * Creates a synchronous Skia-backed `TextMeasurer` bound to `ck` + `provider`.
  * Install it with `setTextMeasurer(createSkiaTextMeasurer(ck, provider))`.
  */
-export function createSkiaTextMeasurer(ck: CanvasKit, provider: TypefaceFontProvider): TextMeasurer {
+export function createSkiaTextMeasurer(
+  ck: CanvasKit,
+  provider: TypefaceFontProvider,
+  options?: SkiaTextMeasurerOptions
+): TextMeasurer {
+  const rawMax = options?.maxEntries;
+  const maxEntries =
+    typeof rawMax === 'number' && Number.isFinite(rawMax)
+      ? Math.max(0, Math.floor(rawMax))
+      : DEFAULT_MEASURE_CACHE_MAX;
   const cache = new Map<string, TextMetrics>();
+
+  const lruGet = (key: string): TextMetrics | undefined => {
+    const cached = cache.get(key);
+    if (cached !== undefined) {
+      cache.delete(key);
+      cache.set(key, cached);
+    }
+    return cached;
+  };
+
+  const lruSet = (key: string, value: TextMetrics): void => {
+    if (maxEntries <= 0) return;
+    if (cache.has(key)) {
+      cache.delete(key);
+    } else if (cache.size >= maxEntries) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+    cache.set(key, value);
+  };
+
   return (text, style, maxWidth) => {
     const fontSize = style.fontSize ?? 16;
+    const runsKey = buildRunsKey(style);
     if (!text || text.length === 0) {
+      const emptyKey = `\0empty|${preferredLanguagesKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.fontTraits ?? ''}|${runsKey}`;
+      if (maxEntries > 0) {
+        const cached = lruGet(emptyKey);
+        if (cached !== undefined) return cached;
+      }
       let emptyHeight = style.lineHeight;
       if (emptyHeight == null && fontSize > 0) {
         const spaceMetrics = measureWithParagraph(ck, provider, ' ', style, 1e6);
         emptyHeight = spaceMetrics.height > 0 ? spaceMetrics.height : Math.round(fontSize * 1.35);
       }
-      return {
+      const result = freezeTextMetrics({
         width: 0,
         height: emptyHeight ?? Math.round(fontSize * 1.35),
         lines: [''],
         lineMetrics: [],
-      };
+      });
+      lruSet(emptyKey, result);
+      return result;
     }
-    const content = String(text);
+    const content = typeof text === 'string' ? text : String(text);
     const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
-    const runsKey =
-      Array.isArray(style.textRuns) && style.textRuns.length > 1
-        ? style.textRuns
-            .map(
-              (r) =>
-                `${r.fontFamily ?? ''}:${r.fontSize ?? ''}:${r.fontWeight ?? ''}:${r.letterSpacing ?? ''}:${r.fontTraits ?? ''}:${r.text.length}`
-            )
-            .join(',')
-        : '';
-    const langKey = preferredLanguagesState.join(',');
-    const key = `${langKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.fontTraits ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${style.lineBreakStrategy ?? ''}|${runsKey}|${layoutWidth}|${content}`;
-    const cached = cache.get(key);
-    if (cached) return cached;
-    const result = measureWithParagraph(ck, provider, content, style, layoutWidth);
-    if (cache.size >= MEASURE_CACHE_MAX) cache.clear();
-    cache.set(key, result);
+    const key = `${preferredLanguagesKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.fontTraits ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${style.lineBreakStrategy ?? ''}|${runsKey}|${layoutWidth}|${content}`;
+    if (maxEntries > 0) {
+      const cached = lruGet(key);
+      if (cached !== undefined) return cached;
+    }
+    const result = freezeTextMetrics(measureWithParagraph(ck, provider, content, style, layoutWidth));
+    lruSet(key, result);
     return result;
   };
 }

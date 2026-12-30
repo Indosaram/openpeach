@@ -158,7 +158,11 @@ export type {
   NativeCompositorStats,
   NativeCompositorCreateOptions,
 } from './compositor-ffi.ts';
-export { createSkiaTextMeasurer } from './skia-text-measurer.ts';
+export {
+  createSkiaTextMeasurer,
+  DEFAULT_MEASURE_CACHE_MAX,
+  type SkiaTextMeasurerOptions,
+} from './skia-text-measurer.ts';
 export { readProjectFontFace, resolveProjectFont, setProjectFonts } from './project-fonts.ts';
 export type { ProjectManifest, ProjectFontFace, ProjectFontInstance } from './project-fonts.ts';
 
