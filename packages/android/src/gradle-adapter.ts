@@ -100,6 +100,8 @@ export class AndroidGradleAdapter implements LiveProjectAdapter {
   private settings: DisplaySettings = { dark: false, fontScale: 1 };
   private host: AndroidFrameworkHost | null = null;
   private frame: AndroidFrame | null = null;
+  private framePngBlob: Blob | null = null;
+  private cachedProjectMeta: { appName: string; packageName: string } | null = null;
   /** The last build that worked. */
   private built: { app: GradleExport; nativeDir: string | null } | null = null;
   private sequence = 0;
@@ -138,6 +140,7 @@ export class AndroidGradleAdapter implements LiveProjectAdapter {
 
   /** Builds and starts the app again. The running app stays up until its replacement has drawn. */
   rebuild(changedFile: string): Promise<void> {
+    this.cachedProjectMeta = null;
     if (this.waiting) {
       this.waiting.file = changedFile;
       return this.builds;
@@ -150,6 +153,7 @@ export class AndroidGradleAdapter implements LiveProjectAdapter {
       if (signal.aborted) return;
       const startedAt = performance.now();
       try {
+        this.cachedProjectMeta = null;
         this.built = await this.build(signal);
         await this.launch(this.built, signal);
         if (!signal.aborted) this.recover(change.file, performance.now() - startedAt);
@@ -261,8 +265,8 @@ export class AndroidGradleAdapter implements LiveProjectAdapter {
       case 'GET /index.html':
         return new Response(renderStagePage(ANDROID_STAGE_PREFIX), { headers: { ...headers, 'Content-Type': 'text/html; charset=utf-8' } });
       case 'GET /frame.png':
-        return this.frame
-          ? new Response(Buffer.from(this.frame.png, 'base64'), { headers: { ...headers, 'Content-Type': 'image/png' } })
+        return this.framePngBlob
+          ? new Response(this.framePngBlob, { headers: { ...headers, 'Content-Type': 'image/png' } })
           : new Response('The app has not drawn yet', { status: 404 });
       case 'GET /events':
         return this.openStream(headers);
@@ -342,14 +346,24 @@ export class AndroidGradleAdapter implements LiveProjectAdapter {
     };
   }
 
-  getRunConfig(): Record<string, unknown> {
+  private getProjectMeta(): { appName: string; packageName: string } {
+    if (this.cachedProjectMeta) return this.cachedProjectMeta;
     const scan = scanAndroidProject(this.projectDir);
+    this.cachedProjectMeta = {
+      appName: scan?.appName ?? path.basename(this.projectDir),
+      packageName: scan?.packageName ?? '',
+    };
+    return this.cachedProjectMeta;
+  }
+
+  getRunConfig(): Record<string, unknown> {
+    const meta = this.getProjectMeta();
     return {
       framework: 'android',
       renderMode: 'webview',
       webviewUrl: `${ANDROID_STAGE_PREFIX}/index.html`,
-      appName: scan?.appName ?? path.basename(this.projectDir),
-      packageName: scan?.packageName ?? '',
+      appName: meta.appName,
+      packageName: meta.packageName,
       device: this.device.id,
     };
   }
@@ -391,6 +405,8 @@ export class AndroidGradleAdapter implements LiveProjectAdapter {
     const host = this.host;
     this.host = null;
     this.frame = null;
+    this.framePngBlob = null;
+    this.cachedProjectMeta = null;
     this.lastError = null;
     await Promise.all([host?.stop(), this.starting?.stop()]);
     // A build ends here with every process it started.
@@ -443,6 +459,7 @@ export class AndroidGradleAdapter implements LiveProjectAdapter {
   private show(frame: AndroidFrame): void {
     const same = Bun.deepEquals(this.frame?.nodes, frame.nodes);
     this.frame = frame;
+    this.framePngBlob = new Blob([Buffer.from(frame.png, 'base64')], { type: 'image/png' });
     this.sequence += 1;
     this.tell(this.frameEvent());
     const scene = same ? null : this.getInitialKeyframePacket();

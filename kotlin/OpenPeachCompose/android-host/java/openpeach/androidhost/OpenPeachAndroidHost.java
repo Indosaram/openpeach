@@ -19,6 +19,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
@@ -35,8 +36,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import openpeach.androidhost.webview.Words;
@@ -72,8 +76,45 @@ public class OpenPeachAndroidHost {
     /** 60 Hz, the frame period of the Choreographer's default display mode. */
     private static final long FRAME_NANOS = TimeUnit.SECONDS.toNanos(1) / 60;
 
+    /** Safety-net capture interval while idle so SurfaceView/TextureView updates are never missed. */
+    private static final long IDLE_HEARTBEAT_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+
     /** How long Android lets an app's main thread be busy before it says the app isn't responding (ActivityTaskManager's KEY_DISPATCHING_TIMEOUT). */
     private static final long HANG_MILLIS = 5_000;
+
+    /** Cached reflective handles for Android hidden APIs, resolved once inside the Robolectric sandbox. */
+    private static final class HiddenApi {
+        static final Method WINDOW_MANAGER_GET_INSTANCE;
+        static final Method WINDOW_MANAGER_GET_WINDOW_VIEWS;
+        static final Method NODE_GET_CHILD_NODE_IDS;
+        static final Method CHILD_IDS_SIZE;
+        static final Method CHILD_IDS_GET;
+        static final Method NODE_GET_VIRTUAL_DESCENDANT_ID;
+        static final Method NODE_GET_ACCESSIBILITY_VIEW_ID;
+        static final Method NODE_ID_MANAGER_GET_INSTANCE;
+        static final Method NODE_ID_MANAGER_FIND_VIEW;
+
+        static {
+            try {
+                Class<?> wmGlobal = Class.forName("android.view.WindowManagerGlobal");
+                WINDOW_MANAGER_GET_INSTANCE = wmGlobal.getMethod("getInstance");
+                WINDOW_MANAGER_GET_WINDOW_VIEWS = wmGlobal.getMethod("getWindowViews");
+
+                NODE_GET_CHILD_NODE_IDS = AccessibilityNodeInfo.class.getMethod("getChildNodeIds");
+                Class<?> childIdsType = NODE_GET_CHILD_NODE_IDS.getReturnType();
+                CHILD_IDS_SIZE = childIdsType.getMethod("size");
+                CHILD_IDS_GET = childIdsType.getMethod("get", int.class);
+                NODE_GET_VIRTUAL_DESCENDANT_ID = AccessibilityNodeInfo.class.getMethod("getVirtualDescendantId", long.class);
+                NODE_GET_ACCESSIBILITY_VIEW_ID = AccessibilityNodeInfo.class.getMethod("getAccessibilityViewId", long.class);
+
+                Class<?> nodeIdManager = Class.forName("android.view.accessibility.AccessibilityNodeIdManager");
+                NODE_ID_MANAGER_GET_INSTANCE = nodeIdManager.getMethod("getInstance");
+                NODE_ID_MANAGER_FIND_VIEW = nodeIdManager.getMethod("findView", int.class);
+            } catch (ReflectiveOperationException failed) {
+                throw new ExceptionInInitializerError(failed);
+            }
+        }
+    }
 
     private final PrintStream out = HostMain.protocol();
     private final LinkedBlockingQueue<String> requests = new LinkedBlockingQueue<>();
@@ -83,8 +124,15 @@ public class OpenPeachAndroidHost {
     /** The keyboard of a word that is still being put together, as in Korean. */
     private InputConnection composing;
     private View composingIn;
+    private int[] pixelBuf = new int[0];
     private int lastHash;
     private boolean painted;
+    private boolean frameDirty = true;
+    private int lastWordsRevision = -1;
+    private long lastCaptureNanos;
+    private List<View> lastRoots = Collections.emptyList();
+    private final Set<View> observedRoots = Collections.newSetFromMap(new WeakHashMap<>());
+    private final ViewTreeObserver.OnDrawListener drawListener = () -> frameDirty = true;
     private long touchedAt;
 
     @Test
@@ -139,7 +187,11 @@ public class OpenPeachAndroidHost {
                 boolean open = activities.front() != null;
                 if (request != null) {
                     JSONObject answer = reply(request).put("ok", true).put("handled", handled);
-                    if (open) answer.put("frame", frame(true));
+                    if (open) {
+                        List<View> currentRoots = roots();
+                        observeRoots(currentRoots);
+                        answer.put("frame", frame(true, currentRoots));
+                    }
                     say(answer);
                 }
                 if (started && !open) {
@@ -147,8 +199,14 @@ public class OpenPeachAndroidHost {
                     return;
                 }
                 if (request == null && open) {
-                    JSONObject frame = frame(false);
-                    if (frame != null) say(new JSONObject().put("event", "frame").put("frame", frame));
+                    List<View> currentRoots = roots();
+                    observeRoots(currentRoots);
+                    long now = System.nanoTime();
+                    if (!painted || frameDirty || Words.revision() != lastWordsRevision
+                            || (now - lastCaptureNanos) >= IDLE_HEARTBEAT_NANOS) {
+                        JSONObject frame = frame(false, currentRoots);
+                        if (frame != null) say(new JSONObject().put("event", "frame").put("frame", frame));
+                    }
                 }
             } catch (Throwable failed) {
                 crash(failed, request);
@@ -315,14 +373,47 @@ public class OpenPeachAndroidHost {
         return instrumentation.getUiAutomation();
     }
 
+    private void observeRoots(List<View> currentRoots) {
+        boolean changed = currentRoots.size() != lastRoots.size();
+        if (!changed) {
+            for (int i = 0; i < currentRoots.size(); i++) {
+                if (currentRoots.get(i) != lastRoots.get(i)) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            lastRoots = currentRoots;
+            frameDirty = true;
+        }
+        for (View root : currentRoots) {
+            if (!observedRoots.contains(root)) {
+                ViewTreeObserver observer = root.getViewTreeObserver();
+                if (observer.isAlive()) {
+                    observer.addOnDrawListener(drawListener);
+                    observedRoots.add(root);
+                }
+                frameDirty = true;
+            }
+        }
+    }
+
     /** The windows as Android draws them, or null when they look the same as the last ones sent. */
-    private JSONObject frame(boolean always) throws Exception {
+    private JSONObject frame(boolean always, List<View> currentRoots) throws Exception {
         Bitmap picture = automation().takeScreenshot();
         if (picture == null) throw new IllegalStateException("the app has no window to draw");
-        int[] pixels = new int[picture.getWidth() * picture.getHeight()];
-        picture.getPixels(pixels, 0, picture.getWidth(), 0, 0, picture.getWidth(), picture.getHeight());
+        int width = picture.getWidth();
+        int height = picture.getHeight();
+        int pixelCount = width * height;
+        if (pixelBuf.length != pixelCount) pixelBuf = new int[pixelCount];
+        picture.getPixels(pixelBuf, 0, width, 0, 0, width, height);
         // A page in a WebView can read differently while it looks the same.
-        int hash = 31 * Arrays.hashCode(pixels) + Words.revision();
+        int wordsRevision = Words.revision();
+        int hash = 31 * Arrays.hashCode(pixelBuf) + wordsRevision;
+        lastWordsRevision = wordsRevision;
+        lastCaptureNanos = System.nanoTime();
+        frameDirty = false;
         if (!always && painted && hash == lastHash) return null;
         lastHash = hash;
         painted = true;
@@ -330,17 +421,16 @@ public class OpenPeachAndroidHost {
         picture.compress(Bitmap.CompressFormat.PNG, 100, png);
         JSONArray nodes = new JSONArray();
         float density = RuntimeEnvironment.getApplication().getResources().getDisplayMetrics().density;
-        for (View root : reachable(roots())) describe(root, density, nodes);
+        for (View root : reachable(currentRoots)) describe(root, density, nodes);
         return new JSONObject().put("png", Base64.getEncoder().encodeToString(png.toByteArray()))
-            .put("width", picture.getWidth() / density).put("height", picture.getHeight() / density).put("nodes", nodes);
+            .put("width", width / density).put("height", height / density).put("nodes", nodes);
     }
 
     /** Every window's root view, bottom to top. WindowManagerGlobal is hidden from the SDK an app compiles against. */
     @SuppressWarnings("unchecked")
     private static List<View> roots() throws Exception {
-        Class<?> type = Class.forName("android.view.WindowManagerGlobal");
-        Object windows = type.getMethod("getInstance").invoke(null);
-        return new ArrayList<>((List<View>) type.getMethod("getWindowViews").invoke(windows));
+        Object windows = HiddenApi.WINDOW_MANAGER_GET_INSTANCE.invoke(null);
+        return new ArrayList<>((List<View>) HiddenApi.WINDOW_MANAGER_GET_WINDOW_VIEWS.invoke(windows));
     }
 
     /**
@@ -372,21 +462,19 @@ public class OpenPeachAndroidHost {
         if (node == null) return;
         add(node, density, nodes);
         // All hidden from the SDK too: a node's public children go through a service this process doesn't have.
-        Object children = AccessibilityNodeInfo.class.getMethod("getChildNodeIds").invoke(node);
+        Object children = HiddenApi.NODE_GET_CHILD_NODE_IDS.invoke(node);
         if (children == null) return;
-        int count = (int) children.getClass().getMethod("size").invoke(children);
-        Method childId = children.getClass().getMethod("get", int.class);
-        Method virtualId = AccessibilityNodeInfo.class.getMethod("getVirtualDescendantId", long.class);
-        Method viewId = AccessibilityNodeInfo.class.getMethod("getAccessibilityViewId", long.class);
-        Class<?> views = Class.forName("android.view.accessibility.AccessibilityNodeIdManager");
+        int count = (int) HiddenApi.CHILD_IDS_SIZE.invoke(children);
+        Object nodeIdManager = null;
         for (int at = 0; at < count; at++) {
-            Object child = childId.invoke(children, at);
-            int virtual = (int) virtualId.invoke(null, child);
+            Object child = HiddenApi.CHILD_IDS_GET.invoke(children, at);
+            int virtual = (int) HiddenApi.NODE_GET_VIRTUAL_DESCENDANT_ID.invoke(null, child);
             if (virtual != View.NO_ID) {
                 describe(view, provider, provider.createAccessibilityNodeInfo(virtual), density, nodes);
                 continue;
             }
-            View below = (View) views.getMethod("findView", int.class).invoke(views.getMethod("getInstance").invoke(null), viewId.invoke(null, child));
+            if (nodeIdManager == null) nodeIdManager = HiddenApi.NODE_ID_MANAGER_GET_INSTANCE.invoke(null);
+            View below = (View) HiddenApi.NODE_ID_MANAGER_FIND_VIEW.invoke(nodeIdManager, HiddenApi.NODE_GET_ACCESSIBILITY_VIEW_ID.invoke(null, child));
             if (below != null) describe(below, density, nodes);
         }
     }
