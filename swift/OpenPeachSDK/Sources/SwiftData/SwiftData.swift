@@ -690,7 +690,9 @@ public final class ModelContext: @unchecked Sendable {
         ])
     }
 
-    public func fetch<T: PersistentModel>(_ descriptor: FetchDescriptor<T> = FetchDescriptor<T>()) throws -> [T] {
+    internal static func buildQueryPayload<T: PersistentModel>(
+        for descriptor: FetchDescriptor<T>
+    ) -> (payload: [String: Any], canPushDownPagination: Bool) {
         let entity = T.entityName
         var payload: [String: Any] = [
             "entity": entity
@@ -698,10 +700,13 @@ public final class ModelContext: @unchecked Sendable {
         if let rawFilter = descriptor.rawFilterJSON {
             payload["rawFilterJSON"] = rawFilter
         }
-        let allSortsWireExpressible = descriptor.sortBy.allSatisfy { $0.propertyName != nil }
+        let allSortsWireExpressible = descriptor.sortBy.allSatisfy { sd in
+            guard let prop = sd.propertyName else { return false }
+            return !prop.isEmpty
+        }
         if !descriptor.sortBy.isEmpty {
             let sortSpecs: [[String: Any]] = descriptor.sortBy.compactMap { sd in
-                guard let prop = sd.propertyName else { return nil }
+                guard let prop = sd.propertyName, !prop.isEmpty else { return nil }
                 return ["property": prop, "order": sd.order.rawValue]
             }
             if !sortSpecs.isEmpty {
@@ -717,6 +722,12 @@ public final class ModelContext: @unchecked Sendable {
                 payload["limit"] = limit
             }
         }
+        return (payload, canPushDownPagination)
+    }
+
+    public func fetch<T: PersistentModel>(_ descriptor: FetchDescriptor<T> = FetchDescriptor<T>()) throws -> [T] {
+        let entity = T.entityName
+        let (payload, canPushDownPagination) = Self.buildQueryPayload(for: descriptor)
 
         let (resp, handledByHost) = SwiftDataHostBridge.queryWithHostStatus(payload)
         if (resp["ok"] as? Bool) == false {

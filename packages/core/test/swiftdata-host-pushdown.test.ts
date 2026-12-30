@@ -5,6 +5,7 @@ import { Database } from 'bun:sqlite';
 import { afterAll, describe, expect, test } from 'bun:test';
 import {
   createSwiftDataHostStore,
+  SwiftDataHostStore,
   type SwiftDataQueryRequest,
   type SwiftDataRow,
 } from '../src/swiftdata-host.ts';
@@ -342,5 +343,123 @@ describe('SwiftDataHostStore SQLite index, pushdown, per-entity mirror, and batc
     await store2.flush();
     expect(fake.records.size).toBe(0);
     store2.close();
+  });
+
+  test('adversarial 20-row updated_at tie group with mixed-case & Unicode IDs matches localeCompare across every (offset, limit) slice', async () => {
+    const sqlitePath = makeTempSqlitePath('ties-20row-adversarial.sqlite');
+    const store = await createSwiftDataHostStore({ previewId: 'ties-20row', backend: 'sqlite', sqlitePath });
+
+    const seedDb = new Database(sqlitePath);
+    const ins = seedDb.prepare(
+      'INSERT INTO swiftdata_models (entity, id, properties_json, updated_at) VALUES (?, ?, ?, ?)'
+    );
+    const tie20Ids = [
+      'a', 'A', 'b', 'B', 'c', 'C', 'e', 'E', 'é', 'É',
+      'è', 'f', 'F', 'm', 'M', 'ñ', 'ü', 'z', 'Z', '가',
+    ];
+    expect(tie20Ids.length).toBe(20);
+
+    const seeded: Array<[string, number]> = [
+      ['pre-Z', 100],
+      ['pre-a', 100],
+      ['pre-é', 100],
+      ...tie20Ids.map((id): [string, number] => [id, 200]),
+      ['post-B', 300],
+      ['post-a', 300],
+      ['post-é', 300],
+    ];
+    seedDb.transaction(() => {
+      for (const [id, ts] of seeded) {
+        ins.run('Adversarial', id, JSON.stringify({ id, ts }), ts);
+      }
+    })();
+    seedDb.close();
+
+    const fullRes = store.query({ entity: 'Adversarial' });
+    expect(fullRes.ok).toBe(true);
+    const allRows = fullRes.rows!;
+    expect(allRows.length).toBe(26);
+
+    // Explicitly verify the critical mid-tie-group slice (offset=10, limit=5) right inside the 20-row tie group
+    const midSlice = store.query({ entity: 'Adversarial', offset: 10, limit: 5 });
+    expect(midSlice.ok).toBe(true);
+    expect(midSlice.rows?.map((r) => r.id)).toEqual(referencePage(allRows, 10, 5).map((r) => r.id));
+
+    // Exhaustively check every single (offset, limit) pair across all 26 rows + boundary/overflow cases
+    for (let offset = 0; offset <= allRows.length + 1; offset++) {
+      for (const limit of [0, 1, 2, 3, 5, 7, 11, 20, 26, undefined]) {
+        const res = store.query({ entity: 'Adversarial', offset, limit });
+        expect(res.ok).toBe(true);
+        expect(res.rows?.map((r) => r.id)).toEqual(referencePage(allRows, offset, limit).map((r) => r.id));
+      }
+    }
+
+    // Extreme int64-overflowing offset / limit must not throw or wrap negative in SQLite
+    expect(store.query({ entity: 'Adversarial', offset: 1e20, limit: 5 }).rows).toEqual([]);
+    expect(store.query({ entity: 'Adversarial', offset: 0, limit: 1e20 }).rows?.map((r) => r.id)).toEqual(
+      allRows.map((r) => r.id)
+    );
+
+    store.close();
+  });
+
+  test('prepared statement lifecycle, double close(), post-close calls, init failure cleanup, and corrupt properties_json rows', async () => {
+    // 1. close() before initSqlite finishes + double close + post-close query/exec
+    const earlyPath = makeTempSqlitePath('early-lifecycle.sqlite');
+    const earlyStore = new SwiftDataHostStore({ previewId: 'early-life', backend: 'sqlite', sqlitePath: earlyPath });
+    earlyStore.close();
+    earlyStore.close(); // idempotent
+    await earlyStore.ready();
+    expect(earlyStore.query({ entity: 'Book', limit: 5 })).toMatchObject({ ok: false, code: 'STORE_CLOSED' });
+    expect(earlyStore.exec({ op: 'upsert', entity: 'Book', id: 'b1', properties: {} })).toMatchObject({
+      ok: false,
+      code: 'STORE_CLOSED',
+    });
+    expect(fs.existsSync(earlyPath)).toBe(false);
+
+    // 2. Corrupt properties_json rows (invalid JSON, JSON null, primitive, array) across PK, paginated, and full-scan queries
+    const corruptPath = makeTempSqlitePath('corrupt-props.sqlite');
+    const store = await createSwiftDataHostStore({ previewId: 'corrupt-props', backend: 'sqlite', sqlitePath: corruptPath });
+    const seedDb = new Database(corruptPath);
+    const ins = seedDb.prepare(
+      'INSERT INTO swiftdata_models (entity, id, properties_json, updated_at) VALUES (?, ?, ?, ?)'
+    );
+    ins.run('Doc', 'c-bad-json', '{not valid json', 100);
+    ins.run('Doc', 'c-null', 'null', 101);
+    ins.run('Doc', 'c-num', '42', 102);
+    ins.run('Doc', 'c-arr', '[1,2,3]', 103);
+    ins.run('Doc', 'c-ok', JSON.stringify({ title: 'Valid', rank: 10 }), 104);
+    seedDb.close();
+
+    // PK lookup on corrupt rows
+    for (const id of ['c-bad-json', 'c-null', 'c-num', 'c-arr']) {
+      const pk = store.query({ entity: 'Doc', filter: { id } });
+      expect(pk.ok).toBe(true);
+      expect(pk.rows?.length).toBe(1);
+      expect(pk.rows?.[0]?.properties).toEqual({});
+    }
+
+    // Default-order paginated query over corrupt rows
+    const page = store.query({ entity: 'Doc', offset: 0, limit: 5 });
+    expect(page.ok).toBe(true);
+    expect(page.rows?.map((r) => r.id)).toEqual(['c-bad-json', 'c-null', 'c-num', 'c-arr', 'c-ok']);
+    expect(page.rows?.[1]?.properties).toEqual({});
+    expect(page.rows?.[4]?.properties).toEqual({ title: 'Valid', rank: 10 });
+
+    // Filtered + sorted full-scan query over corrupt rows (previously crashed if properties_json was "null")
+    const filtered = store.query({
+      entity: 'Doc',
+      filter: { field: 'rank', op: 'gte', value: 5 },
+      sort: [{ property: 'title', order: 'asc' }],
+    });
+    expect(filtered.ok).toBe(true);
+    expect(filtered.rows?.map((r) => r.id)).toEqual(['c-ok']);
+
+    // Statements remain usable after corrupt rows and cleanly finalize on close()
+    expect(store.exec({ op: 'upsert', entity: 'Doc', id: 'c-new', properties: { title: 'After' } }).ok).toBe(true);
+    store.close();
+    store.close(); // idempotent second close must not throw on finalized statements
+    expect(store.query({ entity: 'Doc', filter: { id: 'c-ok' } })).toMatchObject({ ok: false, code: 'STORE_CLOSED' });
+    expect(store.exec({ op: 'delete', entity: 'Doc', id: 'c-ok' })).toMatchObject({ ok: false, code: 'STORE_CLOSED' });
   });
 });
