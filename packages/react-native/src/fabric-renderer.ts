@@ -652,9 +652,13 @@ export class ReactFabricHostComponent {
     const targetProps = this.nodeHandle.props as Record<string, unknown>;
     for (const [k, v] of Object.entries(normalized)) {
       if (k === 'style' && v && typeof v === 'object') {
-        const prevStyle =
-          targetProps.style && typeof targetProps.style === 'object'
-            ? (targetProps.style as Record<string, unknown>)
+        const prevRaw = targetProps.style;
+        const prevStyle = Array.isArray(prevRaw)
+          ? ((StyleSheet.flatten(prevRaw as Parameters<typeof StyleSheet.flatten>[0]) as
+              | Record<string, unknown>
+              | undefined) ?? {})
+          : prevRaw && typeof prevRaw === 'object'
+            ? (prevRaw as Record<string, unknown>)
             : {};
         targetProps.style = { ...prevStyle, ...(v as Record<string, unknown>) };
       } else {

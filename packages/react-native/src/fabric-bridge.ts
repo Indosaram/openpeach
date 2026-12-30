@@ -1491,7 +1491,7 @@ function buildShadowSceneInput(
     hasScrollContentWrapper: hasScrollContentWrapper || undefined,
   };
 
-  if (!safeAreaOverlap) {
+  if (!hasSafeAreaOverlapSubtree) {
     shadowSceneBuildCache.set(node, {
       contextKey: effectiveContextKey,
       isTopLevelRoot,
@@ -1646,6 +1646,8 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     y: number;
     w: number;
     h: number;
+    pageX: number;
+    pageY: number;
     bx: number;
     by: number;
     opticalDy: number;
@@ -1654,7 +1656,30 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
   const lastCommittedMutationVersionByLayerId = new Map<number, number>();
   const lastCommittedFrameByLayerId = new Map<number, CommittedFrameState>();
   const lastChildrenByParentLayerId = new Map<number, number[]>();
+  const lastParentByLayerId = new Map<number, number | null>();
   const lastContentSigByLayerId = new Map<number, string>();
+
+  const purgeLayerCaches = (layerId: number): void => {
+    lastCommittedNodeByLayerId.delete(layerId);
+    lastCommittedMutationVersionByLayerId.delete(layerId);
+    lastCommittedFrameByLayerId.delete(layerId);
+    lastChildrenByParentLayerId.delete(layerId);
+    lastParentByLayerId.delete(layerId);
+    lastContentSigByLayerId.delete(layerId);
+  };
+
+  const computeFoldedMutationVersion = (folded: FabricNodeHandle[]): number => {
+    if (folded.length === 0) return 0;
+    let total = 0;
+    for (let i = 0; i < folded.length; i++) {
+      const child = folded[i]!;
+      total += child._mutationVersion ?? 0;
+      if (child.children.length > 0) {
+        total += computeFoldedMutationVersion(child.children);
+      }
+    }
+    return total;
+  };
 
   // JS Responder & dispatched command tracking
   let jsResponder: FabricJSResponderState | null = null;
@@ -1676,11 +1701,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       layerIdToTag.delete(layerId);
       mountedLayerIds.delete(layerId);
       mountedViewTypeByLayerId.delete(layerId);
-      lastCommittedNodeByLayerId.delete(layerId);
-      lastCommittedMutationVersionByLayerId.delete(layerId);
-      lastCommittedFrameByLayerId.delete(layerId);
-      lastChildrenByParentLayerId.delete(layerId);
-      lastContentSigByLayerId.delete(layerId);
+      purgeLayerCaches(layerId);
     }
     mountedShadowNodesByTag.delete(tag);
     layoutMetricsByTag.delete(tag);
@@ -1815,11 +1836,15 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       mountedLayerIds.add(layerId);
     }
 
-    if (parentLayerId !== null && (!isExistingLayer || forceInsert)) {
+    const prevParent = lastParentByLayerId.get(layerId);
+    const parentChanged = prevParent !== parentLayerId;
+    if (parentLayerId !== null && (!isExistingLayer || forceInsert || parentChanged)) {
       ops.push({ op: 'insert', parent: parentLayerId, id: layerId, index: childIndex });
     }
+    lastParentByLayerId.set(layerId, parentLayerId);
 
-    const nodeMutVer = node._mutationVersion ?? 0;
+    const nodeMutVer =
+      (node._mutationVersion ?? 0) + computeFoldedMutationVersion(entry.foldedTextChildren);
     const sameNode =
       isExistingLayer &&
       lastCommittedNodeByLayerId.get(layerId) === node &&
@@ -1860,16 +1885,6 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       h = numOr(merged.height, defaultH);
     }
 
-    const metrics: FabricLayoutMetrics = { x, y, width: w, height: h, pageX, pageY };
-    layoutMetricsByTag.set(node.reactTag, metrics);
-
-    // Track folded raw-text child tags so findShadowNodeByTag_DEPRECATED & cleanup stay consistent
-    for (const folded of entry.foldedTextChildren) {
-      nextCommittedTags.add(folded.reactTag);
-      mountedShadowNodesByTag.set(folded.reactTag, folded);
-      layoutMetricsByTag.set(folded.reactTag, metrics);
-    }
-
     // ScrollView contentOffset maps to CALayer bounds origin.
     // Preserve live native scroll offset across React re-renders unless props explicitly set contentOffset.
     let boundsX = 0;
@@ -1890,15 +1905,33 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
     if (sameNode) {
       const lastFrame = lastCommittedFrameByLayerId.get(layerId);
-      if (
+      const localFrameChanged =
         !lastFrame ||
         lastFrame.x !== x ||
         lastFrame.y !== y ||
         lastFrame.w !== w ||
         lastFrame.h !== h ||
         lastFrame.bx !== boundsX ||
-        lastFrame.by !== boundsY
-      ) {
+        lastFrame.by !== boundsY;
+      const pageOriginChanged =
+        !lastFrame || lastFrame.pageX !== pageX || lastFrame.pageY !== pageY;
+
+      if (localFrameChanged || pageOriginChanged) {
+        const metrics: FabricLayoutMetrics = { x, y, width: w, height: h, pageX, pageY };
+        layoutMetricsByTag.set(node.reactTag, metrics);
+        for (let f = 0; f < entry.foldedTextChildren.length; f++) {
+          const folded = entry.foldedTextChildren[f]!;
+          nextCommittedTags.add(folded.reactTag);
+          mountedShadowNodesByTag.set(folded.reactTag, folded);
+          layoutMetricsByTag.set(folded.reactTag, metrics);
+        }
+      } else if (entry.foldedTextChildren.length > 0) {
+        for (let f = 0; f < entry.foldedTextChildren.length; f++) {
+          nextCommittedTags.add(entry.foldedTextChildren[f]!.reactTag);
+        }
+      }
+
+      if (localFrameChanged) {
         const opticalDy = lastFrame?.opticalDy ?? 0;
         ops.push({
           op: 'setLayer',
@@ -1916,12 +1949,27 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           y,
           w,
           h,
+          pageX,
+          pageY,
           bx: boundsX,
           by: boundsY,
           opticalDy,
         });
+      } else if (pageOriginChanged && lastFrame) {
+        lastFrame.pageX = pageX;
+        lastFrame.pageY = pageY;
       }
     } else {
+      const metrics: FabricLayoutMetrics = { x, y, width: w, height: h, pageX, pageY };
+      layoutMetricsByTag.set(node.reactTag, metrics);
+
+      // Track folded raw-text child tags so findShadowNodeByTag_DEPRECATED & cleanup stay consistent
+      for (let f = 0; f < entry.foldedTextChildren.length; f++) {
+        const folded = entry.foldedTextChildren[f]!;
+        nextCommittedTags.add(folded.reactTag);
+        mountedShadowNodesByTag.set(folded.reactTag, folded);
+        layoutMetricsByTag.set(folded.reactTag, metrics);
+      }
       if (!merged) {
         const style = flattenStyle(node.props.style);
         merged = { ...node.props, ...style };
@@ -2100,6 +2148,8 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         y,
         w,
         h,
+        pageX,
+        pageY,
         bx: boundsX,
         by: boundsY,
         opticalDy: textInputOpticalDy,
@@ -2422,7 +2472,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
       // Empty child set = full root teardown (zero leaked Fabric node IDs)
       if (children.length === 0) {
-        for (const oldLayerId of Array.from(prevRootLayers)) {
+        for (const oldLayerId of prevRootLayers) {
           if (mountedLayerIds.has(oldLayerId)) {
             ops.push({ op: 'destroy', id: oldLayerId });
           }
@@ -2432,9 +2482,10 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           } else {
             mountedLayerIds.delete(oldLayerId);
             mountedViewTypeByLayerId.delete(oldLayerId);
+            purgeLayerCaches(oldLayerId);
           }
         }
-        for (const oldTag of Array.from(prevRootTags)) {
+        for (const oldTag of prevRootTags) {
           purgeTag(oldTag);
         }
         rootLayerIdByRootTag.delete(rootTag);
@@ -2604,7 +2655,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       }
 
       // Destroy layers removed from this root's committed tree & purge orphaned tags
-      for (const existingLayerId of Array.from(prevRootLayers)) {
+      for (const existingLayerId of prevRootLayers) {
         if (!nextRootLayers.has(existingLayerId)) {
           if (mountedLayerIds.has(existingLayerId)) {
             ops.push({ op: 'destroy', id: existingLayerId });
@@ -2615,10 +2666,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           } else {
             mountedLayerIds.delete(existingLayerId);
             mountedViewTypeByLayerId.delete(existingLayerId);
+            purgeLayerCaches(existingLayerId);
           }
         }
       }
-      for (const existingTag of Array.from(prevRootTags)) {
+      for (const existingTag of prevRootTags) {
         if (!nextRootTags.has(existingTag)) {
           purgeTag(existingTag);
         }
@@ -3513,6 +3565,27 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       return tagToLayerId.size;
     },
     commitAnimationOps(ops) {
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i]!;
+        if (op.op === 'setLayer') {
+          lastCommittedNodeByLayerId.delete(op.id);
+          lastCommittedFrameByLayerId.delete(op.id);
+        } else if (op.op === 'setContent') {
+          lastCommittedNodeByLayerId.delete(op.id);
+          lastContentSigByLayerId.delete(op.id);
+        } else if (op.op === 'insert') {
+          lastChildrenByParentLayerId.delete(op.parent);
+          lastParentByLayerId.set(op.id, op.parent);
+        } else if (op.op === 'remove') {
+          const prevParent = lastParentByLayerId.get(op.id);
+          if (prevParent !== undefined && prevParent !== null) {
+            lastChildrenByParentLayerId.delete(prevParent);
+          }
+          lastParentByLayerId.delete(op.id);
+        } else if (op.op === 'destroy') {
+          purgeLayerCaches(op.id);
+        }
+      }
       return emitCommitBytes(ops);
     },
     getStats() {
@@ -3553,6 +3626,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       lastCommittedMutationVersionByLayerId.clear();
       lastCommittedFrameByLayerId.clear();
       lastChildrenByParentLayerId.clear();
+      lastParentByLayerId.clear();
       lastContentSigByLayerId.clear();
       jsResponder = null;
       dispatchedCommands.length = 0;
