@@ -347,11 +347,13 @@ interface CachedSceneSnapshot {
 }
 
 const strippedNodeCache = new WeakMap<object, SerializableSceneNode>();
-const keyedFlatNodeCache = new WeakMap<SerializableSceneNode, FlatNode>();
-const positionalFlatNodeCache = new WeakMap<SerializableSceneNode, FlatNode>();
-const selfVisualRectCache = new WeakMap<SerializableSceneNode, Rect | null>();
+const keyedFlatNodeCache = new WeakMap<object, FlatNode>();
+const positionalFlatNodeCache = new WeakMap<object, FlatNode>();
+const selfVisualRectCache = new WeakMap<object, Rect | null>();
+const subtreeHasSpringCache = new WeakMap<object, boolean>();
 const keyedSnapshotCache = new WeakMap<object, CachedSceneSnapshot>();
 const positionalSnapshotCache = new WeakMap<object, CachedSceneSnapshot>();
+const EMPTY_CHILDREN: any[] = [];
 
 function stripSceneCallbacksCached(node: any): SerializableSceneNode | null {
   if (!node || typeof node !== 'object') return null;
@@ -360,10 +362,16 @@ function stripSceneCallbacksCached(node: any): SerializableSceneNode | null {
 
   const rawChildren = Array.isArray(node.children) ? node.children : null;
   const children: SerializableSceneNode[] = [];
+  let hasSpring = Boolean(node.spring);
   if (rawChildren) {
     for (let i = 0; i < rawChildren.length; i++) {
       const stripped = stripSceneCallbacksCached(rawChildren[i]);
-      if (stripped !== null) children.push(stripped);
+      if (stripped !== null) {
+        children.push(stripped);
+        if (!hasSpring && subtreeHasSpringCache.get(stripped)) {
+          hasSpring = true;
+        }
+      }
     }
   }
 
@@ -410,6 +418,8 @@ function stripSceneCallbacksCached(node: any): SerializableSceneNode | null {
 
   strippedNodeCache.set(node, out);
   strippedNodeCache.set(out, out);
+  subtreeHasSpringCache.set(node, hasSpring);
+  subtreeHasSpringCache.set(out, hasSpring);
   return out;
 }
 
@@ -429,7 +439,7 @@ function encodeTestIdSegment(testID: string): string {
   return `~${testID}`;
 }
 
-function childSegments(children: SerializableSceneNode[], scheme: ScenePathScheme): string[] {
+function childSegments(children: ArrayLike<{ testID?: string }>, scheme: ScenePathScheme): string[] {
   const len = children.length;
   if (len === 0) return [];
   if (scheme === 'positional') {
@@ -668,14 +678,18 @@ function flatNodeEqual(a: FlatNode, b: FlatNode): boolean {
   );
 }
 
-/**
- * Merges contained and overlapping damage rects. Two overlapping rects are
- * replaced by their union only when the union repaints no more area than the
- * two rects painted separately (so L-shaped neighbours are kept apart).
- */
-function mergeDamageRects(rects: Rect[]): Rect[] {
+const MERGE_DAMAGE_SMALL_THRESHOLD = 16;
+
+interface WorkRect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  area: number;
+}
+
+function mergeDamageRectsSmall(rects: Rect[]): Rect[] {
   const len = rects.length;
-  if (len === 0) return [];
   const out: Rect[] = [];
   for (let rIdx = 0; rIdx < len; rIdx++) {
     const r = rects[rIdx];
@@ -738,6 +752,776 @@ function mergeDamageRects(rects: Rect[]): Rect[] {
   return out;
 }
 
+/**
+ * Merges contained and overlapping damage rects. Two overlapping rects are
+ * replaced by their union only when the union repaints no more area than the
+ * two rects painted separately (so L-shaped neighbours are kept apart).
+ *
+ * Uses a fast direct path for small arrays (<= 16 rects) and a y-sorted
+ * sweep-line active-window merger in O(N log N) for larger frames.
+ */
+export function mergeDamageRects(rects: Rect[]): Rect[] {
+  const len = rects.length;
+  if (len === 0) return [];
+  if (len <= MERGE_DAMAGE_SMALL_THRESHOLD) {
+    return mergeDamageRectsSmall(rects);
+  }
+
+  const sorted: WorkRect[] = [];
+  for (let i = 0; i < len; i++) {
+    const r = rects[i];
+    if (r.width <= 0 || r.height <= 0) continue;
+    sorted.push({
+      x1: r.x,
+      y1: r.y,
+      x2: r.x + r.width,
+      y2: r.y + r.height,
+      area: r.width * r.height,
+    });
+  }
+  const n = sorted.length;
+  if (n === 0) return [];
+  if (n <= MERGE_DAMAGE_SMALL_THRESHOLD) {
+    return mergeDamageRectsSmall(rects);
+  }
+
+  sorted.sort((a, b) => (a.y1 !== b.y1 ? a.y1 - b.y1 : a.x1 - b.x1));
+
+  const out: Rect[] = [];
+  const active: WorkRect[] = [];
+  let maxRetiredY2 = -Infinity;
+
+  for (let rIdx = 0; rIdx < n; rIdx++) {
+    const cur = sorted[rIdx];
+    let cx1 = cur.x1;
+    let cy1 = cur.y1;
+    let cx2 = cur.x2;
+    let cy2 = cur.y2;
+    let cArea = cur.area;
+    const origY1 = cy1;
+
+    // Retire active rects strictly above cur.y1 (a.y2 <= cur.y1)
+    let write = 0;
+    for (let i = 0; i < active.length; i++) {
+      const a = active[i];
+      if (a.y2 <= cy1) {
+        out.push({ x: a.x1, y: a.y1, width: a.x2 - a.x1, height: a.y2 - a.y1 });
+        if (a.y2 > maxRetiredY2) maxRetiredY2 = a.y2;
+      } else {
+        active[write++] = a;
+      }
+    }
+    active.length = write;
+
+    let contained = false;
+    let merged = true;
+    while (merged) {
+      merged = false;
+      for (let i = 0; i < active.length; i++) {
+        const other = active[i];
+        const ox1 = other.x1;
+        const oy1 = other.y1;
+        const ox2 = other.x2;
+        const oy2 = other.y2;
+        // Fast non-overlap reject
+        if (cx2 <= ox1 || ox2 <= cx1 || cy2 <= oy1 || oy2 <= cy1) continue;
+        // Current fully contained in other -> discard current
+        if (cx1 >= ox1 && cy1 >= oy1 && cx2 <= ox2 && cy2 <= oy2) {
+          contained = true;
+          merged = false;
+          break;
+        }
+        // Other fully contained in current -> drop other without expanding current
+        if (ox1 >= cx1 && oy1 >= cy1 && ox2 <= cx2 && oy2 <= cy2) {
+          const last = active.length - 1;
+          if (i !== last) active[i] = active[last];
+          active.pop();
+          i--;
+          continue;
+        }
+        const ux1 = cx1 < ox1 ? cx1 : ox1;
+        const uy1 = cy1 < oy1 ? cy1 : oy1;
+        const ux2 = cx2 > ox2 ? cx2 : ox2;
+        const uy2 = cy2 > oy2 ? cy2 : oy2;
+        const uArea = (ux2 - ux1) * (uy2 - uy1);
+        if (uArea <= cArea + other.area) {
+          const last = active.length - 1;
+          if (i !== last) active[i] = active[last];
+          active.pop();
+          cx1 = ux1;
+          cy1 = uy1;
+          cx2 = ux2;
+          cy2 = uy2;
+          cArea = uArea;
+          merged = true;
+          break;
+        }
+      }
+
+      // Corner case: if a merge with a tall active rect lowered cy1 below origY1
+      // and into retired y-range, check retired rects so no merge/containment is missed.
+      if (!merged && !contained && cy1 < origY1 && cy1 < maxRetiredY2) {
+        for (let i = out.length - 1; i >= 0; i--) {
+          const other = out[i];
+          const ox1 = other.x;
+          const oy1 = other.y;
+          const ox2 = ox1 + other.width;
+          const oy2 = oy1 + other.height;
+          if (cx2 <= ox1 || ox2 <= cx1 || cy2 <= oy1 || oy2 <= cy1) continue;
+          if (cx1 >= ox1 && cy1 >= oy1 && cx2 <= ox2 && cy2 <= oy2) {
+            contained = true;
+            merged = false;
+            break;
+          }
+          if (ox1 >= cx1 && oy1 >= cy1 && ox2 <= cx2 && oy2 <= cy2) {
+            const last = out.length - 1;
+            if (i !== last) out[i] = out[last];
+            out.pop();
+            continue;
+          }
+          const ux1 = cx1 < ox1 ? cx1 : ox1;
+          const uy1 = cy1 < oy1 ? cy1 : oy1;
+          const ux2 = cx2 > ox2 ? cx2 : ox2;
+          const uy2 = cy2 > oy2 ? cy2 : oy2;
+          const uArea = (ux2 - ux1) * (uy2 - uy1);
+          const oArea = other.width * other.height;
+          if (uArea <= cArea + oArea) {
+            const last = out.length - 1;
+            if (i !== last) out[i] = out[last];
+            out.pop();
+            cx1 = ux1;
+            cy1 = uy1;
+            cx2 = ux2;
+            cy2 = uy2;
+            cArea = uArea;
+            merged = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!contained) {
+      cur.x1 = cx1;
+      cur.y1 = cy1;
+      cur.x2 = cx2;
+      cur.y2 = cy2;
+      cur.area = cArea;
+      active.push(cur);
+    }
+  }
+
+  for (let i = 0; i < active.length; i++) {
+    const a = active[i];
+    out.push({ x: a.x1, y: a.y1, width: a.x2 - a.x1, height: a.y2 - a.y1 });
+  }
+  return out;
+}
+
+function isIdentityMatrix(m: AffineMatrix2D): boolean {
+  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 && m[4] === 1 && m[5] === 0;
+}
+
+function affineMatricesEqual(a: AffineMatrix2D | null, b: AffineMatrix2D | null): boolean {
+  if (a === b) return true;
+  if (a === null) return isIdentityMatrix(b!);
+  if (b === null) return isIdentityMatrix(a);
+  return (
+    a[0] === b[0] &&
+    a[1] === b[1] &&
+    a[2] === b[2] &&
+    a[3] === b[3] &&
+    a[4] === b[4] &&
+    a[5] === b[5]
+  );
+}
+
+function subtreeHasSpring(node: any): boolean {
+  if (!node || typeof node !== 'object') return false;
+  if (node.spring) return true;
+  const rawChildren = node.children;
+  if (!Array.isArray(rawChildren) || rawChildren.length === 0) return false;
+  const cached = subtreeHasSpringCache.get(node);
+  if (cached !== undefined) return cached;
+  let has = false;
+  for (let i = 0; i < rawChildren.length; i++) {
+    if (subtreeHasSpring(rawChildren[i])) {
+      has = true;
+      break;
+    }
+  }
+  subtreeHasSpringCache.set(node, has);
+  return has;
+}
+
+function getValidChildren(raw: any): any[] {
+  const rawChildren = raw.children;
+  if (!Array.isArray(rawChildren) || rawChildren.length === 0) return EMPTY_CHILDREN;
+  for (let i = 0; i < rawChildren.length; i++) {
+    const c = rawChildren[i];
+    if (!c || typeof c !== 'object') {
+      const filtered: any[] = [];
+      for (let j = 0; j < rawChildren.length; j++) {
+        const item = rawChildren[j];
+        if (item && typeof item === 'object') filtered.push(item);
+      }
+      return filtered;
+    }
+  }
+  return rawChildren;
+}
+
+function toFlatNodeFromRaw(
+  raw: any,
+  validChildren: any[],
+  scheme: ScenePathScheme,
+  reusableChildKeys?: string[]
+): FlatNode {
+  const cache = scheme === 'keyed' ? keyedFlatNodeCache : positionalFlatNodeCache;
+  const cached = cache.get(raw);
+  if (cached !== undefined) return cached;
+
+  const stripped = strippedNodeCache.get(raw);
+  if (stripped !== undefined) {
+    const flat = toFlatNode(stripped, scheme);
+    cache.set(raw, flat);
+    return flat;
+  }
+
+  const flat: FlatNode = {
+    type: String(raw.type ?? 'View'),
+    childCount: validChildren.length,
+  };
+  if (scheme === 'keyed') {
+    flat.childKeys = reusableChildKeys ?? childSegments(validChildren, 'keyed');
+  }
+  if (raw.testID !== undefined) flat.testID = raw.testID;
+  if (raw.text !== undefined) flat.text = raw.text;
+  if (raw.placeholder !== undefined) flat.placeholder = raw.placeholder;
+  if (raw.accessibilityLabel !== undefined) flat.accessibilityLabel = raw.accessibilityLabel;
+  if (raw.accessibilityRole !== undefined) flat.accessibilityRole = raw.accessibilityRole;
+  if (raw.scrollOffset !== undefined) flat.scrollOffset = raw.scrollOffset;
+  if (raw.focused !== undefined) flat.focused = Boolean(raw.focused);
+  if (raw.selectionStart !== undefined) flat.selectionStart = raw.selectionStart;
+  if (raw.selectionEnd !== undefined) flat.selectionEnd = raw.selectionEnd;
+  if (raw.caretVisible !== undefined) flat.caretVisible = Boolean(raw.caretVisible);
+  if (raw.composingText !== undefined) flat.composingText = raw.composingText;
+  if (raw.style !== undefined) flat.style = { ...raw.style };
+  if (raw.spring !== undefined) {
+    flat.spring = typeof raw.spring === 'object' ? { ...raw.spring } : Boolean(raw.spring);
+  }
+  if (raw.glass !== undefined) {
+    flat.glass = typeof raw.glass === 'object' ? { ...raw.glass } : Boolean(raw.glass);
+  }
+  if (raw.modelRect) {
+    const r = raw.modelRect;
+    flat.modelRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (raw.presentationRect) {
+    const r = raw.presentationRect;
+    flat.presentationRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (raw.presentationTransform) {
+    const t = raw.presentationTransform;
+    flat.presentationTransform = {
+      translateX: t.translateX,
+      translateY: t.translateY,
+      scale: t.scale,
+      opacity: t.opacity,
+    };
+  }
+
+  cache.set(raw, flat);
+  return flat;
+}
+
+function getVisualRectFast(raw: any, parentMatrix: AffineMatrix2D | null): Rect | null {
+  if (!raw.presentationRect && !raw.modelRect) return null;
+  if (parentMatrix === null) {
+    let vr = selfVisualRectCache.get(raw);
+    if (vr === undefined) {
+      vr = getVisualRectWithAncestors(raw, null);
+      selfVisualRectCache.set(raw, vr);
+    }
+    return vr;
+  }
+  return getVisualRectWithAncestors(raw, parentMatrix);
+}
+
+function collectSpringsForNode(
+  prevFlat: FlatNode | undefined,
+  nextFlat: FlatNode,
+  positionalPath: string,
+  springs: SpringDescriptor[],
+  springStates: EncodeDiffOptions['springStates']
+): boolean {
+  let movingAny = false;
+  const cfg =
+    typeof nextFlat.spring === 'object'
+      ? { ...DEFAULT_SPRING_VALUES, ...nextFlat.spring }
+      : DEFAULT_SPRING_VALUES;
+  const keyBase = nextFlat.testID ?? positionalPath;
+
+  for (let pIdx = 0; pIdx < ANIM_PROPS.length; pIdx++) {
+    const prop = ANIM_PROPS[pIdx];
+    const prevVal = prevFlat?.presentationTransform?.[prop];
+    const nextVal = nextFlat.presentationTransform?.[prop];
+    const targetStyleVal =
+      (nextFlat.style?.[prop] as number | undefined) ??
+      (prop === 'scale' || prop === 'opacity' ? 1 : 0);
+
+    const springState = springStates?.get(`${keyBase}:${prop}`);
+    const velocity = springState?.velocity ?? 0;
+    const moving =
+      (prevVal !== undefined && nextVal !== undefined && Math.abs(nextVal - prevVal) > 0.0005) ||
+      (nextVal !== undefined && Math.abs(nextVal - targetStyleVal) > cfg.precision) ||
+      Math.abs(velocity) > cfg.precision;
+
+    if (moving) {
+      movingAny = true;
+      springs.push({
+        nodeKey: keyBase,
+        property: prop,
+        from: prevVal ?? nextVal ?? targetStyleVal,
+        to: targetStyleVal,
+        velocity: Math.round(velocity * 1000) / 1000,
+        stiffness: cfg.stiffness,
+        damping: cfg.damping,
+        mass: cfg.mass,
+        precision: cfg.precision,
+      });
+    }
+  }
+  return movingAny;
+}
+
+function walkSpringsOnly(
+  node: any,
+  scheme: ScenePathScheme,
+  positionalPath: string,
+  springs: SpringDescriptor[],
+  springStates: EncodeDiffOptions['springStates']
+): boolean {
+  let inMotion = false;
+  const children = getValidChildren(node);
+  if (node.spring) {
+    const flat = toFlatNodeFromRaw(node, children, scheme);
+    if (collectSpringsForNode(flat, flat, positionalPath, springs, springStates)) {
+      inMotion = true;
+    }
+  }
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (subtreeHasSpring(child)) {
+      if (walkSpringsOnly(child, scheme, `${positionalPath}.${i}`, springs, springStates)) {
+        inMotion = true;
+      }
+    }
+  }
+  return inMotion;
+}
+
+function emitAddedSubtree(
+  nextRaw: any,
+  scheme: ScenePathScheme,
+  path: string,
+  positionalPath: string,
+  nextParentMatrix: AffineMatrix2D | null,
+  upserts: SceneNodePatch[],
+  springs: SpringDescriptor[],
+  rawDamage: Rect[],
+  springStates: EncodeDiffOptions['springStates']
+): boolean {
+  let inMotion = false;
+  const nextChildren = getValidChildren(nextRaw);
+  const nextFlat = toFlatNodeFromRaw(nextRaw, nextChildren, scheme);
+  upserts.push({ op: 'upsert', path, node: nextFlat });
+
+  const nextRect = getVisualRectFast(nextRaw, nextParentMatrix);
+  if (nextRect) rawDamage.push(nextRect);
+
+  if (nextFlat.spring) {
+    if (collectSpringsForNode(undefined, nextFlat, positionalPath, springs, springStates)) {
+      inMotion = true;
+    }
+  }
+
+  const len = nextChildren.length;
+  if (len === 0) return inMotion;
+
+  const nextChildMatrix = composeNodeTransform(nextRaw, nextParentMatrix);
+  const childKeys = nextFlat.childKeys;
+  const trackPos = scheme === 'keyed';
+  for (let i = 0; i < len; i++) {
+    const seg = childKeys ? childKeys[i] : String(i);
+    const childPath = `${path}.${seg}`;
+    const childPos = trackPos ? `${positionalPath}.${i}` : childPath;
+    if (
+      emitAddedSubtree(
+        nextChildren[i],
+        scheme,
+        childPath,
+        childPos,
+        nextChildMatrix,
+        upserts,
+        springs,
+        rawDamage,
+        springStates
+      )
+    ) {
+      inMotion = true;
+    }
+  }
+  return inMotion;
+}
+
+function emitRemovedSubtree(
+  prevRaw: any,
+  scheme: ScenePathScheme,
+  path: string,
+  prevParentMatrix: AffineMatrix2D | null,
+  removals: SceneNodePatch[],
+  rawDamage: Rect[]
+): void {
+  removals.push({ op: 'remove', path });
+  const prevRect = getVisualRectFast(prevRaw, prevParentMatrix);
+  if (prevRect) rawDamage.push(prevRect);
+
+  const prevChildren = getValidChildren(prevRaw);
+  const len = prevChildren.length;
+  if (len === 0) return;
+
+  const prevChildMatrix = composeNodeTransform(prevRaw, prevParentMatrix);
+  const childKeys =
+    scheme === 'keyed' ? toFlatNodeFromRaw(prevRaw, prevChildren, scheme).childKeys : undefined;
+  for (let i = 0; i < len; i++) {
+    const seg = childKeys ? childKeys[i] : String(i);
+    emitRemovedSubtree(
+      prevChildren[i],
+      scheme,
+      `${path}.${seg}`,
+      prevChildMatrix,
+      removals,
+      rawDamage
+    );
+  }
+}
+
+function diffNodes(
+  prevRaw: any,
+  nextRaw: any,
+  scheme: ScenePathScheme,
+  path: string,
+  positionalPath: string,
+  prevParentMatrix: AffineMatrix2D | null,
+  nextParentMatrix: AffineMatrix2D | null,
+  upserts: SceneNodePatch[],
+  removals: SceneNodePatch[],
+  springs: SpringDescriptor[],
+  rawDamage: Rect[],
+  springStates: EncodeDiffOptions['springStates']
+): boolean {
+  // Fast reference-pruned short-circuit for structurally shared subtrees
+  if (prevRaw === nextRaw) {
+    if (affineMatricesEqual(prevParentMatrix, nextParentMatrix)) {
+      if (!subtreeHasSpring(nextRaw)) return false;
+      return walkSpringsOnly(nextRaw, scheme, positionalPath, springs, springStates);
+    }
+
+    // Same node reference, but an ancestor transform changed -> emit damage rects (no upsert patch)
+    let inMotion = false;
+    const prevRect = getVisualRectFast(prevRaw, prevParentMatrix);
+    const nextRect = getVisualRectFast(nextRaw, nextParentMatrix);
+    if (!rectEqual(prevRect, nextRect)) {
+      if (nextRect) rawDamage.push(nextRect);
+      if (prevRect) rawDamage.push(prevRect);
+    }
+    const children = getValidChildren(nextRaw);
+    if (nextRaw.spring) {
+      const flat = toFlatNodeFromRaw(nextRaw, children, scheme);
+      if (collectSpringsForNode(flat, flat, positionalPath, springs, springStates)) {
+        inMotion = true;
+      }
+    }
+    if (children.length > 0) {
+      const prevChildMatrix = composeNodeTransform(prevRaw, prevParentMatrix);
+      const nextChildMatrix = composeNodeTransform(nextRaw, nextParentMatrix);
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        const childPos = subtreeHasSpring(child) ? `${positionalPath}.${i}` : positionalPath;
+        if (
+          diffNodes(
+            child,
+            child,
+            scheme,
+            path,
+            childPos,
+            prevChildMatrix,
+            nextChildMatrix,
+            upserts,
+            removals,
+            springs,
+            rawDamage,
+            springStates
+          )
+        ) {
+          inMotion = true;
+        }
+      }
+    }
+    return inMotion;
+  }
+
+  let inMotion = false;
+  const prevChildren = getValidChildren(prevRaw);
+  const nextChildren = getValidChildren(nextRaw);
+  const prevFlat = toFlatNodeFromRaw(prevRaw, prevChildren, scheme);
+
+  // Reuse prevFlat.childKeys when all direct children have identical testIDs in order
+  let reusableChildKeys: string[] | undefined;
+  if (
+    scheme === 'keyed' &&
+    prevFlat.childKeys !== undefined &&
+    !keyedFlatNodeCache.has(nextRaw) &&
+    prevChildren.length === nextChildren.length
+  ) {
+    if (prevChildren === nextChildren) {
+      reusableChildKeys = prevFlat.childKeys;
+    } else {
+      let allSameTestId = true;
+      for (let i = 0; i < prevChildren.length; i++) {
+        const pc = prevChildren[i];
+        const nc = nextChildren[i];
+        if (pc !== nc && pc.testID !== nc.testID) {
+          allSameTestId = false;
+          break;
+        }
+      }
+      if (allSameTestId) {
+        reusableChildKeys = prevFlat.childKeys;
+      }
+    }
+  }
+
+  const nextFlat = toFlatNodeFromRaw(nextRaw, nextChildren, scheme, reusableChildKeys);
+  const changed = !flatNodeEqual(prevFlat, nextFlat);
+  const prevRect = getVisualRectFast(prevRaw, prevParentMatrix);
+  const nextRect = getVisualRectFast(nextRaw, nextParentMatrix);
+  const movedByAncestor = !changed && !rectEqual(prevRect, nextRect);
+
+  if (changed) {
+    upserts.push({ op: 'upsert', path, node: nextFlat });
+    if (prevFlat.scrollOffset !== nextFlat.scrollOffset) {
+      inMotion = true;
+    }
+  }
+  if (changed || movedByAncestor) {
+    if (nextRect) rawDamage.push(nextRect);
+    if (prevRect && !rectEqual(prevRect, nextRect)) rawDamage.push(prevRect);
+  }
+  if (nextFlat.spring) {
+    if (collectSpringsForNode(prevFlat, nextFlat, positionalPath, springs, springStates)) {
+      inMotion = true;
+    }
+  }
+
+  const prevLen = prevChildren.length;
+  const nextLen = nextChildren.length;
+  if (prevLen === 0 && nextLen === 0) return inMotion;
+
+  const prevChildMatrix = composeNodeTransform(prevRaw, prevParentMatrix);
+  const nextChildMatrix = composeNodeTransform(nextRaw, nextParentMatrix);
+  const sameChildMatrix = affineMatricesEqual(prevChildMatrix, nextChildMatrix);
+
+  if (prevChildren === nextChildren) {
+    if (sameChildMatrix) {
+      for (let i = 0; i < nextLen; i++) {
+        const child = nextChildren[i];
+        if (subtreeHasSpring(child)) {
+          if (walkSpringsOnly(child, scheme, `${positionalPath}.${i}`, springs, springStates)) {
+            inMotion = true;
+          }
+        }
+      }
+      return inMotion;
+    }
+    for (let i = 0; i < nextLen; i++) {
+      const child = nextChildren[i];
+      const childPos = subtreeHasSpring(child) ? `${positionalPath}.${i}` : positionalPath;
+      if (
+        diffNodes(
+          child,
+          child,
+          scheme,
+          path,
+          childPos,
+          prevChildMatrix,
+          nextChildMatrix,
+          upserts,
+          removals,
+          springs,
+          rawDamage,
+          springStates
+        )
+      ) {
+        inMotion = true;
+      }
+    }
+    return inMotion;
+  }
+
+  if (scheme === 'positional') {
+    const minLen = prevLen < nextLen ? prevLen : nextLen;
+    for (let i = 0; i < minLen; i++) {
+      const pc = prevChildren[i];
+      const nc = nextChildren[i];
+      if (pc === nc && sameChildMatrix && !subtreeHasSpring(nc)) continue;
+      const childPath = `${path}.${i}`;
+      if (
+        diffNodes(
+          pc,
+          nc,
+          scheme,
+          childPath,
+          childPath,
+          prevChildMatrix,
+          nextChildMatrix,
+          upserts,
+          removals,
+          springs,
+          rawDamage,
+          springStates
+        )
+      ) {
+        inMotion = true;
+      }
+    }
+    for (let i = minLen; i < nextLen; i++) {
+      const childPath = `${path}.${i}`;
+      if (
+        emitAddedSubtree(
+          nextChildren[i],
+          scheme,
+          childPath,
+          childPath,
+          nextChildMatrix,
+          upserts,
+          springs,
+          rawDamage,
+          springStates
+        )
+      ) {
+        inMotion = true;
+      }
+    }
+    for (let i = minLen; i < prevLen; i++) {
+      emitRemovedSubtree(
+        prevChildren[i],
+        scheme,
+        `${path}.${i}`,
+        prevChildMatrix,
+        removals,
+        rawDamage
+      );
+    }
+    return inMotion;
+  }
+
+  // Keyed path scheme
+  const prevKeys = prevFlat.childKeys!;
+  const nextKeys = nextFlat.childKeys!;
+
+  if (prevKeys === nextKeys) {
+    for (let i = 0; i < nextLen; i++) {
+      const pc = prevChildren[i];
+      const nc = nextChildren[i];
+      if (pc === nc && sameChildMatrix && !subtreeHasSpring(nc)) continue;
+      const childPath = `${path}.${nextKeys[i]}`;
+      const childPos = `${positionalPath}.${i}`;
+      if (
+        diffNodes(
+          pc,
+          nc,
+          scheme,
+          childPath,
+          childPos,
+          prevChildMatrix,
+          nextChildMatrix,
+          upserts,
+          removals,
+          springs,
+          rawDamage,
+          springStates
+        )
+      ) {
+        inMotion = true;
+      }
+    }
+    return inMotion;
+  }
+
+  const prevByKey = new Map<string, any>();
+  for (let i = 0; i < prevLen; i++) {
+    prevByKey.set(prevKeys[i], prevChildren[i]);
+  }
+
+  for (let i = 0; i < nextLen; i++) {
+    const seg = nextKeys[i];
+    const nc = nextChildren[i];
+    const pc = prevByKey.get(seg);
+    if (pc !== undefined) {
+      prevByKey.delete(seg);
+      if (pc === nc && sameChildMatrix && !subtreeHasSpring(nc)) continue;
+      const childPath = `${path}.${seg}`;
+      const childPos = `${positionalPath}.${i}`;
+      if (
+        diffNodes(
+          pc,
+          nc,
+          scheme,
+          childPath,
+          childPos,
+          prevChildMatrix,
+          nextChildMatrix,
+          upserts,
+          removals,
+          springs,
+          rawDamage,
+          springStates
+        )
+      ) {
+        inMotion = true;
+      }
+    } else {
+      const childPath = `${path}.${seg}`;
+      const childPos = `${positionalPath}.${i}`;
+      if (
+        emitAddedSubtree(
+          nc,
+          scheme,
+          childPath,
+          childPos,
+          nextChildMatrix,
+          upserts,
+          springs,
+          rawDamage,
+          springStates
+        )
+      ) {
+        inMotion = true;
+      }
+    }
+  }
+
+  if (prevByKey.size > 0) {
+    for (const [seg, pc] of prevByKey.entries()) {
+      emitRemovedSubtree(pc, scheme, `${path}.${seg}`, prevChildMatrix, removals, rawDamage);
+    }
+  }
+
+  return inMotion;
+}
+
 export interface EncodeDiffOptions {
   seq: number;
   frameNumber: number;
@@ -777,6 +1561,59 @@ export function encodeSceneDiff(
       patches: [],
       springs: [],
       damageRects: [],
+      ...(options.accessibilityTree !== undefined
+        ? { accessibilityTree: options.accessibilityTree }
+        : {}),
+    };
+  }
+
+  // Fast recursive reference-pruned tree diff when both prevRaw and nextRaw are present
+  if (
+    !options.forceKeyframe &&
+    prevRaw != null &&
+    typeof prevRaw === 'object' &&
+    nextRaw != null &&
+    typeof nextRaw === 'object'
+  ) {
+    const patches: SceneNodePatch[] = [];
+    const removals: SceneNodePatch[] = [];
+    const springs: SpringDescriptor[] = [];
+    const rawDamage: Rect[] = [];
+
+    const inMotion = diffNodes(
+      prevRaw,
+      nextRaw,
+      pathScheme,
+      '0',
+      '0',
+      null,
+      null,
+      patches,
+      removals,
+      springs,
+      rawDamage,
+      options.springStates
+    );
+
+    if (removals.length > 0) {
+      for (let i = 0; i < removals.length; i++) {
+        patches.push(removals[i]);
+      }
+    }
+
+    return {
+      type: 'scene_diff',
+      seq: options.seq,
+      frameNumber: options.frameNumber,
+      displayTimestampMs: options.displayTimestampMs,
+      sentAtMs: options.sentAtMs ?? Date.now(),
+      sceneHash: options.sceneHash,
+      isKeyframe: false,
+      inMotion,
+      pathScheme,
+      patches,
+      springs,
+      damageRects: mergeDamageRects(rawDamage),
       ...(options.accessibilityTree !== undefined
         ? { accessibilityTree: options.accessibilityTree }
         : {}),
