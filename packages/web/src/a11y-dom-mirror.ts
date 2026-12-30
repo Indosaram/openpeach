@@ -70,6 +70,7 @@ export interface MirrorElementLike {
   removeAttribute?(name: string): void;
   appendChild(child: MirrorElementLike): MirrorElementLike;
   removeChild?(child: MirrorElementLike): MirrorElementLike;
+  insertBefore?(newNode: MirrorElementLike, referenceNode: MirrorElementLike | null): MirrorElementLike;
   addEventListener(type: string, listener: (event: any) => void): void;
   removeEventListener(type: string, listener: (event: any) => void): void;
   children?: ArrayLike<MirrorElementLike>;
@@ -173,6 +174,7 @@ interface NormalizedA11ySource {
   scrollOffsetX: number;
   scrollOffsetY: number;
   bounds: A11yBounds;
+  hasDeepContent: boolean;
   children: NormalizedA11ySource[];
 }
 
@@ -623,6 +625,24 @@ function normalizeTree(
     if (normalizedChild) children.push(normalizedChild);
   }
 
+  const selfDeepContent =
+    interactive ||
+    scrollable ||
+    tagName === 'h2' ||
+    tagName === 'a' ||
+    tagName === 'img' ||
+    Boolean(accessible && (label || testID || hint));
+
+  let hasDeepContent = selfDeepContent;
+  if (!hasDeepContent) {
+    for (let i = 0; i < children.length; i++) {
+      if (children[i]!.hasDeepContent) {
+        hasDeepContent = true;
+        break;
+      }
+    }
+  }
+
   return {
     nodeId,
     type: typeof node.type === 'string' && node.type ? node.type : 'Node',
@@ -653,6 +673,7 @@ function normalizeTree(
     scrollOffsetX,
     scrollOffsetY,
     bounds,
+    hasDeepContent,
     children,
   };
 }
@@ -669,10 +690,7 @@ function shouldIncludeInShallow(node: NormalizedA11ySource): boolean {
 }
 
 function shouldIncludeInDeep(node: NormalizedA11ySource): boolean {
-  if (node.interactive || node.scrollable) return true;
-  if (node.tagName === 'h2' || node.tagName === 'a' || node.tagName === 'img') return true;
-  if (node.accessible && (node.label || node.testID || node.hint)) return true;
-  return node.children.some((child) => shouldIncludeInDeep(child));
+  return node.hasDeepContent;
 }
 
 function mapAriaRole(node: NormalizedA11ySource): string {
@@ -703,6 +721,100 @@ function clearContainer(container: MirrorElementLike): void {
   }
   if (typeof container.innerHTML === 'string') {
     container.innerHTML = '';
+  }
+}
+
+interface MirroredActionRef {
+  nodeId: string;
+  testID: string | null;
+  role: string;
+  label: string | null;
+  bounds: A11yBounds;
+  tagName: NormalizedA11ySource['tagName'];
+  disabled: boolean;
+  interactive: boolean;
+  scrollable: boolean;
+  centerX: number;
+  centerY: number;
+  lastScrollLeft: number;
+  lastScrollTop: number;
+  applyingScroll: boolean;
+}
+
+interface MirroredRecord {
+  key: string;
+  el: MirrorElementLike;
+  tagName: NormalizedA11ySource['tagName'];
+  parentEl: MirrorElementLike | null;
+  lastNodeId: string | null;
+  lastNodeType: string | null;
+  lastRole: string | null;
+  lastTestId: string | null;
+  lastLabel: string | null;
+  lastHint: string | null;
+  lastValueNow: number | null;
+  lastValueMin: number | null;
+  lastValueMax: number | null;
+  lastValueText: string | null;
+  lastChecked: boolean | 'mixed' | null;
+  lastDisabled: boolean;
+  lastSelected: boolean | null;
+  lastExpanded: boolean | null;
+  lastBusy: boolean | null;
+  lastPlaceholder: string | null;
+  lastAlt: string | null;
+  lastScrollable: boolean;
+  lastText: string | null;
+  lastValue: string | undefined;
+  lastInputAttrValue: string | null;
+  lastInputMin: string | null;
+  lastInputMax: string | null;
+  lastType: string | undefined;
+  lastTabIndex: number | undefined;
+  lastRelX: number;
+  lastRelY: number;
+  lastWidth: number;
+  lastHeight: number;
+  spacerEl: MirrorElementLike | null;
+  spacerWidth: number;
+  spacerHeight: number;
+  actionRef: MirroredActionRef;
+  cleanup: () => void;
+  clickCleanup: (() => void) | null;
+  scrollCleanup: (() => void) | null;
+}
+
+interface PendingScrollSync {
+  record: MirroredRecord;
+  node: NormalizedA11ySource;
+  force: boolean;
+}
+
+function allocateRecordKey(
+  baseId: string,
+  frameKeyCounts: Map<string, number>,
+  seenKeys: Set<string>
+): string {
+  let count = frameKeyCounts.get(baseId) ?? 0;
+  let key = count === 0 ? baseId : `${baseId}#${count}`;
+  while (seenKeys.has(key)) {
+    count += 1;
+    key = `${baseId}#${count}`;
+  }
+  frameKeyCounts.set(baseId, count + 1);
+  seenKeys.add(key);
+  return key;
+}
+
+function patchOptionalAttr(
+  el: MirrorElementLike,
+  name: string,
+  nextVal: string | null
+): void {
+  if (nextVal === null) {
+    el.removeAttribute?.(name);
+  } else {
+    el.setAttribute(name, nextVal);
   }
 }
 
@@ -744,7 +856,10 @@ export function createA11yDomMirror(
   let throttleTimer: ReturnType<typeof setTimeout> | null = null;
   let mirroredCount = 0;
   let snapshotNodes: A11yMirroredNodeSnapshot[] = [];
-  const detachCallbacks: Array<() => void> = [];
+  const recordsByKey = new Map<string, MirroredRecord>();
+  let lastContainerMode: A11yMirrorMode | null = null;
+  let lastContainerDepth: A11yMirrorDepth | null = null;
+  let containerPositionInitialized = false;
 
   function cancelPendingTimer(): void {
     if (throttleTimer !== null) {
@@ -755,15 +870,28 @@ export function createA11yDomMirror(
     pendingScene = null;
   }
 
-  function teardownMirroredElements(): void {
-    for (const detach of detachCallbacks) {
+  function destroyRecord(record: MirroredRecord, detachFromParent: boolean): void {
+    try {
+      record.cleanup();
+    } catch {
+      // Ignore teardown listener failures
+    }
+    if (detachFromParent && record.parentEl) {
       try {
-        detach();
+        record.parentEl.removeChild?.(record.el);
       } catch {
-        // Ignore teardown listener failures
+        // Ignore DOM detach failures
       }
     }
-    detachCallbacks.length = 0;
+    record.parentEl = null;
+    record.spacerEl = null;
+  }
+
+  function teardownMirroredElements(): void {
+    for (const record of recordsByKey.values()) {
+      destroyRecord(record, false);
+    }
+    recordsByKey.clear();
     clearContainer(container);
     mirroredCount = 0;
     snapshotNodes = [];
@@ -773,136 +901,80 @@ export function createA11yDomMirror(
     return mode === 'active' ? activeThrottleMs : delayedThrottleMs;
   }
 
-  function appendScrollSpacer(el: MirrorElementLike, node: NormalizedA11ySource): void {
-    if (
-      !node.scrollable ||
-      !doc ||
-      !((node.contentWidth && node.contentWidth > node.bounds.width) ||
-        (node.contentHeight && node.contentHeight > node.bounds.height))
-    ) {
-      return;
-    }
-    const spacer = doc.createElement('div');
-    spacer.setAttribute('aria-hidden', 'true');
-    spacer.setAttribute('data-a11y-scroll-spacer', 'true');
-    spacer.style.position = 'absolute';
-    spacer.style.left = '0px';
-    spacer.style.top = '0px';
-    spacer.style.width = `${Math.max(node.bounds.width, node.contentWidth ?? node.bounds.width)}px`;
-    spacer.style.height = `${Math.max(node.bounds.height, node.contentHeight ?? node.bounds.height)}px`;
-    spacer.style.pointerEvents = 'none';
-    el.appendChild(spacer);
+  function attachClickListener(record: MirroredRecord): void {
+    if (record.clickCleanup) return;
+    const { el, actionRef } = record;
+    const handler = (ev: any) => {
+      ev?.stopPropagation?.();
+      if (actionRef.tagName === 'a') ev?.preventDefault?.();
+      if (actionRef.disabled) return;
+      onAction({
+        nodeId: actionRef.nodeId,
+        testID: actionRef.testID,
+        role: actionRef.role,
+        label: actionRef.label,
+        bounds: { ...actionRef.bounds },
+        type: 'tap',
+        x: actionRef.centerX,
+        y: actionRef.centerY,
+        originalEvent: ev,
+      });
+    };
+    el.addEventListener('click', handler);
+    record.clickCleanup = () => el.removeEventListener('click', handler);
   }
 
-  function createDomElementForNode(
+  function attachScrollListener(record: MirroredRecord): void {
+    if (record.scrollCleanup) return;
+    const { el, actionRef } = record;
+    const handler = (ev: any) => {
+      if (actionRef.applyingScroll) return;
+      const target = ev?.target ?? el;
+      const scrollLeft = asFiniteNumber(target?.scrollLeft, 0);
+      const scrollTop = asFiniteNumber(target?.scrollTop, 0);
+      const deltaX = scrollLeft - actionRef.lastScrollLeft;
+      const deltaY = scrollTop - actionRef.lastScrollTop;
+      actionRef.lastScrollLeft = scrollLeft;
+      actionRef.lastScrollTop = scrollTop;
+      onAction({
+        nodeId: actionRef.nodeId,
+        testID: actionRef.testID,
+        role: actionRef.role,
+        label: actionRef.label,
+        bounds: { ...actionRef.bounds },
+        type: 'scroll',
+        scrollLeft,
+        scrollTop,
+        deltaX,
+        deltaY,
+        originalEvent: ev,
+      });
+    };
+    el.addEventListener('scroll', handler);
+    record.scrollCleanup = () => el.removeEventListener('scroll', handler);
+  }
+
+  function createMirroredRecord(
+    key: string,
     node: NormalizedA11ySource,
-    originX: number,
-    originY: number
-  ): {
-    el: MirrorElementLike;
-    snapshot: A11yMirroredNodeSnapshot;
-    applyScrollOffsets: () => void;
-  } {
+    ariaRole: string
+  ): MirroredRecord {
     if (!doc) {
       throw new Error('createA11yDomMirror requires a DOM document (global document or opts.document)');
     }
     const el = doc.createElement(node.tagName);
-    const ariaRole = mapAriaRole(node);
-    const relX = Math.round((node.bounds.x - originX) * 100) / 100;
-    const relY = Math.round((node.bounds.y - originY) * 100) / 100;
 
+    // Static attributes & styles set once per element lifetime
     el.setAttribute('data-a11y-mirror', 'true');
-    el.setAttribute('data-node-id', node.nodeId);
-    el.setAttribute('data-node-type', node.type);
-    el.setAttribute('role', ariaRole);
-    if (node.testID) el.setAttribute('data-testid', node.testID);
-    if (node.label) el.setAttribute('aria-label', node.label);
-    if (node.hint) {
-      el.setAttribute('aria-hint', node.hint);
-      el.setAttribute('aria-description', node.hint);
-    }
-    if (node.valueNow !== null) {
-      el.setAttribute('aria-valuenow', String(node.valueNow));
-    }
-    if (node.valueMin !== null) {
-      el.setAttribute('aria-valuemin', String(node.valueMin));
-    }
-    if (node.valueMax !== null) {
-      el.setAttribute('aria-valuemax', String(node.valueMax));
-    }
-    if (node.valueText !== null) {
-      el.setAttribute('aria-valuetext', node.valueText);
-    }
-    if (node.checked !== null) {
-      el.setAttribute('aria-checked', String(node.checked));
-    }
-    if (node.disabled) {
-      el.setAttribute('aria-disabled', 'true');
-    }
-    if (node.selected !== null) {
-      el.setAttribute('aria-selected', String(node.selected));
-    }
-    if (node.expanded !== null) {
-      el.setAttribute('aria-expanded', String(node.expanded));
-    }
-    if (node.busy !== null) {
-      el.setAttribute('aria-busy', String(node.busy));
-    }
-
     if (node.tagName === 'button') {
       el.setAttribute('type', 'button');
-      if (node.disabled) {
-        el.disabled = true;
-        el.setAttribute('disabled', '');
-      }
-      if (node.label) el.textContent = node.label;
     } else if (node.tagName === 'a') {
       el.setAttribute('href', '#');
-      if (node.label) el.textContent = node.label;
     } else if (node.tagName === 'h2') {
       el.setAttribute('aria-level', '2');
-      if (node.label) el.textContent = node.label;
-    } else if (node.tagName === 'img') {
-      el.setAttribute('alt', node.label ?? '');
-    } else if (node.tagName === 'input') {
-      const inputType = node.inputType ?? 'text';
-      el.setAttribute('type', inputType);
-      el.type = inputType;
-      if (inputType === 'range') {
-        if (node.valueMin !== null) el.setAttribute('min', String(node.valueMin));
-        if (node.valueMax !== null) el.setAttribute('max', String(node.valueMax));
-        if (node.valueNow !== null) {
-          el.value = String(node.valueNow);
-          el.setAttribute('value', String(node.valueNow));
-        }
-      } else {
-        const val = node.inputValue ?? '';
-        el.value = val;
-        el.setAttribute('value', val);
-        if (node.placeholder) el.setAttribute('placeholder', node.placeholder);
-      }
-      if (node.disabled) {
-        el.disabled = true;
-        el.setAttribute('disabled', '');
-      }
-    } else if (node.tagName === 'textarea') {
-      const val = node.inputValue ?? '';
-      el.value = val;
-      el.textContent = val;
-      if (node.placeholder) el.setAttribute('placeholder', node.placeholder);
-      if (node.disabled) {
-        el.disabled = true;
-        el.setAttribute('disabled', '');
-      }
-    } else if (node.tagName === 'span') {
-      if (node.label) el.textContent = node.label;
     }
 
     el.style.position = 'absolute';
-    el.style.left = `${relX}px`;
-    el.style.top = `${relY}px`;
-    el.style.width = `${node.bounds.width}px`;
-    el.style.height = `${node.bounds.height}px`;
     el.style.boxSizing = 'border-box';
     el.style.margin = '0';
     el.style.padding = '0';
@@ -910,82 +982,59 @@ export function createA11yDomMirror(
     el.style.background = 'transparent';
     el.style.color = 'transparent';
 
-    if (node.scrollable) {
-      el.setAttribute('data-scrollable', 'true');
-      el.setAttribute('tabindex', '0');
-      el.tabIndex = 0;
-      el.style.overflow = 'auto';
-    }
-
-    const baseInfo: A11yMirrorActionBase = {
+    const actionRef: MirroredActionRef = {
       nodeId: node.nodeId,
       testID: node.testID,
       role: ariaRole,
       label: node.label,
       bounds: { ...node.bounds },
-    };
-    const centerX = Math.round((node.bounds.x + node.bounds.width / 2) * 100) / 100;
-    const centerY = Math.round((node.bounds.y + node.bounds.height / 2) * 100) / 100;
-
-    let lastScrollLeft = node.scrollOffsetX;
-    let lastScrollTop = node.scrollOffsetY;
-    let applyingScroll = false;
-
-    const applyScrollOffsets = () => {
-      if (!node.scrollable) return;
-      applyingScroll = true;
-      try {
-        el.scrollLeft = node.scrollOffsetX;
-        el.scrollTop = node.scrollOffsetY;
-        lastScrollLeft = asFiniteNumber(el.scrollLeft, node.scrollOffsetX);
-        lastScrollTop = asFiniteNumber(el.scrollTop, node.scrollOffsetY);
-      } finally {
-        applyingScroll = false;
-      }
+      tagName: node.tagName,
+      disabled: node.disabled,
+      interactive: node.interactive,
+      scrollable: node.scrollable,
+      centerX: Math.round((node.bounds.x + node.bounds.width / 2) * 100) / 100,
+      centerY: Math.round((node.bounds.y + node.bounds.height / 2) * 100) / 100,
+      lastScrollLeft: node.scrollOffsetX,
+      lastScrollTop: node.scrollOffsetY,
+      applyingScroll: false,
     };
 
-    const addListener = (eventName: string, handler: (ev: any) => void) => {
+    const baseCleanups: Array<() => void> = [];
+    const addBaseListener = (eventName: string, handler: (ev: any) => void) => {
       el.addEventListener(eventName, handler);
-      detachCallbacks.push(() => el.removeEventListener(eventName, handler));
+      baseCleanups.push(() => el.removeEventListener(eventName, handler));
     };
-
-    if (node.interactive || node.tagName === 'button' || node.tagName === 'a') {
-      addListener('click', (ev: any) => {
-        ev?.stopPropagation?.();
-        if (node.tagName === 'a') ev?.preventDefault?.();
-        if (node.disabled) return;
-        onAction({
-          ...baseInfo,
-          type: 'tap',
-          x: centerX,
-          y: centerY,
-          originalEvent: ev,
-        });
-      });
-    }
 
     if (node.tagName === 'input' || node.tagName === 'textarea') {
-      addListener('input', (ev: any) => {
-        if (node.disabled) return;
+      addBaseListener('input', (ev: any) => {
+        if (actionRef.disabled) return;
         const target = ev?.target ?? el;
         const value = typeof target?.value === 'string' ? target.value : String(target?.value ?? '');
         onAction({
-          ...baseInfo,
+          nodeId: actionRef.nodeId,
+          testID: actionRef.testID,
+          role: actionRef.role,
+          label: actionRef.label,
+          bounds: { ...actionRef.bounds },
           type: 'type',
           value,
-          x: centerX,
-          y: centerY,
+          x: actionRef.centerX,
+          y: actionRef.centerY,
           originalEvent: ev,
         });
       });
     }
 
-    addListener('keydown', (ev: any) => {
+    addBaseListener('keydown', (ev: any) => {
       if (ev?.target && ev.target !== el) return;
       ev?.stopPropagation?.();
-      if (node.disabled) return;
+      if (actionRef.disabled) return;
       onAction({
-        ...baseInfo,
+        nodeId: actionRef.nodeId,
+        testID: actionRef.testID,
+        role: actionRef.role,
+        label: actionRef.label,
+        bounds: { ...actionRef.bounds },
         type: 'key',
         key: typeof ev?.key === 'string' ? ev.key : '',
         code: typeof ev?.code === 'string' ? ev.code : '',
@@ -997,39 +1046,435 @@ export function createA11yDomMirror(
       });
     });
 
-    if (node.scrollable) {
-      addListener('scroll', (ev: any) => {
-        if (applyingScroll) return;
-        const target = ev?.target ?? el;
-        const scrollLeft = asFiniteNumber(target?.scrollLeft, 0);
-        const scrollTop = asFiniteNumber(target?.scrollTop, 0);
-        const deltaX = scrollLeft - lastScrollLeft;
-        const deltaY = scrollTop - lastScrollTop;
-        lastScrollLeft = scrollLeft;
-        lastScrollTop = scrollTop;
-        onAction({
-          ...baseInfo,
-          type: 'scroll',
-          scrollLeft,
-          scrollTop,
-          deltaX,
-          deltaY,
-          originalEvent: ev,
-        });
-      });
-    }
-
-    addListener('focus', (ev: any) => {
+    addBaseListener('focus', (ev: any) => {
       onAction({
-        ...baseInfo,
+        nodeId: actionRef.nodeId,
+        testID: actionRef.testID,
+        role: actionRef.role,
+        label: actionRef.label,
+        bounds: { ...actionRef.bounds },
         type: 'focus',
-        x: centerX,
-        y: centerY,
+        x: actionRef.centerX,
+        y: actionRef.centerY,
         originalEvent: ev,
       });
     });
 
-    mirroredCount += 1;
+    const record: MirroredRecord = {
+      key,
+      el,
+      tagName: node.tagName,
+      parentEl: null,
+      lastNodeId: null,
+      lastNodeType: null,
+      lastRole: null,
+      lastTestId: null,
+      lastLabel: null,
+      lastHint: null,
+      lastValueNow: null,
+      lastValueMin: null,
+      lastValueMax: null,
+      lastValueText: null,
+      lastChecked: null,
+      lastDisabled: false,
+      lastSelected: null,
+      lastExpanded: null,
+      lastBusy: null,
+      lastPlaceholder: null,
+      lastAlt: null,
+      lastScrollable: false,
+      lastText: null,
+      lastValue: undefined,
+      lastInputAttrValue: null,
+      lastInputMin: null,
+      lastInputMax: null,
+      lastType: undefined,
+      lastTabIndex: undefined,
+      lastRelX: Number.NaN,
+      lastRelY: Number.NaN,
+      lastWidth: Number.NaN,
+      lastHeight: Number.NaN,
+      spacerEl: null,
+      spacerWidth: Number.NaN,
+      spacerHeight: Number.NaN,
+      actionRef,
+      cleanup: () => {
+        for (let i = 0; i < baseCleanups.length; i++) {
+          baseCleanups[i]!();
+        }
+        baseCleanups.length = 0;
+        if (record.clickCleanup) {
+          record.clickCleanup();
+          record.clickCleanup = null;
+        }
+        if (record.scrollCleanup) {
+          record.scrollCleanup();
+          record.scrollCleanup = null;
+        }
+      },
+      clickCleanup: null,
+      scrollCleanup: null,
+    };
+
+    return record;
+  }
+
+  function reconcileScrollSpacer(record: MirroredRecord, node: NormalizedA11ySource): boolean {
+    const needsSpacer = Boolean(
+      node.scrollable &&
+        doc &&
+        ((node.contentWidth && node.contentWidth > node.bounds.width) ||
+          (node.contentHeight && node.contentHeight > node.bounds.height))
+    );
+
+    if (!needsSpacer) {
+      if (record.spacerEl) {
+        record.el.removeChild?.(record.spacerEl);
+        record.spacerEl = null;
+        record.spacerWidth = Number.NaN;
+        record.spacerHeight = Number.NaN;
+        return true;
+      }
+      return false;
+    }
+
+    const widthNum = Math.max(node.bounds.width, node.contentWidth ?? node.bounds.width);
+    const heightNum = Math.max(node.bounds.height, node.contentHeight ?? node.bounds.height);
+
+    if (!record.spacerEl) {
+      const spacer = doc!.createElement('div');
+      spacer.setAttribute('aria-hidden', 'true');
+      spacer.setAttribute('data-a11y-scroll-spacer', 'true');
+      spacer.style.position = 'absolute';
+      spacer.style.left = '0px';
+      spacer.style.top = '0px';
+      spacer.style.width = `${widthNum}px`;
+      spacer.style.height = `${heightNum}px`;
+      spacer.style.pointerEvents = 'none';
+      record.spacerEl = spacer;
+      record.spacerWidth = widthNum;
+      record.spacerHeight = heightNum;
+      return true;
+    }
+
+    let changed = false;
+    if (record.spacerWidth !== widthNum) {
+      record.spacerEl.style.width = `${widthNum}px`;
+      record.spacerWidth = widthNum;
+      changed = true;
+    }
+    if (record.spacerHeight !== heightNum) {
+      record.spacerEl.style.height = `${heightNum}px`;
+      record.spacerHeight = heightNum;
+      changed = true;
+    }
+    return changed;
+  }
+
+  function syncScrollOffsets(
+    record: MirroredRecord,
+    node: NormalizedA11ySource,
+    force: boolean
+  ): void {
+    if (!node.scrollable) return;
+    const { el, actionRef } = record;
+    const targetX = node.scrollOffsetX;
+    const targetY = node.scrollOffsetY;
+    if (!force && el.scrollLeft === targetX && el.scrollTop === targetY) {
+      actionRef.lastScrollLeft = targetX;
+      actionRef.lastScrollTop = targetY;
+      return;
+    }
+    actionRef.applyingScroll = true;
+    try {
+      if (force || el.scrollLeft !== targetX) {
+        el.scrollLeft = targetX;
+      }
+      if (force || el.scrollTop !== targetY) {
+        el.scrollTop = targetY;
+      }
+      actionRef.lastScrollLeft = asFiniteNumber(el.scrollLeft, targetX);
+      actionRef.lastScrollTop = asFiniteNumber(el.scrollTop, targetY);
+    } finally {
+      actionRef.applyingScroll = false;
+    }
+  }
+
+  function patchMirroredRecord(
+    record: MirroredRecord,
+    node: NormalizedA11ySource,
+    ariaRole: string,
+    originX: number,
+    originY: number
+  ): void {
+    const { el, actionRef } = record;
+
+    // Update mutable actionRef so existing event listeners always see current frame state
+    actionRef.nodeId = node.nodeId;
+    actionRef.testID = node.testID;
+    actionRef.role = ariaRole;
+    actionRef.label = node.label;
+    actionRef.bounds.x = node.bounds.x;
+    actionRef.bounds.y = node.bounds.y;
+    actionRef.bounds.width = node.bounds.width;
+    actionRef.bounds.height = node.bounds.height;
+    actionRef.disabled = node.disabled;
+    actionRef.interactive = node.interactive;
+    actionRef.scrollable = node.scrollable;
+    actionRef.centerX = Math.round((node.bounds.x + node.bounds.width / 2) * 100) / 100;
+    actionRef.centerY = Math.round((node.bounds.y + node.bounds.height / 2) * 100) / 100;
+
+    // Core & ARIA attributes (monomorphic field checks; zero Map hashing)
+    if (record.lastNodeId !== node.nodeId) {
+      el.setAttribute('data-node-id', node.nodeId);
+      record.lastNodeId = node.nodeId;
+    }
+    if (record.lastNodeType !== node.type) {
+      el.setAttribute('data-node-type', node.type);
+      record.lastNodeType = node.type;
+    }
+    if (record.lastRole !== ariaRole) {
+      el.setAttribute('role', ariaRole);
+      record.lastRole = ariaRole;
+    }
+    if (record.lastTestId !== node.testID) {
+      patchOptionalAttr(el, 'data-testid', node.testID);
+      record.lastTestId = node.testID;
+    }
+    if (record.lastLabel !== node.label) {
+      patchOptionalAttr(el, 'aria-label', node.label);
+      record.lastLabel = node.label;
+    }
+    if (record.lastHint !== node.hint) {
+      patchOptionalAttr(el, 'aria-hint', node.hint);
+      patchOptionalAttr(el, 'aria-description', node.hint);
+      record.lastHint = node.hint;
+    }
+    if (record.lastValueNow !== node.valueNow) {
+      patchOptionalAttr(el, 'aria-valuenow', node.valueNow !== null ? String(node.valueNow) : null);
+      record.lastValueNow = node.valueNow;
+    }
+    if (record.lastValueMin !== node.valueMin) {
+      patchOptionalAttr(el, 'aria-valuemin', node.valueMin !== null ? String(node.valueMin) : null);
+      record.lastValueMin = node.valueMin;
+    }
+    if (record.lastValueMax !== node.valueMax) {
+      patchOptionalAttr(el, 'aria-valuemax', node.valueMax !== null ? String(node.valueMax) : null);
+      record.lastValueMax = node.valueMax;
+    }
+    if (record.lastValueText !== node.valueText) {
+      patchOptionalAttr(el, 'aria-valuetext', node.valueText);
+      record.lastValueText = node.valueText;
+    }
+    if (record.lastChecked !== node.checked) {
+      patchOptionalAttr(el, 'aria-checked', node.checked !== null ? String(node.checked) : null);
+      record.lastChecked = node.checked;
+    }
+    if (record.lastSelected !== node.selected) {
+      patchOptionalAttr(el, 'aria-selected', node.selected !== null ? String(node.selected) : null);
+      record.lastSelected = node.selected;
+    }
+    if (record.lastExpanded !== node.expanded) {
+      patchOptionalAttr(el, 'aria-expanded', node.expanded !== null ? String(node.expanded) : null);
+      record.lastExpanded = node.expanded;
+    }
+    if (record.lastBusy !== node.busy) {
+      patchOptionalAttr(el, 'aria-busy', node.busy !== null ? String(node.busy) : null);
+      record.lastBusy = node.busy;
+    }
+    const disabledChanged = record.lastDisabled !== node.disabled;
+    if (disabledChanged) {
+      patchOptionalAttr(el, 'aria-disabled', node.disabled ? 'true' : null);
+      record.lastDisabled = node.disabled;
+    }
+
+    // Tag-specific properties & attributes
+    if (node.tagName === 'button') {
+      if (disabledChanged) {
+        el.disabled = node.disabled;
+        patchOptionalAttr(el, 'disabled', node.disabled ? '' : null);
+      }
+      if (record.lastText !== node.label) {
+        el.textContent = node.label ?? '';
+        record.lastText = node.label;
+      }
+    } else if (node.tagName === 'a' || node.tagName === 'h2' || node.tagName === 'span') {
+      if (record.lastText !== node.label) {
+        el.textContent = node.label ?? '';
+        record.lastText = node.label;
+      }
+    } else if (node.tagName === 'img') {
+      const nextAlt = node.label ?? '';
+      if (record.lastAlt !== nextAlt) {
+        el.setAttribute('alt', nextAlt);
+        record.lastAlt = nextAlt;
+      }
+    } else if (node.tagName === 'input') {
+      const inputType = node.inputType ?? 'text';
+      if (record.lastType !== inputType) {
+        el.setAttribute('type', inputType);
+        el.type = inputType;
+        record.lastType = inputType;
+      }
+      if (inputType === 'range') {
+        const nextMin = node.valueMin !== null ? String(node.valueMin) : null;
+        if (record.lastInputMin !== nextMin) {
+          patchOptionalAttr(el, 'min', nextMin);
+          record.lastInputMin = nextMin;
+        }
+        const nextMax = node.valueMax !== null ? String(node.valueMax) : null;
+        if (record.lastInputMax !== nextMax) {
+          patchOptionalAttr(el, 'max', nextMax);
+          record.lastInputMax = nextMax;
+        }
+        if (record.lastPlaceholder !== null) {
+          el.removeAttribute?.('placeholder');
+          record.lastPlaceholder = null;
+        }
+        const nextAttrVal = node.valueNow !== null ? String(node.valueNow) : null;
+        if (nextAttrVal !== null && record.lastValue !== nextAttrVal) {
+          el.value = nextAttrVal;
+          record.lastValue = nextAttrVal;
+        }
+        if (record.lastInputAttrValue !== nextAttrVal) {
+          patchOptionalAttr(el, 'value', nextAttrVal);
+          record.lastInputAttrValue = nextAttrVal;
+        }
+      } else {
+        if (record.lastInputMin !== null) {
+          el.removeAttribute?.('min');
+          record.lastInputMin = null;
+        }
+        if (record.lastInputMax !== null) {
+          el.removeAttribute?.('max');
+          record.lastInputMax = null;
+        }
+        const val = node.inputValue ?? '';
+        if (record.lastValue !== val) {
+          el.value = val;
+          record.lastValue = val;
+        }
+        if (record.lastInputAttrValue !== val) {
+          el.setAttribute('value', val);
+          record.lastInputAttrValue = val;
+        }
+        if (record.lastPlaceholder !== node.placeholder) {
+          patchOptionalAttr(el, 'placeholder', node.placeholder);
+          record.lastPlaceholder = node.placeholder;
+        }
+      }
+      if (disabledChanged) {
+        el.disabled = node.disabled;
+        patchOptionalAttr(el, 'disabled', node.disabled ? '' : null);
+      }
+    } else if (node.tagName === 'textarea') {
+      const val = node.inputValue ?? '';
+      if (record.lastValue !== val) {
+        el.value = val;
+        record.lastValue = val;
+      }
+      if (record.lastText !== val) {
+        el.textContent = val;
+        record.lastText = val;
+      }
+      if (record.lastPlaceholder !== node.placeholder) {
+        patchOptionalAttr(el, 'placeholder', node.placeholder);
+        record.lastPlaceholder = node.placeholder;
+      }
+      if (disabledChanged) {
+        el.disabled = node.disabled;
+        patchOptionalAttr(el, 'disabled', node.disabled ? '' : null);
+      }
+    }
+
+    // Dynamic layout styles (numeric comparison avoids `${n}px` string allocation on unchanged frames)
+    const relX = Math.round((node.bounds.x - originX) * 100) / 100;
+    const relY = Math.round((node.bounds.y - originY) * 100) / 100;
+    if (record.lastRelX !== relX) {
+      el.style.left = `${relX}px`;
+      record.lastRelX = relX;
+    }
+    if (record.lastRelY !== relY) {
+      el.style.top = `${relY}px`;
+      record.lastRelY = relY;
+    }
+    if (record.lastWidth !== node.bounds.width) {
+      el.style.width = `${node.bounds.width}px`;
+      record.lastWidth = node.bounds.width;
+    }
+    if (record.lastHeight !== node.bounds.height) {
+      el.style.height = `${node.bounds.height}px`;
+      record.lastHeight = node.bounds.height;
+    }
+
+    // Scrollable state & conditional listeners
+    if (record.lastScrollable !== node.scrollable) {
+      record.lastScrollable = node.scrollable;
+      patchOptionalAttr(el, 'data-scrollable', node.scrollable ? 'true' : null);
+      patchOptionalAttr(el, 'tabindex', node.scrollable ? '0' : null);
+      if (node.scrollable) {
+        if (record.lastTabIndex !== 0) {
+          el.tabIndex = 0;
+          record.lastTabIndex = 0;
+        }
+        el.style.overflow = 'auto';
+        attachScrollListener(record);
+      } else {
+        if (record.lastTabIndex === 0) {
+          el.tabIndex = -1;
+          record.lastTabIndex = -1;
+        }
+        el.style.overflow = '';
+        if (record.scrollCleanup) {
+          record.scrollCleanup();
+          record.scrollCleanup = null;
+        }
+      }
+    }
+
+    const needsClick = node.interactive || node.tagName === 'button' || node.tagName === 'a';
+    if (needsClick) {
+      if (!record.clickCleanup) attachClickListener(record);
+    } else if (record.clickCleanup) {
+      record.clickCleanup();
+      record.clickCleanup = null;
+    }
+  }
+
+  function reconcileNodeRecord(
+    node: NormalizedA11ySource,
+    parentEl: MirrorElementLike,
+    originX: number,
+    originY: number,
+    frameKeyCounts: Map<string, number>,
+    seenKeys: Set<string>
+  ): {
+    record: MirroredRecord;
+    isNew: boolean;
+    snapshot: A11yMirroredNodeSnapshot;
+  } {
+    const key = allocateRecordKey(node.nodeId, frameKeyCounts, seenKeys);
+    const ariaRole = mapAriaRole(node);
+    let record = recordsByKey.get(key);
+    let isNew = false;
+
+    if (record && record.tagName !== node.tagName) {
+      destroyRecord(record, true);
+      recordsByKey.delete(key);
+      record = undefined;
+    }
+
+    if (!record) {
+      record = createMirroredRecord(key, node, ariaRole);
+      recordsByKey.set(key, record);
+      isNew = true;
+    } else if (record.parentEl && record.parentEl !== parentEl) {
+      record.parentEl.removeChild?.(record.el);
+      record.parentEl = null;
+    }
+
+    record.parentEl = parentEl;
+    patchMirroredRecord(record, node, ariaRole, originX, originY);
 
     const snapshot: A11yMirroredNodeSnapshot = {
       nodeId: node.nodeId,
@@ -1046,19 +1491,100 @@ export function createA11yDomMirror(
       children: [],
     };
 
-    return { el, snapshot, applyScrollOffsets };
+    return { record, isNew, snapshot };
   }
 
-  function renderShallow(root: NormalizedA11ySource): A11yMirroredNodeSnapshot[] {
+  function reconcileChildren(
+    parentEl: MirrorElementLike,
+    desiredChildren: MirrorElementLike[]
+  ): void {
+    const live = parentEl.children;
+    if (live) {
+      if (live.length === desiredChildren.length) {
+        let same = true;
+        for (let i = 0; i < desiredChildren.length; i++) {
+          if (live[i] !== desiredChildren[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return;
+      }
+
+      if (typeof parentEl.insertBefore === 'function') {
+        const desiredSet = new Set(desiredChildren);
+        for (let i = live.length - 1; i >= 0; i--) {
+          const child = live[i]!;
+          if (!desiredSet.has(child)) {
+            parentEl.removeChild?.(child);
+          }
+        }
+        for (let i = 0; i < desiredChildren.length; i++) {
+          const desired = desiredChildren[i]!;
+          const current = live[i] ?? null;
+          if (current === desired) continue;
+          if (current) {
+            parentEl.insertBefore(desired, current);
+          } else {
+            parentEl.appendChild(desired);
+          }
+        }
+        return;
+      }
+
+      let prefixLen = 0;
+      const minLen = Math.min(live.length, desiredChildren.length);
+      while (prefixLen < minLen && live[prefixLen] === desiredChildren[prefixLen]) {
+        prefixLen += 1;
+      }
+      if (typeof parentEl.removeChild === 'function') {
+        while (live.length > prefixLen) {
+          parentEl.removeChild(live[prefixLen]!);
+        }
+      }
+      for (let i = prefixLen; i < desiredChildren.length; i++) {
+        parentEl.appendChild(desiredChildren[i]!);
+      }
+      return;
+    }
+
+    clearContainer(parentEl);
+    for (let i = 0; i < desiredChildren.length; i++) {
+      parentEl.appendChild(desiredChildren[i]!);
+    }
+  }
+
+  function renderShallow(
+    root: NormalizedA11ySource,
+    frameKeyCounts: Map<string, number>,
+    seenKeys: Set<string>,
+    parentChildLists: Map<MirrorElementLike, MirrorElementLike[]>,
+    pendingScrollSyncs: PendingScrollSync[]
+  ): A11yMirroredNodeSnapshot[] {
     const out: A11yMirroredNodeSnapshot[] = [];
+    const containerChildren: MirrorElementLike[] = [];
+    parentChildLists.set(container, containerChildren);
+
     const visit = (node: NormalizedA11ySource) => {
       const include = shouldIncludeInShallow(node);
       if (include) {
-        const { el, snapshot, applyScrollOffsets } = createDomElementForNode(node, 0, 0);
-        container.appendChild(el);
+        const { record, isNew, snapshot } = reconcileNodeRecord(
+          node,
+          container,
+          0,
+          0,
+          frameKeyCounts,
+          seenKeys
+        );
+        containerChildren.push(record.el);
+        const spacerChanged = reconcileScrollSpacer(record, node);
+        if (record.spacerEl) {
+          parentChildLists.set(record.el, [record.spacerEl]);
+        } else if (record.el.children && record.el.children.length > 0) {
+          parentChildLists.set(record.el, []);
+        }
         if (node.scrollable) {
-          appendScrollSpacer(el, node);
-          applyScrollOffsets();
+          pendingScrollSyncs.push({ record, node, force: isNew || spacerChanged });
         }
         out.push(snapshot);
         // For leaf interactive controls (buttons/links/inputs), don't duplicate purely decorative child text spans
@@ -1081,8 +1607,13 @@ export function createA11yDomMirror(
   function renderDeep(
     node: NormalizedA11ySource,
     parentEl: MirrorElementLike,
+    parentChildren: MirrorElementLike[],
     originX: number,
-    originY: number
+    originY: number,
+    frameKeyCounts: Map<string, number>,
+    seenKeys: Set<string>,
+    parentChildLists: Map<MirrorElementLike, MirrorElementLike[]>,
+    pendingScrollSyncs: PendingScrollSync[]
   ): A11yMirroredNodeSnapshot[] {
     if (!shouldIncludeInDeep(node)) return [];
 
@@ -1098,28 +1629,68 @@ export function createA11yDomMirror(
     if (!includeSelf) {
       const promoted: A11yMirroredNodeSnapshot[] = [];
       for (const child of node.children) {
-        promoted.push(...renderDeep(child, parentEl, originX, originY));
+        const childSnaps = renderDeep(
+          child,
+          parentEl,
+          parentChildren,
+          originX,
+          originY,
+          frameKeyCounts,
+          seenKeys,
+          parentChildLists,
+          pendingScrollSyncs
+        );
+        for (let i = 0; i < childSnaps.length; i++) {
+          promoted.push(childSnaps[i]!);
+        }
       }
       return promoted;
     }
 
-    const { el, snapshot, applyScrollOffsets } = createDomElementForNode(node, originX, originY);
-    parentEl.appendChild(el);
+    const { record, isNew, snapshot } = reconcileNodeRecord(
+      node,
+      parentEl,
+      originX,
+      originY,
+      frameKeyCounts,
+      seenKeys
+    );
+    parentChildren.push(record.el);
 
-    appendScrollSpacer(el, node);
+    const spacerChanged = reconcileScrollSpacer(record, node);
+    const ownChildren: MirrorElementLike[] = [];
+    if (record.spacerEl) {
+      ownChildren.push(record.spacerEl);
+    }
 
     // Inputs & textareas cannot host child DOM elements; skip descending into them
     if (node.tagName !== 'input' && node.tagName !== 'textarea' && node.tagName !== 'img') {
       const nextOriginX = node.bounds.x - (node.scrollable ? node.scrollOffsetX : 0);
       const nextOriginY = node.bounds.y - (node.scrollable ? node.scrollOffsetY : 0);
       for (const child of node.children) {
-        const childSnapshots = renderDeep(child, el, nextOriginX, nextOriginY);
-        snapshot.children.push(...childSnapshots);
+        const childSnapshots = renderDeep(
+          child,
+          record.el,
+          ownChildren,
+          nextOriginX,
+          nextOriginY,
+          frameKeyCounts,
+          seenKeys,
+          parentChildLists,
+          pendingScrollSyncs
+        );
+        for (let i = 0; i < childSnapshots.length; i++) {
+          snapshot.children.push(childSnapshots[i]!);
+        }
       }
     }
 
+    if (ownChildren.length > 0 || (record.el.children && record.el.children.length > 0)) {
+      parentChildLists.set(record.el, ownChildren);
+    }
+
     if (node.scrollable) {
-      applyScrollOffsets();
+      pendingScrollSyncs.push({ record, node, force: isNew || spacerChanged });
     }
 
     return [snapshot];
@@ -1127,23 +1698,83 @@ export function createA11yDomMirror(
 
   function performSync(scene: unknown): void {
     if (disposed || mode === 'off') return;
-    teardownMirroredElements();
     lastSyncAt = nowFn();
 
     const rawRoot = unwrapSceneRoot(scene);
-    if (!rawRoot) return;
+    if (!rawRoot) {
+      teardownMirroredElements();
+      return;
+    }
     const normalized = normalizeTree(rawRoot, '0', 0, 0);
-    if (!normalized) return;
+    if (!normalized) {
+      teardownMirroredElements();
+      return;
+    }
 
-    container.setAttribute('data-a11y-mirror-mode', mode);
-    container.setAttribute('data-a11y-mirror-depth', depth);
-    container.style.position = container.style.position || 'relative';
+    if (lastContainerMode !== mode) {
+      container.setAttribute('data-a11y-mirror-mode', mode);
+      lastContainerMode = mode;
+    }
+    if (lastContainerDepth !== depth) {
+      container.setAttribute('data-a11y-mirror-depth', depth);
+      lastContainerDepth = depth;
+    }
+    if (!containerPositionInitialized) {
+      if (!container.style.position) {
+        container.style.position = 'relative';
+      }
+      containerPositionInitialized = true;
+    }
+
+    const seenKeys = new Set<string>();
+    const frameKeyCounts = new Map<string, number>();
+    const parentChildLists = new Map<MirrorElementLike, MirrorElementLike[]>();
+    const pendingScrollSyncs: PendingScrollSync[] = [];
 
     if (depth === 'shallow') {
-      snapshotNodes = renderShallow(normalized);
+      snapshotNodes = renderShallow(
+        normalized,
+        frameKeyCounts,
+        seenKeys,
+        parentChildLists,
+        pendingScrollSyncs
+      );
     } else {
-      snapshotNodes = renderDeep(normalized, container, 0, 0);
+      const containerChildren: MirrorElementLike[] = [];
+      parentChildLists.set(container, containerChildren);
+      snapshotNodes = renderDeep(
+        normalized,
+        container,
+        containerChildren,
+        0,
+        0,
+        frameKeyCounts,
+        seenKeys,
+        parentChildLists,
+        pendingScrollSyncs
+      );
     }
+
+    // Remove stale mirrored elements absent from this frame
+    for (const [key, record] of recordsByKey) {
+      if (!seenKeys.has(key)) {
+        destroyRecord(record, true);
+        recordsByKey.delete(key);
+      }
+    }
+
+    // Reconcile sibling ordering top-down (Map insertion order starts with container)
+    for (const [parentEl, desiredChildren] of parentChildLists) {
+      reconcileChildren(parentEl, desiredChildren);
+    }
+
+    // Apply scroll offsets post-attach so browsers/clamping mocks preserve scrollTop/scrollLeft
+    for (let i = 0; i < pendingScrollSyncs.length; i++) {
+      const item = pendingScrollSyncs[i]!;
+      syncScrollOffsets(item.record, item.node, item.force);
+    }
+
+    mirroredCount = seenKeys.size;
   }
 
   function sync(scene: unknown): void {
@@ -1197,6 +1828,7 @@ export function createA11yDomMirror(
     if (mode === 'off') {
       teardownMirroredElements();
       container.setAttribute('data-a11y-mirror-mode', 'off');
+      lastContainerMode = 'off';
       return;
     }
     if (lastScene !== null) {
