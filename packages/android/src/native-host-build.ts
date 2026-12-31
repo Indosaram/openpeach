@@ -7,6 +7,319 @@ import { runCommandAsync } from './jvm-worker.ts';
 /** The NDK headers that also hold on a computer: JNI's (its C types differ from the JDK's) and liblog's. */
 const HOST_NDK_HEADERS = ['jni.h', 'android/log.h'];
 
+/**
+ * Self-contained host shim headers for Android NDK APIs that commonly appear in JNI C/C++
+ * code (`android/bitmap.h`, `android/asset_manager.h`, `android/native_window.h`) so host
+ * desktop builds compile and link cleanly without Android-only sysroot dependencies.
+ */
+export const HOST_SHIM_HEADERS: Readonly<Record<string, string>> = {
+  'android/bitmap.h': `#ifndef OPENPEACH_HOST_ANDROID_BITMAP_H
+#define OPENPEACH_HOST_ANDROID_BITMAP_H
+
+#include <stdint.h>
+#include <jni.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ANDROID_BITMAP_RESULT_SUCCESS           0
+#define ANDROID_BITMAP_RESULT_BAD_PARAMETER    -1
+#define ANDROID_BITMAP_RESULT_JNI_EXCEPTION    -2
+#define ANDROID_BITMAP_RESULT_ALLOCATION_FAILED -3
+
+enum AndroidBitmapFormat {
+    ANDROID_BITMAP_FORMAT_NONE      = 0,
+    ANDROID_BITMAP_FORMAT_RGBA_8888 = 1,
+    ANDROID_BITMAP_FORMAT_RGB_565   = 4,
+    ANDROID_BITMAP_FORMAT_RGBA_4444 = 7,
+    ANDROID_BITMAP_FORMAT_A_8       = 8,
+    ANDROID_BITMAP_FORMAT_RGBA_F16  = 9
+};
+
+typedef struct AndroidBitmapInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    int32_t  format;
+    uint32_t flags;
+} AndroidBitmapInfo;
+
+static inline int AndroidBitmap_getInfo(JNIEnv* env, jobject jbitmap, AndroidBitmapInfo* info) {
+    (void)env;
+    (void)jbitmap;
+    if (!info) return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+    info->width = 0;
+    info->height = 0;
+    info->stride = 0;
+    info->format = ANDROID_BITMAP_FORMAT_NONE;
+    info->flags = 0;
+    return ANDROID_BITMAP_RESULT_SUCCESS;
+}
+
+static inline int AndroidBitmap_lockPixels(JNIEnv* env, jobject jbitmap, void** addrPtr) {
+    (void)env;
+    (void)jbitmap;
+    if (!addrPtr) return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+    *addrPtr = (void*)0;
+    return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+}
+
+static inline int AndroidBitmap_unlockPixels(JNIEnv* env, jobject jbitmap) {
+    (void)env;
+    (void)jbitmap;
+    return ANDROID_BITMAP_RESULT_SUCCESS;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OPENPEACH_HOST_ANDROID_BITMAP_H */
+`,
+  'android/asset_manager.h': `#ifndef OPENPEACH_HOST_ANDROID_ASSET_MANAGER_H
+#define OPENPEACH_HOST_ANDROID_ASSET_MANAGER_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct AAssetManager;
+typedef struct AAssetManager AAssetManager;
+
+struct AAssetDir;
+typedef struct AAssetDir AAssetDir;
+
+struct AAsset;
+typedef struct AAsset AAsset;
+
+enum {
+    AASSET_MODE_UNKNOWN   = 0,
+    AASSET_MODE_RANDOM    = 1,
+    AASSET_MODE_STREAMING = 2,
+    AASSET_MODE_BUFFER    = 3
+};
+
+static inline AAssetDir* AAssetManager_openDir(AAssetManager* mgr, const char* dirName) {
+    (void)mgr;
+    (void)dirName;
+    return (AAssetDir*)0;
+}
+
+static inline AAsset* AAssetManager_open(AAssetManager* mgr, const char* filename, int mode) {
+    (void)mgr;
+    (void)filename;
+    (void)mode;
+    return (AAsset*)0;
+}
+
+static inline const char* AAssetDir_getNextFileName(AAssetDir* assetDir) {
+    (void)assetDir;
+    return (const char*)0;
+}
+
+static inline void AAssetDir_rewind(AAssetDir* assetDir) {
+    (void)assetDir;
+}
+
+static inline void AAssetDir_close(AAssetDir* assetDir) {
+    (void)assetDir;
+}
+
+static inline int AAsset_read(AAsset* asset, void* buf, size_t count) {
+    (void)asset;
+    (void)buf;
+    (void)count;
+    return -1;
+}
+
+static inline off_t AAsset_seek(AAsset* asset, off_t offset, int whence) {
+    (void)asset;
+    (void)offset;
+    (void)whence;
+    return (off_t)-1;
+}
+
+static inline int64_t AAsset_seek64(AAsset* asset, int64_t offset, int whence) {
+    (void)asset;
+    (void)offset;
+    (void)whence;
+    return -1;
+}
+
+static inline void AAsset_close(AAsset* asset) {
+    (void)asset;
+}
+
+static inline const void* AAsset_getBuffer(AAsset* asset) {
+    (void)asset;
+    return (const void*)0;
+}
+
+static inline off_t AAsset_getLength(AAsset* asset) {
+    (void)asset;
+    return 0;
+}
+
+static inline int64_t AAsset_getLength64(AAsset* asset) {
+    (void)asset;
+    return 0;
+}
+
+static inline off_t AAsset_getRemainingLength(AAsset* asset) {
+    (void)asset;
+    return 0;
+}
+
+static inline int64_t AAsset_getRemainingLength64(AAsset* asset) {
+    (void)asset;
+    return 0;
+}
+
+static inline int AAsset_openFileDescriptor(AAsset* asset, off_t* outStart, off_t* outLength) {
+    (void)asset;
+    if (outStart) *outStart = 0;
+    if (outLength) *outLength = 0;
+    return -1;
+}
+
+static inline int AAsset_isAllocated(AAsset* asset) {
+    (void)asset;
+    return 0;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OPENPEACH_HOST_ANDROID_ASSET_MANAGER_H */
+`,
+  'android/native_window.h': `#ifndef OPENPEACH_HOST_ANDROID_NATIVE_WINDOW_H
+#define OPENPEACH_HOST_ANDROID_NATIVE_WINDOW_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ARect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+} ARect;
+
+struct ANativeWindow;
+typedef struct ANativeWindow ANativeWindow;
+
+enum ANativeWindow_LegacyFormat {
+    WINDOW_FORMAT_RGBA_8888 = 1,
+    WINDOW_FORMAT_RGBX_8888 = 2,
+    WINDOW_FORMAT_RGB_565   = 4
+};
+
+typedef struct ANativeWindow_Buffer {
+    int32_t  width;
+    int32_t  height;
+    int32_t  stride;
+    int32_t  format;
+    void*    bits;
+    uint32_t reserved[6];
+} ANativeWindow_Buffer;
+
+static inline void ANativeWindow_acquire(ANativeWindow* window) {
+    (void)window;
+}
+
+static inline void ANativeWindow_release(ANativeWindow* window) {
+    (void)window;
+}
+
+static inline int32_t ANativeWindow_getWidth(ANativeWindow* window) {
+    (void)window;
+    return 0;
+}
+
+static inline int32_t ANativeWindow_getHeight(ANativeWindow* window) {
+    (void)window;
+    return 0;
+}
+
+static inline int32_t ANativeWindow_getFormat(ANativeWindow* window) {
+    (void)window;
+    return WINDOW_FORMAT_RGBA_8888;
+}
+
+static inline int32_t ANativeWindow_setBuffersGeometry(
+    ANativeWindow* window,
+    int32_t width,
+    int32_t height,
+    int32_t format
+) {
+    (void)window;
+    (void)width;
+    (void)height;
+    (void)format;
+    return 0;
+}
+
+static inline int32_t ANativeWindow_lock(
+    ANativeWindow* window,
+    ANativeWindow_Buffer* outBuffer,
+    ARect* inOutDirtyBounds
+) {
+    (void)window;
+    (void)inOutDirtyBounds;
+    if (!outBuffer) return -22;
+    outBuffer->width = 0;
+    outBuffer->height = 0;
+    outBuffer->stride = 0;
+    outBuffer->format = WINDOW_FORMAT_RGBA_8888;
+    outBuffer->bits = (void*)0;
+    return -1;
+}
+
+static inline int32_t ANativeWindow_unlockAndPost(ANativeWindow* window) {
+    (void)window;
+    return 0;
+}
+
+static inline int32_t ANativeWindow_setFrameRate(
+    ANativeWindow* window,
+    float frameRate,
+    int8_t compatibility
+) {
+    (void)window;
+    (void)frameRate;
+    (void)compatibility;
+    return 0;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OPENPEACH_HOST_ANDROID_NATIVE_WINDOW_H */
+`,
+};
+
+/** Writes minimal host shim headers for Android NDK APIs into `headersDir`. */
+export function writeHostNdkShimHeaders(headersDir: string): string[] {
+  const written: string[] = [];
+  for (const [relPath, content] of Object.entries(HOST_SHIM_HEADERS)) {
+    const dest = path.join(headersDir, relPath);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, content, 'utf8');
+    written.push(dest);
+  }
+  return written;
+}
+
 export class NativeBuildError extends Error {
   constructor(message: string) {
     super(message);
@@ -189,6 +502,7 @@ export async function buildNativeLibraries(options: {
     fs.mkdirSync(path.dirname(path.join(headers, header)), { recursive: true });
     fs.copyFileSync(path.join(include, header), path.join(headers, header));
   }
+  writeHostNdkShimHeaders(headers);
 
   const cmake = findCmake(app.sdkDir);
   const source = path.dirname(app.cmake.path);

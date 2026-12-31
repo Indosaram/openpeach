@@ -5,7 +5,10 @@ def outRoot = new File(System.getProperty('openpeach.buildRoot'))
 def hostSources = new File(System.getProperty('openpeach.hostSources'))
 def exportFile = new File(System.getProperty('openpeach.exportFile'))
 def robolectric = System.getProperty('openpeach.robolectric')
-def wantedModule = System.getProperty('openpeach.module')
+def rawModule = System.getProperty('openpeach.module')?.trim()
+def wantedModule = (rawModule == null || rawModule.isEmpty()) ? null : (rawModule.startsWith(':') ? rawModule : ":${rawModule}")
+def rawVariant = System.getProperty('openpeach.variant')?.trim()
+def wantedVariant = (rawVariant == null || rawVariant.isEmpty()) ? null : rawVariant
 
 def exported = false
 
@@ -36,12 +39,35 @@ gradle.beforeProject { project ->
         }
 
         project.tasks.register('openpeachExport') { task ->
-            def unitTests = project.tasks.withType(Test).matching { it.name ==~ /test.*DebugUnitTest/ }
-            task.dependsOn(project.provider { unitTests.take(1).collect { it.classpath } })
+            def allUnitTests = project.tasks.withType(Test).matching { it.name ==~ /test.+UnitTest/ }
+            def selectedUnitTests = {
+                if (wantedVariant != null) {
+                    def expectedName = "test${wantedVariant.capitalize()}UnitTest"
+                    return allUnitTests.matching {
+                        it.name == expectedName || it.name.equalsIgnoreCase(expectedName)
+                    }
+                }
+                def plainDebug = allUnitTests.matching { it.name == 'testDebugUnitTest' }
+                if (!plainDebug.isEmpty()) return plainDebug
+                return allUnitTests.matching { it.name ==~ /test.*DebugUnitTest/ }
+            }
+            task.dependsOn(project.provider {
+                def matched = selectedUnitTests()
+                matched.take(1).collect { it.classpath }
+            })
             task.outputs.upToDateWhen { false }
             task.doLast {
-                if (unitTests.isEmpty()) throw new GradleException("${project.path} has no debug variant to run")
+                def unitTests = selectedUnitTests()
+                if (unitTests.isEmpty()) {
+                    if (wantedVariant != null) {
+                        def available = allUnitTests.collect { it.name }.sort().join(', ')
+                        throw new GradleException("${project.path} has no unit test task for variant '${wantedVariant}' (expected test${wantedVariant.capitalize()}UnitTest; available: ${available})")
+                    }
+                    throw new GradleException("${project.path} has no debug variant to run")
+                }
                 def test = unitTests.first()
+                def resolvedVariant = test.name.replaceFirst(/^test/, '').replaceFirst(/UnitTest$/, '')
+                resolvedVariant = resolvedVariant.isEmpty() ? (wantedVariant ?: 'debug') : (resolvedVariant[0].toLowerCase() + resolvedVariant.substring(1))
                 def cmake = android.externalNativeBuild.cmake
                 def ndkBuild = android.externalNativeBuild.ndkBuild
                 def options = android.defaultConfig.externalNativeBuild.cmake
@@ -61,6 +87,7 @@ gradle.beforeProject { project ->
                 exportFile.text = groovy.json.JsonOutput.toJson([
                     module: project.path,
                     moduleDir: project.projectDir.absolutePath,
+                    variant: resolvedVariant,
                     namespace: android.namespace,
                     classpath: test.classpath.files.findAll { it.exists() }.collect { it.absolutePath },
                     minSdk: android.defaultConfig.minSdkVersion?.apiLevel,
@@ -82,5 +109,10 @@ gradle.beforeProject { project ->
 }
 
 gradle.projectsEvaluated {
-    if (!exported) throw new GradleException('OpenPeach found no com.android.application module in this build')
+    if (!exported) {
+        if (wantedModule != null) {
+            throw new GradleException("OpenPeach found no com.android.application module matching '${wantedModule}' in this build")
+        }
+        throw new GradleException('OpenPeach found no com.android.application module in this build')
+    }
 }

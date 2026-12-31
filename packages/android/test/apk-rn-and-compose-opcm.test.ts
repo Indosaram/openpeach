@@ -388,9 +388,9 @@ describe('Kotlin/Wasm Compose OPCM v2.1 Encoder, Decoder & Native Compositor E2E
     expect(decoded.header.headerSize).toBe(OPCM_HEADER_SIZE);
     expect(decoded.header.byteLength).toBe(bytes.byteLength);
     expect(decoded.header.sequence).toBe(7);
-    // 2 root ops (CREATE + SET_LAYER) + 2 nodes * 3 ops (CREATE + INSERT + SET_LAYER) = 8 ops
-    expect(decoded.header.opCount).toBe(8);
-    expect(decoded.records).toHaveLength(8);
+    // 2 root ops (CREATE + SET_LAYER) + node 1 (3 ops) + node 2 text (4 ops incl. OP_CODE_SET_CONTENT) = 9 ops
+    expect(decoded.header.opCount).toBe(9);
+    expect(decoded.records).toHaveLength(9);
     expect(decoded.records[0]!.opcode).toBe(OP_CODE_CREATE);
     expect(decoded.records[2]!.opcode).toBe(OP_CODE_CREATE);
     expect(decoded.records[3]!.opcode).toBe(OP_CODE_INSERT);
@@ -408,6 +408,7 @@ describe('Kotlin/Wasm Compose OPCM v2.1 Encoder, Decoder & Native Compositor E2E
 
     const second = scene.children[1]!;
     expect(second.type).toBe('Text');
+    expect(second.text).toBe('Hello Compose');
     expect(second.modelRect).toEqual({ x: 130, y: 40, width: 140, height: 80 });
     expect(second.style?.backgroundColor).toBe('rgba(34, 170, 85, 1)');
   });

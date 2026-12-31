@@ -68,9 +68,15 @@ import {
 } from '../../core/src/native-package-builder.ts';
 import { decodeCommit } from '../../core/src/scene-commit-format.ts';
 import {
+  autolinkAndBuildNativePackages,
   discoverNativePackages,
+  type AutolinkedNativeBuildResult,
   type NativeAutolinkingResult,
 } from './autolinking.ts';
+import {
+  installGlobalNitroProxy,
+  type GlobalNitroRuntime,
+} from './nitro-host.ts';
 import {
   createFabricBridge,
   resolveReactNativePipeline,
@@ -130,12 +136,23 @@ export interface RunReactNativeAppOptions {
   pipeline?: ReactNativePipeline;
   /** Optional build cache directory for the Phase 3b Fabric wasm reactor when `pipeline === 'framework'`. */
   frameworkBuildDir?: string;
+  /**
+   * When `true`, fail loudly if any imported community module falls back to the generic
+   * `openpeach-rn-community-stub` proxy during bundling. Defaults to `false`.
+   */
+  strictModules?: boolean;
+  /**
+   * When `true`, invoke `autolinkAndBuildNativePackages` (with non-breaking fallback) during
+   * framework startup to compile discovered native packages into wasm32 artifacts. Defaults to `false`.
+   */
+  enableAutolinkBuild?: boolean;
 }
 
 export interface FrameworkPipelineInfo {
   pipeline: 'framework';
   reason: string;
   autolinking: NativeAutolinkingResult;
+  autolinkBuild?: AutolinkedNativeBuildResult | null;
   wasmPath: string;
   wasmBytesSize: number;
   wasmInitResult: number | null;
@@ -155,6 +172,10 @@ export interface RunReactNativeAppResult {
   sceneTree: SceneNode;
   layoutTree: LayoutNode;
   render: SkiaRenderResult;
+  /** Deduplicated sorted list of module specifiers that fell back to `openpeach-rn-community-stub`. */
+  unshimmedModules: string[];
+  /** Active `globalThis.__NitroModulesProxy` runtime installed for this app execution. */
+  nitroRuntime: GlobalNitroRuntime;
   outputPngPath?: string;
   gradeReport?: OracleGradeReport;
   framework?: FrameworkPipelineInfo;
@@ -884,6 +905,7 @@ async function runReactNativeAppViaFramework(
     projectDir: string;
     extraNodeModulesDirs?: string[];
     frameworkBuildDir?: string;
+    enableAutolinkBuild?: boolean;
     pipelineReason: string;
     width: number;
     height: number;
@@ -911,6 +933,19 @@ async function runReactNativeAppViaFramework(
     projectDir: options.projectDir,
     extraNodeModulesDirs: options.extraNodeModulesDirs,
   });
+
+  // Optional opt-in native package wasm autolink build with non-breaking fallback
+  let autolinkBuild: AutolinkedNativeBuildResult | null = null;
+  if (options.enableAutolinkBuild && autolinking.packages.length > 0) {
+    try {
+      autolinkBuild = autolinkAndBuildNativePackages(autolinking, {
+        workspaceRoot: OPENPEACH_REPO_ROOT,
+        continueOnError: true,
+      });
+    } catch {
+      autolinkBuild = null;
+    }
+  }
 
   // 2. Build (or reuse cached) Phase 3b Fabric wasm reactor and instantiate it inside FabricBridge
   const buildDir =
@@ -1068,6 +1103,7 @@ async function runReactNativeAppViaFramework(
       pipeline: 'framework',
       reason: options.pipelineReason,
       autolinking,
+      autolinkBuild,
       wasmPath: builtWasm.wasmPath,
       wasmBytesSize: builtWasm.wasmBytes.byteLength,
       wasmInitResult: loadedWasm.initResult,
@@ -1207,6 +1243,7 @@ export async function runReactNativeApp(
   // 2. Bundle unmodified external RN/Expo app with Metro-compatible Bun bundler
   const bundle = await bundleReactNativeApp({
     entryPath,
+    strictModules: options.strictModules,
     plugins: resolvedProject
       ? [
           createProjectResolverPlugin(resolvedProject, {
@@ -1215,6 +1252,17 @@ export async function runReactNativeApp(
         ]
       : undefined,
   });
+
+  // 2b. Ensure `globalThis.__NitroModulesProxy` is installed before executing the RN app bundle
+  const existingNitro = (globalThis as Record<string, unknown>).__NitroModulesProxy as
+    | GlobalNitroRuntime
+    | undefined;
+  const nitroRuntime: GlobalNitroRuntime =
+    existingNitro &&
+    typeof existingNitro === 'object' &&
+    typeof existingNitro.createHybridObject === 'function'
+      ? existingNitro
+      : installGlobalNitroProxy();
 
   // 3. Mount bundled default export App (functional or class) or registerRootComponent via real React + react-reconciler.
   // The bundle shares the host bridge singletons, so expo-device / expo-constants must describe this device first.
@@ -1354,6 +1402,7 @@ export async function runReactNativeApp(
     projectDir: resolvedProject?.projectDir ?? path.dirname(entryPath),
     extraNodeModulesDirs: options.extraNodeModulesDirs,
     frameworkBuildDir: options.frameworkBuildDir,
+    enableAutolinkBuild: options.enableAutolinkBuild,
     pipelineReason: resolvedPipeline.reason,
     width: logicalWidth,
     height: logicalHeight,
@@ -1399,6 +1448,22 @@ export async function runReactNativeApp(
     });
   }
 
+  const runtimeDiagnostics = Array.isArray(
+    (globalThis as Record<string, unknown>).__openpeachCommunityDiagnostics,
+  )
+    ? ((globalThis as Record<string, unknown>).__openpeachCommunityDiagnostics as Array<{
+        module?: string;
+      }>)
+    : [];
+  const unshimmedModules = Array.from(
+    new Set([
+      ...bundle.unshimmedModules,
+      ...runtimeDiagnostics
+        .map((d) => d?.module)
+        .filter((m): m is string => typeof m === 'string' && m.length > 0),
+    ]),
+  ).sort();
+
   return {
     bundle,
     nativeModule,
@@ -1406,6 +1471,8 @@ export async function runReactNativeApp(
     sceneTree,
     layoutTree: screenLayout,
     render,
+    unshimmedModules,
+    nitroRuntime,
     outputPngPath: options.outputPngPath ? path.resolve(options.outputPngPath) : undefined,
     gradeReport,
     framework: frameworkInfo,

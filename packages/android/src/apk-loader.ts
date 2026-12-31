@@ -432,6 +432,136 @@ export function inspectApkFile(apkPath: string): InspectedApk {
 }
 
 // ============================================================================
+// Safe APK Resource / Asset Lookup Helpers (`res/` and `assets/`)
+// ============================================================================
+
+const APK_DENSITY_PRIORITY = [
+  'xxxhdpi',
+  'xxhdpi',
+  'xhdpi',
+  'hdpi',
+  'mdpi',
+  'nodpi',
+  'anydpi',
+  '',
+];
+
+const APK_IMAGE_EXTS = ['.png', '.webp', '.jpg', '.jpeg', '.gif', '.svg'];
+
+export function detectApkAssetMimeType(bytes: Uint8Array, entryName?: string): string {
+  if (bytes.byteLength >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return 'image/png';
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (bytes.byteLength >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return 'image/gif';
+  }
+  const lower = (entryName ?? '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  return 'application/octet-stream';
+}
+
+function densityScoreForApkPath(entryName: string): number {
+  const m = /^res\/(?:drawable|mipmap)(?:-([a-z0-9-]+))?\//i.exec(entryName);
+  if (!m) return 999;
+  const qualifier = (m[1] ?? '').toLowerCase();
+  for (let i = 0; i < APK_DENSITY_PRIORITY.length; i++) {
+    const tag = APK_DENSITY_PRIORITY[i]!;
+    if (tag === '' && qualifier === '') return i;
+    if (tag !== '' && qualifier.includes(tag)) return i;
+  }
+  return APK_DENSITY_PRIORITY.length;
+}
+
+/**
+ * Resolves an image or resource reference (`assets/logo.png`, `file:///android_asset/logo.png`,
+ * `res/drawable-xhdpi/ic_hero.png`, `ic_hero`, `drawable/ic_hero`) safely against extracted
+ * APK ZIP entries. Rejects path traversal and never reads outside the in-memory APK map.
+ */
+export function resolveApkAssetEntry(
+  entries: ReadonlyMap<string, ApkZipEntry>,
+  rawRef: string
+): ApkZipEntry | null {
+  const trimmed = rawRef.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+  if (/^(?:https?|data):/i.test(trimmed)) return null;
+
+  let normalized = trimmed
+    .replace(/^file:\/\/\/android_asset\//i, 'assets/')
+    .replace(/^asset:\/\//i, 'assets/')
+    .replace(/^asset:\//i, 'assets/')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+
+  if (!normalized || normalized.split('/').some((seg) => seg === '..')) {
+    return null;
+  }
+
+  // 1. Direct exact path match
+  const exact = entries.get(normalized);
+  if (exact) return exact;
+
+  // 2. Prefix with `assets/` if not already prefixed
+  if (!normalized.startsWith('assets/') && !normalized.startsWith('res/')) {
+    const inAssets = entries.get(`assets/${normalized}`);
+    if (inAssets) return inAssets;
+  }
+
+  // 3. Resolve drawable / mipmap resource names (with or without extension)
+  const strippedRes = normalized
+    .replace(/^res\/(?:drawable|mipmap)[^/]*\//i, '')
+    .replace(/^(?:drawable|mipmap)\//i, '')
+    .replace(/^@drawable\//i, '')
+    .replace(/^@mipmap\//i, '');
+  const ext = path.posix.extname(strippedRes).toLowerCase();
+  const stem = ext && APK_IMAGE_EXTS.includes(ext) ? strippedRes.slice(0, -ext.length) : strippedRes;
+  if (!stem || stem.includes('/')) return null;
+
+  const matches: ApkZipEntry[] = [];
+  for (const [name, entry] of entries.entries()) {
+    if (!/^res\/(?:drawable|mipmap)[^/]*\/[^/]+$/i.test(name)) continue;
+    const base = path.posix.basename(name);
+    const baseExt = path.posix.extname(base).toLowerCase();
+    const baseStem = baseExt ? base.slice(0, -baseExt.length) : base;
+    if (ext) {
+      if (base.toLowerCase() === strippedRes.toLowerCase()) matches.push(entry);
+    } else if (baseStem.toLowerCase() === stem.toLowerCase() && APK_IMAGE_EXTS.includes(baseExt)) {
+      matches.push(entry);
+    }
+  }
+  if (matches.length === 0) return null;
+  matches.sort(
+    (a, b) => densityScoreForApkPath(a.name) - densityScoreForApkPath(b.name) || a.name.localeCompare(b.name)
+  );
+  return matches[0]!;
+}
+
+export function encodeApkAssetDataUri(entry: ApkZipEntry): string {
+  const mime = detectApkAssetMimeType(entry.data, entry.name);
+  const b64 = Buffer.from(entry.data).toString('base64');
+  return `data:${mime};base64,${b64}`;
+}
+
+// ============================================================================
 // Linux -> Canvas Streamer for Headless APK Sessions
 // ============================================================================
 

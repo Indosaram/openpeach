@@ -121,6 +121,51 @@ foreach(_extra IN ITEMS
 endforeach()
 
 option(OPENPEACH_USE_GRAPHITE_DAWN "Build optional Skia Graphite + Dawn WebGPU backend" OFF)
+set(DAWN_DIR "" CACHE PATH "Optional path to Dawn WebGPU installation (include + lib)")
+
+set(OP_GRAPHITE_DAWN_ENABLED OFF)
+set(OP_DAWN_INCLUDE_DIRS "")
+set(OP_DAWN_LINK_LIBS "")
+if(OPENPEACH_USE_GRAPHITE_DAWN)
+  set(_DAWN_SEARCH_ROOTS "")
+  if(DAWN_DIR)
+    list(APPEND _DAWN_SEARCH_ROOTS "${DAWN_DIR}")
+  elseif(DEFINED ENV{DAWN_DIR} AND NOT "$ENV{DAWN_DIR}" STREQUAL "")
+    list(APPEND _DAWN_SEARCH_ROOTS "$ENV{DAWN_DIR}")
+  endif()
+  list(APPEND _DAWN_SEARCH_ROOTS
+    "${SKIA_DIR}/third_party/externals/dawn"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/dawn"
+  )
+
+  find_path(DAWN_INCLUDE_DIR
+    NAMES webgpu/webgpu_cpp.h
+    PATHS ${_DAWN_SEARCH_ROOTS}
+    PATH_SUFFIXES include out/include
+  )
+  find_library(DAWN_WEBGPU_LIB
+    NAMES webgpu_dawn dawn_native
+    PATHS ${_DAWN_SEARCH_ROOTS} "${SKIA_LIB_DIR}"
+    PATH_SUFFIXES lib out/Release out/lib
+  )
+  find_library(DAWN_PROC_LIB
+    NAMES dawn_proc
+    PATHS ${_DAWN_SEARCH_ROOTS} "${SKIA_LIB_DIR}"
+    PATH_SUFFIXES lib out/Release out/lib
+  )
+
+  if(DAWN_INCLUDE_DIR AND DAWN_WEBGPU_LIB)
+    set(OP_GRAPHITE_DAWN_ENABLED ON)
+    list(APPEND OP_DAWN_INCLUDE_DIRS "${DAWN_INCLUDE_DIR}")
+    list(APPEND OP_DAWN_LINK_LIBS "${DAWN_WEBGPU_LIB}")
+    if(DAWN_PROC_LIB)
+      list(APPEND OP_DAWN_LINK_LIBS "${DAWN_PROC_LIB}")
+    endif()
+    message(STATUS "Graphite + Dawn enabled: include=${DAWN_INCLUDE_DIR}, libs=${OP_DAWN_LINK_LIBS}")
+  else()
+    message(WARNING "OPENPEACH_USE_GRAPHITE_DAWN=ON requested, but Dawn headers/libraries were not found (set -DDAWN_DIR=...). Building without Graphite Dawn.")
+  endif()
+endif()
 
 set(OP_COMPOSITOR_SOURCES
   op_compositor.h
@@ -160,6 +205,7 @@ target_include_directories(openpeach_compositor
     "${SKIA_DIR}"
     "${SKIA_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../swift/OpenPeachSDK/Sources/OpenPeachCommit/include"
+    ${OP_DAWN_INCLUDE_DIRS}
 )
 
 target_compile_definitions(openpeach_compositor PRIVATE
@@ -167,7 +213,9 @@ target_compile_definitions(openpeach_compositor PRIVATE
   SK_GANESH
   SK_SHAPER_HARFBUZZ_AVAILABLE
   SK_UNICODE_ICU_IMPLEMENTATION
-  $<$<BOOL:${OPENPEACH_USE_GRAPHITE_DAWN}>:OPENPEACH_GRAPHITE_DAWN=1>
+  $<$<BOOL:${OP_GRAPHITE_DAWN_ENABLED}>:OPENPEACH_GRAPHITE_DAWN=1>
+  $<$<BOOL:${OP_GRAPHITE_DAWN_ENABLED}>:SK_GRAPHITE>
+  $<$<BOOL:${OP_GRAPHITE_DAWN_ENABLED}>:SK_DAWN>
   $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
   $<$<NOT:$<CONFIG:Debug>>:SK_RELEASE>
 )
@@ -210,7 +258,9 @@ list(APPEND SKIA_CORE_LINK_LIBS
 if(APPLE)
   target_link_libraries(openpeach_compositor PRIVATE
     ${SKIA_CORE_LINK_LIBS}
+    ${OP_DAWN_LINK_LIBS}
     "-framework Metal"
+    "-framework QuartzCore"
     "-framework CoreText"
     "-framework CoreGraphics"
     "-framework Foundation"
@@ -220,6 +270,7 @@ if(APPLE)
 elseif(WIN32)
   target_link_libraries(openpeach_compositor PRIVATE
     ${SKIA_CORE_LINK_LIBS}
+    ${OP_DAWN_LINK_LIBS}
     gdi32
     user32
     usp10
@@ -334,6 +385,7 @@ elseif(UNIX)
     "-Wl,--start-group"
     ${SKIA_CORE_LINK_LIBS}
     "-Wl,--end-group"
+    ${OP_DAWN_LINK_LIBS}
     ${LINUX_SYS_LIBS}
     Threads::Threads
     dl

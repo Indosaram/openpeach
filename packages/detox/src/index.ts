@@ -191,6 +191,7 @@ export interface DetoxElement {
   readonly matcher: DetoxMatcher;
   readonly index?: number;
   tap(point?: { x: number; y: number }): Promise<void>;
+  tapAtPoint(point: { x: number; y: number }): Promise<void>;
   multiTap(times: number): Promise<void>;
   longPress(durationMs?: number): Promise<void>;
   longPressAndDrag(
@@ -209,6 +210,7 @@ export interface DetoxElement {
   swipe(direction: DetoxDirection, speed?: DetoxSpeed, percentage?: number): Promise<void>;
   pinch(scale: number, speed?: DetoxSpeed, angle?: number): Promise<void>;
   rotate(radians: number, speed?: DetoxSpeed): Promise<void>;
+  adjustSliderToPosition(newPosition: number): Promise<void>;
   takeScreenshot(name: string): Promise<DetoxScreenshotResult>;
   getAttributes(): Promise<DetoxElementAttributes>;
   atIndex(index: number): DetoxElement;
@@ -287,6 +289,12 @@ export interface DetoxDeviceState {
   reloadCount: number;
   backCount: number;
   shakeCount: number;
+  statusBar: Record<string, unknown> | null;
+  biometricEnrolled: boolean;
+  biometricMatchCount: number;
+  biometricUnmatchCount: number;
+  notifications: Array<Record<string, unknown>>;
+  synchronizationEnabled: boolean;
 }
 
 export interface DetoxDevice {
@@ -306,6 +314,16 @@ export interface DetoxDevice {
   uninstallApp(): Promise<void>;
   shake(): Promise<void>;
   setURLBlacklist(urls: string[]): Promise<void>;
+  setStatusBar(flags: Record<string, unknown>): Promise<void>;
+  resetStatusBar(): Promise<void>;
+  setBiometricEnrollment(enrolled: boolean): Promise<void>;
+  matchFace(): Promise<void>;
+  unmatchFace(): Promise<void>;
+  matchFinger(): Promise<void>;
+  unmatchFinger(): Promise<void>;
+  sendUserNotification(params: Record<string, unknown>): Promise<void>;
+  disableSynchronization(): Promise<void>;
+  enableSynchronization(): Promise<void>;
   readonly state: DetoxDeviceState;
 }
 
@@ -331,6 +349,17 @@ export interface DetoxDriverOptions {
   onSetLocation?: (lat: number, lon: number) => Promise<void> | void;
   onSendToHome?: () => Promise<void> | void;
   onSetOrientation?: (orientation: DetoxOrientation) => Promise<void> | void;
+  onShake?: () => Promise<void> | void;
+  onSetStatusBar?: (flags: Record<string, unknown>) => Promise<void> | void;
+  onResetStatusBar?: () => Promise<void> | void;
+  onSetBiometricEnrollment?: (enrolled: boolean) => Promise<void> | void;
+  onMatchFace?: () => Promise<void> | void;
+  onUnmatchFace?: () => Promise<void> | void;
+  onMatchFinger?: () => Promise<void> | void;
+  onUnmatchFinger?: () => Promise<void> | void;
+  onSendUserNotification?: (params: Record<string, unknown>) => Promise<void> | void;
+  onSetURLBlacklist?: (urls: string[]) => Promise<void> | void;
+  onSynchronizationChange?: (enabled: boolean) => Promise<void> | void;
 }
 
 export interface DetoxDriver {
@@ -1131,6 +1160,10 @@ export function createDetoxDriver(
         }
       },
 
+      async tapAtPoint(point: { x: number; y: number }): Promise<void> {
+        await this.tap(point);
+      },
+
       async multiTap(times: number): Promise<void> {
         if (!Number.isInteger(times) || times < 1) {
           throw new RangeError(`Detox.multiTap: times must be an integer >= 1, got ${times}`);
@@ -1234,7 +1267,10 @@ export function createDetoxDriver(
 
       async typeText(text: string): Promise<void> {
         const { node } = resolveEntryOrThrow(matcher, 'typeText', index);
-        const existing = typeof node.text === 'string' ? node.text : '';
+        const isPlaceholderOnly =
+          Boolean((node.style as Record<string, unknown> | undefined)?.__preferPlaceholder);
+        const existing =
+          !isPlaceholderOnly && typeof node.text === 'string' ? node.text : '';
         const nextText = existing.length > 0 ? `${existing}${text}` : text;
         setNodeTextValue(node, matcher, index, nextText);
       },
@@ -1407,6 +1443,47 @@ export function createDetoxDriver(
           action: 'tap',
           target: node.testID ?? formatTargetDesc(matcher, index),
           value: `rotate:${radians}`,
+          frame: frame.frameNumber,
+          hash: frame.sceneHash,
+        });
+      },
+
+      async adjustSliderToPosition(newPosition: number): Promise<void> {
+        if (!Number.isFinite(newPosition)) {
+          throw new RangeError(
+            `Detox.adjustSliderToPosition: position must be a finite number in [0, 1], got ${newPosition}`
+          );
+        }
+        const clamped = Math.max(0, Math.min(1, newPosition));
+        const { node } = resolveEntryOrThrow(matcher, 'adjustSliderToPosition', index);
+        node.sliderPosition = clamped;
+        const min = node.accessibilityValue?.min ?? 0;
+        const max = node.accessibilityValue?.max ?? 1;
+        const scaledVal = min + (max - min) * clamped;
+        node.value = scaledVal;
+        if (node.accessibilityValue) {
+          node.accessibilityValue.now = scaledVal;
+        }
+        if (node.semantics) {
+          node.semantics.numberValue = clamped;
+        }
+        const onValueChange =
+          (node as { onValueChange?: (v: number) => unknown }).onValueChange ??
+          (node.props?.onValueChange as ((v: number) => unknown) | undefined);
+        if (typeof onValueChange === 'function') {
+          onValueChange(scaledVal);
+        }
+        const onSlidingComplete =
+          (node as { onSlidingComplete?: (v: number) => unknown }).onSlidingComplete ??
+          (node.props?.onSlidingComplete as ((v: number) => unknown) | undefined);
+        if (typeof onSlidingComplete === 'function') {
+          onSlidingComplete(scaledVal);
+        }
+        const frame = qaRunner.loop.step();
+        qaRunner.trace.push({
+          action: 'tap',
+          target: node.testID ?? formatTargetDesc(matcher, index),
+          value: `slider:${clamped}`,
           frame: frame.frameNumber,
           hash: frame.sceneHash,
         });
@@ -1864,6 +1941,12 @@ export function createDetoxDriver(
     reloadCount: 0,
     backCount: 0,
     shakeCount: 0,
+    statusBar: null,
+    biometricEnrolled: false,
+    biometricMatchCount: 0,
+    biometricUnmatchCount: 0,
+    notifications: [],
+    synchronizationEnabled: true,
   };
 
   const device: DetoxDevice = {
@@ -1875,6 +1958,8 @@ export function createDetoxDriver(
           ? { ...deviceState.lastLaunchOptions }
           : null,
         urlBlacklist: [...deviceState.urlBlacklist],
+        statusBar: deviceState.statusBar ? { ...deviceState.statusBar } : null,
+        notifications: deviceState.notifications.map((n) => ({ ...n })),
       };
     },
 
@@ -1964,11 +2049,9 @@ export function createDetoxDriver(
         const w = profile.width;
         const h = profile.height;
         if (orientation === 'landscape' && w < h) {
-          profile.width = h;
-          profile.height = w;
+          qaRunner.loop.profile = { ...profile, width: h, height: w };
         } else if (orientation === 'portrait' && w > h) {
-          profile.width = h;
-          profile.height = w;
+          qaRunner.loop.profile = { ...profile, width: h, height: w };
         }
       }
       if (options.onSetOrientation) {
@@ -1987,14 +2070,427 @@ export function createDetoxDriver(
 
     async shake(): Promise<void> {
       deviceState.shakeCount += 1;
+      if (options.onShake) {
+        await options.onShake();
+      }
     },
 
     async setURLBlacklist(urls: string[]): Promise<void> {
       deviceState.urlBlacklist = [...urls];
+      if (options.onSetURLBlacklist) {
+        await options.onSetURLBlacklist([...urls]);
+      }
+    },
+
+    async setStatusBar(flags: Record<string, unknown>): Promise<void> {
+      deviceState.statusBar = { ...(deviceState.statusBar ?? {}), ...(flags ?? {}) };
+      if (options.onSetStatusBar) {
+        await options.onSetStatusBar({ ...deviceState.statusBar });
+      }
+    },
+
+    async resetStatusBar(): Promise<void> {
+      deviceState.statusBar = null;
+      if (options.onResetStatusBar) {
+        await options.onResetStatusBar();
+      }
+    },
+
+    async setBiometricEnrollment(enrolled: boolean): Promise<void> {
+      deviceState.biometricEnrolled = Boolean(enrolled);
+      if (options.onSetBiometricEnrollment) {
+        await options.onSetBiometricEnrollment(deviceState.biometricEnrolled);
+      }
+    },
+
+    async matchFace(): Promise<void> {
+      if (!deviceState.biometricEnrolled) {
+        deviceState.biometricEnrolled = true;
+      }
+      deviceState.biometricMatchCount += 1;
+      if (options.onMatchFace) {
+        await options.onMatchFace();
+      }
+    },
+
+    async unmatchFace(): Promise<void> {
+      deviceState.biometricUnmatchCount += 1;
+      if (options.onUnmatchFace) {
+        await options.onUnmatchFace();
+      }
+    },
+
+    async matchFinger(): Promise<void> {
+      if (!deviceState.biometricEnrolled) {
+        deviceState.biometricEnrolled = true;
+      }
+      deviceState.biometricMatchCount += 1;
+      if (options.onMatchFinger) {
+        await options.onMatchFinger();
+      }
+    },
+
+    async unmatchFinger(): Promise<void> {
+      deviceState.biometricUnmatchCount += 1;
+      if (options.onUnmatchFinger) {
+        await options.onUnmatchFinger();
+      }
+    },
+
+    async sendUserNotification(params: Record<string, unknown>): Promise<void> {
+      const payload = { ...(params ?? {}) };
+      deviceState.notifications.push(payload);
+      if (options.onSendUserNotification) {
+        await options.onSendUserNotification(payload);
+      }
+      qaRunner.loop.step(0);
+    },
+
+    async disableSynchronization(): Promise<void> {
+      deviceState.synchronizationEnabled = false;
+      if (options.onSynchronizationChange) {
+        await options.onSynchronizationChange(false);
+      }
+    },
+
+    async enableSynchronization(): Promise<void> {
+      deviceState.synchronizationEnabled = true;
+      if (options.onSynchronizationChange) {
+        await options.onSynchronizationChange(true);
+      }
     },
   };
 
   return { by, element, expect, waitFor, device };
+}
+
+// ---------------------------------------------------------------------------
+// Wire Serialization / Live HTTP RPC Dispatcher (`POST /__openpeach__/detox`)
+// ---------------------------------------------------------------------------
+
+function deserializeWireValue(raw: unknown): unknown {
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    (raw as { __regex?: unknown }).__regex === true &&
+    typeof (raw as { source?: unknown }).source === 'string'
+  ) {
+    const r = raw as { source: string; flags?: string };
+    return new RegExp(r.source, typeof r.flags === 'string' ? r.flags : '');
+  }
+  return raw;
+}
+
+/**
+ * Reconstructs a live `DetoxMatcher` from a JSON-serialized RPC matcher descriptor.
+ */
+export function deserializeDetoxMatcher(driver: DetoxDriver, raw: unknown): DetoxMatcher {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Detox RPC: invalid matcher payload');
+  }
+  const spec = raw as Record<string, unknown>;
+  switch (spec.kind) {
+    case 'id':
+      return driver.by.id(deserializeWireValue(spec.value) as string | RegExp);
+    case 'text':
+      return driver.by.text(deserializeWireValue(spec.value) as string | RegExp);
+    case 'label':
+      return driver.by.label(deserializeWireValue(spec.value) as string | RegExp);
+    case 'role':
+      return driver.by.role(String(spec.value ?? ''));
+    case 'type':
+      return driver.by.type(String(spec.value ?? ''));
+    case 'traits':
+      return driver.by.traits(Array.isArray(spec.value) ? spec.value.map(String) : [String(spec.value ?? '')]);
+    case 'and':
+      return deserializeDetoxMatcher(driver, spec.left).and(
+        deserializeDetoxMatcher(driver, spec.right)
+      );
+    case 'withAncestor':
+      return deserializeDetoxMatcher(driver, spec.base).withAncestor(
+        deserializeDetoxMatcher(driver, spec.ancestor)
+      );
+    case 'withDescendant':
+      return deserializeDetoxMatcher(driver, spec.base).withDescendant(
+        deserializeDetoxMatcher(driver, spec.descendant)
+      );
+    default:
+      throw new Error(`Detox RPC: unknown matcher kind "${String(spec.kind)}"`);
+  }
+}
+
+function resolveRpcElement(
+  driver: DetoxDriver,
+  payload: Record<string, unknown>
+): DetoxElement {
+  const matcher = deserializeDetoxMatcher(driver, payload.matcher);
+  const el = driver.element(matcher);
+  return typeof payload.index === 'number' && Number.isInteger(payload.index)
+    ? el.atIndex(payload.index)
+    : el;
+}
+
+/**
+ * Dispatches a JSON-RPC operation (`element.*`, `expect`, `waitFor.*`, `device.*`)
+ * from `POST /__openpeach__/detox` against a live `DetoxDriver`.
+ */
+export async function dispatchDetoxRpc(
+  driver: DetoxDriver,
+  op: string,
+  payload: Record<string, unknown> = {}
+): Promise<unknown> {
+  switch (op) {
+    // --- element.* ---
+    case 'element.tap':
+    case 'element.tapAtPoint':
+      await resolveRpcElement(driver, payload).tap(
+        payload.point as { x: number; y: number } | undefined
+      );
+      return { ok: true };
+    case 'element.multiTap':
+      await resolveRpcElement(driver, payload).multiTap(Number(payload.times ?? 1));
+      return { ok: true };
+    case 'element.longPress':
+      await resolveRpcElement(driver, payload).longPress(
+        typeof payload.durationMs === 'number' ? payload.durationMs : undefined
+      );
+      return { ok: true };
+    case 'element.longPressAndDrag': {
+      const targetSpec = payload.target as Record<string, unknown>;
+      const targetEl = resolveRpcElement(driver, targetSpec);
+      await resolveRpcElement(driver, payload).longPressAndDrag(
+        Number(payload.durationMs ?? 500),
+        Number(payload.startX ?? 0.5),
+        Number(payload.startY ?? 0.5),
+        targetEl,
+        Number(payload.endX ?? 0.5),
+        Number(payload.endY ?? 0.5)
+      );
+      return { ok: true };
+    }
+    case 'element.typeText':
+      await resolveRpcElement(driver, payload).typeText(String(payload.text ?? ''));
+      return { ok: true };
+    case 'element.replaceText':
+      await resolveRpcElement(driver, payload).replaceText(String(payload.text ?? ''));
+      return { ok: true };
+    case 'element.clearText':
+      await resolveRpcElement(driver, payload).clearText();
+      return { ok: true };
+    case 'element.scroll':
+      await resolveRpcElement(driver, payload).scroll(
+        Number(payload.pixels ?? 100),
+        payload.direction as DetoxDirection | undefined
+      );
+      return { ok: true };
+    case 'element.scrollTo':
+      await resolveRpcElement(driver, payload).scrollTo(
+        (payload.edge as DetoxEdge) ?? 'bottom'
+      );
+      return { ok: true };
+    case 'element.swipe':
+      await resolveRpcElement(driver, payload).swipe(
+        (payload.direction as DetoxDirection) ?? 'up',
+        payload.speed as DetoxSpeed | undefined,
+        typeof payload.percentage === 'number' ? payload.percentage : undefined
+      );
+      return { ok: true };
+    case 'element.pinch':
+      await resolveRpcElement(driver, payload).pinch(
+        Number(payload.scale ?? 1),
+        payload.speed as DetoxSpeed | undefined,
+        typeof payload.angle === 'number' ? payload.angle : undefined
+      );
+      return { ok: true };
+    case 'element.rotate':
+      await resolveRpcElement(driver, payload).rotate(
+        Number(payload.radians ?? 0),
+        payload.speed as DetoxSpeed | undefined
+      );
+      return { ok: true };
+    case 'element.adjustSliderToPosition':
+      await resolveRpcElement(driver, payload).adjustSliderToPosition(
+        Number(payload.position ?? payload.newPosition ?? 0)
+      );
+      return { ok: true };
+    case 'element.takeScreenshot': {
+      const shot = await resolveRpcElement(driver, payload).takeScreenshot(
+        String(payload.name ?? 'element-screenshot')
+      );
+      return {
+        name: shot.name,
+        path: shot.path,
+        width: shot.width,
+        height: shot.height,
+        ...(shot.rect ? { rect: shot.rect } : {}),
+      };
+    }
+    case 'element.getAttributes':
+      return await resolveRpcElement(driver, payload).getAttributes();
+
+    // --- expect ---
+    case 'expect': {
+      const el = resolveRpcElement(driver, payload);
+      const assertion = String(payload.assertion ?? '');
+      const args = Array.isArray(payload.args)
+        ? payload.args.map(deserializeWireValue)
+        : [];
+      const baseExp = driver.expect(el);
+      const targetExp = payload.negated ? baseExp.not : baseExp;
+      const fn = (targetExp as unknown as Record<string, unknown>)[assertion];
+      if (typeof fn !== 'function') {
+        throw new Error(`Detox RPC: unknown expect assertion "${assertion}"`);
+      }
+      await (fn as (...a: unknown[]) => Promise<void>)(...args);
+      return { ok: true };
+    }
+
+    // --- waitFor ---
+    case 'waitFor.withTimeout': {
+      const el = resolveRpcElement(driver, payload);
+      const assertion = String(payload.assertion ?? '');
+      const args = Array.isArray(payload.args)
+        ? payload.args.map(deserializeWireValue)
+        : [];
+      const baseWait = driver.waitFor(el);
+      const targetWait = payload.negated ? baseWait.not : baseWait;
+      const fn = (targetWait as unknown as Record<string, unknown>)[assertion];
+      if (typeof fn !== 'function') {
+        throw new Error(`Detox RPC: unknown waitFor assertion "${assertion}"`);
+      }
+      const action = (fn as (...a: unknown[]) => DetoxWaitForAction)(...args);
+      await action.withTimeout(Number(payload.timeoutMs ?? 2000));
+      return { ok: true };
+    }
+    case 'waitFor.whileElement.scroll': {
+      const el = resolveRpcElement(driver, payload);
+      const assertion = String(payload.assertion ?? '');
+      const args = Array.isArray(payload.args)
+        ? payload.args.map(deserializeWireValue)
+        : [];
+      const scrollMatcher = deserializeDetoxMatcher(driver, payload.scrollMatcher);
+      const baseWait = driver.waitFor(el);
+      const targetWait = payload.negated ? baseWait.not : baseWait;
+      const fn = (targetWait as unknown as Record<string, unknown>)[assertion];
+      if (typeof fn !== 'function') {
+        throw new Error(`Detox RPC: unknown waitFor assertion "${assertion}"`);
+      }
+      const action = (fn as (...a: unknown[]) => DetoxWaitForAction)(...args);
+      await action
+        .whileElement(scrollMatcher)
+        .scroll(
+          Number(payload.pixels ?? 200),
+          payload.direction as DetoxDirection | undefined,
+          typeof payload.startPositionX === 'number' ? payload.startPositionX : undefined,
+          typeof payload.startPositionY === 'number' ? payload.startPositionY : undefined
+        );
+      return { ok: true };
+    }
+
+    // --- device.* ---
+    case 'device.launchApp':
+      await driver.device.launchApp(payload as DetoxLaunchAppOptions);
+      return { ok: true, state: driver.device.state };
+    case 'device.relaunchApp':
+      await driver.device.relaunchApp(payload as DetoxLaunchAppOptions);
+      return { ok: true, state: driver.device.state };
+    case 'device.reloadReactNative':
+      await driver.device.reloadReactNative();
+      return { ok: true, state: driver.device.state };
+    case 'device.terminateApp':
+      await driver.device.terminateApp();
+      return { ok: true, state: driver.device.state };
+    case 'device.openURL':
+      await driver.device.openURL({ url: String(payload.url ?? '') });
+      return { ok: true, state: driver.device.state };
+    case 'device.takeScreenshot': {
+      const shot = await driver.device.takeScreenshot(String(payload.name ?? 'screenshot'));
+      return {
+        name: shot.name,
+        path: shot.path,
+        width: shot.width,
+        height: shot.height,
+        fast: shot.fast ?? false,
+      };
+    }
+    case 'device.takeScreenshotFast': {
+      const shot = await driver.device.takeScreenshotFast(String(payload.name ?? 'screenshot'));
+      return {
+        name: shot.name,
+        path: shot.path,
+        width: shot.width,
+        height: shot.height,
+        fast: true,
+      };
+    }
+    case 'device.getPlatform':
+      return driver.device.getPlatform();
+    case 'device.pressBack':
+      await driver.device.pressBack();
+      return { ok: true, state: driver.device.state };
+    case 'device.setLocation':
+      await driver.device.setLocation(Number(payload.lat ?? 0), Number(payload.lon ?? 0));
+      return { ok: true, state: driver.device.state };
+    case 'device.sendToHome':
+      await driver.device.sendToHome();
+      return { ok: true, state: driver.device.state };
+    case 'device.setOrientation':
+      await driver.device.setOrientation(
+        (payload.orientation as DetoxOrientation) ?? 'portrait'
+      );
+      return { ok: true, state: driver.device.state };
+    case 'device.installApp':
+      await driver.device.installApp();
+      return { ok: true };
+    case 'device.uninstallApp':
+      await driver.device.uninstallApp();
+      return { ok: true };
+    case 'device.shake':
+      await driver.device.shake();
+      return { ok: true, state: driver.device.state };
+    case 'device.setURLBlacklist':
+      await driver.device.setURLBlacklist(
+        Array.isArray(payload.urls) ? payload.urls.map(String) : []
+      );
+      return { ok: true, state: driver.device.state };
+    case 'device.setStatusBar':
+      await driver.device.setStatusBar(
+        (payload.flags as Record<string, unknown>) ?? payload
+      );
+      return { ok: true, state: driver.device.state };
+    case 'device.resetStatusBar':
+      await driver.device.resetStatusBar();
+      return { ok: true, state: driver.device.state };
+    case 'device.setBiometricEnrollment':
+      await driver.device.setBiometricEnrollment(Boolean(payload.enrolled));
+      return { ok: true, state: driver.device.state };
+    case 'device.matchFace':
+      await driver.device.matchFace();
+      return { ok: true, state: driver.device.state };
+    case 'device.unmatchFace':
+      await driver.device.unmatchFace();
+      return { ok: true, state: driver.device.state };
+    case 'device.matchFinger':
+      await driver.device.matchFinger();
+      return { ok: true, state: driver.device.state };
+    case 'device.unmatchFinger':
+      await driver.device.unmatchFinger();
+      return { ok: true, state: driver.device.state };
+    case 'device.sendUserNotification':
+      await driver.device.sendUserNotification(payload);
+      return { ok: true, state: driver.device.state };
+    case 'device.disableSynchronization':
+      await driver.device.disableSynchronization();
+      return { ok: true, state: driver.device.state };
+    case 'device.enableSynchronization':
+      await driver.device.enableSynchronization();
+      return { ok: true, state: driver.device.state };
+    case 'device.getState':
+      return driver.device.state;
+    default:
+      throw new Error(`Detox RPC: unknown operation "${op}"`);
+  }
 }
 
 export {

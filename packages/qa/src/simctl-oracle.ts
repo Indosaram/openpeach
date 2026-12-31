@@ -11,7 +11,7 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import CanvasKitInit, { type CanvasKit } from 'canvaskit-wasm';
-import { compareRgbaBuffers } from './pixel-diff';
+import { compareRgbaBuffers, type IgnoreRect, type LayoutNodeLike } from './pixel-diff';
 
 export interface SimDevice {
   udid: string;
@@ -58,6 +58,10 @@ export interface GradeParams {
   maxDiffPercent?: number;
   ignoreTopPx?: number;
   ignoreBottomPx?: number;
+  ignoreRects?: IgnoreRect[];
+  ignoreTestIds?: string[];
+  layoutRoot?: LayoutNodeLike | null;
+  layoutScale?: number;
 }
 
 export interface OracleGradeReport {
@@ -66,9 +70,11 @@ export interface OracleGradeReport {
   height: number;
   diffPixels: number;
   totalPixels: number;
-  /** Pixels outside the ignore bands; the denominator of `diffPercent`. */
+  /** Pixels outside the ignore bands/masks; the denominator of `diffPercent`. */
   gradedPixels: number;
+  maskedPixels?: number;
   diffPercent: number;
+  ssim?: number;
   maxDiffPercent: number;
   threshold: number;
   passed: boolean;
@@ -606,29 +612,16 @@ export async function gradeAgainstSimulator(params: GradeParams): Promise<Oracle
     );
   }
 
-  let effectiveActual = actual.rgba;
-  if (ignoreTopPx > 0 || ignoreBottomPx > 0) {
-    effectiveActual = new Uint8Array(actual.rgba);
-    const rowBytes = width * 4;
-    if (ignoreTopPx > 0) {
-      const topBytes = ignoreTopPx * rowBytes;
-      effectiveActual.set(expected.rgba.subarray(0, topBytes), 0);
-    }
-    if (ignoreBottomPx > 0) {
-      const bottomStart = (height - ignoreBottomPx) * rowBytes;
-      effectiveActual.set(expected.rgba.subarray(bottomStart), bottomStart);
-    }
-  }
-
-  const diffResult = compareRgbaBuffers(effectiveActual, expected.rgba, width, height, {
+  const diffResult = compareRgbaBuffers(actual.rgba, expected.rgba, width, height, {
     threshold: params.threshold,
     maxDiffPercent: params.maxDiffPercent,
+    ignoreTopPx,
+    ignoreBottomPx,
+    ignoreRects: params.ignoreRects,
+    ignoreTestIds: params.ignoreTestIds,
+    layoutRoot: params.layoutRoot,
+    layoutScale: params.layoutScale,
   });
-  // Masked rows were made identical above, so they add no diff pixels; they
-  // must not dilute the denominator either.
-  const gradedPixels = width * (height - ignoreTopPx - ignoreBottomPx);
-  const diffPercent = (diffResult.diffPixels / gradedPixels) * 100;
-  const passed = diffResult.diffPixels === 0 || diffPercent < diffResult.maxDiffPercent;
 
   const heatmapPng = await encodeRgbaToPng(diffResult.diffHeatmap, width, height);
   ensureParentDir(params.diffHeatmapOutPath);
@@ -640,11 +633,13 @@ export async function gradeAgainstSimulator(params: GradeParams): Promise<Oracle
     height: diffResult.height,
     diffPixels: diffResult.diffPixels,
     totalPixels: diffResult.totalPixels,
-    gradedPixels,
-    diffPercent,
+    gradedPixels: diffResult.gradedPixels,
+    maskedPixels: diffResult.maskedPixels,
+    diffPercent: diffResult.diffPercent,
+    ssim: diffResult.ssim,
     maxDiffPercent: diffResult.maxDiffPercent,
     threshold: diffResult.threshold,
-    passed,
+    passed: diffResult.passed,
     usedNative: diffResult.usedNative,
     expectedPngPath: params.expectedPngPath,
     actualPngPath: params.actualPngPath,

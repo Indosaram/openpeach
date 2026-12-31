@@ -10,8 +10,20 @@ pub fn emit_wgsl(module: &ShaderIrModule) -> Result<CompiledWgslOutput, ShaderRe
     let mut uses_atomics = false;
     let mut uses_tg = false;
 
-    let needs_f16 = module.structs.iter().any(|s| s.fields.iter().any(|f| f.wgsl_type.contains("f16")))
-        || module.functions.iter().any(|f| f.body.contains("f16") || f.return_type.contains("f16"));
+    let struct_names: HashSet<&str> = module.structs.iter().map(|s| s.name.as_str()).collect();
+
+    let needs_f16 = module
+        .structs
+        .iter()
+        .any(|s| s.fields.iter().any(|f| f.wgsl_type.contains("f16")))
+        || module
+            .constants
+            .iter()
+            .any(|c| c.wgsl_type.contains("f16"))
+        || module
+            .functions
+            .iter()
+            .any(|f| f.body.contains("f16") || f.return_type.contains("f16"));
     if needs_f16 {
         lines.push("enable f16;".to_string());
     }
@@ -29,19 +41,43 @@ pub fn emit_wgsl(module: &ShaderIrModule) -> Result<CompiledWgslOutput, ShaderRe
         lines.push(String::new());
     }
 
-    let mut emitted_bindings: HashSet<(u32, String)> = HashSet::new();
+    for gc in &module.constants {
+        lines.push(format!(
+            "const {}: {} = {};",
+            gc.name, gc.wgsl_type, gc.init_expr
+        ));
+    }
+    if !module.constants.is_empty() {
+        lines.push(String::new());
+    }
+
+    let mut emitted_bindings: HashSet<(u32, u32)> = HashSet::new();
     for func in &module.functions {
         for b in &func.bindings {
-            if !emitted_bindings.insert((b.binding, b.name.clone())) {
+            if !emitted_bindings.insert((b.group, b.binding)) {
                 continue;
             }
             let decl = match b.kind.as_str() {
-                "storage" => format!("@group(0) @binding({}) var<storage, read_write> {}: {};", b.binding, b.name, b.wgsl_type),
-                "uniform" => format!("@group(0) @binding({}) var<uniform> {}: {};", b.binding, b.name, b.wgsl_type),
-                "texture" | "depth_texture" | "cube_texture" | "sampler" => {
-                    format!("@group(0) @binding({}) var {}: {};", b.binding, b.name, b.wgsl_type)
-                }
-                _ => format!("@group(0) @binding({}) var<uniform> {}: {};", b.binding, b.name, b.wgsl_type),
+                "storage" => format!(
+                    "@group({}) @binding({}) var<storage, read_write> {}: {};",
+                    b.group, b.binding, b.name, b.wgsl_type
+                ),
+                "storage_read" => format!(
+                    "@group({}) @binding({}) var<storage, read> {}: {};",
+                    b.group, b.binding, b.name, b.wgsl_type
+                ),
+                "uniform" => format!(
+                    "@group({}) @binding({}) var<uniform> {}: {};",
+                    b.group, b.binding, b.name, b.wgsl_type
+                ),
+                "texture" | "depth_texture" | "cube_texture" | "sampler" => format!(
+                    "@group({}) @binding({}) var {}: {};",
+                    b.group, b.binding, b.name, b.wgsl_type
+                ),
+                _ => format!(
+                    "@group({}) @binding({}) var<uniform> {}: {};",
+                    b.group, b.binding, b.name, b.wgsl_type
+                ),
             };
             lines.push(decl);
         }
@@ -50,25 +86,39 @@ pub fn emit_wgsl(module: &ShaderIrModule) -> Result<CompiledWgslOutput, ShaderRe
         lines.push(String::new());
     }
 
+    for wg in &module.workgroup_vars {
+        lines.push(format!("var<workgroup> {}: {};", wg.name, wg.wgsl_type));
+        uses_tg = true;
+    }
+    if !module.workgroup_vars.is_empty() {
+        lines.push(String::new());
+    }
+
     for func in &module.functions {
-        entry_points.push(func.name.clone());
         uses_dual |= func.dual_source_blending;
         uses_atomics |= func.uses_atomics;
         uses_tg |= func.uses_threadgroup_memory;
 
         match func.stage {
             ShaderStage::Vertex => {
+                entry_points.push(func.name.clone());
                 stage_kinds.push("vertex".to_string());
                 lines.push("@vertex".to_string());
             }
             ShaderStage::Fragment => {
+                entry_points.push(func.name.clone());
                 stage_kinds.push("fragment".to_string());
                 lines.push("@fragment".to_string());
             }
             ShaderStage::Compute => {
+                entry_points.push(func.name.clone());
                 stage_kinds.push("compute".to_string());
-                lines.push("@compute @workgroup_size(64, 1, 1)".to_string());
+                lines.push(format!(
+                    "@compute @workgroup_size({}, {}, {})",
+                    func.workgroup_size[0], func.workgroup_size[1], func.workgroup_size[2]
+                ));
             }
+            ShaderStage::Helper => {}
         }
 
         let params_sig: Vec<String> = func
@@ -82,18 +132,32 @@ pub fn emit_wgsl(module: &ShaderIrModule) -> Result<CompiledWgslOutput, ShaderRe
 
         let ret_sig = if func.return_type.is_empty() {
             String::new()
-        } else if func.stage == ShaderStage::Fragment && func.return_type.starts_with("vec4") {
+        } else if func.stage == ShaderStage::Helper || struct_names.contains(func.return_type.as_str())
+        {
+            format!(" -> {}", func.return_type)
+        } else if let Some(ra) = &func.return_attr {
+            format!(" -> {} {}", ra, func.return_type)
+        } else if func.stage == ShaderStage::Fragment {
             format!(" -> @location(0) {}", func.return_type)
-        } else if func.stage == ShaderStage::Vertex && func.return_type.starts_with("vec4") {
+        } else if func.stage == ShaderStage::Vertex {
             format!(" -> @builtin(position) {}", func.return_type)
         } else {
             format!(" -> {}", func.return_type)
         };
 
-        lines.push(format!("fn {}({}){} {{", func.name, params_sig.join(", "), ret_sig));
+        lines.push(format!(
+            "fn {}({}){} {{",
+            func.name,
+            params_sig.join(", "),
+            ret_sig
+        ));
         for body_line in func.body.lines() {
             if !body_line.trim().is_empty() {
-                lines.push(format!("  {}", body_line.trim()));
+                if body_line.starts_with("  ") {
+                    lines.push(body_line.to_string());
+                } else {
+                    lines.push(format!("  {}", body_line));
+                }
             }
         }
         lines.push("}".to_string());

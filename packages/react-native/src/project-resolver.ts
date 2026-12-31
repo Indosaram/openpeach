@@ -152,6 +152,16 @@ const IOS_SYSTEM_FONT_MODULE_PATH = path.resolve(
   '../../core/src/ios-system-font.ts'
 );
 
+const VISUAL_PRIMITIVES_RUNTIME_PATH = path.resolve(
+  path.dirname(OPENPEACH_RN_RUNTIME_PATH),
+  './runtime/visual-primitives.ts'
+);
+
+const SQLITE_RUNTIME_PATH = path.resolve(
+  path.dirname(OPENPEACH_RN_RUNTIME_PATH),
+  './runtime/sqlite.ts'
+);
+
 export interface ResolvedProjectAsset {
   /** Absolute read-only path on disk. */
   absolutePath: string;
@@ -3102,12 +3112,7 @@ export function createProjectResolverPlugin(
 
           case 'react-native-view-shot':
             return {
-              contents: `
-                export async function captureRef() {
-                  return 'file:///tmp/openpeach-capture.png';
-                }
-                export default { captureRef };
-              `,
+              contents: `export { ViewShot, captureRef, captureScreen, releaseCapture, getCapturedViewShot } from ${JSON.stringify(VISUAL_PRIMITIVES_RUNTIME_PATH)};\nexport { ViewShot as default } from ${JSON.stringify(VISUAL_PRIMITIVES_RUNTIME_PATH)};\n`,
               loader: 'js',
             };
 
@@ -3260,110 +3265,22 @@ export function createProjectResolverPlugin(
 
           case 'expo-sqlite':
             return {
-              contents: `
-                import React from 'react';
-                const _dbs = new Map();
-                function createDb(name) {
-                  if (_dbs.has(name)) return _dbs.get(name);
-                  const tables = new Map();
-                  const db = {
-                    databaseName: name,
-                    async execAsync(_sql) {},
-                    execSync(_sql) {},
-                    async runAsync(sql, ...params) {
-                      const flat = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
-                      const m = /INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\s+([A-Za-z0-9_]+)\\s*\\(([^)]+)\\)/i.exec(sql);
-                      if (m) {
-                        const table = m[1];
-                        const cols = m[2].split(',').map((c) => c.trim());
-                        const row = {};
-                        cols.forEach((c, i) => { row[c] = flat[i]; });
-                        const list = tables.get(table) || [];
-                        list.unshift(row);
-                        tables.set(table, list);
-                      }
-                      return { changes: 1, lastInsertRowId: 1 };
-                    },
-                    runSync(sql, ...params) {
-                      return { changes: 1, lastInsertRowId: 1 };
-                    },
-                    async getAllAsync(sql) {
-                      const m = /FROM\\s+([A-Za-z0-9_]+)/i.exec(sql);
-                      if (m && tables.has(m[1])) return [...tables.get(m[1])];
-                      return [];
-                    },
-                    getAllSync(sql) {
-                      const m = /FROM\\s+([A-Za-z0-9_]+)/i.exec(sql);
-                      if (m && tables.has(m[1])) return [...tables.get(m[1])];
-                      return [];
-                    },
-                    async getFirstAsync(sql) {
-                      const rows = await db.getAllAsync(sql);
-                      return rows[0] ?? null;
-                    },
-                    getFirstSync(sql) {
-                      const rows = db.getAllSync(sql);
-                      return rows[0] ?? null;
-                    },
-                    async withTransactionAsync(task) { if (task) await task(); },
-                    async withExclusiveTransactionAsync(task) { if (task) await task(db); },
-                    async closeAsync() {},
-                    closeSync() {},
-                  };
-                  _dbs.set(name, db);
-                  return db;
-                }
-                const SQLiteContext = React.createContext(null);
-                export async function openDatabaseAsync(name) { return createDb(name || 'default.db'); }
-                export function openDatabaseSync(name) { return createDb(name || 'default.db'); }
-                export async function deleteDatabaseAsync(name) { _dbs.delete(name); }
-                export function deleteDatabaseSync(name) { _dbs.delete(name); }
-                export function SQLiteProvider({ databaseName, children }) {
-                  const db = React.useMemo(() => createDb(databaseName || 'default.db'), [databaseName]);
-                  return React.createElement(SQLiteContext.Provider, { value: db }, children);
-                }
-                export function useSQLiteContext() {
-                  return React.useContext(SQLiteContext) || createDb('default.db');
-                }
-                export default {
-                  openDatabaseAsync, openDatabaseSync, deleteDatabaseAsync, deleteDatabaseSync,
-                  SQLiteProvider, useSQLiteContext,
-                };
-              `,
+              contents: `export * from ${JSON.stringify(SQLITE_RUNTIME_PATH)};\nexport { default } from ${JSON.stringify(SQLITE_RUNTIME_PATH)};\n`,
               loader: 'js',
             };
 
           case 'lucide-react-native':
             return {
               contents: `
-                const React = require('react');
-                const { Text } = require(${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)});
-                const iconCache = new Map();
-                function makeIcon(name) {
-                  if (iconCache.has(name)) return iconCache.get(name);
-                  const IconComponent = React.forwardRef(function LucideIcon(props, ref) {
-                    const size = Number(props && props.size) || 20;
-                    const color = (props && props.color) || '#64748B';
-                    return React.createElement(
-                      Text,
-                      {
-                        ref,
-                        accessibilityLabel: name,
-                        style: [{ fontSize: Math.round(size * 0.8), color, width: size, height: size, textAlign: 'center' }, props && props.style],
-                      },
-                      '•'
-                    );
-                  });
-                  IconComponent.displayName = String(name);
-                  iconCache.set(name, IconComponent);
-                  return IconComponent;
-                }
+                const vp = require(${JSON.stringify(VISUAL_PRIMITIVES_RUNTIME_PATH)});
                 const iconProto = new Proxy({}, {
                   get(_target, prop) {
                     if (prop === '__esModule') return true;
                     if (prop === 'default') return iconExports;
+                    if (prop === 'createLucideIcon') return vp.createLucideIcon;
+                    if (prop === 'LUCIDE_ICON_PATHS') return vp.LUCIDE_ICON_PATHS;
                     if (prop === 'then' || typeof prop === 'symbol') return undefined;
-                    return makeIcon(String(prop));
+                    return vp.getLucideIcon(String(prop));
                   },
                 });
                 const iconExports = Object.create(iconProto);

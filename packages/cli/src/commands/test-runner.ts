@@ -22,6 +22,7 @@ import {
   formatMaestroJUnitXml,
   scaffoldMaestroStarter,
   validateMaestroFlow,
+  type MaestroOrientation,
   type MaestroSuiteResult,
 } from '../../../qa/src/maestro-runner.ts';
 import {
@@ -36,6 +37,14 @@ import {
   loadSavedIosResults,
   type ReportCardSideInput,
 } from '../../../qa/src/report-card.ts';
+import {
+  installDeterministicRuntime,
+  type DeterministicRuntimeHandle,
+} from '../../../qa/src/deterministic-runtime.ts';
+import { NetworkReplayTape } from '../../../qa/src/network-replay.ts';
+import { auditSceneAccessibility } from '../../../qa/src/a11y-auditor.ts';
+import { decodePngToRgba } from '../../../qa/src/simctl-oracle.ts';
+import { startDetoxRpcServer } from '../sim-bridge.ts';
 import {
   captureCroppedScreenshot,
   captureIsolatedLayers,
@@ -142,6 +151,13 @@ export function isExtendedTestInvocation(args: readonly string[]): boolean {
     '--include-tags',
     '--exclude-tags',
     '--ios-results',
+    '--baseline-dir',
+    '--network-tape',
+    '--record-network',
+    '--deterministic',
+    '--freeze-time',
+    '--seed',
+    '--retries',
   ];
   if (
     args.includes('--list-compat') ||
@@ -170,7 +186,16 @@ export function isExtendedTestInvocation(args: readonly string[]): boolean {
     '--include-tags',
     '--exclude-tags',
     '--ios-results',
+    '--baseline-dir',
     '--threshold',
+    '--channel-threshold',
+    '--ignore-top-px',
+    '--ignore-bottom-px',
+    '--network-tape',
+    '--record-network',
+    '--freeze-time',
+    '--seed',
+    '--retries',
     '-t',
   ]);
   const pos = collectPositionals(args, valueFlags);
@@ -251,12 +276,25 @@ export async function runExtendedTestCommand(
   if (first === 'generate') {
     const genPos = collectPositionals(
       args.slice(1),
-      new Set(['--provider', '--model', '--out', '--output', '-o', '--app', '--app-id', '--device', '--endpoint', '--recording'])
+      new Set([
+        '--provider',
+        '--model',
+        '--out',
+        '--output',
+        '-o',
+        '--app',
+        '--app-id',
+        '--target',
+        '--project',
+        '--device',
+        '--endpoint',
+        '--recording',
+      ])
     );
     const goal = genPos.join(' ').trim();
     if (!goal) {
       console.error(
-        'Usage: openpeach test generate "<goal>" [--provider openai|anthropic|gemini|ollama|custom|local] [--out .maestro/gen.yaml]'
+        'Usage: openpeach test generate "<goal>" [--project <dir>] [--provider openai|anthropic|gemini|ollama|custom|local] [--out .maestro/gen.yaml]'
       );
       return 2;
     }
@@ -278,48 +316,61 @@ export async function runExtendedTestCommand(
       : path.resolve(cwd, '.openpeach-artifacts', `${slugifyGoal(goal)}.oprec.json`);
 
     await installSkiaTextMeasurer();
-    const appTarget = getFlag(args, '--app', '--app-id') ?? 'demo';
+    const projectFlag = getFlag(args, '--project');
+    const resolvedProjectDir = projectFlag ? path.resolve(cwd, projectFlag) : undefined;
+    const targetFlag = getFlag(args, '--target');
+    const appTarget = getFlag(args, '--app', '--app-id') ?? (resolvedProjectDir ? path.basename(resolvedProjectDir) : 'demo');
     const session = await createAgentSession({
-      target: appTarget === 'rn' ? 'rn' : 'demo',
+      target: targetFlag ?? (resolvedProjectDir ? undefined : appTarget === 'rn' ? 'rn' : 'demo'),
+      projectDir: resolvedProjectDir,
       device: devicePreset.id,
     });
-    const desc = describeScene(session);
-    const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
-      platform: devicePreset.os === 'android' ? 'android' : 'ios',
-    });
+    try {
+      const desc = describeScene(session);
+      const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
+        platform: devicePreset.os === 'android' ? 'android' : 'ios',
+        getRuntimeErrors: () => (session.getErrors?.() ?? []).map((e) => `${e.kind}: ${e.message}`),
+        onLaunchApp: async () => {
+          await session.reset();
+        },
+      });
 
-    const result = await generateAndVerifyMaestroFlow({
-      goal,
-      provider,
-      model: getFlag(args, '--model'),
-      endpoint: getFlag(args, '--endpoint'),
-      outPath,
-      recordingOutPath,
-      driver,
-      screen: {
-        appId: appTarget,
-        device: devicePreset.id,
-        describeText: JSON.stringify(desc, null, 2),
-        elements: flattenA11yElements(desc.tree as Record<string, any>),
-      },
-    });
+      const result = await generateAndVerifyMaestroFlow({
+        goal,
+        provider,
+        model: getFlag(args, '--model'),
+        endpoint: getFlag(args, '--endpoint'),
+        outPath,
+        recordingOutPath,
+        driver,
+        screen: {
+          appId: appTarget,
+          device: devicePreset.id,
+          describeText: JSON.stringify(desc, null, 2),
+          elements: flattenA11yElements(desc.tree as Record<string, any>),
+        },
+      });
 
-    if (args.includes('--json')) {
-      console.log(JSON.stringify(result, null, 2));
-    } else if (result.passed) {
-      console.log(
-        `GENERATED & VERIFIED (${result.stepCount} steps, ${result.durationMs}ms)\n  flow:      ${result.outPath}\n  recording: ${result.recordingPath}\n  rationale: ${result.rationale}`
-      );
-    } else {
-      console.error(
-        `GENERATION VERIFICATION FAILED\n  partial flow:   ${result.partialFlowPath}\n  failure bundle: ${result.failureBundleDir}`
-      );
+      if (args.includes('--json')) {
+        console.log(JSON.stringify(result, null, 2));
+      } else if (result.passed) {
+        console.log(
+          `GENERATED & VERIFIED (${result.stepCount} steps, ${result.attempts} attempt(s), ${result.durationMs}ms)\n  flow:      ${result.outPath}\n  recording: ${result.recordingPath}\n  rationale: ${result.rationale}`
+        );
+      } else {
+        console.error(
+          `GENERATION VERIFICATION FAILED\n  partial flow:   ${result.partialFlowPath}\n  failure bundle: ${result.failureBundleDir}`
+        );
+      }
+      return result.passed ? 0 : 1;
+    } finally {
+      await session.dispose?.();
     }
-    return result.passed ? 0 : 1;
   }
 
   if (first === 'pr-demo') {
-    const projectDir = getFlag(args, '--project') ? path.resolve(cwd, getFlag(args, '--project')!) : cwd;
+    const explicitProjectFlag = getFlag(args, '--project');
+    const projectDir = explicitProjectFlag ? path.resolve(cwd, explicitProjectFlag) : cwd;
     const diffFile = getFlag(args, '--diff-file');
     let diffText = '';
     if (diffFile && fs.existsSync(path.resolve(cwd, diffFile))) {
@@ -341,43 +392,53 @@ export async function runExtendedTestCommand(
         : 'local';
 
     await installSkiaTextMeasurer();
-    const appTarget = getFlag(args, '--app', '--app-id') ?? 'demo';
+    const targetFlag = getFlag(args, '--target');
+    const appTarget = getFlag(args, '--app', '--app-id') ?? (explicitProjectFlag ? path.basename(projectDir) : 'demo');
     const session = await createAgentSession({
-      target: appTarget === 'rn' ? 'rn' : 'demo',
+      target: targetFlag ?? (explicitProjectFlag ? undefined : appTarget === 'rn' ? 'rn' : 'demo'),
+      projectDir: explicitProjectFlag ? projectDir : undefined,
       device: devicePreset.id,
     });
-    const desc = describeScene(session);
-    const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
-      platform: devicePreset.os === 'android' ? 'android' : 'ios',
-    });
+    try {
+      const desc = describeScene(session);
+      const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
+        platform: devicePreset.os === 'android' ? 'android' : 'ios',
+        getRuntimeErrors: () => (session.getErrors?.() ?? []).map((e) => `${e.kind}: ${e.message}`),
+        onLaunchApp: async () => {
+          await session.reset();
+        },
+      });
 
-    const report = await runAiPrDemo({
-      diffText,
-      provider,
-      model: getFlag(args, '--model'),
-      outDir,
-      previewUrl,
-      driver,
-      screen: {
-        appId: appTarget,
-        device: devicePreset.id,
-        describeText: JSON.stringify(desc, null, 2),
-        elements: flattenA11yElements(desc.tree as Record<string, any>),
-      },
-    });
-    const markdown = formatAiPrDemoMarkdown(report);
-    const commentOut = getFlag(args, '--comment-out');
-    if (commentOut) {
-      const absComment = path.resolve(cwd, commentOut);
-      fs.mkdirSync(path.dirname(absComment), { recursive: true });
-      fs.writeFileSync(absComment, markdown);
+      const report = await runAiPrDemo({
+        diffText,
+        provider,
+        model: getFlag(args, '--model'),
+        outDir,
+        previewUrl,
+        driver,
+        screen: {
+          appId: appTarget,
+          device: devicePreset.id,
+          describeText: JSON.stringify(desc, null, 2),
+          elements: flattenA11yElements(desc.tree as Record<string, any>),
+        },
+      });
+      const markdown = formatAiPrDemoMarkdown(report);
+      const commentOut = getFlag(args, '--comment-out');
+      if (commentOut) {
+        const absComment = path.resolve(cwd, commentOut);
+        fs.mkdirSync(path.dirname(absComment), { recursive: true });
+        fs.writeFileSync(absComment, markdown);
+      }
+      if (args.includes('--json')) {
+        console.log(JSON.stringify({ report, markdown }, null, 2));
+      } else {
+        console.log(markdown);
+      }
+      return report.passed ? 0 : 1;
+    } finally {
+      await session.dispose?.();
     }
-    if (args.includes('--json')) {
-      console.log(JSON.stringify({ report, markdown }, null, 2));
-    } else {
-      console.log(markdown);
-    }
-    return report.passed ? 0 : 1;
   }
 
   if (first === 'validate') {
@@ -448,7 +509,16 @@ export async function runExtendedTestCommand(
     '--include-tags',
     '--exclude-tags',
     '--ios-results',
+    '--baseline-dir',
     '--threshold',
+    '--channel-threshold',
+    '--ignore-top-px',
+    '--ignore-bottom-px',
+    '--network-tape',
+    '--record-network',
+    '--freeze-time',
+    '--seed',
+    '--retries',
     '-t',
   ]);
   const positionals = collectPositionals(
@@ -473,23 +543,52 @@ export async function runExtendedTestCommand(
       );
       return 1;
     }
-    const res = await runDetoxJestSuite({
-      cwd,
-      target: targetPath,
-      config: getFlag(args, '--config'),
-      testNamePattern: getFlag(args, '-t', '--grep'),
-      watch: args.includes('--watch'),
-      app: getFlag(args, '--app'),
-      outDir: getFlag(args, '--out') ? path.resolve(cwd, getFlag(args, '--out')!) : undefined,
-    });
-    if (args.includes('--json')) {
-      console.log(JSON.stringify(res, null, 2));
-    } else {
-      console.log(
-        `Detox suite ${res.passed ? 'PASS' : 'FAIL'} (runner=${res.runner}, exit=${res.exitCode}, ${res.durationMs}ms)`
-      );
+
+    const explicitApp = getFlag(args, '--app');
+    let localSession: AgentSession | null = null;
+    let rpcServer: ReturnType<typeof startDetoxRpcServer> | null = null;
+    let appUrlOrPort: string | undefined = explicitApp;
+
+    try {
+      if (!explicitApp) {
+        await installSkiaTextMeasurer();
+        const projectFlag = getFlag(args, '--project');
+        localSession = await createAgentSession({
+          target: getFlag(args, '--target'),
+          projectDir: projectFlag ? path.resolve(cwd, projectFlag) : undefined,
+          device: devicePreset.id,
+        });
+        const shotOutDir = getFlag(args, '--out')
+          ? path.resolve(cwd, getFlag(args, '--out')!)
+          : undefined;
+        rpcServer = startDetoxRpcServer(localSession, {
+          port: 0,
+          screenshotsDir: shotOutDir,
+        });
+        appUrlOrPort = rpcServer.url;
+      }
+
+      const res = await runDetoxJestSuite({
+        cwd,
+        target: targetPath,
+        config: getFlag(args, '--config'),
+        testNamePattern: getFlag(args, '-t', '--grep'),
+        watch: args.includes('--watch'),
+        app: appUrlOrPort,
+        outDir: getFlag(args, '--out') ? path.resolve(cwd, getFlag(args, '--out')!) : undefined,
+      });
+      if (args.includes('--json')) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `Detox suite ${res.passed ? 'PASS' : 'FAIL'} (runner=${res.runner}, exit=${res.exitCode}, ${res.durationMs}ms)`
+        );
+      }
+      return res.passed ? 0 : 1;
+    } finally {
+      rpcServer?.stop();
+      if (localSession) await localSession.dispose?.();
     }
-    return res.passed ? 0 : 1;
   }
 
   // Maestro YAML workspace / flow execution
@@ -514,152 +613,341 @@ export async function runExtendedTestCommand(
     if (eq > 0) envMap[pair.slice(0, eq)] = pair.slice(eq + 1);
   }
 
+  // Deterministic runtime sandbox (--deterministic, --freeze-time, --seed)
+  const deterministicFlag = args.includes('--deterministic');
+  const freezeTimeFlag = getFlag(args, '--freeze-time');
+  const seedRaw = getFlag(args, '--seed');
+  const parsedSeed =
+    seedRaw !== undefined && Number.isFinite(Number(seedRaw))
+      ? Math.trunc(Number(seedRaw))
+      : deterministicFlag
+        ? 42
+        : undefined;
+  const retriesRaw = getFlag(args, '--retries');
+  const retries =
+    retriesRaw !== undefined && Number.isFinite(Number(retriesRaw)) && Number(retriesRaw) >= 0
+      ? Math.floor(Number(retriesRaw))
+      : 0;
+
+  let deterministicHandle: DeterministicRuntimeHandle | null = null;
+  if (deterministicFlag || freezeTimeFlag !== undefined || parsedSeed !== undefined) {
+    deterministicHandle = installDeterministicRuntime({
+      freezeTimeIso: freezeTimeFlag ?? (deterministicFlag ? '2026-01-01T00:00:00.000Z' : undefined),
+      seed: parsedSeed,
+      locale: deterministicFlag ? 'en-US' : undefined,
+      timeZone: deterministicFlag ? 'UTC' : undefined,
+    });
+  }
+
+  // Network replay tape (--network-tape <path> / --record-network <path>)
+  const networkTapePath = getFlag(args, '--network-tape');
+  const recordNetworkPath = getFlag(args, '--record-network');
+  let networkTape: NetworkReplayTape | undefined;
+  let restoreNetwork: (() => void) | null = null;
+
+  if (networkTapePath) {
+    networkTape = NetworkReplayTape.loadFromFile(path.resolve(cwd, networkTapePath));
+    restoreNetwork = networkTape.installGlobalNetwork({ strict: true });
+  } else if (recordNetworkPath) {
+    const origFetch = globalThis.fetch;
+    networkTape = new NetworkReplayTape();
+    restoreNetwork = networkTape.installGlobalNetwork({
+      fallbackFetch: origFetch,
+      recordOnMiss: true,
+      strict: false,
+    });
+  }
+
   await installSkiaTextMeasurer();
+  const projectFlag = getFlag(args, '--project');
   const session = await createAgentSession({
     target: getFlag(args, '--target'),
-    projectDir: getFlag(args, '--project'),
+    projectDir: projectFlag ? path.resolve(cwd, projectFlag) : undefined,
     device: devicePreset.id,
   });
 
-  const outDir = getFlag(args, '--out', '--test-output-dir')
-    ? path.resolve(cwd, getFlag(args, '--out', '--test-output-dir')!)
-    : undefined;
+  try {
+    const outDir = getFlag(args, '--out', '--test-output-dir')
+      ? path.resolve(cwd, getFlag(args, '--out', '--test-output-dir')!)
+      : undefined;
 
-  const screenshotsCaptured: Array<{ name: string; png: Uint8Array }> = [];
-  const renderShot = async (): Promise<Uint8Array | null> => {
-    if (!session.loop.scene) return null;
-    const rendered = await renderSceneWithSkia(session.loop.scene, {
-      device: session.device.id,
-      width: session.device.width,
-      height: session.device.height,
-      scale: session.device.scale,
-    });
-    return rendered.png;
-  };
-
-  const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
-    platform: session.device.os === 'android' ? 'android' : 'ios',
-    onLaunchApp: async () => {
-      await session.reset();
-    },
-    onScreenshot: async (name: string) => {
-      const png = await renderShot();
-      if (!png) return '';
-      screenshotsCaptured.push({ name, png });
-      const shotDir = outDir ?? os.tmpdir();
-      fs.mkdirSync(shotDir, { recursive: true });
-      const shotPath = path.join(shotDir, `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}.png`);
-      fs.writeFileSync(shotPath, png);
-      return shotPath;
-    },
-  });
-
-  const runner = new MaestroRunner({
-    driver,
-    env: envMap,
-    screenshotsDir: outDir,
-    failureOutDir: outDir,
-    renderScreenshot: renderShot,
-  });
-  const suiteResult: MaestroSuiteResult = await runner.runWorkspace(maestroTarget, {
-    includeTags,
-    excludeTags,
-  });
-
-  const formatFlag = getFlag(args, '--format');
-  if (formatFlag === 'junit') {
-    const xml = formatMaestroJUnitXml(suiteResult);
-    const outPath = getFlag(args, '--output', '-o');
-    if (outPath) {
-      const abs = path.resolve(cwd, outPath);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, xml, 'utf8');
-      console.log(`Wrote JUnit XML report to ${abs}`);
-    } else {
-      console.log(xml);
-    }
-  } else if (args.includes('--json') && !isCompare) {
-    console.log(JSON.stringify(suiteResult, null, 2));
-  } else if (!isCompare) {
-    console.log(
-      `Maestro Suite: ${suiteResult.passed ? 'PASS' : 'FAIL'} (${suiteResult.passedFlows}/${suiteResult.totalFlows} flows, ${suiteResult.durationMs}ms)`
-    );
-    for (const flow of suiteResult.flows) {
-      console.log(
-        `  [${flow.passed ? 'PASS' : 'FAIL'}] ${flow.filePath ? path.basename(flow.filePath) : flow.name} (${flow.steps.length} steps, ${flow.durationMs}ms)${flow.failureBundle ? ` -> bundle: ${flow.failureBundle.dir}` : ''}`
-      );
-      if (!flow.passed && flow.error) {
-        console.error(`         ${flow.error}`);
-      }
-    }
-  }
-
-  if (isCompare) {
-    const iosResultsDir = getFlag(args, '--ios-results');
-    const thresholdRaw = getFlag(args, '--threshold');
-    const threshold = thresholdRaw ? Number(thresholdRaw) : 0.5;
-    const reportOutDir = outDir ?? path.join(cwd, 'openpeach-report-card');
-    const finalTree = describeScene(session).tree;
-
-    const openpeachSide: ReportCardSideInput = {
-      durationMs: suiteResult.durationMs,
-      tests: suiteResult.flows.map((f) => ({
-        name: f.filePath ? path.basename(f.filePath) : f.name,
-        passed: f.passed,
-        durationMs: f.durationMs,
-        error: f.error,
-      })),
-      screenshots: screenshotsCaptured.map((s) => ({
-        name: s.name,
-        pngBytes: s.png,
-      })),
-      accessibilityTrees: finalTree ? [{ name: 'final', tree: finalTree }] : [],
+    const screenshotsCaptured: Array<{ name: string; png: Uint8Array }> = [];
+    const renderShot = async (): Promise<Uint8Array | null> => {
+      if (!session.loop.scene) return null;
+      const rendered = await renderSceneWithSkia(session.loop.scene, {
+        device: session.device.id,
+        width: session.device.width,
+        height: session.device.height,
+        scale: session.device.scale,
+      });
+      return rendered.png;
     };
 
-    let iosSide: ReportCardSideInput;
-    if (iosResultsDir) {
-      const loaded = await loadSavedIosResults(path.resolve(cwd, iosResultsDir));
-      iosSide = {
-        durationMs: loaded.durationMs,
-        appearance: loaded.appearance,
-        tests: loaded.tests,
-        screenshots: loaded.screenshots.map((s) => ({ name: s.name, pngPath: s.path })),
-        accessibilityTrees: loaded.accessibilityTrees,
-      };
-    } else {
-      iosSide = openpeachSide;
-    }
+    // Track full Maestro device/session lifecycle state across all driver callbacks
+    const maestroState = {
+      running: true,
+      killed: false,
+      lastLink: null as string | null,
+      location: null as { lat: number; lon: number } | null,
+      travelWaypoints: [] as Array<{ lat: number; lon: number }>,
+      mediaFiles: [] as string[],
+      permissions: {} as Record<string, string>,
+      orientation: (session.device.width > session.device.height
+        ? 'landscape'
+        : 'portrait') as MaestroOrientation,
+      airplaneMode: false,
+      clearStateCount: 0,
+      clearKeychainCount: 0,
+      backCount: 0,
+      consoleLogs: [] as string[],
+    };
 
-    const card = await generateReportCard({
-      ios: iosSide,
-      openpeach: openpeachSide,
-      outDir: reportOutDir,
-      threshold: Number.isFinite(threshold) ? threshold : 0.5,
-      mode: reportMode,
-      title: `OpenPeach Report Card (${devicePreset.id})`,
+    const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
+      platform: session.device.os === 'android' ? 'android' : 'ios',
+      consoleLogs: maestroState.consoleLogs,
+      getRuntimeErrors: () => (session.getErrors?.() ?? []).map((e) => `${e.kind}: ${e.message}`),
+      onLaunchApp: async (opts) => {
+        maestroState.running = true;
+        maestroState.killed = false;
+        if (opts?.permissions) {
+          Object.assign(maestroState.permissions, opts.permissions);
+        }
+        await session.reset();
+      },
+      onStopApp: async (appId) => {
+        maestroState.running = false;
+        maestroState.consoleLogs.push(`[maestro] stopApp ${appId ?? session.appName}`);
+      },
+      onKillApp: async (appId) => {
+        maestroState.running = false;
+        maestroState.killed = true;
+        maestroState.consoleLogs.push(`[maestro] killApp ${appId ?? session.appName}`);
+      },
+      onOpenLink: async (url) => {
+        maestroState.lastLink = url;
+        maestroState.consoleLogs.push(`[maestro] openLink ${url}`);
+        await session.openURL?.(url);
+        await session.flushAsync?.();
+      },
+      onSetLocation: async (lat, lon) => {
+        maestroState.location = { lat, lon };
+        maestroState.consoleLogs.push(`[maestro] setLocation ${lat},${lon}`);
+      },
+      onTravel: async (waypoints, speed) => {
+        maestroState.travelWaypoints.push(...waypoints);
+        if (waypoints.length > 0) {
+          maestroState.location = { ...waypoints[waypoints.length - 1]! };
+        }
+        maestroState.consoleLogs.push(
+          `[maestro] travel ${waypoints.length} waypoints (speed=${speed ?? 40})`
+        );
+      },
+      onClearState: async (appId) => {
+        maestroState.clearStateCount += 1;
+        maestroState.consoleLogs.push(`[maestro] clearState ${appId ?? session.appName}`);
+        await session.reset();
+      },
+      onClearKeychain: async () => {
+        maestroState.clearKeychainCount += 1;
+        maestroState.consoleLogs.push('[maestro] clearKeychain');
+      },
+      onAddMedia: async (files) => {
+        maestroState.mediaFiles.push(...files);
+        maestroState.consoleLogs.push(`[maestro] addMedia ${files.join(', ')}`);
+      },
+      onBack: async () => {
+        maestroState.backCount += 1;
+        session.loop.enqueueInput({ type: 'key', key: 'Escape' });
+        session.loop.step();
+        await session.flushAsync?.();
+      },
+      onSetPermissions: async (permissions) => {
+        Object.assign(maestroState.permissions, permissions);
+        maestroState.consoleLogs.push(`[maestro] setPermissions ${JSON.stringify(permissions)}`);
+      },
+      onSetOrientation: async (orientation) => {
+        maestroState.orientation = orientation;
+        maestroState.consoleLogs.push(`[maestro] setOrientation ${orientation}`);
+      },
+      onSetAirplaneMode: async (enabled) => {
+        maestroState.airplaneMode = enabled;
+        maestroState.consoleLogs.push(`[maestro] setAirplaneMode ${enabled}`);
+      },
+      onScreenshot: async (name: string) => {
+        await session.flushAsync?.();
+        const png = await renderShot();
+        if (!png) return '';
+        screenshotsCaptured.push({ name, png });
+        const shotDir = outDir ?? os.tmpdir();
+        fs.mkdirSync(shotDir, { recursive: true });
+        const shotPath = path.join(shotDir, `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}.png`);
+        fs.writeFileSync(shotPath, png);
+        return shotPath;
+      },
     });
 
-    if (args.includes('--json')) {
-      console.log(
-        JSON.stringify(
-          reportMode === 'minimal' ? card.minimalSummary : card.report,
-          null,
-          2
-        )
-      );
-    } else {
-      const scoreText =
-        card.gradeResult.score !== null
-          ? `${card.gradeResult.score}/100 (${card.gradeResult.grade})`
-          : 'N/A';
-      console.log(
-        `OpenPeach Report Card: ${card.gradeResult.passed ? 'PASS' : 'FAIL'} — Score ${scoreText}\n  JSON: ${card.reportJsonPath}\n  HTML: ${card.reportHtmlPath}`
-      );
-    }
-    return suiteResult.passed && card.gradeResult.passed ? 0 : 1;
-  }
+    const runner = new MaestroRunner({
+      driver,
+      env: envMap,
+      screenshotsDir: outDir,
+      failureOutDir: outDir,
+      seed: parsedSeed,
+      networkTape,
+      retries,
+      renderScreenshot: renderShot,
+    });
+    const suiteResult: MaestroSuiteResult = await runner.runWorkspace(maestroTarget, {
+      includeTags,
+      excludeTags,
+      retries,
+    });
 
-  return suiteResult.passed ? 0 : 1;
+    const formatFlag = getFlag(args, '--format');
+    if (formatFlag === 'junit') {
+      const xml = formatMaestroJUnitXml(suiteResult);
+      const outPath = getFlag(args, '--output', '-o');
+      if (outPath) {
+        const abs = path.resolve(cwd, outPath);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, xml, 'utf8');
+        console.log(`Wrote JUnit XML report to ${abs}`);
+      } else {
+        console.log(xml);
+      }
+    } else if (args.includes('--json') && !isCompare) {
+      console.log(JSON.stringify(suiteResult, null, 2));
+    } else if (!isCompare) {
+      console.log(
+        `Maestro Suite: ${suiteResult.passed ? 'PASS' : 'FAIL'} (${suiteResult.passedFlows}/${suiteResult.totalFlows} flows, ${suiteResult.durationMs}ms)`
+      );
+      for (const flow of suiteResult.flows) {
+        console.log(
+          `  [${flow.passed ? 'PASS' : 'FAIL'}] ${flow.filePath ? path.basename(flow.filePath) : flow.name} (${flow.steps.length} steps, ${flow.durationMs}ms)${flow.flaky ? ' [FLAKY]' : ''}${flow.failureBundle ? ` -> bundle: ${flow.failureBundle.dir}` : ''}`
+        );
+        if (!flow.passed && flow.error) {
+          console.error(`         ${flow.error}`);
+        }
+      }
+    }
+
+    if (isCompare) {
+      const iosResultsDir = getFlag(args, '--ios-results');
+      const baselineDir = getFlag(args, '--baseline-dir');
+      const thresholdRaw = getFlag(args, '--threshold');
+      const threshold = thresholdRaw ? Number(thresholdRaw) : 0.5;
+      const channelThresholdRaw = getFlag(args, '--channel-threshold');
+      const channelThreshold = channelThresholdRaw ? Number(channelThresholdRaw) : 0;
+      const ignoreTopPxRaw = getFlag(args, '--ignore-top-px');
+      const ignoreTopPx = ignoreTopPxRaw ? Number(ignoreTopPxRaw) : 0;
+      const ignoreBottomPxRaw = getFlag(args, '--ignore-bottom-px');
+      const ignoreBottomPx = ignoreBottomPxRaw ? Number(ignoreBottomPxRaw) : 0;
+      const reportOutDir = outDir ?? path.join(cwd, 'openpeach-report-card');
+      const finalTree = describeScene(session).tree;
+
+      // Optional WCAG 2.1 audit over final rendered frame
+      let wcagAudit: ReturnType<typeof auditSceneAccessibility> | undefined;
+      if (session.loop.scene) {
+        try {
+          const lastPng =
+            screenshotsCaptured.length > 0
+              ? screenshotsCaptured[screenshotsCaptured.length - 1]!.png
+              : await renderShot();
+          if (lastPng) {
+            const decoded = await decodePngToRgba(lastPng);
+            wcagAudit = auditSceneAccessibility(
+              session.loop.scene,
+              decoded.rgba,
+              decoded.width,
+              decoded.height,
+              session.device.scale,
+              { platform: session.device.os === 'android' ? 'android' : 'ios' }
+            );
+          }
+        } catch {
+          // Best-effort WCAG audit
+        }
+      }
+
+      const openpeachSide: ReportCardSideInput = {
+        durationMs: suiteResult.durationMs,
+        tests: suiteResult.flows.map((f) => ({
+          name: f.filePath ? path.basename(f.filePath) : f.name,
+          passed: f.passed,
+          durationMs: f.durationMs,
+          error: f.error,
+        })),
+        screenshots: screenshotsCaptured.map((s) => ({
+          name: s.name,
+          pngBytes: s.png,
+        })),
+        accessibilityTrees: finalTree ? [{ name: 'final', tree: finalTree }] : [],
+      };
+
+      const hasExternalBaseline = Boolean(iosResultsDir || baselineDir);
+      let iosSide: ReportCardSideInput | undefined;
+      if (iosResultsDir) {
+        const loaded = await loadSavedIosResults(path.resolve(cwd, iosResultsDir));
+        iosSide = {
+          durationMs: loaded.durationMs,
+          appearance: loaded.appearance,
+          tests: loaded.tests,
+          screenshots: loaded.screenshots.map((s) => ({ name: s.name, pngPath: s.path })),
+          accessibilityTrees: loaded.accessibilityTrees,
+        };
+      }
+
+      const effectiveMode = hasExternalBaseline ? reportMode : 'self-check-only';
+      const selfCheckWarning = hasExternalBaseline
+        ? undefined
+        : 'No --ios-results or --baseline-dir provided; running in self-check-only mode (grade: null). Pass --ios-results <dir> or --baseline-dir <dir> for parity grading.';
+
+      const card = await generateReportCard({
+        ...(iosSide ? { ios: iosSide } : {}),
+        ...(baselineDir ? { baselineDir: path.resolve(cwd, baselineDir) } : {}),
+        openpeach: openpeachSide,
+        outDir: reportOutDir,
+        threshold: Number.isFinite(threshold) ? threshold : 0.5,
+        channelThreshold: Number.isFinite(channelThreshold) ? channelThreshold : 0,
+        ignoreTopPx: Number.isFinite(ignoreTopPx) ? ignoreTopPx : 0,
+        ignoreBottomPx: Number.isFinite(ignoreBottomPx) ? ignoreBottomPx : 0,
+        mode: effectiveMode,
+        warning: selfCheckWarning,
+        wcagAudit,
+        title: `OpenPeach Report Card (${devicePreset.id})`,
+      });
+
+      if (args.includes('--json')) {
+        console.log(
+          JSON.stringify(
+            effectiveMode === 'minimal' ? card.minimalSummary : card.report,
+            null,
+            2
+          )
+        );
+      } else {
+        if (selfCheckWarning) {
+          console.warn(`WARNING: ${selfCheckWarning}`);
+        }
+        const scoreText =
+          card.gradeResult.score !== null
+            ? `${card.gradeResult.score}/100 (${card.gradeResult.grade})`
+            : 'N/A (self-check-only)';
+        console.log(
+          `OpenPeach Report Card: ${card.gradeResult.passed ? 'PASS' : 'FAIL'} — Score ${scoreText}\n  JSON: ${card.reportJsonPath}\n  HTML: ${card.reportHtmlPath}`
+        );
+      }
+      return suiteResult.passed && card.gradeResult.passed ? 0 : 1;
+    }
+
+    return suiteResult.passed ? 0 : 1;
+  } finally {
+    if (recordNetworkPath && networkTape) {
+      networkTape.saveToFile(path.resolve(cwd, recordNetworkPath));
+    }
+    restoreNetwork?.();
+    deterministicHandle?.restore();
+    await session.dispose?.();
+  }
 }
 
 export async function runMediaRecordCommand(

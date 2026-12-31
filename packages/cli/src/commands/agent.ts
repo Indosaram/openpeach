@@ -36,6 +36,13 @@ import { createCounterApp } from '../../../../examples/counter-app/app.ts';
 import { createReactNativeApp } from '../../../../examples/rn-app/app.ts';
 import { runReactNativeApp } from '../../../react-native/src/rn-runner.ts';
 import { resolveReactNativeProject } from '../../../react-native/src/project-resolver.ts';
+import type { FabricRoot } from '../../../react-native/src/fabric-renderer.ts';
+import {
+  getSwiftUIProjectScene,
+  loadSwiftUIProject,
+  type SwiftUIProjectRuntime,
+} from '../../../core/src/swiftui-project-runtime.ts';
+import { AndroidJvmWorker } from '../../../android/src/jvm-worker.ts';
 
 export type AgentTarget = 'demo' | 'rn' | 'swift' | 'kotlin';
 
@@ -90,11 +97,34 @@ export interface AgentSessionOptions {
   device?: string;
 }
 
+export interface AgentRuntimeError {
+  kind: 'uncaught' | 'unhandledRejection' | 'react' | 'callback' | 'worker';
+  message: string;
+  stack?: string;
+  timestamp: number;
+  step?: string;
+}
+
+export interface AgentDispatchEvent {
+  type: 'press' | 'longPress' | 'changeText' | 'submitEditing' | 'scroll' | 'openURL';
+  targetId?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+  deltaY?: number;
+  url?: string;
+}
+
 interface AgentAppAdapter {
   target: AgentTarget;
   appName: string;
   render: (environment: RenderEnvironment) => any;
-  precomputedLayout?: any;
+  onEvent?: (event: AgentDispatchEvent) => Promise<boolean> | boolean;
+  flushAsync?: () => Promise<void>;
+  getErrors?: () => AgentRuntimeError[];
+  clearErrors?: () => void;
+  openURL?: (url: string) => Promise<boolean> | boolean;
+  dispose?: () => Promise<void> | void;
 }
 
 export interface AgentSession {
@@ -106,6 +136,12 @@ export interface AgentSession {
   qa: QARunner;
   detox: DetoxDriver;
   reset(): Promise<void>;
+  flushAsync?(): Promise<void>;
+  dispatch?(event: AgentDispatchEvent): Promise<boolean>;
+  openURL?(url: string): Promise<boolean>;
+  getErrors?(): AgentRuntimeError[];
+  clearErrors?(): void;
+  dispose?(): Promise<void>;
 }
 
 export interface DescribeResult {
@@ -154,6 +190,7 @@ export interface AgentActionResult {
   frameNumber: number;
   diff: AccessibilityDiff;
   description: DescribeResult;
+  errors?: AgentRuntimeError[];
 }
 
 export interface ScreenshotOptions {
@@ -180,9 +217,95 @@ export function isAgentTarget(value: string | undefined | null): value is AgentT
   return typeof value === 'string' && (VALID_AGENT_TARGETS as readonly string[]).includes(value);
 }
 
+/**
+ * Safe function-stripping deep clone helper for JSON serialization / snapshots only.
+ * Never use `structuredClone` on live scene trees that carry interactive event callbacks.
+ */
+export function cloneSceneForSerialization<T>(
+  value: T,
+  seen = new WeakMap<object, unknown>()
+): T {
+  if (value === null || value === undefined) return value;
+  const t = typeof value;
+  if (t === 'function' || t === 'symbol') return undefined as unknown as T;
+  if (t !== 'object') return value;
+  if (value instanceof Uint8Array) {
+    return new Uint8Array(value) as unknown as T;
+  }
+  if (seen.has(value as object)) {
+    return seen.get(value as object) as T;
+  }
+  if (Array.isArray(value)) {
+    const arr: unknown[] = [];
+    seen.set(value as object, arr);
+    for (let i = 0; i < value.length; i++) {
+      arr.push(cloneSceneForSerialization(value[i], seen));
+    }
+    return arr as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  seen.set(value as object, out);
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === 'function' || typeof v === 'symbol') continue;
+    out[k] = cloneSceneForSerialization(v, seen);
+  }
+  return out as T;
+}
+
+/**
+ * Infers the agent target (`rn`, `swift`, or `kotlin`) from files present in `projectDir`.
+ */
+export function detectProjectTarget(projectDir: string): AgentTarget {
+  const resolved = path.resolve(projectDir);
+  if (!fs.existsSync(resolved)) return 'rn';
+
+  const pkgPath = path.join(resolved, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+      if (deps['react-native'] || deps.expo || deps.react) {
+        return 'rn';
+      }
+    } catch {
+      // Fall through to filesystem detection
+    }
+  }
+
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(resolved);
+  } catch {
+    return 'rn';
+  }
+
+  if (
+    entries.includes('Package.swift') ||
+    entries.some((e) => e.endsWith('.xcodeproj') || e.endsWith('.xcworkspace') || e.endsWith('.swift'))
+  ) {
+    return 'swift';
+  }
+
+  if (
+    entries.includes('build.gradle') ||
+    entries.includes('build.gradle.kts') ||
+    entries.includes('settings.gradle') ||
+    entries.includes('settings.gradle.kts') ||
+    entries.includes('AndroidManifest.xml') ||
+    entries.some((e) => e.endsWith('.kt'))
+  ) {
+    return 'kotlin';
+  }
+
+  return 'rn';
+}
+
 function normalizeTarget(raw: string | undefined, projectDir?: string): AgentTarget {
   if (!raw) {
-    return projectDir ? 'rn' : 'demo';
+    return projectDir ? detectProjectTarget(projectDir) : 'demo';
   }
   const normalized = raw.trim().toLowerCase();
   if (isAgentTarget(normalized)) return normalized;
@@ -311,17 +434,425 @@ async function loadKotlinSceneIR(): Promise<any> {
   return extractSceneJson(stdout, 'Kotlin (OpenPeachCompose)');
 }
 
-/** Only the rn target runs a project of the caller; the others are fixed demos. */
+function hasSwiftProjectMarkers(projectDir: string): boolean {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(projectDir);
+  } catch {
+    return false;
+  }
+  return (
+    entries.includes('Package.swift') ||
+    entries.some(
+      (e) => e.endsWith('.xcodeproj') || e.endsWith('.xcworkspace') || e.endsWith('.swift')
+    )
+  );
+}
+
+function hasKotlinProjectMarkers(projectDir: string): boolean {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(projectDir);
+  } catch {
+    return false;
+  }
+  return (
+    entries.includes('build.gradle') ||
+    entries.includes('build.gradle.kts') ||
+    entries.includes('settings.gradle') ||
+    entries.includes('settings.gradle.kts') ||
+    entries.includes('AndroidManifest.xml') ||
+    entries.some((e) => e.endsWith('.kt')) ||
+    fs.existsSync(path.join(projectDir, 'app', 'src', 'main')) ||
+    fs.existsSync(path.join(projectDir, 'src', 'main'))
+  );
+}
+
 function requireSupportedProject(target: AgentTarget, projectDir: string | null): void {
   if (!projectDir) return;
-  if (target !== 'rn') {
+  if (target === 'demo') {
     throw new Error(
-      `--project works with --target rn only, not "${target}". For a SwiftUI project run "openpeach studio ${projectDir}" and use the openpeach_studio_* tools.`
+      `--project requires --target rn, swift, or kotlin (not "demo").`
     );
   }
   if (!fs.existsSync(projectDir)) {
     throw new Error(`Project directory does not exist: ${projectDir}`);
   }
+  if (target === 'swift' && !hasSwiftProjectMarkers(projectDir)) {
+    throw new Error(
+      `Project directory "${projectDir}" does not contain a SwiftUI project (expected Package.swift, *.xcodeproj, or *.swift). For React Native projects use --target rn, or for interactive SwiftUI editing run "openpeach studio ${projectDir}".`
+    );
+  }
+  if (target === 'kotlin' && !hasKotlinProjectMarkers(projectDir)) {
+    throw new Error(
+      `Project directory "${projectDir}" does not contain a Kotlin/Android project (expected build.gradle, settings.gradle, AndroidManifest.xml, or *.kt). For React Native projects use --target rn.`
+    );
+  }
+}
+
+function recordCapturedError(
+  bucket: AgentRuntimeError[],
+  kind: AgentRuntimeError['kind'],
+  err: unknown,
+  step?: string
+): void {
+  const errObj = err instanceof Error ? err : new Error(String(err));
+  bucket.push({
+    kind,
+    message: errObj.message,
+    ...(errObj.stack ? { stack: errObj.stack } : {}),
+    timestamp: Date.now(),
+    ...(step ? { step } : {}),
+  });
+}
+
+async function flushMicrotasksAndFrames(
+  errors: AgentRuntimeError[],
+  afterDrain?: () => void
+): Promise<void> {
+  const onRejection = (reason: unknown) => {
+    recordCapturedError(errors, 'unhandledRejection', reason, 'flushAsync');
+  };
+  if (typeof process !== 'undefined' && typeof process.on === 'function') {
+    process.on('unhandledRejection', onRejection);
+  }
+  try {
+    // Drain promise microtasks & immediate timers scheduled by React effects/callbacks
+    for (let i = 0; i < 4; i++) {
+      await Promise.resolve();
+    }
+    await new Promise<void>((resolve) => {
+      if (typeof setImmediate === 'function') {
+        setImmediate(resolve);
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
+    for (let i = 0; i < 2; i++) {
+      await Promise.resolve();
+    }
+    afterDrain?.();
+  } catch (err) {
+    recordCapturedError(errors, 'uncaught', err, 'flushAsync');
+  } finally {
+    if (typeof process !== 'undefined' && typeof process.off === 'function') {
+      process.off('unhandledRejection', onRejection);
+    }
+  }
+}
+
+function wrapLiveFabricTree(
+  node: any,
+  root: FabricRoot,
+  errors: AgentRuntimeError[],
+  seen = new WeakSet<object>()
+): any {
+  if (!node || typeof node !== 'object') return node;
+  if (seen.has(node)) return node;
+  seen.add(node);
+
+  const wrapped: Record<string, any> = {
+    ...node,
+    ...(node.style && typeof node.style === 'object' ? { style: { ...node.style } } : {}),
+  };
+
+  const wrapHandler = (
+    handlerName: 'onPress' | 'onLongPress' | 'onChangeText' | 'onSubmitEditing' | 'onScroll' | 'onValueChange',
+    fabricEventName: string
+  ) => {
+    const directFn = typeof node[handlerName] === 'function' ? node[handlerName] : undefined;
+    const propFn =
+      !directFn && node.props && typeof node.props[handlerName] === 'function'
+        ? node.props[handlerName]
+        : undefined;
+    const fn = directFn ?? propFn;
+    const reactTag =
+      typeof node.reactTag === 'number'
+        ? node.reactTag
+        : typeof node.props?.reactTag === 'number'
+          ? node.props.reactTag
+          : undefined;
+
+    if (!fn && reactTag === undefined) return;
+
+    wrapped[handlerName] = (...args: unknown[]) => {
+      try {
+        return root.flushSync(() => {
+          if (typeof fn === 'function') {
+            return fn(...args);
+          }
+          if (reactTag !== undefined) {
+            return root.dispatchEvent(reactTag, fabricEventName, args[0]);
+          }
+          return undefined;
+        });
+      } catch (err) {
+        recordCapturedError(errors, 'callback', err, handlerName);
+        return undefined;
+      }
+    };
+  };
+
+  wrapHandler('onPress', 'topPress');
+  wrapHandler('onLongPress', 'topLongPress');
+  wrapHandler('onChangeText', 'topChangeText');
+  wrapHandler('onSubmitEditing', 'topSubmitEditing');
+  wrapHandler('onScroll', 'topScroll');
+  wrapHandler('onValueChange', 'topChange');
+
+  if (Array.isArray(node.children)) {
+    wrapped.children = node.children.map((child: any) =>
+      wrapLiveFabricTree(child, root, errors, seen)
+    );
+  }
+  return wrapped;
+}
+
+function findSceneNodeByIdOrPoint(
+  node: any,
+  targetId?: string,
+  x?: number,
+  y?: number
+): any | null {
+  if (!node || typeof node !== 'object') return null;
+  if (targetId && node.testID === targetId) return node;
+  if (Array.isArray(node.children)) {
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      const hit = findSceneNodeByIdOrPoint(node.children[i], targetId, x, y);
+      if (hit) return hit;
+    }
+  }
+  if (!targetId && typeof x === 'number' && typeof y === 'number') {
+    const r = node.presentationRect ?? node.modelRect;
+    if (r && x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) {
+      return node;
+    }
+  }
+  return null;
+}
+
+function createLiveFabricAdapter(
+  appName: string,
+  root: FabricRoot,
+  fallbackScene: any
+): AgentAppAdapter {
+  const errors: AgentRuntimeError[] = [];
+  let syncedRootErrors = 0;
+
+  const harvestFabricErrors = () => {
+    const rootErrors = root.getErrors();
+    while (syncedRootErrors < rootErrors.length) {
+      const rec = rootErrors[syncedRootErrors++]!;
+      recordCapturedError(errors, 'react', rec.error, rec.kind);
+    }
+  };
+
+  const readLiveTree = () => {
+    harvestFabricErrors();
+    const live = root.getSceneTree();
+    return wrapLiveFabricTree(live ?? fallbackScene, root, errors);
+  };
+
+  return {
+    target: 'rn',
+    appName,
+    render: () => readLiveTree(),
+    async onEvent(event: AgentDispatchEvent): Promise<boolean> {
+      const tree = readLiveTree();
+      const target = findSceneNodeByIdOrPoint(tree, event.targetId, event.x, event.y);
+      if (!target) return false;
+      if (event.type === 'press' && typeof target.onPress === 'function') {
+        target.onPress({ x: event.x ?? 0, y: event.y ?? 0 });
+        await flushMicrotasksAndFrames(errors, () => {
+          root.flushSync(() => {});
+          harvestFabricErrors();
+        });
+        return true;
+      }
+      if (event.type === 'longPress' && typeof target.onLongPress === 'function') {
+        target.onLongPress({ x: event.x ?? 0, y: event.y ?? 0 });
+        await flushMicrotasksAndFrames(errors, () => {
+          root.flushSync(() => {});
+          harvestFabricErrors();
+        });
+        return true;
+      }
+      if (event.type === 'changeText' && typeof target.onChangeText === 'function') {
+        target.onChangeText(event.text ?? '');
+        await flushMicrotasksAndFrames(errors, () => {
+          root.flushSync(() => {});
+          harvestFabricErrors();
+        });
+        return true;
+      }
+      if (event.type === 'submitEditing' && typeof target.onSubmitEditing === 'function') {
+        target.onSubmitEditing(event.text ?? target.text ?? '');
+        await flushMicrotasksAndFrames(errors, () => {
+          root.flushSync(() => {});
+          harvestFabricErrors();
+        });
+        return true;
+      }
+      if (event.type === 'scroll' && typeof target.onScroll === 'function') {
+        target.onScroll(event.deltaY ?? 0);
+        await flushMicrotasksAndFrames(errors, () => {
+          root.flushSync(() => {});
+          harvestFabricErrors();
+        });
+        return true;
+      }
+      return false;
+    },
+    async flushAsync(): Promise<void> {
+      await flushMicrotasksAndFrames(errors, () => {
+        if (!root.isUnmounted()) {
+          root.flushSync(() => {});
+        }
+        harvestFabricErrors();
+      });
+    },
+    getErrors(): AgentRuntimeError[] {
+      harvestFabricErrors();
+      return [...errors];
+    },
+    clearErrors(): void {
+      errors.length = 0;
+    },
+    dispose(): void {
+      if (!root.isUnmounted()) {
+        root.unmount();
+      }
+    },
+  };
+}
+
+function attachSwiftLiveCallbacks(
+  node: any,
+  runtime: SwiftUIProjectRuntime,
+  errors: AgentRuntimeError[]
+): any {
+  if (!node || typeof node !== 'object') return node;
+  const wrapped: Record<string, any> = {
+    ...node,
+    ...(node.style && typeof node.style === 'object' ? { style: { ...node.style } } : {}),
+  };
+
+  const isInteractive =
+    node.type === 'Button' ||
+    node.type === 'Toggle' ||
+    node.type === 'Switch' ||
+    node.type === 'NavigationLink' ||
+    typeof node.actionTarget === 'string' ||
+    node.accessibilityRole === 'button';
+
+  if (isInteractive && typeof wrapped.onPress !== 'function') {
+    wrapped.onPress = (evt?: { x?: number; y?: number }) => {
+      try {
+        if (runtime.handle.hasCommitChannel() && evt && typeof evt.x === 'number' && typeof evt.y === 'number') {
+          runtime.handle.dispatchTouch(0, evt.x, evt.y, Date.now());
+          runtime.handle.dispatchTouch(2, evt.x, evt.y, Date.now() + 16);
+          runtime.handle.runLoopTick();
+        } else if (runtime.handle.hasGenericCAbi()) {
+          runtime.handle.dispatchEvent({
+            type: 'tap',
+            target: node.testID ?? node.id ?? node.actionTarget ?? node.text ?? '',
+          });
+        }
+      } catch (err) {
+        recordCapturedError(errors, 'callback', err, 'swift.onPress');
+      }
+    };
+  }
+
+  if ((node.type === 'TextInput' || node.type === 'TextField') && typeof wrapped.onChangeText !== 'function') {
+    wrapped.onChangeText = (text: string) => {
+      try {
+        if (runtime.handle.hasCommitChannel()) {
+          runtime.handle.insertText(text);
+          runtime.handle.runLoopTick();
+        } else if (runtime.handle.hasGenericCAbi()) {
+          runtime.handle.dispatchEvent({
+            type: 'text',
+            target: node.testID ?? node.id ?? '',
+            value: text,
+          });
+        }
+      } catch (err) {
+        recordCapturedError(errors, 'callback', err, 'swift.onChangeText');
+      }
+    };
+  }
+
+  if (Array.isArray(node.children)) {
+    wrapped.children = node.children.map((child: any) =>
+      attachSwiftLiveCallbacks(child, runtime, errors)
+    );
+  }
+  return wrapped;
+}
+
+function attachAndroidLiveCallbacks(
+  node: any,
+  worker: AndroidJvmWorker,
+  onSceneUpdate: (scene: Record<string, unknown>) => void,
+  errors: AgentRuntimeError[],
+  pendingOps: Set<Promise<void>>,
+  nodePath = '0'
+): any {
+  if (!node || typeof node !== 'object') return node;
+  const wrapped: Record<string, any> = {
+    ...node,
+    ...(node.style && typeof node.style === 'object' ? { style: { ...node.style } } : {}),
+  };
+  const targetId = typeof node.testID === 'string' ? node.testID : undefined;
+
+  const enqueueAndroidInput = (payload: Parameters<AndroidJvmWorker['dispatchInput']>[0], step: string) => {
+    const p = worker
+      .dispatchInput(payload)
+      .then((res) => {
+        if (res.ok) {
+          onSceneUpdate(res.scene);
+        } else {
+          recordCapturedError(errors, 'worker', res.error, step);
+        }
+      })
+      .catch((err) => {
+        recordCapturedError(errors, 'worker', err, step);
+      })
+      .finally(() => {
+        pendingOps.delete(p);
+      });
+    pendingOps.add(p);
+  };
+
+  if (
+    node.type === 'Button' ||
+    node.type === 'Pressable' ||
+    node.type === 'Switch' ||
+    node.accessibilityRole === 'button' ||
+    node.clickable === true
+  ) {
+    wrapped.onPress = () => {
+      enqueueAndroidInput({ type: 'tap', targetId, nodePath }, 'android.tap');
+    };
+  }
+  if (node.type === 'TextInput' || node.type === 'TextField') {
+    wrapped.onChangeText = (text: string) => {
+      enqueueAndroidInput({ type: 'text', targetId, nodePath, text }, 'android.text');
+    };
+  }
+  if (node.type === 'ScrollView' || node.type === 'List') {
+    wrapped.onScroll = (deltaY: number) => {
+      enqueueAndroidInput({ type: 'scroll', targetId, nodePath, deltaY }, 'android.scroll');
+    };
+  }
+
+  if (Array.isArray(node.children)) {
+    wrapped.children = node.children.map((child: any, idx: number) =>
+      attachAndroidLiveCallbacks(child, worker, onSceneUpdate, errors, pendingOps, `${nodePath}.${idx}`)
+    );
+  }
+  return wrapped;
 }
 
 async function createAgentApp(
@@ -347,20 +878,20 @@ async function createAgentApp(
         platform,
       });
       const result = await runReactNativeApp({
+        projectDir: resolvedDir,
         entryPath: resolvedProject.entryPath,
         width: device.width,
         height: device.height,
-        scale: 1,
+        scale: device.scale,
         device,
         safeArea: device.safeArea,
         includeStatusBar: true,
       });
-      return {
-        target: 'rn',
-        appName: resolvedProject.name || path.basename(resolvedDir),
-        render: () => structuredClone(result.sceneTree),
-        precomputedLayout: result.layoutTree,
-      };
+      return createLiveFabricAdapter(
+        resolvedProject.name || path.basename(resolvedDir),
+        result.root,
+        result.sceneTree
+      );
     }
     const rn = createReactNativeApp();
     return {
@@ -371,11 +902,164 @@ async function createAgentApp(
   }
 
   if (target === 'swift') {
+    if (projectDir) {
+      const resolvedDir = path.resolve(projectDir);
+      const runtime = await loadSwiftUIProject(resolvedDir);
+      const errors: AgentRuntimeError[] = [];
+      let cachedScene: any = runtime.handle.hasCommitChannel()
+        ? getSwiftUIProjectScene(runtime)
+        : runtime.handle.render(device.width, device.height, device.scale).root;
+
+      return {
+        target: 'swift',
+        appName: runtime.build.appStructName ?? path.basename(resolvedDir),
+        render: () => {
+          try {
+            if (runtime.handle.hasCommitChannel()) {
+              cachedScene = getSwiftUIProjectScene(runtime);
+            }
+          } catch (err) {
+            recordCapturedError(errors, 'worker', err, 'swift.render');
+          }
+          return attachSwiftLiveCallbacks(cachedScene, runtime, errors);
+        },
+        async onEvent(event: AgentDispatchEvent): Promise<boolean> {
+          try {
+            if (event.type === 'openURL' && event.url) {
+              const handled = runtime.handle.openURL(event.url);
+              if (runtime.handle.hasCommitChannel()) runtime.handle.runLoopTick();
+              return handled;
+            }
+            if (event.type === 'press' && typeof event.x === 'number' && typeof event.y === 'number') {
+              if (runtime.handle.hasCommitChannel()) {
+                runtime.handle.dispatchTouch(0, event.x, event.y, Date.now());
+                runtime.handle.dispatchTouch(2, event.x, event.y, Date.now() + 16);
+                runtime.handle.runLoopTick();
+                return true;
+              }
+            }
+            if (event.type === 'changeText') {
+              if (runtime.handle.hasCommitChannel()) {
+                runtime.handle.insertText(event.text ?? '');
+                runtime.handle.runLoopTick();
+                return true;
+              }
+            }
+            if (runtime.handle.hasGenericCAbi()) {
+              const res = runtime.handle.dispatchEvent({
+                type: event.type,
+                target: event.targetId ?? '',
+                text: event.text,
+                deltaY: event.deltaY,
+              });
+              if (res.ok && res.scene?.root) {
+                cachedScene = res.scene.root;
+                return true;
+              }
+              if (!res.ok) {
+                recordCapturedError(errors, 'worker', res.error ?? 'Swift event failed', event.type);
+              }
+            }
+          } catch (err) {
+            recordCapturedError(errors, 'worker', err, `swift.${event.type}`);
+          }
+          return false;
+        },
+        openURL(url: string): boolean {
+          try {
+            const handled = runtime.handle.openURL(url);
+            if (runtime.handle.hasCommitChannel()) runtime.handle.runLoopTick();
+            return handled;
+          } catch (err) {
+            recordCapturedError(errors, 'worker', err, 'swift.openURL');
+            return false;
+          }
+        },
+        async flushAsync(): Promise<void> {
+          try {
+            if (runtime.handle.hasCommitChannel()) {
+              runtime.handle.runLoopTick();
+            }
+          } catch (err) {
+            recordCapturedError(errors, 'worker', err, 'swift.runLoopTick');
+          }
+          await flushMicrotasksAndFrames(errors);
+        },
+        getErrors: () => [...errors],
+        clearErrors: () => {
+          errors.length = 0;
+        },
+      };
+    }
     const scene = await loadSwiftSceneIR();
     return {
       target: 'swift',
       appName: 'swift-openpeach',
-      render: () => structuredClone(scene),
+      render: () => cloneSceneForSerialization(scene),
+    };
+  }
+
+  if (projectDir) {
+    const resolvedDir = path.resolve(projectDir);
+    const worker = new AndroidJvmWorker({ projectDir: resolvedDir });
+    const errors: AgentRuntimeError[] = [];
+    const pendingOps = new Set<Promise<void>>();
+    const compiled = await worker.compileAndReload();
+    if (!compiled.ok) {
+      await worker.stop().catch(() => {});
+      throw new Error(`Android project load failed (${compiled.phase}): ${compiled.error}`);
+    }
+    let latestScene: Record<string, unknown> = compiled.scene;
+
+    return {
+      target: 'kotlin',
+      appName: path.basename(resolvedDir),
+      render: () =>
+        attachAndroidLiveCallbacks(
+          latestScene,
+          worker,
+          (next) => {
+            latestScene = next;
+          },
+          errors,
+          pendingOps
+        ),
+      async onEvent(event: AgentDispatchEvent): Promise<boolean> {
+        const mappedType =
+          event.type === 'press' || event.type === 'longPress'
+            ? 'tap'
+            : event.type === 'changeText' || event.type === 'submitEditing'
+              ? 'text'
+              : event.type === 'scroll'
+                ? 'scroll'
+                : null;
+        if (!mappedType) return false;
+        const res = await worker.dispatchInput({
+          type: mappedType,
+          targetId: event.targetId,
+          text: event.text,
+          deltaY: event.deltaY,
+        });
+        if (res.ok) {
+          latestScene = res.scene;
+          return res.handled;
+        }
+        recordCapturedError(errors, 'worker', res.error, `android.${event.type}`);
+        return false;
+      },
+      async flushAsync(): Promise<void> {
+        if (pendingOps.size > 0) {
+          await Promise.allSettled(Array.from(pendingOps));
+        }
+        await flushMicrotasksAndFrames(errors);
+      },
+      getErrors: () => [...errors],
+      clearErrors: () => {
+        errors.length = 0;
+      },
+      async dispose(): Promise<void> {
+        await worker.stop();
+      },
     };
   }
 
@@ -383,7 +1067,7 @@ async function createAgentApp(
   return {
     target: 'kotlin',
     appName: 'kotlin-compose',
-    render: () => structuredClone(scene),
+    render: () => cloneSceneForSerialization(scene),
   };
 }
 
@@ -396,11 +1080,9 @@ export async function createAgentSession(options: AgentSessionOptions = {}): Pro
   let app = await createAgentApp(target, device, projectDir);
   await installSkiaTextMeasurer();
   let loop = new FrameLoop({ renderRoot: app.render, profile: device.id });
-  if (app.precomputedLayout) {
-    loop.scene = structuredClone(app.precomputedLayout);
-  }
   let qa = new QARunner(loop);
   let detox = createDetoxDriver(qa as unknown as QARunnerLike);
+  const sessionErrors: AgentRuntimeError[] = [];
 
   const session: AgentSession = {
     get target() {
@@ -425,14 +1107,47 @@ export async function createAgentSession(options: AgentSessionOptions = {}): Pro
       return detox;
     },
     async reset() {
+      await app.dispose?.();
       app = await createAgentApp(target, device, projectDir);
       await installSkiaTextMeasurer();
       loop = new FrameLoop({ renderRoot: app.render, profile: device.id });
-      if (app.precomputedLayout) {
-        loop.scene = structuredClone(app.precomputedLayout);
-      }
       qa = new QARunner(loop);
       detox = createDetoxDriver(qa as unknown as QARunnerLike);
+      sessionErrors.length = 0;
+    },
+    async flushAsync() {
+      if (app.flushAsync) {
+        await app.flushAsync();
+      } else {
+        await flushMicrotasksAndFrames(sessionErrors);
+      }
+      loop.step(0);
+    },
+    async dispatch(event: AgentDispatchEvent): Promise<boolean> {
+      if (app.onEvent) {
+        const handled = await app.onEvent(event);
+        loop.step(0);
+        return handled;
+      }
+      return false;
+    },
+    async openURL(url: string): Promise<boolean> {
+      if (app.openURL) {
+        const handled = await app.openURL(url);
+        loop.step(0);
+        return handled;
+      }
+      return false;
+    },
+    getErrors(): AgentRuntimeError[] {
+      return [...sessionErrors, ...(app.getErrors?.() ?? [])];
+    },
+    clearErrors(): void {
+      sessionErrors.length = 0;
+      app.clearErrors?.();
+    },
+    async dispose(): Promise<void> {
+      await app.dispose?.();
     },
   };
 
@@ -589,6 +1304,7 @@ export async function executeAgentAction(
   const beforeTree = buildAccessibilityTree(session.loop.scene);
   const beforeFlat = flattenTree(beforeTree);
   const beforeHash = session.loop.computeSceneHash();
+  const prevErrorCount = session.getErrors?.().length ?? 0;
 
   const coords = parseCoordinates(input.target);
   let resolvedBy: 'coordinates' | 'testID' | 'label' = coords
@@ -635,6 +1351,8 @@ export async function executeAgentAction(
     throw new Error(`Unsupported action "${String(input.action)}". Expected: tap, type, scroll`);
   }
 
+  await session.flushAsync?.();
+  const newErrors = (session.getErrors?.() ?? []).slice(prevErrorCount);
   const description = describeScene(session);
   const afterFlat = flattenTree(description.tree);
   const diff = computeAccessibilityDiff(beforeFlat, afterFlat);
@@ -651,6 +1369,7 @@ export async function executeAgentAction(
     frameNumber: description.frameNumber,
     diff,
     description,
+    ...(newErrors.length > 0 ? { errors: newErrors } : {}),
   };
 }
 

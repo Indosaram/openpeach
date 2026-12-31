@@ -10,6 +10,10 @@ export { QARunner } from '../../core/src/index';
 
 export {
   compareRgbaBuffers,
+  computeRgbaSsim,
+  resolveIgnoreTestIds,
+  type IgnoreRect,
+  type LayoutNodeLike,
   type PixelDiffOptions,
   type PixelDiffResult,
 } from './pixel-diff';
@@ -19,10 +23,15 @@ export {
   NetworkReplayMissError,
   normalizeReplayUrl,
   hashReplayRequestBody,
+  extractGraphqlOperationName,
   type ReplayRequestBody,
   type RecordedResponse,
   type RecordResponseInput,
   type NetworkReplayEntry,
+  type NetworkReplayMatchOptions,
+  type NetworkFaultRule,
+  type WebSocketTapeFrame,
+  type WebSocketReplayEntry,
   type NetworkReplayStats,
   type SerializedNetworkReplayTape,
   type ReplayFetchOptions,
@@ -306,4 +315,6 @@ export * from './maestro-runner';
 export * from './report-card';
 export * from './compat-registry';
 export * from './media-export';
+export * from './deterministic-runtime';
+export * from './a11y-auditor';
 

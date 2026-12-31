@@ -113,6 +113,27 @@ OP_COMP_API int32_t op_frame_loop_set_scroll_bounds(
     double content_height,
     double viewport_height);
 
+/**
+ * Multi-scroll-view API: configure independent scroll bounds keyed by `layer_id`.
+ */
+OP_COMP_API int32_t op_frame_loop_set_layer_scroll_bounds(
+    op_frame_loop_handle_t handle,
+    uint32_t layer_id,
+    double content_height,
+    double viewport_height);
+
+OP_COMP_API int32_t op_frame_loop_set_layer_scroll_offset(
+    op_frame_loop_handle_t handle,
+    uint32_t layer_id,
+    double offset_y,
+    double velocity_y);
+
+OP_COMP_API int32_t op_frame_loop_get_layer_scroll_offset(
+    op_frame_loop_handle_t handle,
+    uint32_t layer_id,
+    double* out_offset_y,
+    double* out_velocity_y);
+
 OP_COMP_API int32_t op_frame_loop_set_sheet_detent(
     op_frame_loop_handle_t handle,
     double target_y);
@@ -129,16 +150,58 @@ OP_COMP_API int32_t op_frame_loop_push_touch(
     float y,
     double timestamp_ms);
 
+/**
+ * Enqueues a Unicode scalar codepoint (full UTF-8 range U+0000..U+10FFFF) or backspace.
+ */
 OP_COMP_API int32_t op_frame_loop_push_key(
     op_frame_loop_handle_t handle,
     uint32_t codepoint,
     uint32_t is_backspace);
 
 /**
+ * Enqueues a UTF-8 text slice directly (CJK, emoji, multi-scalar IME/paste input).
+ */
+OP_COMP_API int32_t op_frame_loop_push_utf8(
+    op_frame_loop_handle_t handle,
+    const char* utf8,
+    size_t len);
+
+/**
+ * IME composition API: update or clear active preedit/marked text.
+ */
+OP_COMP_API int32_t op_frame_loop_set_ime_marked_text(
+    op_frame_loop_handle_t handle,
+    const char* utf8,
+    size_t len,
+    uint32_t cursor_offset);
+
+/**
+ * IME composition API: commit final UTF-8 text into buffer and clear marked text.
+ */
+OP_COMP_API int32_t op_frame_loop_commit_ime_text(
+    op_frame_loop_handle_t handle,
+    const char* utf8,
+    size_t len);
+
+OP_COMP_API int32_t op_frame_loop_get_ime_marked_text(
+    op_frame_loop_handle_t handle,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len);
+
+/**
+ * Synchronizes live native frame-loop scroll view offsets and sheet transforms
+ * directly into the attached `op_compositor` via zero-copy OPCM layer updates.
+ */
+OP_COMP_API int32_t op_frame_loop_sync_compositor_layers(
+    op_frame_loop_handle_t handle,
+    double frame_time_sec);
+
+/**
  * Single C++20 frame step:
- *   input drain -> gesture recognizer -> software keyboard/caret ->
- *   spring & scroll momentum physics -> C++ flexbox layout ->
- *   presentation-layer hit-test -> paint & present.
+ *   input drain -> gesture recognizer -> software keyboard/IME/caret ->
+ *   multi-scroll-view & spring physics -> C++ flexbox layout ->
+ *   compositor layer sync -> presentation-layer hit-test -> paint & present.
  * Performs ZERO JS/TS callbacks during active frames.
  */
 OP_COMP_API int32_t op_frame_loop_step(

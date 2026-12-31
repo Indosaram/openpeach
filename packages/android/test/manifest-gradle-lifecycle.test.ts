@@ -229,7 +229,7 @@ dependencies {
 `,
       );
 
-      const badGradle = parseGradleAndCatalog(badDir);
+      const badGradle = parseGradleAndCatalog(badDir, { strictComposeClosure: true });
       expect(badGradle.ok).toBe(false);
       expect(badGradle.unsupportedPlugins.length).toBe(1);
       expect(badGradle.unsupportedPlugins[0]!.id).toBe('com.google.dagger.hilt.android');
@@ -715,7 +715,7 @@ broken = ["compose-ui", "missing-lib"]
 dependencies { debugImplementation("com.squareup.retrofit2:retrofit:2.11.0"); implementation(libs.bundles.broken) }
 `,
         );
-        const badGradle = parseGradleAndCatalog(badDir);
+        const badGradle = parseGradleAndCatalog(badDir, { strictComposeClosure: true });
         expect(badGradle.ok).toBe(false);
         expect(badGradle.unsupportedPlugins.map((d) => d.id)).toContain('com.google.dagger.hilt.android');
         expect(badGradle.unsupportedDependencies.map((d) => d.id)).toContain('com.squareup.retrofit2:retrofit:2.11.0');

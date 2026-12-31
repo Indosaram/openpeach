@@ -22,6 +22,8 @@ import {
 } from '../../core/src/scene-commit.ts';
 import {
   encodeCommit,
+  encodeLinearGradient,
+  encodeSemantics,
   OP_CONTENT,
   OP_CORNER_CURVE,
   OP_FIELD,
@@ -29,6 +31,7 @@ import {
   OP_IMAGE_RENDERING,
   OP_KIND,
   OP_LINE_BREAK,
+  OP_ROLE,
   OP_TEXT_ALIGN,
   OP_VT,
   type CommitOp,
@@ -1469,6 +1472,15 @@ function buildShadowSceneInput(
         ? node.props.placeholder
         : undefined,
     imagePath: imageUri ?? undefined,
+    ...(node.props.keyboardAvoiding && typeof node.props.keyboardAvoiding === 'object'
+      ? {
+          props: {
+            keyboardAvoiding: node.props.keyboardAvoiding as NonNullable<
+              SceneNodeInput['props']
+            >['keyboardAvoiding'],
+          },
+        }
+      : {}),
     children: effectiveChildren,
   };
 
@@ -1723,6 +1735,32 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     return bytes;
   };
 
+  // Live Appearance & DynamicType bridge (synced with `index.ts` when loaded, with local fallback)
+  let fallbackColorScheme: 'light' | 'dark' = 'light';
+  const getLiveAppearanceBridge = ():
+    | {
+        getColorScheme: () => 'light' | 'dark';
+        setColorScheme: (scheme: 'light' | 'dark' | null | undefined) => 'light' | 'dark';
+        getDynamicTypeScale: () => number;
+      }
+    | undefined => {
+    const b = (globalThis as Record<string, unknown>).__openpeachAppearanceBridge as
+      | {
+          getColorScheme?: () => 'light' | 'dark';
+          setColorScheme?: (scheme: 'light' | 'dark' | null | undefined) => 'light' | 'dark';
+          getDynamicTypeScale?: () => number;
+        }
+      | undefined;
+    if (b && typeof b.getColorScheme === 'function' && typeof b.getDynamicTypeScale === 'function') {
+      return b as {
+        getColorScheme: () => 'light' | 'dark';
+        setColorScheme: (scheme: 'light' | 'dark' | null | undefined) => 'light' | 'dark';
+        getDynamicTypeScale: () => number;
+      };
+    }
+    return undefined;
+  };
+
   // TurboModule registry with built-in iOS / RN / Expo core modules
   const turboModules = new Map<string, Record<string, unknown>>([
     [
@@ -1740,29 +1778,40 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     [
       'DeviceInfo',
       {
-        getConstants: () => ({
-          Dimensions: {
-            window: {
-              width: viewport.width,
-              height: viewport.height,
-              scale: viewport.scale,
-              fontScale: 1,
+        getConstants: () => {
+          const liveFontScale = getLiveAppearanceBridge()?.getDynamicTypeScale() ?? 1;
+          return {
+            Dimensions: {
+              window: {
+                width: viewport.width,
+                height: viewport.height,
+                scale: viewport.scale,
+                fontScale: liveFontScale,
+              },
+              screen: {
+                width: viewport.width,
+                height: viewport.height,
+                scale: viewport.scale,
+                fontScale: liveFontScale,
+              },
             },
-            screen: {
-              width: viewport.width,
-              height: viewport.height,
-              scale: viewport.scale,
-              fontScale: 1,
-            },
-          },
-        }),
+          };
+        },
       },
     ],
     [
       'Appearance',
       {
-        getColorScheme: () => 'light',
-        setColorScheme: () => {},
+        getColorScheme: () => getLiveAppearanceBridge()?.getColorScheme() ?? fallbackColorScheme,
+        setColorScheme: (scheme: 'light' | 'dark' | null | undefined) => {
+          const normalized: 'light' | 'dark' = scheme === 'dark' ? 'dark' : 'light';
+          fallbackColorScheme = normalized;
+          const live = getLiveAppearanceBridge();
+          if (live && typeof live.setColorScheme === 'function') {
+            return live.setColorScheme(normalized);
+          }
+          return normalized;
+        },
       },
     ],
     [
@@ -2135,6 +2184,85 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           value: {
             type: OP_VT.U32,
             value: mapResizeModeToGravity(merged.contentFit ?? merged.resizeMode),
+          },
+        });
+      }
+
+      // Serialize linearGradient into binary OPCM OP_FIELD.LINEAR_GRADIENT when present
+      const rawLinearGrad =
+        (merged.linearGradient && typeof merged.linearGradient === 'object'
+          ? (merged.linearGradient as {
+              colors?: unknown[];
+              stops?: number[];
+              start?: [number, number];
+              end?: [number, number];
+            })
+          : null) ??
+        (node.componentView === 'ExpoLinearGradient' && Array.isArray(merged.colors)
+          ? {
+              colors: merged.colors,
+              stops: Array.isArray(merged.locations) ? (merged.locations as number[]) : undefined,
+              start:
+                merged.start && typeof merged.start === 'object'
+                  ? ([
+                      numOr((merged.start as { x?: unknown }).x, 0.5),
+                      numOr((merged.start as { y?: unknown }).y, 0),
+                    ] as [number, number])
+                  : ([0.5, 0] as [number, number]),
+              end:
+                merged.end && typeof merged.end === 'object'
+                  ? ([
+                      numOr((merged.end as { x?: unknown }).x, 0.5),
+                      numOr((merged.end as { y?: unknown }).y, 1),
+                    ] as [number, number])
+                  : ([0.5, 1] as [number, number]),
+            }
+          : null);
+      if (rawLinearGrad && Array.isArray(rawLinearGrad.colors) && rawLinearGrad.colors.length >= 2) {
+        const rgbaColors = rawLinearGrad.colors
+          .map((c) => parseRgbaColor(c))
+          .filter((c): c is Rgba => c !== null);
+        if (rgbaColors.length >= 2) {
+          const stops =
+            Array.isArray(rawLinearGrad.stops) && rawLinearGrad.stops.length === rgbaColors.length
+              ? rawLinearGrad.stops
+              : rgbaColors.map((_, idx) => idx / (rgbaColors.length - 1));
+          fields.push({
+            field: OP_FIELD.LINEAR_GRADIENT.id,
+            value: {
+              type: OP_VT.BYTES,
+              value: encodeLinearGradient({
+                start: rawLinearGrad.start ?? [0.5, 0],
+                end: rawLinearGrad.end ?? [0.5, 1],
+                colors: rgbaColors,
+                stops,
+              }),
+            },
+          });
+        }
+      }
+
+      // Serialize KeyboardAvoidingView config into binary OPCM OP_FIELD.SEMANTICS
+      const rawKbdAvoiding = node.props.keyboardAvoiding as
+        | { behavior?: 'height' | 'position' | 'padding'; enabled?: boolean; keyboardVerticalOffset?: number }
+        | undefined;
+      if (rawKbdAvoiding && typeof rawKbdAvoiding === 'object') {
+        const behavior =
+          rawKbdAvoiding.behavior === 'height' ||
+          rawKbdAvoiding.behavior === 'position' ||
+          rawKbdAvoiding.behavior === 'padding'
+            ? rawKbdAvoiding.behavior
+            : 'padding';
+        fields.push({
+          field: OP_FIELD.SEMANTICS.id,
+          value: {
+            type: OP_VT.BYTES,
+            value: encodeSemantics({
+              role: OP_ROLE.NONE,
+              actionTarget: `keyboardAvoiding:${behavior}`,
+              boolValue: rawKbdAvoiding.enabled !== false,
+              numberValue: numOr(rawKbdAvoiding.keyboardVerticalOffset, 0),
+            }),
           },
         });
       }
@@ -3541,7 +3669,35 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     dispatchScrollAt,
     dispatchTextInputAt,
     toSceneInput(sceneOptions) {
-      return applier.toSceneInput(sceneOptions);
+      const scene = applier.toSceneInput(sceneOptions);
+      if (!scene) return null;
+      const hydrateKeyboardAvoiding = (n: SceneNodeInput) => {
+        const actionTarget = n.semantics?.actionTarget;
+        if (typeof actionTarget === 'string' && actionTarget.startsWith('keyboardAvoiding:')) {
+          const behavior = actionTarget.slice('keyboardAvoiding:'.length) as
+            | 'height'
+            | 'position'
+            | 'padding';
+          n.props = {
+            ...(n.props ?? {}),
+            keyboardAvoiding: {
+              behavior:
+                behavior === 'height' || behavior === 'position' || behavior === 'padding'
+                  ? behavior
+                  : 'padding',
+              enabled: n.semantics?.boolValue !== false,
+              keyboardVerticalOffset: n.semantics?.numberValue ?? 0,
+            },
+          };
+        }
+        if (Array.isArray(n.children)) {
+          for (const child of n.children) {
+            hydrateKeyboardAvoiding(child);
+          }
+        }
+      };
+      hydrateKeyboardAvoiding(scene);
+      return scene;
     },
     getLastCommitBytes() {
       return lastCommitBytes;

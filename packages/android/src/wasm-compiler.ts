@@ -10,6 +10,25 @@
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { NativeCompositorBackendName } from '../../core/src/compositor-ffi.ts';
+import {
+  OP_HOST_MODULE,
+  OP_IDIOM,
+  OP_ORIENTATION,
+  OP_SCREEN_METRICS,
+  OP_STATUS,
+  OP_STYLE,
+  OP_TEXT_METRICS,
+} from '../../core/src/scene-commit-format.ts';
+import { measureText, type SceneNode } from '../../core/src/scene.ts';
+import {
+  decodeComposeOpcmV21Frame,
+  renderComposeOpcmNative,
+  type ComposeOpcmNativeRenderOptions,
+  type ComposeOpcmNativeRenderResult,
+  type DecodedComposeOpcmV21Frame,
+  type DecodedOpcmV21Commit,
+} from './compose-opcm-decoder.ts';
 import {
   AndroidJvmWorker,
   type AndroidCompileAndReloadResult,
@@ -23,6 +42,7 @@ import {
   parseAndroidManifest,
   parseAndroidResources,
   parseGradleAndCatalog,
+  parseGradleSettingsIncludes,
   resolveAndroidComponentFqcn,
   resolveLaunchActivity,
   type AndroidManifestActivity,
@@ -61,8 +81,10 @@ export interface CompileAndroidModuleOptions {
   activity?: string;
   /** Prefer Kotlin/Wasm compilation when available (default: `true`). */
   preferWasm?: boolean;
-  /** Enforce Gradle Compose closure checks (default: `true`). */
+  /** Enforce Gradle validation diagnostics (default: `true`). */
   strictGradle?: boolean;
+  /** Enforce closed shim-only Compose BOM closure instead of open Gradle capabilities (default: `false`). */
+  strictComposeClosure?: boolean;
   /** When falling back to `AndroidJvmWorker`, execute `compileAndReload()` immediately (default: `true`). */
   executeWorker?: boolean;
   /** Optional initial runtime configuration for `AndroidActivityLifecycle`. */
@@ -149,7 +171,7 @@ function detectWasmStdlibNearKotlinc(kotlincPath: string | null): boolean {
 
 interface DetectedGradleWasmTarget {
   target: 'wasmWasi' | 'wasmJs';
-  modulePrefix: '' | ':app:';
+  modulePrefix: string;
   moduleDir: string;
   gradleTask: string;
   buildFile: string;
@@ -164,12 +186,24 @@ function stripGradleCommentsForProbe(text: string): string {
 function detectGradleWasmTarget(projectDir: string | undefined): DetectedGradleWasmTarget | null {
   if (!projectDir) return null;
   const rootDir = path.resolve(projectDir);
-  const candidates: Array<{ file: string; modulePrefix: '' | ':app:'; moduleDir: string }> = [
-    { file: path.join(rootDir, 'app', 'build.gradle.kts'), modulePrefix: ':app:', moduleDir: path.join(rootDir, 'app') },
-    { file: path.join(rootDir, 'app', 'build.gradle'), modulePrefix: ':app:', moduleDir: path.join(rootDir, 'app') },
-    { file: path.join(rootDir, 'build.gradle.kts'), modulePrefix: '', moduleDir: rootDir },
-    { file: path.join(rootDir, 'build.gradle'), modulePrefix: '', moduleDir: rootDir },
-  ];
+  const included = parseGradleSettingsIncludes(rootDir);
+  const candidates: Array<{ file: string; modulePrefix: string; moduleDir: string }> = [];
+  const seen = new Set<string>();
+  const addCandidate = (file: string, modulePrefix: string, moduleDir: string) => {
+    const resolved = path.resolve(file);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    candidates.push({ file: resolved, modulePrefix, moduleDir });
+  };
+  for (const mod of included) {
+    addCandidate(path.join(mod.dir, 'build.gradle.kts'), `${mod.modulePath}:`, mod.dir);
+    addCandidate(path.join(mod.dir, 'build.gradle'), `${mod.modulePath}:`, mod.dir);
+  }
+  addCandidate(path.join(rootDir, 'app', 'build.gradle.kts'), ':app:', path.join(rootDir, 'app'));
+  addCandidate(path.join(rootDir, 'app', 'build.gradle'), ':app:', path.join(rootDir, 'app'));
+  addCandidate(path.join(rootDir, 'build.gradle.kts'), '', rootDir);
+  addCandidate(path.join(rootDir, 'build.gradle'), '', rootDir);
+
   for (const cand of candidates) {
     if (!isExistingFile(cand.file)) continue;
     const text = stripGradleCommentsForProbe(fs.readFileSync(cand.file, 'utf8'));
@@ -387,9 +421,11 @@ export async function compileAndroidModule(
     }
   }
 
-  // 2. Validate Gradle + Version Catalog + Compose BOM closure BEFORE resolving launch activity
+  // 2. Validate Gradle + Version Catalog + Compose BOM BEFORE resolving launch activity
   //    so AGP 8+ `namespace` is available as `packageOverride`.
-  const gradle = parseGradleAndCatalog(projectDir);
+  const gradle = parseGradleAndCatalog(projectDir, {
+    strictComposeClosure: options.strictComposeClosure ?? false,
+  });
   if (strictGradle && !gradle.ok) {
     return {
       ok: false,
@@ -535,8 +571,286 @@ export async function compileAndroidModule(
 }
 
 // ============================================================================
-// Epic 3.4: Kotlin/Compose WebAssembly Zero-Server Static Browser Bundle
+// Kotlin/Compose WebAssembly OPCM v2.1 Runtime Instantiation & Browser Bundle
 // ============================================================================
+
+export interface ComposeWasmInputEvent {
+  readonly kind: 'tap' | 'touch' | 'key' | 'text' | 'scroll';
+  readonly x?: number;
+  readonly y?: number;
+  readonly deltaY?: number;
+  readonly keyCode?: number;
+  readonly phase?: number;
+  readonly text?: string;
+}
+
+export interface ComposeWasmLogEntry {
+  readonly level: number;
+  readonly message: string;
+}
+
+export interface ComposeWasmCommittedFrame {
+  readonly rawBytes: Uint8Array;
+  readonly decoded: DecodedComposeOpcmV21Frame;
+  readonly scene: SceneNode;
+}
+
+export interface InstantiateComposeWasmOptions {
+  readonly width?: number;
+  readonly height?: number;
+  readonly scale?: number;
+  readonly backend?: NativeCompositorBackendName | 'auto';
+  readonly images?: ReadonlyMap<number, Uint8Array> | Readonly<Record<number, Uint8Array>>;
+  readonly memory?: WebAssembly.Memory;
+  readonly onCommit?: (
+    commit: DecodedOpcmV21Commit,
+    scene: SceneNode,
+    rawBytes: Uint8Array
+  ) => void;
+  readonly onLog?: (level: number, message: string) => void;
+  readonly extraImports?: WebAssembly.Imports;
+}
+
+export interface ComposeWasmInstance {
+  readonly instance: WebAssembly.Instance;
+  readonly exports: WebAssembly.Exports;
+  readonly memory: WebAssembly.Memory | null;
+  readonly logs: readonly ComposeWasmLogEntry[];
+  enqueueInput(event: ComposeWasmInputEvent): void;
+  getLastCommit(): ComposeWasmCommittedFrame | null;
+  getCommitCount(): number;
+  renderLastFrame(opts?: ComposeOpcmNativeRenderOptions): ComposeOpcmNativeRenderResult | null;
+  tick(frameNumber?: number): number;
+}
+
+const MAX_WASM_LOG_ENTRIES = 2000;
+const WASM_INPUT_RECORD_BYTES = 32;
+
+function inputKindCode(kind: ComposeWasmInputEvent['kind']): number {
+  switch (kind) {
+    case 'tap':
+      return 1;
+    case 'touch':
+      return 2;
+    case 'key':
+      return 3;
+    case 'text':
+      return 4;
+    case 'scroll':
+      return 5;
+  }
+}
+
+/**
+ * Instantiates a Kotlin/Wasm Compose module with real OPCM v2.1 host imports
+ * (`openpeach_host.op_commit_frame`, `op_commit`, `op_text_measure`, `op_log`,
+ * `op_poll_input`, `op_clock_now`, `op_screen_metrics`), parses committed OPCM v2.1
+ * buffers via `decodeComposeOpcmV21Frame`, and renders RGBA frames via OpenPeach's
+ * native Skia / CanvasKit compositor.
+ */
+export async function instantiateComposeWasmModule(
+  wasmBytes: Uint8Array | ArrayBuffer,
+  options: InstantiateComposeWasmOptions = {}
+): Promise<ComposeWasmInstance> {
+  const width = Math.max(1, Math.round(options.width ?? 412));
+  const height = Math.max(1, Math.round(options.height ?? 915));
+  const scale = options.scale ?? 1.0;
+
+  let wasmMemory: WebAssembly.Memory | null = options.memory ?? null;
+  const logs: ComposeWasmLogEntry[] = [];
+  const inputQueue: ComposeWasmInputEvent[] = [];
+  let lastCommit: ComposeWasmCommittedFrame | null = null;
+  let commitCount = 0;
+
+  const decoder = new TextDecoder('utf-8');
+
+  const getMemoryBuffer = (): ArrayBuffer | null => wasmMemory?.buffer ?? null;
+
+  const handleCommitFrame = (ptr: number, len: number): number => {
+    const buf = getMemoryBuffer();
+    if (!buf) return OP_STATUS.UNAVAILABLE;
+    const p = ptr >>> 0;
+    const n = len >>> 0;
+    if (n === 0 || p > buf.byteLength || n > buf.byteLength - p) {
+      return OP_STATUS.INVALID;
+    }
+    const rawBytes = new Uint8Array(buf, p, n).slice();
+    try {
+      const decoded = decodeComposeOpcmV21Frame(rawBytes);
+      lastCommit = { rawBytes, decoded, scene: decoded.scene };
+      commitCount += 1;
+      options.onCommit?.(decoded, decoded.scene, rawBytes);
+      return OP_STATUS.OK;
+    } catch {
+      return OP_STATUS.INVALID;
+    }
+  };
+
+  const handleTextMeasure = (
+    textPtr: number,
+    textLen: number,
+    maxWidth: number,
+    outMetricsPtr: number
+  ): number => {
+    const buf = getMemoryBuffer();
+    if (!buf) return OP_STATUS.UNAVAILABLE;
+    const tPtr = textPtr >>> 0;
+    const tLen = textLen >>> 0;
+    const outPtr = outMetricsPtr >>> 0;
+    if (
+      tPtr > buf.byteLength ||
+      tLen > buf.byteLength - tPtr ||
+      outPtr > buf.byteLength ||
+      OP_TEXT_METRICS.SIZE > buf.byteLength - outPtr
+    ) {
+      return OP_STATUS.INVALID;
+    }
+    const text = tLen > 0 ? decoder.decode(new Uint8Array(buf, tPtr, tLen)) : '';
+    const fontSize = 16;
+    const measured = measureText(
+      text,
+      { fontSize },
+      Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : Infinity
+    );
+    const view = new DataView(buf, outPtr, OP_TEXT_METRICS.SIZE);
+    view.setFloat64(OP_TEXT_METRICS.OFFSET_WIDTH, measured.width, true);
+    view.setFloat64(OP_TEXT_METRICS.OFFSET_HEIGHT, measured.height, true);
+    view.setFloat64(OP_TEXT_METRICS.OFFSET_FIRST_BASELINE, fontSize * 0.85, true);
+    view.setFloat64(OP_TEXT_METRICS.OFFSET_LAST_BASELINE, Math.max(0, measured.height - fontSize * 0.2), true);
+    view.setUint32(OP_TEXT_METRICS.OFFSET_LINE_COUNT, measured.lines.length, true);
+    view.setUint32(OP_TEXT_METRICS.OFFSET_TRUNCATED, 0, true);
+    return OP_STATUS.OK;
+  };
+
+  const handleLog = (level: number, ptr: number, len: number): void => {
+    const buf = getMemoryBuffer();
+    let message = '';
+    if (buf) {
+      const p = ptr >>> 0;
+      const n = len >>> 0;
+      if (p <= buf.byteLength && n <= buf.byteLength - p) {
+        message = decoder.decode(new Uint8Array(buf, p, n));
+      }
+    }
+    if (logs.length < MAX_WASM_LOG_ENTRIES) {
+      logs.push({ level: level | 0, message });
+    }
+    options.onLog?.(level | 0, message);
+  };
+
+  const handlePollInput = (outPtr: number, maxLen: number): number => {
+    if (inputQueue.length === 0) return 0;
+    const cap = maxLen >>> 0;
+    if (cap < WASM_INPUT_RECORD_BYTES) {
+      return OP_STATUS.BUFFER_TOO_SMALL;
+    }
+    const buf = getMemoryBuffer();
+    if (!buf) return OP_STATUS.UNAVAILABLE;
+    const p = outPtr >>> 0;
+    if (p > buf.byteLength || WASM_INPUT_RECORD_BYTES > buf.byteLength - p) {
+      return OP_STATUS.INVALID;
+    }
+    const ev = inputQueue.shift()!;
+    const view = new DataView(buf, p, WASM_INPUT_RECORD_BYTES);
+    view.setUint32(0, inputKindCode(ev.kind), true);
+    view.setUint32(4, (ev.phase ?? ev.keyCode ?? 0) >>> 0, true);
+    view.setFloat64(8, ev.x ?? 0, true);
+    view.setFloat64(16, ev.y ?? 0, true);
+    view.setFloat64(24, ev.deltaY ?? ev.keyCode ?? 0, true);
+    return WASM_INPUT_RECORD_BYTES;
+  };
+
+  const handleScreenMetrics = (outPtr: number): number => {
+    const buf = getMemoryBuffer();
+    if (!buf) return OP_STATUS.UNAVAILABLE;
+    const p = outPtr >>> 0;
+    if (p > buf.byteLength || OP_SCREEN_METRICS.SIZE > buf.byteLength - p) {
+      return OP_STATUS.INVALID;
+    }
+    const view = new DataView(buf, p, OP_SCREEN_METRICS.SIZE);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_WIDTH, width, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_HEIGHT, height, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_SCALE, scale, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_NATIVE_SCALE, scale, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_DISPLAY_CORNER_RADIUS, 0, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_SAFE_AREA_TOP, 0, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_SAFE_AREA_LEFT, 0, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_SAFE_AREA_BOTTOM, 0, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_SAFE_AREA_RIGHT, 0, true);
+    view.setFloat64(OP_SCREEN_METRICS.OFFSET_STATUS_BAR_HEIGHT, 0, true);
+    view.setUint32(OP_SCREEN_METRICS.OFFSET_MAXIMUM_FRAMES_PER_SECOND, 60, true);
+    view.setUint32(OP_SCREEN_METRICS.OFFSET_IDIOM, OP_IDIOM.PHONE, true);
+    view.setUint32(OP_SCREEN_METRICS.OFFSET_USER_INTERFACE_STYLE, OP_STYLE.LIGHT, true);
+    view.setUint32(OP_SCREEN_METRICS.OFFSET_ORIENTATION, OP_ORIENTATION.PORTRAIT, true);
+    return OP_STATUS.OK;
+  };
+
+  const hostModuleImports: WebAssembly.ModuleImports = {
+    op_commit_frame: handleCommitFrame,
+    op_commit: handleCommitFrame,
+    op_text_measure: handleTextMeasure,
+    op_log: handleLog,
+    op_poll_input: handlePollInput,
+    op_clock_now: () => performance.now() / 1000,
+    op_screen_metrics: handleScreenMetrics,
+    ...(options.memory ? { memory: options.memory } : {}),
+    ...(options.extraImports?.[OP_HOST_MODULE] ?? {}),
+  };
+
+  const mergedImports: WebAssembly.Imports = {
+    ...(options.extraImports ?? {}),
+    [OP_HOST_MODULE]: hostModuleImports,
+  };
+
+  const rawBuffer =
+    wasmBytes instanceof Uint8Array
+      ? wasmBytes
+      : new Uint8Array(wasmBytes);
+  const { instance } = await WebAssembly.instantiate(rawBuffer, mergedImports);
+
+  if (!wasmMemory && instance.exports.memory instanceof WebAssembly.Memory) {
+    wasmMemory = instance.exports.memory;
+  }
+
+  return {
+    instance,
+    exports: instance.exports,
+    get memory() {
+      return wasmMemory;
+    },
+    get logs() {
+      return logs;
+    },
+    enqueueInput(event: ComposeWasmInputEvent): void {
+      inputQueue.push(event);
+    },
+    getLastCommit(): ComposeWasmCommittedFrame | null {
+      return lastCommit;
+    },
+    getCommitCount(): number {
+      return commitCount;
+    },
+    renderLastFrame(renderOpts: ComposeOpcmNativeRenderOptions = {}): ComposeOpcmNativeRenderResult | null {
+      if (!lastCommit) return null;
+      return renderComposeOpcmNative(lastCommit.rawBytes, width, height, {
+        scale,
+        backend: options.backend,
+        images: options.images,
+        ...renderOpts,
+      });
+    },
+    tick(frameNumber = commitCount + 1): number {
+      const exp = instance.exports as Record<string, unknown>;
+      if (typeof exp.op_run_loop_tick === 'function') {
+        return Number((exp.op_run_loop_tick as () => number)());
+      }
+      if (typeof exp.render_frame === 'function') {
+        return Number((exp.render_frame as (n: number) => number)(frameNumber));
+      }
+      return 0;
+    },
+  };
+}
 
 export interface ComposeWasmBrowserBundle {
   readonly outputDir: string;
@@ -550,7 +864,7 @@ export interface ComposeWasmBrowserBundle {
 /**
  * Packages a Kotlin/Compose WebAssembly build (or minimal OPCM v2 Wasm stub when
  * invoked offline without Gradle Wasm artifacts) into a zero-server static bundle
- * consumed directly by OpenPeach's browser compositor.
+ * consumed directly by OpenPeach's browser CanvasKit / WebGL compositor.
  */
 export function buildComposeWasmBrowserBundle(options: {
   projectDir: string;
@@ -602,19 +916,120 @@ export function buildComposeWasmBrowserBundle(options: {
   const manifestPath = path.join(outDir, 'compose-wasm.manifest.json');
   const bootScriptPath = path.join(outDir, 'compose-wasm-boot.js');
   const manifest = {
-    version: '1.0',
+    version: '1.1',
     platform: 'android-compose-wasm',
     commitProtocol: 'OPCM-v2' as const,
+    opcmVersion: '2.1',
     appName: options.appName ?? path.basename(options.projectDir),
     wasmFile: 'compose-app.wasm',
     wasmBytes: fs.statSync(wasmDest).size,
+    hostImports: [
+      'openpeach_host.op_commit_frame',
+      'openpeach_host.op_text_measure',
+      'openpeach_host.op_log',
+      'openpeach_host.op_poll_input',
+    ],
     zeroServer: true,
     fallbackJvmHost: 'robolectric',
   };
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   fs.writeFileSync(
     bootScriptPath,
-    `export async function bootComposeWasm(wasmUrl = './compose-app.wasm', imports = {}) {\n  const res = await fetch(wasmUrl);\n  const bytes = await res.arrayBuffer();\n  const { instance } = await WebAssembly.instantiate(bytes, imports);\n  return { protocol: 'OPCM-v2', exports: instance.exports };\n}\n`
+    `export async function bootComposeWasm(wasmUrl = './compose-app.wasm', options = {}) {
+  const res = await fetch(wasmUrl);
+  const bytes = await res.arrayBuffer();
+  const extraImports = options.imports ?? (options.openpeach_host ? options : {});
+  let memory = options.memory ?? null;
+  const logs = [];
+  const inputQueue = [];
+  let lastCommit = null;
+  const decoder = new TextDecoder('utf-8');
+
+  const handleCommit = (ptr, len) => {
+    if (!memory) return -1;
+    const buf = memory.buffer;
+    const p = ptr >>> 0;
+    const n = len >>> 0;
+    if (n < 24 || p > buf.byteLength || n > buf.byteLength - p) return -2;
+    const raw = new Uint8Array(buf, p, n).slice();
+    const view = new DataView(raw.buffer);
+    if (view.getUint32(0, true) !== 0x4d43504f) return -2;
+    lastCommit = {
+      rawBytes: raw,
+      versionMajor: view.getUint16(4, true),
+      versionMinor: view.getUint16(6, true),
+      opCount: view.getUint32(16, true),
+      sequence: view.getUint32(20, true),
+    };
+    if (typeof options.onCommit === 'function') options.onCommit(lastCommit);
+    return 0;
+  };
+
+  const host = {
+    op_commit_frame: handleCommit,
+    op_commit: handleCommit,
+    op_text_measure: (textPtr, textLen, maxWidth, outPtr) => {
+      if (!memory) return -1;
+      const buf = memory.buffer;
+      const p = textPtr >>> 0;
+      const n = textLen >>> 0;
+      const o = outPtr >>> 0;
+      if (p > buf.byteLength || n > buf.byteLength - p || o + 40 > buf.byteLength) return -2;
+      const text = n > 0 ? decoder.decode(new Uint8Array(buf, p, n)) : '';
+      const estW = Math.min(maxWidth > 0 ? maxWidth : Infinity, text.length * 8.96);
+      const view = new DataView(buf, o, 40);
+      view.setFloat64(0, estW, true);
+      view.setFloat64(8, 22, true);
+      view.setFloat64(16, 13.6, true);
+      view.setFloat64(24, 18.8, true);
+      view.setUint32(32, 1, true);
+      view.setUint32(36, 0, true);
+      return 0;
+    },
+    op_log: (level, ptr, len) => {
+      if (!memory) return;
+      const p = ptr >>> 0;
+      const n = len >>> 0;
+      if (p <= memory.buffer.byteLength && n <= memory.buffer.byteLength - p) {
+        const msg = decoder.decode(new Uint8Array(memory.buffer, p, n));
+        logs.push({ level: level | 0, message: msg });
+        if (typeof options.onLog === 'function') options.onLog(level | 0, msg);
+      }
+    },
+    op_poll_input: (outPtr, maxLen) => {
+      if (inputQueue.length === 0) return 0;
+      if ((maxLen >>> 0) < 32) return -4;
+      if (!memory || (outPtr >>> 0) + 32 > memory.buffer.byteLength) return -2;
+      const ev = inputQueue.shift();
+      const view = new DataView(memory.buffer, outPtr >>> 0, 32);
+      const kinds = { tap: 1, touch: 2, key: 3, text: 4, scroll: 5 };
+      view.setUint32(0, kinds[ev.kind] ?? 1, true);
+      view.setUint32(4, (ev.phase ?? ev.keyCode ?? 0) >>> 0, true);
+      view.setFloat64(8, ev.x ?? 0, true);
+      view.setFloat64(16, ev.y ?? 0, true);
+      view.setFloat64(24, ev.deltaY ?? ev.keyCode ?? 0, true);
+      return 32;
+    },
+    op_clock_now: () => performance.now() / 1000,
+    ...(extraImports.openpeach_host ?? {}),
+  };
+
+  const { instance } = await WebAssembly.instantiate(bytes, { ...extraImports, openpeach_host: host });
+  if (!memory && instance.exports.memory instanceof WebAssembly.Memory) {
+    memory = instance.exports.memory;
+  }
+  return {
+    protocol: 'OPCM-v2',
+    exports: instance.exports,
+    instance,
+    memory,
+    enqueueInput: (ev) => inputQueue.push(ev),
+    getLastCommit: () => lastCommit,
+    getLogs: () => logs.slice(),
+    tick: () => (typeof instance.exports.op_run_loop_tick === 'function' ? instance.exports.op_run_loop_tick() : 0),
+  };
+}
+`
   );
 
   return {

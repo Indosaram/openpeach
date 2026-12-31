@@ -2,11 +2,12 @@
  * @openpeach/core — Closed-Source ARM64 XCFramework → WebAssembly Binary Lifter
  *
  * Parses real ARM64 Mach-O objects (`.o`, `.framework` binaries, BSD `.a` archives,
- * universal fat binaries, and `.xcframework` bundles), decodes AArch64 machine code
- * (including ALU, multiply, shifts, bitwise immediates & registers, conditional/loop
- * branches via Wasm PC dispatch loop, and returns), emits a real executable `.wasm`
- * binary, and falls back to explicit `.swiftinterface`/header stand-in trap stubs
- * whenever an unsupported instruction or private Swift ABI slice is encountered.
+ * universal fat binaries, and `.xcframework` bundles), decodes 32-bit & 64-bit (`is64`)
+ * AArch64 machine code (ALU, multiply/div, shifts, bitmask immediates, ADRP/ADR
+ * PC-relative addressing, memory loads/stores/pairs, branches/loops, direct/tail calls,
+ * and external host import thunks), embeds Mach-O data sections (`__TEXT,__cstring`,
+ * `__DATA,__const`, `__TEXT,__const`, `__DATA,__data`) into multi-page Wasm linear
+ * memory data segments with relocation resolution, and emits executable `.wasm` binaries.
  */
 
 import fs from 'node:fs';
@@ -17,17 +18,51 @@ export const FAT_MAGIC_BE = 0xcafebabe;
 export const LC_SEGMENT_64 = 0x19;
 export const LC_SYMTAB = 0x02;
 
+export const ARM64_RELOC_UNSIGNED = 0;
+export const ARM64_RELOC_BRANCH26 = 2;
+export const ARM64_RELOC_PAGE21 = 3;
+export const ARM64_RELOC_PAGEOFF12 = 4;
+export const ARM64_RELOC_ADDEND = 10;
+
 export interface MachOSymbol {
   readonly name: string;
   readonly offsetInText: number;
   readonly sectionIndex: number;
 }
 
+export interface MachODataSection {
+  readonly segName: string;
+  readonly sectName: string;
+  readonly sectionIndex: number;
+  readonly vmAddr: number;
+  readonly data: Uint8Array;
+}
+
+export interface MachOTextReloc {
+  readonly offset: number;
+  readonly type: number;
+  readonly extern: boolean;
+  readonly symNum: number;
+  readonly symName?: string;
+  readonly addend: number;
+}
+
+export interface MachOAllSymbolInfo {
+  readonly name: string;
+  readonly sectionIndex: number;
+  readonly value: number;
+  readonly isExternalDef: boolean;
+}
+
 export interface ParsedArm64MachO {
   readonly textBytes: Uint8Array;
   readonly textVmAddr: number;
   readonly symbols: MachOSymbol[];
+  readonly allSymbols: ReadonlyMap<number, MachOAllSymbolInfo>;
+  readonly symbolsByName: ReadonlyMap<string, MachOAllSymbolInfo>;
+  readonly dataSections: readonly MachODataSection[];
   readonly branchRelocs: ReadonlyMap<number, string>;
+  readonly textRelocs: ReadonlyMap<number, MachOTextReloc>;
   readonly allRelocOffsets: ReadonlySet<number>;
   readonly objcClassCount: number;
   readonly objcSelRefCount: number;
@@ -37,79 +72,122 @@ export interface ParsedArm64MachO {
 export type Arm64AddrMode = 'offset' | 'pre' | 'post';
 
 export type DecodedAArch64Inst =
-  | { op: 'add_imm'; rd: number; rn: number; imm: number; setFlags: boolean }
-  | { op: 'sub_imm'; rd: number; rn: number; imm: number; setFlags: boolean }
-  | { op: 'add_reg'; rd: number; rn: number; rm: number; shiftKind: number; shiftAmt: number }
-  | { op: 'sub_reg'; rd: number; rn: number; rm: number; shiftKind: number; shiftAmt: number; setFlags: boolean }
-  | { op: 'madd'; rd: number; rn: number; rm: number; ra: number; sub: boolean }
-  | { op: 'div'; rd: number; rn: number; rm: number; signed: boolean }
-  | { op: 'and_reg'; rd: number; rn: number; rm: number }
-  | { op: 'orr_reg'; rd: number; rn: number; rm: number }
-  | { op: 'eor_reg'; rd: number; rn: number; rm: number }
-  | { op: 'and_imm'; rd: number; rn: number; imm: number }
-  | { op: 'orr_imm'; rd: number; rn: number; imm: number }
-  | { op: 'eor_imm'; rd: number; rn: number; imm: number }
-  | { op: 'movz'; rd: number; imm: number }
-  | { op: 'movn'; rd: number; imm: number }
-  | { op: 'movk'; rd: number; imm16: number; shift: number }
+  | { op: 'add_imm'; rd: number; rn: number; imm: number; is64: boolean; setFlags: boolean }
+  | { op: 'sub_imm'; rd: number; rn: number; imm: number; is64: boolean; setFlags: boolean }
+  | { op: 'add_reg'; rd: number; rn: number; rm: number; shiftKind: number; shiftAmt: number; is64: boolean; setFlags?: boolean }
+  | { op: 'sub_reg'; rd: number; rn: number; rm: number; shiftKind: number; shiftAmt: number; is64: boolean; setFlags: boolean }
+  | { op: 'add_ext'; rd: number; rn: number; rm: number; option: number; shiftAmt: number; is64: boolean; isSub: boolean; setFlags: boolean }
+  | { op: 'madd'; rd: number; rn: number; rm: number; ra: number; sub: boolean; is64: boolean; widenSigned?: boolean; widenUnsigned?: boolean }
+  | { op: 'mulh'; rd: number; rn: number; rm: number; signed: boolean }
+  | { op: 'div'; rd: number; rn: number; rm: number; signed: boolean; is64: boolean }
+  | { op: 'and_reg'; rd: number; rn: number; rm: number; shiftKind?: number; shiftAmt?: number; is64: boolean }
+  | { op: 'orr_reg'; rd: number; rn: number; rm: number; shiftKind?: number; shiftAmt?: number; is64: boolean }
+  | { op: 'eor_reg'; rd: number; rn: number; rm: number; shiftKind?: number; shiftAmt?: number; is64: boolean }
+  | { op: 'and_imm'; rd: number; rn: number; imm: bigint; is64: boolean }
+  | { op: 'orr_imm'; rd: number; rn: number; imm: bigint; is64: boolean }
+  | { op: 'eor_imm'; rd: number; rn: number; imm: bigint; is64: boolean }
+  | { op: 'movz'; rd: number; imm: bigint; is64: boolean }
+  | { op: 'movn'; rd: number; imm: bigint; is64: boolean }
+  | { op: 'movk'; rd: number; imm16: number; shift: number; is64: boolean }
+  | { op: 'adrp'; rd: number; immPageOffset: number; resolvedPageAddr?: number }
+  | { op: 'adr'; rd: number; byteOffset: number; resolvedAddr?: number }
+  | { op: 'extend'; rd: number; rn: number; fromBits: 8 | 16 | 32; signed: boolean; is64: boolean }
   | { op: 'ldr_imm'; rt: number; rn: number; offset: number; bytes: 1 | 2 | 4 | 8; signed: boolean; mode: Arm64AddrMode }
   | { op: 'str_imm'; rt: number; rn: number; offset: number; bytes: 1 | 2 | 4 | 8; mode: Arm64AddrMode }
   | { op: 'ldr_reg'; rt: number; rn: number; rm: number; shift: number; bytes: 1 | 2 | 4 | 8; signed: boolean }
   | { op: 'str_reg'; rt: number; rn: number; rm: number; shift: number; bytes: 1 | 2 | 4 | 8 }
   | { op: 'ldp'; rt: number; rt2: number; rn: number; offset: number; stride: 4 | 8; mode: Arm64AddrMode }
   | { op: 'stp'; rt: number; rt2: number; rn: number; offset: number; stride: 4 | 8; mode: Arm64AddrMode }
-  | { op: 'b'; offsetInsns: number; tailCallFuncIdx?: number }
-  | { op: 'bl'; offsetInsns: number; targetFuncIdx?: number }
+  | { op: 'b'; offsetInsns: number; tailCallFuncIdx?: number; tailCallIsImport?: boolean }
+  | { op: 'bl'; offsetInsns: number; targetFuncIdx?: number; targetIsImport?: boolean }
   | { op: 'b_cond'; cond: number; offsetInsns: number }
-  | { op: 'cbz'; rt: number; offsetInsns: number; nonZero: boolean }
+  | { op: 'cbz'; rt: number; offsetInsns: number; nonZero: boolean; is64: boolean }
   | { op: 'tbz'; rt: number; bit: number; offsetInsns: number; nonZero: boolean }
-  | { op: 'csel'; rd: number; rn: number; rm: number; cond: number; inc: boolean }
-  | { op: 'lsl_imm'; rd: number; rn: number; shift: number }
-  | { op: 'lsr_imm'; rd: number; rn: number; shift: number }
-  | { op: 'asr_imm'; rd: number; rn: number; shift: number }
+  | { op: 'csel'; rd: number; rn: number; rm: number; cond: number; inc: boolean; is64: boolean }
+  | { op: 'lsl_imm'; rd: number; rn: number; shift: number; is64: boolean }
+  | { op: 'lsr_imm'; rd: number; rn: number; shift: number; is64: boolean }
+  | { op: 'asr_imm'; rd: number; rn: number; shift: number; is64: boolean }
+  | { op: 'extr'; rd: number; rn: number; rm: number; lsb: number; is64: boolean }
   | { op: 'ret' }
   | { op: 'nop' }
   | { op: 'unsupported'; word: number };
+
+export interface Arm64LiftOptions {
+  readonly frameworkName?: string;
+  /** Additional external symbol names to bind as Wasm `env.*` host imports. */
+  readonly hostImports?: readonly string[];
+}
 
 export interface Arm64LiftResult {
   readonly wasmBytes: Uint8Array;
   readonly liftedSymbols: string[];
   readonly fallbackSymbols: Array<{ name: string; reason: string }>;
+  readonly importedSymbols: string[];
+  readonly dataSegmentCount: number;
+  readonly memoryPages: number;
   readonly objcClassCount: number;
   readonly objcSelRefCount: number;
   readonly standInSwiftSource: string | null;
 }
+
+const STANDARD_HOST_THUNKS = new Set<string>([
+  'malloc',
+  'calloc',
+  'realloc',
+  'free',
+  'memcpy',
+  'memmove',
+  'memset',
+  'strlen',
+  'strcmp',
+  'strncmp',
+  'objc_msgSend',
+  'objc_retain',
+  'objc_release',
+  'objc_alloc',
+  'objc_alloc_init',
+  'objc_autoreleaseReturnValue',
+  'objc_retainAutoreleasedReturnValue',
+]);
 
 function signExtend(val: number, bits: number): number {
   const shift = 32 - bits;
   return (val << shift) >> shift;
 }
 
-/** Decodes AArch64 bitmask immediate (`N:immr:imms`) for 32-bit logical immediate ops. */
-function decodeBitmaskImm32(immr: number, imms: number): number | null {
+/** Decodes AArch64 bitmask immediate (`N:immr:imms`) for both 32-bit and 64-bit logical immediates. */
+function decodeBitmaskImm(nBit: number, immr: number, imms: number, is64: boolean): bigint | null {
+  if (!is64 && nBit !== 0) return null;
+  const comb = (nBit << 6) | ((~imms) & 0x3f);
   let len = 0;
-  const notImms = (~imms) & 0x3f;
-  for (let b = 5; b >= 1; b--) {
-    if ((notImms >> b) & 1) {
+  for (let b = 6; b >= 1; b--) {
+    if ((comb >>> b) & 1) {
       len = b;
       break;
     }
   }
   if (len < 1) return null;
   const esize = 1 << len;
+  if (!is64 && esize > 32) return null;
   const levels = esize - 1;
   const s = imms & levels;
   const r = immr & levels;
   if (s === levels) return null;
-  let welem = ((1 << (s + 1)) - 1) >>> 0;
+
+  const maskE = (1n << BigInt(esize)) - 1n;
+  let welem = (1n << BigInt(s + 1)) - 1n;
   if (r > 0) {
-    welem = (((welem >>> r) | (welem << (esize - r))) & ((1 << esize) - 1)) >>> 0;
+    const rb = BigInt(r);
+    const eb = BigInt(esize);
+    welem = ((welem >> rb) | (welem << (eb - rb))) & maskE;
   }
-  let result = 0;
-  for (let i = 0; i < 32; i += esize) {
-    result |= (welem << i) >>> 0;
+
+  const totalBits = is64 ? 64 : 32;
+  let result = 0n;
+  for (let i = 0; i < totalBits; i += esize) {
+    result |= welem << BigInt(i);
   }
-  return result >>> 0;
+  return result & (is64 ? 0xffffffffffffffffn : 0xffffffffn);
 }
 
 export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
@@ -117,6 +195,7 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
   if (u === 0xd503201f) return { op: 'nop' };
   if (u === 0xd65f03c0) return { op: 'ret' };
 
+  const is64 = (u >>> 31) !== 0;
   const rd = u & 0x1f;
   const rn = (u >>> 5) & 0x1f;
   const rm = (u >>> 16) & 0x1f;
@@ -128,6 +207,16 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
   // BL imm26
   if ((u >>> 26) === 0b100101) {
     return { op: 'bl', offsetInsns: signExtend(u & 0x03ffffff, 26) };
+  }
+  // ADRP / ADR PC-relative addressing
+  if ((u & 0x1f000000) >>> 0 === 0x10000000) {
+    const immlo = (u >>> 29) & 3;
+    const immhi = (u >>> 5) & 0x7ffff;
+    const imm21 = signExtend((immhi << 2) | immlo, 21);
+    if (is64) {
+      return { op: 'adrp', rd, immPageOffset: imm21 * 4096 };
+    }
+    return { op: 'adr', rd, byteOffset: imm21 };
   }
   // LDP / STP (signed offset, pre-index, post-index)
   if (((u >>> 26) & 0xf) === 0b1010) {
@@ -225,11 +314,12 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
       rt: rd,
       offsetInsns: signExtend((u >>> 5) & 0x7ffff, 19),
       nonZero: ((u >>> 24) & 1) !== 0,
+      is64,
     };
   }
-  // TBZ / TBNZ
+  // TBZ / TBNZ (bit 0..63)
   if ((u & 0x7e000000) >>> 0 === 0x36000000) {
-    const bit = ((((u >>> 31) & 1) << 5) | ((u >>> 19) & 0x1f)) & 31;
+    const bit = (((u >>> 31) & 1) << 5) | ((u >>> 19) & 0x1f);
     return {
       op: 'tbz',
       rt: rd,
@@ -238,21 +328,28 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
       nonZero: ((u >>> 24) & 1) !== 0,
     };
   }
-  // MOVZ / MOVN / MOVK
+  // MOVZ / MOVN / MOVK (full 32-bit & 64-bit shift support)
   if ((u & 0x7f800000) >>> 0 === 0x52800000) {
     const imm16 = (u >>> 5) & 0xffff;
-    const shift = ((u >>> 21) & 3) * 16;
-    return { op: 'movz', rd, imm: shift < 32 ? (imm16 << shift) | 0 : 0 };
+    const hw = (u >>> 21) & 3;
+    if (!is64 && hw >= 2) return { op: 'unsupported', word: u };
+    const shift = BigInt(hw * 16);
+    const val = (BigInt(imm16) << shift) & (is64 ? 0xffffffffffffffffn : 0xffffffffn);
+    return { op: 'movz', rd, imm: val, is64 };
   }
   if ((u & 0x7f800000) >>> 0 === 0x12800000) {
     const imm16 = (u >>> 5) & 0xffff;
-    const shift = ((u >>> 21) & 3) * 16;
-    return { op: 'movn', rd, imm: ~(shift < 32 ? (imm16 << shift) : 0) };
+    const hw = (u >>> 21) & 3;
+    if (!is64 && hw >= 2) return { op: 'unsupported', word: u };
+    const shift = BigInt(hw * 16);
+    const mask = is64 ? 0xffffffffffffffffn : 0xffffffffn;
+    const val = (~(BigInt(imm16) << shift)) & mask;
+    return { op: 'movn', rd, imm: val, is64 };
   }
   if ((u & 0x7f800000) >>> 0 === 0x72800000) {
-    const shift = ((u >>> 21) & 3) * 16;
-    if (shift >= 32) return { op: 'unsupported', word: u };
-    return { op: 'movk', rd, imm16: (u >>> 5) & 0xffff, shift };
+    const hw = (u >>> 21) & 3;
+    if (!is64 && hw >= 2) return { op: 'unsupported', word: u };
+    return { op: 'movk', rd, imm16: (u >>> 5) & 0xffff, shift: hw * 16, is64 };
   }
   // ADD / ADDS / SUB / SUBS immediate
   if ((u & 0x1f800000) >>> 0 === 0x11000000) {
@@ -261,82 +358,127 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
     const imm12 = (u >>> 10) & 0xfff;
     const sh = ((u >>> 22) & 1) * 12;
     return isSub
-      ? { op: 'sub_imm', rd, rn, imm: (imm12 << sh) | 0, setFlags }
-      : { op: 'add_imm', rd, rn, imm: (imm12 << sh) | 0, setFlags };
+      ? { op: 'sub_imm', rd, rn, imm: (imm12 << sh) | 0, is64, setFlags }
+      : { op: 'add_imm', rd, rn, imm: (imm12 << sh) | 0, is64, setFlags };
   }
-  // ADD / SUB / SUBS shifted register (reject reserved shiftKind == 3 and shiftAmt >= 32)
+  // ADD / ADDS / SUB / SUBS extended register (bit 21 = 1, bits 23..22 = 00)
+  if ((u & 0x1fe00000) >>> 0 === 0x0b200000) {
+    const isSub = ((u >>> 30) & 1) !== 0;
+    const setFlags = ((u >>> 29) & 1) !== 0;
+    const option = (u >>> 13) & 7;
+    const imm3 = (u >>> 10) & 7;
+    if (imm3 > 4) return { op: 'unsupported', word: u };
+    return { op: 'add_ext', rd, rn, rm, option, shiftAmt: imm3, is64, isSub, setFlags };
+  }
+  // ADD / SUB / SUBS shifted register (reject reserved shiftKind == 3 and out-of-range shiftAmt)
   if ((u & 0x1f200000) >>> 0 === 0x0b000000) {
     const isSub = ((u >>> 30) & 1) !== 0;
     const setFlags = ((u >>> 29) & 1) !== 0;
     const shiftKind = (u >>> 22) & 3;
     const shiftAmt = (u >>> 10) & 0x3f;
-    if ((!isSub && setFlags) || shiftKind === 3 || shiftAmt >= 32) {
+    const maxShift = is64 ? 64 : 32;
+    if ((!isSub && setFlags) || shiftKind === 3 || shiftAmt >= maxShift) {
       return { op: 'unsupported', word: u };
     }
     return isSub
-      ? { op: 'sub_reg', rd, rn, rm, shiftKind, shiftAmt, setFlags }
-      : { op: 'add_reg', rd, rn, rm, shiftKind, shiftAmt };
+      ? { op: 'sub_reg', rd, rn, rm, shiftKind, shiftAmt, is64, setFlags }
+      : { op: 'add_reg', rd, rn, rm, shiftKind, shiftAmt, is64 };
   }
   // MADD / MSUB (ra=31 -> MUL / MNEG) + UMADDL / UMSUBL / SMADDL / SMSUBL (UMULL / SMULL)
-  if (
-    (u & 0x7fe00000) >>> 0 === 0x1b000000 ||
-    (u & 0xffe00000) >>> 0 === 0x9ba00000 ||
-    (u & 0xffe00000) >>> 0 === 0x9b200000
-  ) {
+  if ((u & 0x7fe00000) >>> 0 === 0x1b000000) {
     const ra = (u >>> 10) & 0x1f;
     const sub = ((u >>> 15) & 1) !== 0;
-    return { op: 'madd', rd, rn, rm, ra, sub };
+    return { op: 'madd', rd, rn, rm, ra, sub, is64 };
+  }
+  if ((u & 0xffe00000) >>> 0 === 0x9b200000) {
+    const ra = (u >>> 10) & 0x1f;
+    const sub = ((u >>> 15) & 1) !== 0;
+    return { op: 'madd', rd, rn, rm, ra, sub, is64: true, widenSigned: true };
+  }
+  if ((u & 0xffe00000) >>> 0 === 0x9ba00000) {
+    const ra = (u >>> 10) & 0x1f;
+    const sub = ((u >>> 15) & 1) !== 0;
+    return { op: 'madd', rd, rn, rm, ra, sub, is64: true, widenUnsigned: true };
+  }
+  // UMULH / SMULH (64x64 -> upper 64 bits)
+  if ((u & 0xffe0fc00) >>> 0 === 0x9bc07c00) {
+    return { op: 'mulh', rd, rn, rm, signed: false };
+  }
+  if ((u & 0xffe0fc00) >>> 0 === 0x9b407c00) {
+    return { op: 'mulh', rd, rn, rm, signed: true };
   }
   // UDIV / SDIV
   if ((u & 0x7fe0fc00) >>> 0 === 0x1ac00800) {
-    return { op: 'div', rd, rn, rm, signed: ((u >>> 10) & 1) !== 0 };
+    return { op: 'div', rd, rn, rm, signed: ((u >>> 10) & 1) !== 0, is64 };
   }
   // CSEL / CSINC (includes CSET; bit 29 S must be 0)
   if ((u & 0x7fe00800) >>> 0 === 0x1a800000) {
     const cond = (u >>> 12) & 0xf;
     const inc = ((u >>> 10) & 1) !== 0;
-    return { op: 'csel', rd, rn, rm, cond, inc };
+    return { op: 'csel', rd, rn, rm, cond, inc, is64 };
   }
-  // Logical shifted register: AND / ORR / EOR
+  // Logical shifted register: AND / ORR / EOR (supports LSL/LSR/ASR shifts; rejects ROR shiftKind=3)
   if ((u & 0x1f200000) >>> 0 === 0x0a000000) {
     const opc = (u >>> 29) & 3;
+    const shiftKind = (u >>> 22) & 3;
     const shiftAmt = (u >>> 10) & 0x3f;
-    if (shiftAmt !== 0) return { op: 'unsupported', word: u };
-    if (opc === 0) return { op: 'and_reg', rd, rn, rm };
-    if (opc === 1) return { op: 'orr_reg', rd, rn, rm };
-    if (opc === 2) return { op: 'eor_reg', rd, rn, rm };
+    const maxShift = is64 ? 64 : 32;
+    if (shiftKind === 3 || shiftAmt >= maxShift) return { op: 'unsupported', word: u };
+    if (opc === 0) return { op: 'and_reg', rd, rn, rm, shiftKind, shiftAmt, is64 };
+    if (opc === 1) return { op: 'orr_reg', rd, rn, rm, shiftKind, shiftAmt, is64 };
+    if (opc === 2) return { op: 'eor_reg', rd, rn, rm, shiftKind, shiftAmt, is64 };
   }
-  // Logical immediate: AND / ORR / EOR (32-bit N=0 bitmask immediates)
+  // Logical immediate: AND / ORR / EOR (32-bit & 64-bit bitmask immediates)
   if ((u & 0x1f800000) >>> 0 === 0x12000000) {
     const nBit = (u >>> 22) & 1;
-    if (nBit !== 0) return { op: 'unsupported', word: u };
     const opc = (u >>> 29) & 3;
     const immr = (u >>> 16) & 0x3f;
     const imms = (u >>> 10) & 0x3f;
-    const imm = decodeBitmaskImm32(immr, imms);
+    const imm = decodeBitmaskImm(nBit, immr, imms, is64);
     if (imm !== null) {
-      if (opc === 0) return { op: 'and_imm', rd, rn, imm };
-      if (opc === 1) return { op: 'orr_imm', rd, rn, imm };
-      if (opc === 2) return { op: 'eor_imm', rd, rn, imm };
+      if (opc === 0) return { op: 'and_imm', rd, rn, imm, is64 };
+      if (opc === 1) return { op: 'orr_imm', rd, rn, imm, is64 };
+      if (opc === 2) return { op: 'eor_imm', rd, rn, imm, is64 };
     }
   }
-  // UBFM (LSL / LSR immediate)
+  // UBFM (LSL / LSR immediate, UXTB / UXTH)
   if ((u & 0x7f800000) >>> 0 === 0x53000000) {
     const immr = (u >>> 16) & 0x3f;
     const imms = (u >>> 10) & 0x3f;
-    if (imms === 31 || imms === 63) {
-      return { op: 'lsr_imm', rd, rn, shift: immr };
+    const maxS = is64 ? 63 : 31;
+    if (imms === maxS) {
+      return { op: 'lsr_imm', rd, rn, shift: immr, is64 };
     }
     if (imms + 1 === immr) {
-      return { op: 'lsl_imm', rd, rn, shift: (32 - immr) & 31 };
+      return { op: 'lsl_imm', rd, rn, shift: (is64 ? 64 - immr : 32 - immr) & maxS, is64 };
+    }
+    if (immr === 0 && (imms === 7 || imms === 15 || imms === 31)) {
+      const fromBits = (imms + 1) as 8 | 16 | 32;
+      return { op: 'extend', rd, rn, fromBits, signed: false, is64 };
     }
   }
-  // SBFM (ASR immediate)
+  // SBFM (ASR immediate, SXTB / SXTH / SXTW)
   if ((u & 0x7f800000) >>> 0 === 0x13000000) {
     const immr = (u >>> 16) & 0x3f;
     const imms = (u >>> 10) & 0x3f;
-    if (imms === 31 || imms === 63) {
-      return { op: 'asr_imm', rd, rn, shift: immr };
+    const maxS = is64 ? 63 : 31;
+    if (imms === maxS) {
+      return { op: 'asr_imm', rd, rn, shift: immr, is64 };
+    }
+    if (immr === 0 && (imms === 7 || imms === 15 || imms === 31)) {
+      const fromBits = (imms + 1) as 8 | 16 | 32;
+      return { op: 'extend', rd, rn, fromBits, signed: true, is64 };
+    }
+  }
+
+  // EXTR (Extract register / ROR immediate): 64-bit 0x93c00000, 32-bit 0x13800000
+  if (
+    (u & 0xffe00000) >>> 0 === 0x93c00000 ||
+    (u & 0xffe00000) >>> 0 === 0x13800000
+  ) {
+    const lsb = (u >>> 10) & 0x3f;
+    if (is64 || lsb < 32) {
+      return { op: 'extr', rd, rn, rm, lsb, is64 };
     }
   }
 
@@ -387,6 +529,17 @@ export function extractArm64SliceFromFatMachO(bytes: Uint8Array): Uint8Array {
   return bytes;
 }
 
+const EMBEDDABLE_DATA_SECTIONS = new Set<string>([
+  '__cstring',
+  '__const',
+  '__data',
+  '__rodata',
+  '__literal4',
+  '__literal8',
+  '__literal16',
+  '__ustring',
+]);
+
 export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
   const bytes = extractArm64SliceFromFatMachO(rawBytes);
   if (bytes.byteLength < 32) {
@@ -413,6 +566,7 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
   let nsyms = 0;
   let stroff = 0;
   let strsize = 0;
+  const dataSections: MachODataSection[] = [];
 
   for (let i = 0; i < ncmds; i++) {
     if (offset + 8 > bytes.byteLength) break;
@@ -427,6 +581,7 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
         if (sOff + 80 > offset + cmdsize) break;
         sectCounter += 1;
         const sectName = decoder.decode(bytes.subarray(sOff, sOff + 16)).replace(/\0+$/, '');
+        const segName = decoder.decode(bytes.subarray(sOff + 16, sOff + 32)).replace(/\0+$/, '');
         const addr = Number(view.getBigUint64(sOff + 32, true));
         const size = Number(view.getBigUint64(sOff + 40, true));
         const fileOff = view.getUint32(sOff + 48, true);
@@ -443,6 +598,20 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
         } else if (sectName.startsWith('__swift5_')) {
           hasSwiftAbiSections = true;
         }
+        if (
+          EMBEDDABLE_DATA_SECTIONS.has(sectName) &&
+          size > 0 &&
+          fileOff > 0 &&
+          fileOff + size <= bytes.byteLength
+        ) {
+          dataSections.push({
+            segName,
+            sectName,
+            sectionIndex: sectCounter,
+            vmAddr: addr,
+            data: bytes.subarray(fileOff, fileOff + size),
+          });
+        }
         sOff += 80;
       }
     } else if (cmd === LC_SYMTAB && cmdsize >= 24) {
@@ -455,7 +624,9 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
   }
 
   const symbols: MachOSymbol[] = [];
-  const symIndexToName = new Map<number, string>();
+  const allSymbols = new Map<number, MachOAllSymbolInfo>();
+  const symbolsByName = new Map<string, MachOAllSymbolInfo>();
+
   if (nsyms > 0 && symoff + nsyms * 16 <= bytes.byteLength && stroff + strsize <= bytes.byteLength) {
     for (let i = 0; i < nsyms; i++) {
       const entry = symoff + i * 16;
@@ -469,14 +640,23 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
         while (sEnd < stroff + strsize && bytes[sEnd] !== 0) sEnd += 1;
         const rawName = decoder.decode(bytes.subarray(sStart, sEnd));
         const clean = rawName.startsWith('_') ? rawName.slice(1) : rawName;
+        const isDef = (nType & 0xe0) === 0 && (nType & 0x0e) === 0x0e;
         if (clean) {
-          symIndexToName.set(i, clean);
+          const info: MachOAllSymbolInfo = {
+            name: clean,
+            sectionIndex: nSect,
+            value: nValue,
+            isExternalDef: isDef,
+          };
+          allSymbols.set(i, info);
+          if (!symbolsByName.has(clean) || isDef) {
+            symbolsByName.set(clean, info);
+          }
         }
         if (
           nSect === textSectIdx &&
           textSectIdx > 0 &&
-          (nType & 0xe0) === 0 &&
-          (nType & 0x0e) === 0x0e &&
+          isDef &&
           clean &&
           !clean.startsWith('ltmp') &&
           !clean.startsWith('L') &&
@@ -494,24 +674,45 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
   symbols.sort((a, b) => a.offsetInText - b.offsetInText);
 
   const branchRelocs = new Map<number, string>();
+  const textRelocs = new Map<number, MachOTextReloc>();
   const allRelocOffsets = new Set<number>();
+
   if (textNreloc > 0 && textReloff + textNreloc * 8 <= bytes.byteLength) {
+    let pendingAddendAddr = -1;
+    let pendingAddendVal = 0;
+
     for (let r = 0; r < textNreloc; r++) {
       const rOff = textReloff + r * 8;
       const rAddr = view.getInt32(rOff, true);
       const rInfo = view.getUint32(rOff + 4, true);
       const rSymNum = rInfo & 0x00ffffff;
-      const rExtern = (rInfo >>> 27) & 1;
+      const rExtern = ((rInfo >>> 27) & 1) !== 0;
       const rType = (rInfo >>> 28) & 0xf;
-      if (rAddr >= 0) {
-        allRelocOffsets.add(rAddr);
+      if (rAddr < 0) continue;
+
+      if (rType === ARM64_RELOC_ADDEND) {
+        pendingAddendAddr = rAddr;
+        pendingAddendVal = signExtend(rSymNum, 24);
+        continue;
       }
-      // ARM64_RELOC_BRANCH26 == 2
-      if (rType === 2 && rExtern === 1 && rAddr >= 0) {
-        const target = symIndexToName.get(rSymNum);
-        if (target) {
-          branchRelocs.set(rAddr, target);
-        }
+
+      const addend = pendingAddendAddr === rAddr ? pendingAddendVal : 0;
+      pendingAddendAddr = -1;
+      pendingAddendVal = 0;
+
+      allRelocOffsets.add(rAddr);
+      const symName = rExtern ? allSymbols.get(rSymNum)?.name : undefined;
+      textRelocs.set(rAddr, {
+        offset: rAddr,
+        type: rType,
+        extern: rExtern,
+        symNum: rSymNum,
+        symName,
+        addend,
+      });
+
+      if (rType === ARM64_RELOC_BRANCH26 && rExtern && symName) {
+        branchRelocs.set(rAddr, symName);
       }
     }
   }
@@ -520,7 +721,11 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
     textBytes,
     textVmAddr,
     symbols,
+    allSymbols,
+    symbolsByName,
+    dataSections,
     branchRelocs,
+    textRelocs,
     allRelocOffsets,
     objcClassCount,
     objcSelRefCount,
@@ -529,7 +734,8 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
 }
 
 // ============================================================================
-// Executable Wasm Binary Emitter with Full Branch / Loop PC State Machine
+// Executable Wasm Binary Emitter: Full 64-bit i64 Register File, Multi-Page
+// Linear Memory, Active Data Segments, Host Import Thunks & Structured/Loop CFG
 // ============================================================================
 
 function pushUleb(out: number[], v: number): void {
@@ -553,6 +759,17 @@ function pushSleb(out: number[], v: number): void {
   }
 }
 
+function pushSleb64(out: number[], v: bigint): void {
+  let x = BigInt.asIntN(64, v);
+  while (true) {
+    const b = Number(x & 0x7fn);
+    x >>= 7n;
+    const done = (x === 0n && (b & 0x40) === 0) || (x === -1n && (b & 0x40) !== 0);
+    out.push(done ? b : b | 0x80);
+    if (done) break;
+  }
+}
+
 function wrapSection(id: number, body: number[]): number[] {
   const out = [id];
   pushUleb(out, body.length);
@@ -560,25 +777,52 @@ function wrapSection(id: number, body: number[]): number[] {
   return out;
 }
 
-const LOCAL_PC = 32;
-const LOCAL_LHS = 33;
-const LOCAL_RHS = 34;
-const LOCAL_SP = 35;
-const LOCAL_TMP = 36;
-const LOCAL_ENTRY_SP = 37;
-const INITIAL_STACK_POINTER = 65536 - 16;
+// Internal Core Function Local Layout (params 0..3 are i64 x0..x3):
+//   0..30  : i64 x0..x30
+//   31     : i64 unused xzr slot
+//   32     : i64 LOCAL_LHS
+//   33     : i64 LOCAL_RHS
+//   34     : i64 LOCAL_TMP64_A
+//   35     : i64 LOCAL_TMP64_B
+//   36     : i64 LOCAL_TMP64_C
+//   37     : i32 LOCAL_PC
+//   38     : i32 LOCAL_SP
+//   39     : i32 LOCAL_TMP32
+//   40     : i32 LOCAL_ENTRY_SP
+//   41     : i32 LOCAL_FLAGS_IS64
+const LOCAL_LHS = 32;
+const LOCAL_RHS = 33;
+const LOCAL_TMP64_A = 34;
+const LOCAL_TMP64_B = 35;
+const LOCAL_TMP64_C = 36;
+const LOCAL_PC = 37;
+const LOCAL_SP = 38;
+const LOCAL_TMP32 = 39;
+const LOCAL_ENTRY_SP = 40;
+const LOCAL_FLAGS_IS64 = 41;
 
-function emitGetReg(b: number[], reg: number): void {
+const DATA_SEGMENT_BASE_ADDR = 0x10000; // 64 KiB (leaves 0..64 KiB free for caller scratch buffers)
+
+function emitGetReg64(b: number[], reg: number): void {
   if (reg === 31) {
-    b.push(0x41);
-    pushSleb(b, 0);
+    b.push(0x42, 0x00); // i64.const 0
   } else {
     b.push(0x20);
     pushUleb(b, reg);
   }
 }
 
-function emitSetReg(b: number[], reg: number): void {
+function emitGetReg32(b: number[], reg: number): void {
+  if (reg === 31) {
+    b.push(0x41, 0x00); // i32.const 0
+  } else {
+    b.push(0x20);
+    pushUleb(b, reg);
+    b.push(0xa7); // i32.wrap_i64
+  }
+}
+
+function emitSetReg64(b: number[], reg: number): void {
   if (reg === 31) {
     b.push(0x1a); // drop
   } else {
@@ -587,63 +831,145 @@ function emitSetReg(b: number[], reg: number): void {
   }
 }
 
-function emitGetRegOrSp(b: number[], reg: number): void {
-  b.push(0x20);
-  pushUleb(b, reg === 31 ? LOCAL_SP : reg);
-}
-
-function emitSetRegOrSp(b: number[], reg: number): void {
-  b.push(0x21);
-  pushUleb(b, reg === 31 ? LOCAL_SP : reg);
-}
-
-function emitWasmLoad(b: number[], bytes: 1 | 2 | 4 | 8, signed: boolean): void {
-  if (bytes === 1) {
-    b.push(signed ? 0x2c : 0x2d, 0x00, 0x00); // i32.load8_s / i32.load8_u
-  } else if (bytes === 2) {
-    b.push(signed ? 0x2e : 0x2f, 0x00, 0x00); // i32.load16_s / i32.load16_u
+function emitSetRegFrom32(b: number[], reg: number): void {
+  if (reg === 31) {
+    b.push(0x1a); // drop i32
   } else {
-    b.push(0x28, 0x00, 0x00); // i32.load (align=0, offset=0)
+    b.push(0xad); // i64.extend_i32_u (AArch64 writing Wn zero-extends into Xn)
+    b.push(0x21);
+    pushUleb(b, reg);
   }
 }
 
-function emitWasmStore(b: number[], bytes: 1 | 2 | 4 | 8): void {
-  if (bytes === 1) {
-    b.push(0x3a, 0x00, 0x00); // i32.store8
-  } else if (bytes === 2) {
-    b.push(0x3b, 0x00, 0x00); // i32.store16
+function emitGetAddr32(b: number[], reg: number): void {
+  if (reg === 31) {
+    b.push(0x20, LOCAL_SP);
   } else {
-    b.push(0x36, 0x00, 0x00); // i32.store (align=0, offset=0)
+    b.push(0x20);
+    pushUleb(b, reg);
+    b.push(0xa7); // i32.wrap_i64
+  }
+}
+
+function emitSetAddr32(b: number[], reg: number): void {
+  if (reg === 31) {
+    b.push(0x21, LOCAL_SP);
+  } else {
+    b.push(0xad); // i64.extend_i32_u
+    b.push(0x21);
+    pushUleb(b, reg);
+  }
+}
+
+function emitGetRegOrSp64(b: number[], reg: number): void {
+  if (reg === 31) {
+    b.push(0x20, LOCAL_SP, 0xad); // i64.extend_i32_u(sp)
+  } else {
+    b.push(0x20);
+    pushUleb(b, reg);
+  }
+}
+
+function emitSetRegOrSp64(b: number[], reg: number): void {
+  if (reg === 31) {
+    b.push(0xa7, 0x21, LOCAL_SP); // sp = i32.wrap_i64
+  } else {
+    b.push(0x21);
+    pushUleb(b, reg);
+  }
+}
+
+function emitWasmLoad64(b: number[], bytes: 1 | 2 | 4 | 8, signed: boolean): void {
+  if (bytes === 1) {
+    b.push(signed ? 0x30 : 0x31, 0x00, 0x00); // i64.load8_s / i64.load8_u
+  } else if (bytes === 2) {
+    b.push(signed ? 0x32 : 0x33, 0x00, 0x00); // i64.load16_s / i64.load16_u
+  } else if (bytes === 4) {
+    b.push(signed ? 0x34 : 0x35, 0x00, 0x00); // i64.load32_s / i64.load32_u
+  } else {
+    b.push(0x29, 0x00, 0x00); // i64.load
+  }
+}
+
+function emitWasmStore64(b: number[], bytes: 1 | 2 | 4 | 8): void {
+  if (bytes === 1) {
+    b.push(0x3c, 0x00, 0x00); // i64.store8
+  } else if (bytes === 2) {
+    b.push(0x3d, 0x00, 0x00); // i64.store16
+  } else if (bytes === 4) {
+    b.push(0x3e, 0x00, 0x00); // i64.store32
+  } else {
+    b.push(0x37, 0x00, 0x00); // i64.store
   }
 }
 
 function isSupportedCondCode(cond: number): boolean {
   const c = cond & 0xf;
-  return c === 0x0 || c === 0x1 || c === 0x2 || c === 0x3 || c === 0x8 || c === 0x9 || c === 0xa || c === 0xb || c === 0xc || c === 0xd;
+  return (
+    c === 0x0 ||
+    c === 0x1 ||
+    c === 0x2 ||
+    c === 0x3 ||
+    c === 0x8 ||
+    c === 0x9 ||
+    c === 0xa ||
+    c === 0xb ||
+    c === 0xc ||
+    c === 0xd
+  );
 }
 
 function emitCondCheck(b: number[], cond: number): void {
+  // Branch on LOCAL_FLAGS_IS64 to evaluate exact 64-bit vs 32-bit comparison
+  b.push(0x20, LOCAL_FLAGS_IS64);
+  b.push(0x04, 0x7f); // if (result i32)
   b.push(0x20, LOCAL_LHS, 0x20, LOCAL_RHS);
   switch (cond & 0xf) {
-    case 0x0: b.push(0x46); break; // EQ
-    case 0x1: b.push(0x47); break; // NE
-    case 0x2: b.push(0x4f); break; // CS/HS (unsigned >=)
-    case 0x3: b.push(0x49); break; // CC/LO (unsigned <)
-    case 0x8: b.push(0x4b); break; // HI (unsigned >)
-    case 0x9: b.push(0x4d); break; // LS (unsigned <=)
-    case 0xa: b.push(0x4e); break; // GE (signed >=)
-    case 0xb: b.push(0x48); break; // LT (signed <)
-    case 0xc: b.push(0x4a); break; // GT (signed >)
-    case 0xd: b.push(0x4c); break; // LE (signed <=)
+    case 0x0: b.push(0x51); break; // i64.eq
+    case 0x1: b.push(0x52); break; // i64.ne
+    case 0x2: b.push(0x5a); break; // i64.ge_u
+    case 0x3: b.push(0x54); break; // i64.lt_u
+    case 0x8: b.push(0x56); break; // i64.gt_u
+    case 0x9: b.push(0x58); break; // i64.le_u
+    case 0xa: b.push(0x59); break; // i64.ge_s
+    case 0xb: b.push(0x53); break; // i64.lt_s
+    case 0xc: b.push(0x55); break; // i64.gt_s
+    case 0xd: b.push(0x57); break; // i64.le_s
     default: b.push(0x00); break;
   }
+  b.push(0x05); // else (32-bit flags)
+  b.push(0x20, LOCAL_LHS, 0xa7, 0x20, LOCAL_RHS, 0xa7);
+  switch (cond & 0xf) {
+    case 0x0: b.push(0x46); break; // i32.eq
+    case 0x1: b.push(0x47); break; // i32.ne
+    case 0x2: b.push(0x4f); break; // i32.ge_u
+    case 0x3: b.push(0x49); break; // i32.lt_u
+    case 0x8: b.push(0x4b); break; // i32.gt_u
+    case 0x9: b.push(0x4d); break; // i32.le_u
+    case 0xa: b.push(0x4e); break; // i32.ge_s
+    case 0xb: b.push(0x48); break; // i32.lt_s
+    case 0xc: b.push(0x4a); break; // i32.gt_s
+    case 0xd: b.push(0x4c); break; // i32.le_s
+    default: b.push(0x00); break;
+  }
+  b.push(0x0b); // end if
 }
 
-function emitSingleInstWasm(b: number[], inst: DecodedAArch64Inst, pc: number): void {
+function emitSingleInstWasm(
+  b: number[],
+  inst: DecodedAArch64Inst,
+  pc: number,
+  useDispatcher: boolean
+): void {
   const setNextPc = (nextPc: number) => {
+    if (!useDispatcher) return;
     b.push(0x41);
     pushSleb(b, nextPc);
     b.push(0x21, LOCAL_PC);
+  };
+
+  const setFlagsMode = (is64: boolean) => {
+    b.push(0x41, is64 ? 1 : 0, 0x21, LOCAL_FLAGS_IS64);
   };
 
   switch (inst.op) {
@@ -651,166 +977,452 @@ function emitSingleInstWasm(b: number[], inst: DecodedAArch64Inst, pc: number): 
       setNextPc(pc + 1);
       break;
     case 'ret':
-      // Always restore global[0] stack pointer to entry value before returning
       b.push(0x20, LOCAL_ENTRY_SP, 0x24, 0x00);
-      emitGetReg(b, 0);
-      b.push(0x0f); // return
+      emitGetReg64(b, 0);
+      b.push(0x0f); // return i64
       break;
     case 'movz':
     case 'movn':
-      b.push(0x41);
-      pushSleb(b, inst.imm);
-      emitSetReg(b, inst.rd);
+      b.push(0x42);
+      pushSleb64(b, inst.imm);
+      emitSetReg64(b, inst.rd);
       setNextPc(pc + 1);
       break;
-    case 'movk':
-      emitGetReg(b, inst.rd);
-      b.push(0x41);
-      pushSleb(b, ~(0xffff << inst.shift));
-      b.push(0x71); // and
-      b.push(0x41);
-      pushSleb(b, (inst.imm16 << inst.shift) | 0);
-      b.push(0x72); // or
-      emitSetReg(b, inst.rd);
+    case 'movk': {
+      emitGetReg64(b, inst.rd);
+      const mask = (~(0xffffn << BigInt(inst.shift))) & (inst.is64 ? 0xffffffffffffffffn : 0xffffffffn);
+      b.push(0x42);
+      pushSleb64(b, mask);
+      b.push(0x83); // i64.and
+      b.push(0x42);
+      pushSleb64(b, BigInt(inst.imm16) << BigInt(inst.shift));
+      b.push(0x84); // i64.or
+      emitSetReg64(b, inst.rd);
+      setNextPc(pc + 1);
+      break;
+    }
+    case 'adrp':
+      b.push(0x42);
+      pushSleb64(b, BigInt(inst.resolvedPageAddr ?? 0));
+      emitSetReg64(b, inst.rd);
+      setNextPc(pc + 1);
+      break;
+    case 'adr':
+      b.push(0x42);
+      pushSleb64(b, BigInt(inst.resolvedAddr ?? 0));
+      emitSetReg64(b, inst.rd);
+      setNextPc(pc + 1);
+      break;
+    case 'extend':
+      emitGetReg64(b, inst.rn);
+      if (inst.signed) {
+        if (inst.fromBits === 8) b.push(0xc2); // i64.extend8_s
+        else if (inst.fromBits === 16) b.push(0xc3); // i64.extend16_s
+        else b.push(0xc4); // i64.extend32_s
+        if (!inst.is64) {
+          b.push(0xa7, 0xad); // mask to 32-bit
+        }
+      } else {
+        const mask = inst.fromBits === 8 ? 0xffn : inst.fromBits === 16 ? 0xffffn : 0xffffffffn;
+        b.push(0x42);
+        pushSleb64(b, mask);
+        b.push(0x83); // i64.and
+      }
+      emitSetReg64(b, inst.rd);
       setNextPc(pc + 1);
       break;
     case 'add_imm':
-      emitGetRegOrSp(b, inst.rn);
-      if (inst.setFlags) b.push(0x22, LOCAL_LHS);
-      b.push(0x41);
-      pushSleb(b, inst.imm);
-      b.push(0x6a);
-      if (inst.setFlags) {
-        emitSetReg(b, inst.rd);
-        b.push(0x41);
-        pushSleb(b, (-inst.imm) | 0);
-        b.push(0x21, LOCAL_RHS);
+      if (inst.is64) {
+        emitGetRegOrSp64(b, inst.rn);
+        if (inst.setFlags) {
+          b.push(0x22, LOCAL_LHS);
+          setFlagsMode(true);
+        }
+        b.push(0x42);
+        pushSleb64(b, BigInt(inst.imm >>> 0));
+        b.push(0x7c); // i64.add
+        if (inst.setFlags) {
+          emitSetReg64(b, inst.rd);
+          b.push(0x42);
+          pushSleb64(b, -BigInt(inst.imm >>> 0));
+          b.push(0x21, LOCAL_RHS);
+        } else {
+          emitSetRegOrSp64(b, inst.rd);
+        }
       } else {
-        emitSetRegOrSp(b, inst.rd);
+        emitGetAddr32(b, inst.rn);
+        if (inst.setFlags) {
+          b.push(0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xad, 0x21, LOCAL_LHS);
+          setFlagsMode(false);
+        }
+        b.push(0x41);
+        pushSleb(b, inst.imm);
+        b.push(0x6a); // i32.add
+        if (inst.setFlags) {
+          emitSetRegFrom32(b, inst.rd);
+          b.push(0x41);
+          pushSleb(b, (-inst.imm) | 0);
+          b.push(0xad, 0x21, LOCAL_RHS);
+        } else {
+          emitSetAddr32(b, inst.rd);
+        }
       }
       setNextPc(pc + 1);
       break;
     case 'sub_imm':
-      emitGetRegOrSp(b, inst.rn);
-      if (inst.setFlags) b.push(0x22, LOCAL_LHS);
-      b.push(0x41);
-      pushSleb(b, inst.imm);
-      if (inst.setFlags) b.push(0x22, LOCAL_RHS);
-      b.push(0x6b);
-      if (inst.setFlags) {
-        emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetRegOrSp64(b, inst.rn);
+        if (inst.setFlags) {
+          b.push(0x22, LOCAL_LHS);
+          setFlagsMode(true);
+        }
+        b.push(0x42);
+        pushSleb64(b, BigInt(inst.imm >>> 0));
+        if (inst.setFlags) b.push(0x22, LOCAL_RHS);
+        b.push(0x7d); // i64.sub
+        if (inst.setFlags) {
+          emitSetReg64(b, inst.rd);
+        } else {
+          emitSetRegOrSp64(b, inst.rd);
+        }
       } else {
-        emitSetRegOrSp(b, inst.rd);
+        emitGetAddr32(b, inst.rn);
+        if (inst.setFlags) {
+          b.push(0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xad, 0x21, LOCAL_LHS);
+          setFlagsMode(false);
+        }
+        b.push(0x41);
+        pushSleb(b, inst.imm);
+        if (inst.setFlags) {
+          b.push(0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xad, 0x21, LOCAL_RHS);
+        }
+        b.push(0x6b); // i32.sub
+        if (inst.setFlags) {
+          emitSetRegFrom32(b, inst.rd);
+        } else {
+          emitSetAddr32(b, inst.rd);
+        }
       }
       setNextPc(pc + 1);
       break;
     case 'add_reg':
-      emitGetReg(b, inst.rn);
-      emitGetReg(b, inst.rm);
-      if (inst.shiftAmt > 0) {
-        b.push(0x41);
-        pushSleb(b, inst.shiftAmt);
-        b.push(inst.shiftKind === 0 ? 0x74 : inst.shiftKind === 1 ? 0x76 : 0x75);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn);
+        emitGetReg64(b, inst.rm);
+        if (inst.shiftAmt > 0) {
+          b.push(0x42);
+          pushSleb64(b, BigInt(inst.shiftAmt));
+          b.push(inst.shiftKind === 0 ? 0x86 : inst.shiftKind === 1 ? 0x88 : 0x87);
+        }
+        b.push(0x7c); // i64.add
+        emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn);
+        emitGetReg32(b, inst.rm);
+        if (inst.shiftAmt > 0) {
+          b.push(0x41);
+          pushSleb(b, inst.shiftAmt);
+          b.push(inst.shiftKind === 0 ? 0x74 : inst.shiftKind === 1 ? 0x76 : 0x75);
+        }
+        b.push(0x6a); // i32.add
+        emitSetRegFrom32(b, inst.rd);
       }
-      b.push(0x6a);
-      emitSetReg(b, inst.rd);
       setNextPc(pc + 1);
       break;
     case 'sub_reg':
-      emitGetReg(b, inst.rn);
-      if (inst.setFlags) b.push(0x22, LOCAL_LHS);
-      emitGetReg(b, inst.rm);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn);
+        if (inst.setFlags) {
+          b.push(0x22, LOCAL_LHS);
+          setFlagsMode(true);
+        }
+        emitGetReg64(b, inst.rm);
+        if (inst.shiftAmt > 0) {
+          b.push(0x42);
+          pushSleb64(b, BigInt(inst.shiftAmt));
+          b.push(inst.shiftKind === 0 ? 0x86 : inst.shiftKind === 1 ? 0x88 : 0x87);
+        }
+        if (inst.setFlags) b.push(0x22, LOCAL_RHS);
+        b.push(0x7d); // i64.sub
+        emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn);
+        if (inst.setFlags) {
+          b.push(0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xad, 0x21, LOCAL_LHS);
+          setFlagsMode(false);
+        }
+        emitGetReg32(b, inst.rm);
+        if (inst.shiftAmt > 0) {
+          b.push(0x41);
+          pushSleb(b, inst.shiftAmt);
+          b.push(inst.shiftKind === 0 ? 0x74 : inst.shiftKind === 1 ? 0x76 : 0x75);
+        }
+        if (inst.setFlags) {
+          b.push(0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xad, 0x21, LOCAL_RHS);
+        }
+        b.push(0x6b); // i32.sub
+        emitSetRegFrom32(b, inst.rd);
+      }
+      setNextPc(pc + 1);
+      break;
+    case 'add_ext': {
+      // Extended register ADD/SUB (e.g. `add x0, x1, w2, sxtw #2` or `sub sp, sp, x8`)
+      emitGetRegOrSp64(b, inst.rn);
+      if (inst.setFlags) {
+        b.push(0x22, LOCAL_LHS);
+        setFlagsMode(inst.is64);
+      }
+      emitGetReg64(b, inst.rm);
+      switch (inst.option & 7) {
+        case 0: b.push(0x42, 0xff, 0x01, 0x83); break; // UXTB
+        case 1: b.push(0x42); pushSleb64(b, 0xffffn); b.push(0x83); break; // UXTH
+        case 2: b.push(0xa7, 0xad); break; // UXTW
+        case 3: break; // UXTX
+        case 4: b.push(0xc2); break; // SXTB
+        case 5: b.push(0xc3); break; // SXTH
+        case 6: b.push(0xc4); break; // SXTW
+        case 7: break; // SXTX
+      }
       if (inst.shiftAmt > 0) {
-        b.push(0x41);
-        pushSleb(b, inst.shiftAmt);
-        b.push(inst.shiftKind === 0 ? 0x74 : inst.shiftKind === 1 ? 0x76 : 0x75);
+        b.push(0x42);
+        pushSleb64(b, BigInt(inst.shiftAmt));
+        b.push(0x86); // i64.shl
       }
       if (inst.setFlags) b.push(0x22, LOCAL_RHS);
-      b.push(0x6b);
-      emitSetReg(b, inst.rd);
+      b.push(inst.isSub ? 0x7d : 0x7c);
+      if (!inst.is64) b.push(0xa7, 0xad);
+      if (inst.setFlags) emitSetReg64(b, inst.rd);
+      else emitSetRegOrSp64(b, inst.rd);
       setNextPc(pc + 1);
       break;
+    }
     case 'madd':
-      if (inst.sub && inst.ra !== 31) {
-        emitGetReg(b, inst.ra);
-        emitGetReg(b, inst.rn);
-        emitGetReg(b, inst.rm);
-        b.push(0x6c, 0x6b); // ra - (rn * rm)
-      } else {
-        emitGetReg(b, inst.rn);
-        emitGetReg(b, inst.rm);
-        b.push(0x6c); // i32.mul
-        if (inst.ra !== 31) {
-          emitGetReg(b, inst.ra);
-          b.push(0x6a);
-        } else if (inst.sub) {
-          b.push(0x41, 0x7f, 0x6c); // * -1
+      if (inst.is64) {
+        const emitOperand = (reg: number) => {
+          emitGetReg64(b, reg);
+          if (inst.widenSigned) b.push(0xc4); // i64.extend32_s
+          else if (inst.widenUnsigned) b.push(0xa7, 0xad); // zero-extend 32->64
+        };
+        if (inst.sub && inst.ra !== 31) {
+          emitGetReg64(b, inst.ra);
+          emitOperand(inst.rn);
+          emitOperand(inst.rm);
+          b.push(0x7e, 0x7d); // ra - (rn * rm)
+        } else {
+          emitOperand(inst.rn);
+          emitOperand(inst.rm);
+          b.push(0x7e); // i64.mul
+          if (inst.ra !== 31) {
+            emitGetReg64(b, inst.ra);
+            b.push(0x7c); // i64.add
+          } else if (inst.sub) {
+            b.push(0x42, 0x7f, 0x7e); // * -1
+          }
         }
+        emitSetReg64(b, inst.rd);
+      } else {
+        if (inst.sub && inst.ra !== 31) {
+          emitGetReg32(b, inst.ra);
+          emitGetReg32(b, inst.rn);
+          emitGetReg32(b, inst.rm);
+          b.push(0x6c, 0x6b);
+        } else {
+          emitGetReg32(b, inst.rn);
+          emitGetReg32(b, inst.rm);
+          b.push(0x6c);
+          if (inst.ra !== 31) {
+            emitGetReg32(b, inst.ra);
+            b.push(0x6a);
+          } else if (inst.sub) {
+            b.push(0x41, 0x7f, 0x6c);
+          }
+        }
+        emitSetRegFrom32(b, inst.rd);
       }
-      emitSetReg(b, inst.rd);
       setNextPc(pc + 1);
       break;
+    case 'mulh': {
+      // Exact 64x64->128-bit high half (UMULH, and SMULH correction for signed)
+      // Uses LOCAL_TMP64_A = p01, LOCAL_TMP64_B = p10, LOCAL_TMP64_C = t
+      const mask32 = (buf: number[]) => { buf.push(0x42); pushSleb64(buf, 0xffffffffn); buf.push(0x83); };
+      const shr32 = (buf: number[]) => { buf.push(0x42, 32, 0x88); }; // i64.shr_u 32
+      // p01 = (a & 0xFFFFFFFF) * (b >>> 32)
+      emitGetReg64(b, inst.rn); mask32(b);
+      emitGetReg64(b, inst.rm); shr32(b);
+      b.push(0x7e, 0x21, LOCAL_TMP64_A);
+      // p10 = (a >>> 32) * (b & 0xFFFFFFFF)
+      emitGetReg64(b, inst.rn); shr32(b);
+      emitGetReg64(b, inst.rm); mask32(b);
+      b.push(0x7e, 0x21, LOCAL_TMP64_B);
+      // t = ((a_lo * b_lo) >>> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+      emitGetReg64(b, inst.rn); mask32(b);
+      emitGetReg64(b, inst.rm); mask32(b);
+      b.push(0x7e); shr32(b);
+      b.push(0x20, LOCAL_TMP64_A); mask32(b); b.push(0x7c);
+      b.push(0x20, LOCAL_TMP64_B); mask32(b); b.push(0x7c);
+      b.push(0x21, LOCAL_TMP64_C);
+      // hi = (a_hi * b_hi) + (p01 >>> 32) + (p10 >>> 32) + (t >>> 32)
+      emitGetReg64(b, inst.rn); shr32(b);
+      emitGetReg64(b, inst.rm); shr32(b);
+      b.push(0x7e);
+      b.push(0x20, LOCAL_TMP64_A); shr32(b); b.push(0x7c);
+      b.push(0x20, LOCAL_TMP64_B); shr32(b); b.push(0x7c);
+      b.push(0x20, LOCAL_TMP64_C); shr32(b); b.push(0x7c);
+      if (inst.signed) {
+        // smulh(a, b) = umulh(a, b) - ((a >> 63) & b) - ((b >> 63) & a)
+        emitGetReg64(b, inst.rn); b.push(0x42, 63, 0x87); emitGetReg64(b, inst.rm); b.push(0x83, 0x7d);
+        emitGetReg64(b, inst.rm); b.push(0x42, 63, 0x87); emitGetReg64(b, inst.rn); b.push(0x83, 0x7d);
+      }
+      emitSetReg64(b, inst.rd);
+      setNextPc(pc + 1);
+      break;
+    }
     case 'div':
-      emitGetReg(b, inst.rn);
-      emitGetReg(b, inst.rm);
-      b.push(inst.signed ? 0x6d : 0x6e);
-      emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn);
+        emitGetReg64(b, inst.rm);
+        b.push(inst.signed ? 0x7f : 0x80); // i64.div_s / i64.div_u
+        emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn);
+        emitGetReg32(b, inst.rm);
+        b.push(inst.signed ? 0x6d : 0x6e); // i32.div_s / i32.div_u
+        emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'and_reg':
-      emitGetReg(b, inst.rn); emitGetReg(b, inst.rm); b.push(0x71); emitSetReg(b, inst.rd);
-      setNextPc(pc + 1);
-      break;
     case 'orr_reg':
-      emitGetReg(b, inst.rn); emitGetReg(b, inst.rm); b.push(0x72); emitSetReg(b, inst.rd);
+    case 'eor_reg': {
+      const shAmt = inst.shiftAmt ?? 0;
+      const shKind = inst.shiftKind ?? 0;
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn);
+        emitGetReg64(b, inst.rm);
+        if (shAmt > 0) {
+          b.push(0x42);
+          pushSleb64(b, BigInt(shAmt));
+          b.push(shKind === 0 ? 0x86 : shKind === 1 ? 0x88 : 0x87);
+        }
+        b.push(inst.op === 'and_reg' ? 0x83 : inst.op === 'orr_reg' ? 0x84 : 0x85);
+        emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn);
+        emitGetReg32(b, inst.rm);
+        if (shAmt > 0) {
+          b.push(0x41);
+          pushSleb(b, shAmt);
+          b.push(shKind === 0 ? 0x74 : shKind === 1 ? 0x76 : 0x75);
+        }
+        b.push(inst.op === 'and_reg' ? 0x71 : inst.op === 'orr_reg' ? 0x72 : 0x73);
+        emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
-    case 'eor_reg':
-      emitGetReg(b, inst.rn); emitGetReg(b, inst.rm); b.push(0x73); emitSetReg(b, inst.rd);
-      setNextPc(pc + 1);
-      break;
+    }
     case 'and_imm':
-      emitGetReg(b, inst.rn); b.push(0x41); pushSleb(b, inst.imm); b.push(0x71); emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn); b.push(0x42); pushSleb64(b, inst.imm); b.push(0x83); emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn); b.push(0x41); pushSleb(b, Number(inst.imm & 0xffffffffn) | 0); b.push(0x71); emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'orr_imm':
-      emitGetReg(b, inst.rn); b.push(0x41); pushSleb(b, inst.imm); b.push(0x72); emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn); b.push(0x42); pushSleb64(b, inst.imm); b.push(0x84); emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn); b.push(0x41); pushSleb(b, Number(inst.imm & 0xffffffffn) | 0); b.push(0x72); emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'eor_imm':
-      emitGetReg(b, inst.rn); b.push(0x41); pushSleb(b, inst.imm); b.push(0x73); emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn); b.push(0x42); pushSleb64(b, inst.imm); b.push(0x85); emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn); b.push(0x41); pushSleb(b, Number(inst.imm & 0xffffffffn) | 0); b.push(0x73); emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'lsl_imm':
-      emitGetReg(b, inst.rn); b.push(0x41); pushSleb(b, inst.shift); b.push(0x74); emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn); b.push(0x42); pushSleb64(b, BigInt(inst.shift)); b.push(0x86); emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn); b.push(0x41); pushSleb(b, inst.shift); b.push(0x74); emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'lsr_imm':
-      emitGetReg(b, inst.rn); b.push(0x41); pushSleb(b, inst.shift); b.push(0x76); emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn); b.push(0x42); pushSleb64(b, BigInt(inst.shift)); b.push(0x88); emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn); b.push(0x41); pushSleb(b, inst.shift); b.push(0x76); emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'asr_imm':
-      emitGetReg(b, inst.rn); b.push(0x41); pushSleb(b, inst.shift); b.push(0x75); emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn); b.push(0x42); pushSleb64(b, BigInt(inst.shift)); b.push(0x87); emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn); b.push(0x41); pushSleb(b, inst.shift); b.push(0x75); emitSetRegFrom32(b, inst.rd);
+      }
+      setNextPc(pc + 1);
+      break;
+    case 'extr':
+      if (inst.is64) {
+        if (inst.lsb === 0) {
+          emitGetReg64(b, inst.rm);
+        } else {
+          emitGetReg64(b, inst.rn); b.push(0x42); pushSleb64(b, BigInt(64 - inst.lsb)); b.push(0x86);
+          emitGetReg64(b, inst.rm); b.push(0x42); pushSleb64(b, BigInt(inst.lsb)); b.push(0x88);
+          b.push(0x84); // i64.or
+        }
+        emitSetReg64(b, inst.rd);
+      } else {
+        if (inst.lsb === 0) {
+          emitGetReg32(b, inst.rm);
+        } else {
+          emitGetReg32(b, inst.rn); b.push(0x41); pushSleb(b, 32 - inst.lsb); b.push(0x74);
+          emitGetReg32(b, inst.rm); b.push(0x41); pushSleb(b, inst.lsb); b.push(0x76);
+          b.push(0x72); // i32.or
+        }
+        emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'csel':
-      emitGetReg(b, inst.rn);
-      emitGetReg(b, inst.rm);
-      if (inst.inc) { b.push(0x41, 1, 0x6a); }
-      emitCondCheck(b, inst.cond);
-      b.push(0x1b); // select
-      emitSetReg(b, inst.rd);
+      if (inst.is64) {
+        emitGetReg64(b, inst.rn);
+        emitGetReg64(b, inst.rm);
+        if (inst.inc) { b.push(0x42, 0x01, 0x7c); }
+        emitCondCheck(b, inst.cond);
+        b.push(0x1b); // select i64
+        emitSetReg64(b, inst.rd);
+      } else {
+        emitGetReg32(b, inst.rn);
+        emitGetReg32(b, inst.rm);
+        if (inst.inc) { b.push(0x41, 0x01, 0x6a); }
+        emitCondCheck(b, inst.cond);
+        b.push(0x1b); // select i32
+        emitSetRegFrom32(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'b':
       if (inst.tailCallFuncIdx !== undefined) {
         b.push(0x20, LOCAL_SP, 0x24, 0x00);
-        b.push(0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3);
-        b.push(0x10);
-        pushUleb(b, inst.tailCallFuncIdx);
-        // Restore entry global[0] stack pointer without disturbing return i32 on stack
+        if (inst.tailCallIsImport) {
+          emitGetReg32(b, 0); emitGetReg32(b, 1); emitGetReg32(b, 2); emitGetReg32(b, 3);
+          b.push(0x10);
+          pushUleb(b, inst.tailCallFuncIdx);
+          b.push(0xad); // i64.extend_i32_u
+        } else {
+          b.push(0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3);
+          b.push(0x10);
+          pushUleb(b, inst.tailCallFuncIdx);
+        }
         b.push(0x20, LOCAL_ENTRY_SP, 0x24, 0x00);
-        b.push(0x0f); // return callee result directly (tail call)
+        b.push(0x0f); // return
       } else {
         setNextPc(pc + inst.offsetInsns);
       }
@@ -819,176 +1431,177 @@ function emitSingleInstWasm(b: number[], inst: DecodedAArch64Inst, pc: number): 
       if (inst.targetFuncIdx === undefined) {
         b.push(0x00); // unreachable trap
       } else {
-        // Persist current SP to global 0 for callee stack frame isolation
         b.push(0x20, LOCAL_SP, 0x24, 0x00);
-        // Pass x0..x3 to callee
-        b.push(0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3);
-        b.push(0x10);
-        pushUleb(b, inst.targetFuncIdx);
-        // Store return value into x0
-        b.push(0x21, 0);
-        // Restore global 0 to caller SP
+        if (inst.targetIsImport) {
+          emitGetReg32(b, 0); emitGetReg32(b, 1); emitGetReg32(b, 2); emitGetReg32(b, 3);
+          b.push(0x10);
+          pushUleb(b, inst.targetFuncIdx);
+          b.push(0xad, 0x21, 0); // x0 = i64.extend_i32_u(ret)
+        } else {
+          b.push(0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3);
+          b.push(0x10);
+          pushUleb(b, inst.targetFuncIdx);
+          b.push(0x21, 0); // x0 = ret
+        }
         b.push(0x20, LOCAL_SP, 0x24, 0x00);
         setNextPc(pc + 1);
       }
       break;
     case 'ldr_imm':
       if (inst.mode === 'offset') {
-        emitGetRegOrSp(b, inst.rn);
+        emitGetAddr32(b, inst.rn);
         if (inst.offset !== 0) {
           b.push(0x41);
           pushSleb(b, inst.offset);
           b.push(0x6a);
         }
-        emitWasmLoad(b, inst.bytes, inst.signed);
-        emitSetReg(b, inst.rt);
+        emitWasmLoad64(b, inst.bytes, inst.signed);
+        emitSetReg64(b, inst.rt);
       } else if (inst.mode === 'pre') {
-        emitGetRegOrSp(b, inst.rn);
+        emitGetAddr32(b, inst.rn);
         b.push(0x41);
         pushSleb(b, inst.offset);
-        b.push(0x6a, 0x22, LOCAL_TMP); // local.tee LOCAL_TMP
-        emitSetRegOrSp(b, inst.rn);
-        b.push(0x20, LOCAL_TMP);
-        emitWasmLoad(b, inst.bytes, inst.signed);
-        emitSetReg(b, inst.rt);
+        b.push(0x6a, 0x22, LOCAL_TMP32);
+        emitSetAddr32(b, inst.rn);
+        b.push(0x20, LOCAL_TMP32);
+        emitWasmLoad64(b, inst.bytes, inst.signed);
+        emitSetReg64(b, inst.rt);
       } else {
-        // post-index: load at [rn], then rn += offset
-        emitGetRegOrSp(b, inst.rn);
-        b.push(0x22, LOCAL_TMP);
-        emitWasmLoad(b, inst.bytes, inst.signed);
-        emitSetReg(b, inst.rt);
-        b.push(0x20, LOCAL_TMP, 0x41);
+        emitGetAddr32(b, inst.rn);
+        b.push(0x22, LOCAL_TMP32);
+        emitWasmLoad64(b, inst.bytes, inst.signed);
+        emitSetReg64(b, inst.rt);
+        b.push(0x20, LOCAL_TMP32, 0x41);
         pushSleb(b, inst.offset);
         b.push(0x6a);
-        emitSetRegOrSp(b, inst.rn);
+        emitSetAddr32(b, inst.rn);
       }
       setNextPc(pc + 1);
       break;
     case 'str_imm':
       if (inst.mode === 'offset') {
-        emitGetRegOrSp(b, inst.rn);
+        emitGetAddr32(b, inst.rn);
         if (inst.offset !== 0) {
           b.push(0x41);
           pushSleb(b, inst.offset);
           b.push(0x6a);
         }
-        emitGetReg(b, inst.rt);
-        emitWasmStore(b, inst.bytes);
+        emitGetReg64(b, inst.rt);
+        emitWasmStore64(b, inst.bytes);
       } else if (inst.mode === 'pre') {
-        emitGetRegOrSp(b, inst.rn);
+        emitGetAddr32(b, inst.rn);
         b.push(0x41);
         pushSleb(b, inst.offset);
-        b.push(0x6a, 0x22, LOCAL_TMP);
-        emitSetRegOrSp(b, inst.rn);
-        b.push(0x20, LOCAL_TMP);
-        emitGetReg(b, inst.rt);
-        emitWasmStore(b, inst.bytes);
+        b.push(0x6a, 0x22, LOCAL_TMP32);
+        emitSetAddr32(b, inst.rn);
+        b.push(0x20, LOCAL_TMP32);
+        emitGetReg64(b, inst.rt);
+        emitWasmStore64(b, inst.bytes);
       } else {
-        // post-index: store at [rn], then rn += offset
-        emitGetRegOrSp(b, inst.rn);
-        b.push(0x22, LOCAL_TMP);
-        emitGetReg(b, inst.rt);
-        emitWasmStore(b, inst.bytes);
-        b.push(0x20, LOCAL_TMP, 0x41);
+        emitGetAddr32(b, inst.rn);
+        b.push(0x22, LOCAL_TMP32);
+        emitGetReg64(b, inst.rt);
+        emitWasmStore64(b, inst.bytes);
+        b.push(0x20, LOCAL_TMP32, 0x41);
         pushSleb(b, inst.offset);
         b.push(0x6a);
-        emitSetRegOrSp(b, inst.rn);
+        emitSetAddr32(b, inst.rn);
       }
       setNextPc(pc + 1);
       break;
     case 'ldr_reg':
-      emitGetRegOrSp(b, inst.rn);
-      emitGetReg(b, inst.rm);
+      emitGetAddr32(b, inst.rn);
+      emitGetReg32(b, inst.rm);
       if (inst.shift > 0) {
         b.push(0x41);
         pushSleb(b, inst.shift);
-        b.push(0x74); // i32.shl
+        b.push(0x74);
       }
-      b.push(0x6a); // i32.add
-      emitWasmLoad(b, inst.bytes, inst.signed);
-      emitSetReg(b, inst.rt);
+      b.push(0x6a);
+      emitWasmLoad64(b, inst.bytes, inst.signed);
+      emitSetReg64(b, inst.rt);
       setNextPc(pc + 1);
       break;
     case 'str_reg':
-      emitGetRegOrSp(b, inst.rn);
-      emitGetReg(b, inst.rm);
+      emitGetAddr32(b, inst.rn);
+      emitGetReg32(b, inst.rm);
       if (inst.shift > 0) {
         b.push(0x41);
         pushSleb(b, inst.shift);
-        b.push(0x74); // i32.shl
+        b.push(0x74);
       }
-      b.push(0x6a); // i32.add
-      emitGetReg(b, inst.rt);
-      emitWasmStore(b, inst.bytes);
+      b.push(0x6a);
+      emitGetReg64(b, inst.rt);
+      emitWasmStore64(b, inst.bytes);
       setNextPc(pc + 1);
       break;
     case 'ldp':
       if (inst.mode === 'offset') {
-        emitGetRegOrSp(b, inst.rn);
+        emitGetAddr32(b, inst.rn);
         if (inst.offset !== 0) {
           b.push(0x41);
           pushSleb(b, inst.offset);
           b.push(0x6a);
         }
-        b.push(0x21, LOCAL_TMP);
+        b.push(0x21, LOCAL_TMP32);
       } else if (inst.mode === 'pre') {
-        emitGetRegOrSp(b, inst.rn);
+        emitGetAddr32(b, inst.rn);
         b.push(0x41);
         pushSleb(b, inst.offset);
-        b.push(0x6a, 0x22, LOCAL_TMP);
-        emitSetRegOrSp(b, inst.rn);
+        b.push(0x6a, 0x22, LOCAL_TMP32);
+        emitSetAddr32(b, inst.rn);
       } else {
-        emitGetRegOrSp(b, inst.rn);
-        b.push(0x21, LOCAL_TMP);
+        emitGetAddr32(b, inst.rn);
+        b.push(0x21, LOCAL_TMP32);
       }
-      b.push(0x20, LOCAL_TMP);
-      emitWasmLoad(b, inst.stride, false);
-      emitSetReg(b, inst.rt);
-      b.push(0x20, LOCAL_TMP, 0x41);
+      b.push(0x20, LOCAL_TMP32);
+      emitWasmLoad64(b, inst.stride, false);
+      emitSetReg64(b, inst.rt);
+      b.push(0x20, LOCAL_TMP32, 0x41);
       pushSleb(b, inst.stride);
       b.push(0x6a);
-      emitWasmLoad(b, inst.stride, false);
-      emitSetReg(b, inst.rt2);
+      emitWasmLoad64(b, inst.stride, false);
+      emitSetReg64(b, inst.rt2);
       if (inst.mode === 'post') {
-        b.push(0x20, LOCAL_TMP, 0x41);
+        b.push(0x20, LOCAL_TMP32, 0x41);
         pushSleb(b, inst.offset);
         b.push(0x6a);
-        emitSetRegOrSp(b, inst.rn);
+        emitSetAddr32(b, inst.rn);
       }
       setNextPc(pc + 1);
       break;
     case 'stp':
       if (inst.mode === 'offset') {
-        emitGetRegOrSp(b, inst.rn);
+        emitGetAddr32(b, inst.rn);
         if (inst.offset !== 0) {
           b.push(0x41);
           pushSleb(b, inst.offset);
           b.push(0x6a);
         }
-        b.push(0x21, LOCAL_TMP);
+        b.push(0x21, LOCAL_TMP32);
       } else if (inst.mode === 'pre') {
-        emitGetRegOrSp(b, inst.rn);
+        emitGetAddr32(b, inst.rn);
         b.push(0x41);
         pushSleb(b, inst.offset);
-        b.push(0x6a, 0x22, LOCAL_TMP);
-        emitSetRegOrSp(b, inst.rn);
+        b.push(0x6a, 0x22, LOCAL_TMP32);
+        emitSetAddr32(b, inst.rn);
       } else {
-        emitGetRegOrSp(b, inst.rn);
-        b.push(0x21, LOCAL_TMP);
+        emitGetAddr32(b, inst.rn);
+        b.push(0x21, LOCAL_TMP32);
       }
-      b.push(0x20, LOCAL_TMP);
-      emitGetReg(b, inst.rt);
-      emitWasmStore(b, inst.stride);
-      b.push(0x20, LOCAL_TMP, 0x41);
+      b.push(0x20, LOCAL_TMP32);
+      emitGetReg64(b, inst.rt);
+      emitWasmStore64(b, inst.stride);
+      b.push(0x20, LOCAL_TMP32, 0x41);
       pushSleb(b, inst.stride);
       b.push(0x6a);
-      emitGetReg(b, inst.rt2);
-      emitWasmStore(b, inst.stride);
+      emitGetReg64(b, inst.rt2);
+      emitWasmStore64(b, inst.stride);
       if (inst.mode === 'post') {
-        b.push(0x20, LOCAL_TMP, 0x41);
+        b.push(0x20, LOCAL_TMP32, 0x41);
         pushSleb(b, inst.offset);
         b.push(0x6a);
-        emitSetRegOrSp(b, inst.rn);
+        emitSetAddr32(b, inst.rn);
       }
       setNextPc(pc + 1);
       break;
@@ -996,103 +1609,329 @@ function emitSingleInstWasm(b: number[], inst: DecodedAArch64Inst, pc: number): 
       b.push(0x41); pushSleb(b, pc + inst.offsetInsns);
       b.push(0x41); pushSleb(b, pc + 1);
       emitCondCheck(b, inst.cond);
-      b.push(0x1b); // select(taken, fallthrough, cond)
+      b.push(0x1b);
       b.push(0x21, LOCAL_PC);
       break;
     case 'cbz':
       b.push(0x41); pushSleb(b, pc + inst.offsetInsns);
       b.push(0x41); pushSleb(b, pc + 1);
-      emitGetReg(b, inst.rt);
-      if (inst.nonZero) { b.push(0x41, 0, 0x47); } else { b.push(0x45); }
+      if (inst.is64) {
+        emitGetReg64(b, inst.rt);
+        if (inst.nonZero) { b.push(0x42, 0x00, 0x52); } else { b.push(0x50); }
+      } else {
+        emitGetReg32(b, inst.rt);
+        if (inst.nonZero) { b.push(0x41, 0x00, 0x47); } else { b.push(0x45); }
+      }
       b.push(0x1b);
       b.push(0x21, LOCAL_PC);
       break;
     case 'tbz':
       b.push(0x41); pushSleb(b, pc + inst.offsetInsns);
       b.push(0x41); pushSleb(b, pc + 1);
-      emitGetReg(b, inst.rt);
-      b.push(0x41); pushSleb(b, (1 << inst.bit) | 0);
-      b.push(0x71); // i32.and
-      if (inst.nonZero) { b.push(0x41, 0, 0x47); } else { b.push(0x45); }
+      emitGetReg64(b, inst.rt);
+      b.push(0x42); pushSleb64(b, 1n << BigInt(inst.bit));
+      b.push(0x83); // i64.and
+      if (inst.nonZero) { b.push(0x42, 0x00, 0x52); } else { b.push(0x50); }
       b.push(0x1b);
       b.push(0x21, LOCAL_PC);
       break;
     case 'unsupported':
-      b.push(0x00); // unreachable trap
+      b.push(0x00);
       break;
   }
 }
 
-function buildLiftedWasmBinary(funcs: Array<{ name: string; insts: DecodedAArch64Inst[]; trapOnly?: boolean }>): Uint8Array {
+interface EmittedDataSegment {
+  readonly wasmAddr: number;
+  readonly bytes: Uint8Array;
+}
+
+function functionNeedsPcDispatcher(insts: readonly DecodedAArch64Inst[]): boolean {
+  for (const inst of insts) {
+    if (
+      inst.op === 'b_cond' ||
+      inst.op === 'cbz' ||
+      inst.op === 'tbz' ||
+      (inst.op === 'b' && inst.tailCallFuncIdx === undefined)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildLiftedWasmBinary(
+  funcs: Array<{ name: string; insts: DecodedAArch64Inst[]; trapOnly?: boolean }>,
+  importNames: readonly string[],
+  dataSegments: readonly EmittedDataSegment[],
+  memoryPages: number
+): Uint8Array {
   const wasm: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+  const enc = new TextEncoder();
+  const numImports = importNames.length;
+  const numFuncs = funcs.length;
+  const initialStackPointer = memoryPages * 65536 - 16;
 
-  // Type section: (i32, i32, i32, i32) -> i32
-  wasm.push(...wrapSection(1, [1, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]));
+  // Section 1 (Type):
+  //   type 0: (i64, i64, i64, i64) -> i64   (core lifted functions + *_i64 exports)
+  //   type 1: (i32, i32, i32, i32) -> i32   (JS-compatible exports + env.* host imports)
+  wasm.push(
+    ...wrapSection(1, [
+      2,
+      0x60, 4, 0x7e, 0x7e, 0x7e, 0x7e, 1, 0x7e,
+      0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+    ])
+  );
 
-  // Function section
+  // Section 2 (Import): external host thunks from "env" (indices 0 .. numImports - 1)
+  if (numImports > 0) {
+    const impSec: number[] = [];
+    pushUleb(impSec, numImports);
+    const modBytes = enc.encode('env');
+    for (const impName of importNames) {
+      const nb = enc.encode(impName);
+      pushUleb(impSec, modBytes.length);
+      impSec.push(...modBytes);
+      pushUleb(impSec, nb.length);
+      impSec.push(...nb);
+      impSec.push(0x00, 0x01); // func, type 1: (i32,i32,i32,i32)->i32
+    }
+    wasm.push(...wrapSection(2, impSec));
+  }
+
+  // Section 3 (Function):
+  //   [numImports .. numImports + numFuncs - 1]        : type 0 (i64 core)
+  //   [numImports + numFuncs .. numImports + 2*numFuncs - 1] : type 1 (i32 wrapper)
   const fnSec: number[] = [];
-  pushUleb(fnSec, funcs.length);
-  for (let i = 0; i < funcs.length; i++) fnSec.push(0);
+  pushUleb(fnSec, numFuncs * 2);
+  for (let i = 0; i < numFuncs; i++) fnSec.push(0);
+  for (let i = 0; i < numFuncs; i++) fnSec.push(1);
   wasm.push(...wrapSection(3, fnSec));
 
-  // Memory section (1 page = 64 KiB linear stack/heap)
-  wasm.push(...wrapSection(5, [1, 0x00, 1]));
+  // Section 5 (Memory): multi-page linear memory (initial = memoryPages)
+  const memSec: number[] = [1, 0x00];
+  pushUleb(memSec, memoryPages);
+  wasm.push(...wrapSection(5, memSec));
 
-  // Global section: mutable i32 stack pointer (global 0) initialized to 65536 - 16
+  // Section 6 (Global): mutable i32 stack pointer (global 0) initialized to top of memory
   const globalSec: number[] = [1, 0x7f, 0x01, 0x41];
-  pushSleb(globalSec, INITIAL_STACK_POINTER);
+  pushSleb(globalSec, initialStackPointer);
   globalSec.push(0x0b);
   wasm.push(...wrapSection(6, globalSec));
 
-  // Export section
+  // Section 7 (Export): memory + <name> (i32 wrapper) + <name>_i64 (i64 core)
   const expSec: number[] = [];
-  pushUleb(expSec, funcs.length + 1);
-  expSec.push(6, ...new TextEncoder().encode('memory'), 0x02, 0);
+  pushUleb(expSec, 1 + numFuncs * 2);
+  expSec.push(6, ...enc.encode('memory'), 0x02, 0);
   funcs.forEach((f, idx) => {
-    const nb = new TextEncoder().encode(f.name);
+    const coreIdx = numImports + idx;
+    const wrapIdx = numImports + numFuncs + idx;
+    const nb = enc.encode(f.name);
     pushUleb(expSec, nb.length);
     expSec.push(...nb, 0x00);
-    pushUleb(expSec, idx);
+    pushUleb(expSec, wrapIdx);
+
+    const nb64 = enc.encode(`${f.name}_i64`);
+    pushUleb(expSec, nb64.length);
+    expSec.push(...nb64, 0x00);
+    pushUleb(expSec, coreIdx);
   });
   wasm.push(...wrapSection(7, expSec));
 
-  // Code section: dispatch loop `loop { if (pc == 0) ... else if (pc == 1) ... }`
+  // Section 10 (Code): core i64 bodies + thin i32 wrappers
   const codeSec: number[] = [];
-  pushUleb(codeSec, funcs.length);
-  for (const f of funcs) {
-    const body: number[] = [1]; // 1 local group
-    pushUleb(body, 34); // locals 4..37 (x4..x30, x31, pc, lhs, rhs, sp, tmp, entry_sp)
-    body.push(0x7f);
+  pushUleb(codeSec, numFuncs * 2);
 
+  // Core i64 bodies
+  for (const f of funcs) {
+    const body: number[] = [];
     if (f.trapOnly) {
+      body.push(0); // 0 local groups
       body.push(0x00, 0x0b); // unreachable; end
     } else {
-      // entry_sp = sp = global[0] (65536 - 16 at top-level entry; caller SP on BL)
+      // 2 local groups: 33 i64 locals (4..36) + 5 i32 locals (37..41)
+      body.push(2);
+      pushUleb(body, 33);
+      body.push(0x7e); // i64
+      pushUleb(body, 5);
+      body.push(0x7f); // i32
+
+      // entry_sp = sp = global[0]
       body.push(0x23, 0x00, 0x22, LOCAL_ENTRY_SP, 0x21, LOCAL_SP);
-      // pc = 0
-      body.push(0x41, 0, 0x21, LOCAL_PC);
-      // loop (blocktype empty = 0x40)
-      body.push(0x03, 0x40);
-      for (let pc = 0; pc < f.insts.length; pc++) {
-        // if (pc == i) { <emit inst>; br 1 (continue loop); }
-        body.push(0x20, LOCAL_PC, 0x41);
-        pushSleb(body, pc);
-        body.push(0x46); // i32.eq
-        body.push(0x04, 0x40); // if
-        emitSingleInstWasm(body, f.insts[pc]!, pc);
-        body.push(0x0c, 1); // br 1 -> jump back to loop head
-        body.push(0x0b); // end if
+
+      const useDispatcher = functionNeedsPcDispatcher(f.insts);
+      if (!useDispatcher) {
+        // Structured straight-line execution (zero loop/PC overhead for branchless functions)
+        for (let pc = 0; pc < f.insts.length; pc++) {
+          emitSingleInstWasm(body, f.insts[pc]!, pc, false);
+        }
+      } else {
+        // General PC state-machine loop for arbitrary conditional branches & loops
+        body.push(0x41, 0, 0x21, LOCAL_PC);
+        body.push(0x03, 0x40); // loop
+        for (let pc = 0; pc < f.insts.length; pc++) {
+          body.push(0x20, LOCAL_PC, 0x41);
+          pushSleb(body, pc);
+          body.push(0x46); // i32.eq
+          body.push(0x04, 0x40); // if
+          emitSingleInstWasm(body, f.insts[pc]!, pc, true);
+          body.push(0x0c, 1); // br 1 (continue loop)
+          body.push(0x0b); // end if
+        }
+        body.push(0x0b); // end loop
       }
-      body.push(0x0b); // end loop
+
       body.push(0x20, LOCAL_ENTRY_SP, 0x24, 0x00);
-      emitGetReg(body, 0);
+      emitGetReg64(body, 0);
       body.push(0x0b); // end func
     }
     pushUleb(codeSec, body.length);
     codeSec.push(...body);
   }
+
+  // Thin i32 wrapper bodies calling core i64 functions
+  for (let i = 0; i < numFuncs; i++) {
+    const f = funcs[i]!;
+    const coreIdx = numImports + i;
+    const body: number[] = [0]; // 0 local groups
+    if (f.trapOnly) {
+      body.push(0x00, 0x0b);
+    } else {
+      body.push(0x20, 0, 0xac); // i64.extend_i32_s(p0)
+      body.push(0x20, 1, 0xac); // i64.extend_i32_s(p1)
+      body.push(0x20, 2, 0xac); // i64.extend_i32_s(p2)
+      body.push(0x20, 3, 0xac); // i64.extend_i32_s(p3)
+      body.push(0x10);
+      pushUleb(body, coreIdx);
+      body.push(0xa7); // i32.wrap_i64
+      body.push(0x0b);
+    }
+    pushUleb(codeSec, body.length);
+    codeSec.push(...body);
+  }
   wasm.push(...wrapSection(10, codeSec));
+
+  // Section 11 (Data): active linear memory data segments for embedded Mach-O sections
+  if (dataSegments.length > 0) {
+    const dataSec: number[] = [];
+    pushUleb(dataSec, dataSegments.length);
+    for (const seg of dataSegments) {
+      dataSec.push(0x00); // active segment, memory 0
+      dataSec.push(0x41); // i32.const wasmAddr
+      pushSleb(dataSec, seg.wasmAddr);
+      dataSec.push(0x0b); // end offset expr
+      pushUleb(dataSec, seg.bytes.byteLength);
+      for (let i = 0; i < seg.bytes.byteLength; i++) {
+        dataSec.push(seg.bytes[i]!);
+      }
+    }
+    wasm.push(...wrapSection(11, dataSec));
+  }
+
   return new Uint8Array(wasm);
+}
+
+/**
+ * Provides default WebAssembly `"env"` host import implementations (`malloc`,
+ * `calloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `strlen`, `strcmp`,
+ * `objc_msgSend`) backed by the lifted module's linear `WebAssembly.Memory`.
+ */
+export function createArm64HostImports(
+  getMemory: () => WebAssembly.Memory,
+  overrides: Record<string, (...args: number[]) => number> = {}
+): { env: Record<string, (...args: number[]) => number> } {
+  let heapCursor = 0x28000; // 160 KiB bump allocator base (above data segments, below stack)
+  const allocations = new Map<number, number>();
+
+  const env: Record<string, (...args: number[]) => number> = {
+    malloc: (size: number) => {
+      const aligned = (Math.max(1, size >>> 0) + 15) & ~15;
+      const ptr = heapCursor;
+      heapCursor += aligned;
+      allocations.set(ptr, aligned);
+      return ptr >>> 0;
+    },
+    calloc: (count: number, size: number) => {
+      const total = Math.max(1, (count >>> 0) * (size >>> 0));
+      const ptr = env.malloc!(total, 0, 0, 0);
+      new Uint8Array(getMemory().buffer, ptr, total).fill(0);
+      return ptr;
+    },
+    realloc: (oldPtr: number, newSize: number) => {
+      const ptr = env.malloc!(newSize, 0, 0, 0);
+      if (oldPtr) {
+        const oldSz = allocations.get(oldPtr >>> 0) ?? 0;
+        const copyLen = Math.min(oldSz, newSize >>> 0);
+        if (copyLen > 0) {
+          const u8 = new Uint8Array(getMemory().buffer);
+          u8.copyWithin(ptr, oldPtr >>> 0, (oldPtr >>> 0) + copyLen);
+        }
+      }
+      return ptr;
+    },
+    free: (ptr: number) => {
+      allocations.delete(ptr >>> 0);
+      return 0;
+    },
+    memcpy: (dst: number, src: number, n: number) => {
+      const u8 = new Uint8Array(getMemory().buffer);
+      const len = n >>> 0;
+      u8.set(u8.subarray(src >>> 0, (src >>> 0) + len), dst >>> 0);
+      return dst >>> 0;
+    },
+    memmove: (dst: number, src: number, n: number) => {
+      const u8 = new Uint8Array(getMemory().buffer);
+      u8.copyWithin(dst >>> 0, src >>> 0, (src >>> 0) + (n >>> 0));
+      return dst >>> 0;
+    },
+    memset: (dst: number, val: number, n: number) => {
+      new Uint8Array(getMemory().buffer, dst >>> 0, n >>> 0).fill(val & 0xff);
+      return dst >>> 0;
+    },
+    strlen: (ptr: number) => {
+      const u8 = new Uint8Array(getMemory().buffer);
+      let p = ptr >>> 0;
+      let len = 0;
+      while (p + len < u8.byteLength && u8[p + len] !== 0) len += 1;
+      return len;
+    },
+    strcmp: (a: number, b: number) => {
+      const u8 = new Uint8Array(getMemory().buffer);
+      let pa = a >>> 0;
+      let pb = b >>> 0;
+      while (pa < u8.byteLength && pb < u8.byteLength) {
+        const ca = u8[pa++]!;
+        const cb = u8[pb++]!;
+        if (ca !== cb) return ca - cb;
+        if (ca === 0) return 0;
+      }
+      return 0;
+    },
+    strncmp: (a: number, b: number, n: number) => {
+      const u8 = new Uint8Array(getMemory().buffer);
+      let pa = a >>> 0;
+      let pb = b >>> 0;
+      for (let i = 0; i < (n >>> 0); i++) {
+        const ca = u8[pa++] ?? 0;
+        const cb = u8[pb++] ?? 0;
+        if (ca !== cb) return ca - cb;
+        if (ca === 0) return 0;
+      }
+      return 0;
+    },
+    objc_msgSend: (selfPtr: number, _selPtr: number, arg0: number, _arg1: number) => {
+      return (selfPtr ^ arg0) | 0;
+    },
+    objc_retain: (obj: number) => obj >>> 0,
+    objc_release: () => 0,
+    objc_alloc: () => env.malloc!(64, 0, 0, 0),
+    objc_alloc_init: () => env.malloc!(64, 0, 0, 0),
+    objc_autoreleaseReturnValue: (obj: number) => obj >>> 0,
+    objc_retainAutoreleasedReturnValue: (obj: number) => obj >>> 0,
+    ...overrides,
+  };
+
+  return { env };
 }
 
 export function generateSwiftInterfaceStandIn(frameworkName: string, symbols: readonly string[]): string {
@@ -1108,16 +1947,21 @@ export function generateSwiftInterfaceStandIn(frameworkName: string, symbols: re
 
 export function liftArm64BinaryToWasm(
   bytes: Uint8Array,
-  options: { frameworkName?: string } = {}
+  options: Arm64LiftOptions = {}
 ): Arm64LiftResult {
   const frameworkName = options.frameworkName ?? 'ClosedFramework';
+  const allowedHostImports = new Set<string>([
+    ...STANDARD_HOST_THUNKS,
+    ...(options.hostImports ?? []),
+  ]);
+
   const archiveMembers = unpackBsdArchive(bytes);
   const objects = archiveMembers.length > 0 ? archiveMembers.map((m) => m.data) : [bytes];
 
   interface CandidateFunc {
     readonly exportName: string;
     readonly rawSymbolName: string;
-    readonly funcIdx: number;
+    readonly localFuncIdx: number;
     readonly objIdx: number;
     readonly startOffsetInText: number;
     readonly insts: DecodedAArch64Inst[];
@@ -1128,22 +1972,34 @@ export function liftArm64BinaryToWasm(
   const parsedObjects: ParsedArm64MachO[] = [];
   const candidates: CandidateFunc[] = [];
   const usedExportNames = new Set<string>(['memory']);
-  const nameToFuncIdx = new Map<string, number>();
-  const objNameToFuncIdx: Array<Map<string, number>> = [];
-  const objOffsetToFuncIdx: Array<Map<number, number>> = [];
+  const nameToLocalFuncIdx = new Map<string, number>();
+  const objNameToLocalFuncIdx: Array<Map<string, number>> = [];
+  const objOffsetToLocalFuncIdx: Array<Map<number, number>> = [];
+  const objSectionBaseWasmAddr: Array<Map<number, { vmAddr: number; wasmAddr: number; size: number }>> = [];
+  const dataSegments: EmittedDataSegment[] = [];
+  let nextDataWasmAddr = DATA_SEGMENT_BASE_ADDR;
   let objcClassCount = 0;
   let objcSelRefCount = 0;
 
-  // Pass 1: parse all Mach-O objects, decode instructions, and assign Wasm function indices
+  // Pass 1: parse Mach-O objects, lay out embedded data sections at 4 KiB page boundaries, decode text
   for (let objIdx = 0; objIdx < objects.length; objIdx++) {
     const parsed = parseArm64MachO(objects[objIdx]!);
     parsedObjects.push(parsed);
     const localNameMap = new Map<string, number>();
     const offsetMap = new Map<number, number>();
-    objNameToFuncIdx.push(localNameMap);
-    objOffsetToFuncIdx.push(offsetMap);
+    const sectAddrMap = new Map<number, { vmAddr: number; wasmAddr: number; size: number }>();
+    objNameToLocalFuncIdx.push(localNameMap);
+    objOffsetToLocalFuncIdx.push(offsetMap);
+    objSectionBaseWasmAddr.push(sectAddrMap);
     objcClassCount += parsed.objcClassCount;
     objcSelRefCount += parsed.objcSelRefCount;
+
+    for (const ds of parsed.dataSections) {
+      const wasmAddr = nextDataWasmAddr;
+      dataSegments.push({ wasmAddr, bytes: ds.data });
+      sectAddrMap.set(ds.sectionIndex, { vmAddr: ds.vmAddr, wasmAddr, size: ds.data.byteLength });
+      nextDataWasmAddr = (wasmAddr + ds.data.byteLength + 4095) & ~4095;
+    }
 
     const view = new DataView(
       parsed.textBytes.buffer,
@@ -1172,15 +2028,11 @@ export function liftArm64BinaryToWasm(
       }
       usedExportNames.add(exportName);
 
-      const funcIdx = candidates.length;
-      if (!localNameMap.has(sym.name)) {
-        localNameMap.set(sym.name, funcIdx);
-      }
-      if (!nameToFuncIdx.has(sym.name)) {
-        nameToFuncIdx.set(sym.name, funcIdx);
-      }
-      nameToFuncIdx.set(exportName, funcIdx);
-      offsetMap.set(start, funcIdx);
+      const localFuncIdx = candidates.length;
+      if (!localNameMap.has(sym.name)) localNameMap.set(sym.name, localFuncIdx);
+      if (!nameToLocalFuncIdx.has(sym.name)) nameToLocalFuncIdx.set(sym.name, localFuncIdx);
+      nameToLocalFuncIdx.set(exportName, localFuncIdx);
+      offsetMap.set(start, localFuncIdx);
 
       const insts: DecodedAArch64Inst[] = [];
       const words: number[] = [];
@@ -1193,7 +2045,7 @@ export function liftArm64BinaryToWasm(
       candidates.push({
         exportName,
         rawSymbolName: sym.name,
-        funcIdx,
+        localFuncIdx,
         objIdx,
         startOffsetInText: start,
         insts,
@@ -1203,36 +2055,110 @@ export function liftArm64BinaryToWasm(
     }
   }
 
-  // Pass 2: resolve BL/B targets and strictly validate branch bounds & Mach-O relocations
+  // Helper to resolve a Mach-O PAGE21 / PAGEOFF12 relocation to a Wasm linear memory address
+  const resolveRelocDataAddr = (objIdx: number, reloc: MachOTextReloc): number | undefined => {
+    const parsed = parsedObjects[objIdx]!;
+    const sectMap = objSectionBaseWasmAddr[objIdx]!;
+    if (reloc.extern) {
+      const sym = parsed.allSymbols.get(reloc.symNum);
+      if (sym && sym.sectionIndex > 0) {
+        const sec = sectMap.get(sym.sectionIndex);
+        if (sec) {
+          return sec.wasmAddr + (sym.value - sec.vmAddr) + reloc.addend;
+        }
+      }
+      if (sym) {
+        // Cross-object data symbol lookup in BSD archives
+        for (let oi = 0; oi < parsedObjects.length; oi++) {
+          const otherSym = parsedObjects[oi]!.symbolsByName.get(sym.name);
+          if (otherSym && otherSym.isExternalDef && otherSym.sectionIndex > 0) {
+            const otherSec = objSectionBaseWasmAddr[oi]!.get(otherSym.sectionIndex);
+            if (otherSec) {
+              return otherSec.wasmAddr + (otherSym.value - otherSec.vmAddr) + reloc.addend;
+            }
+          }
+        }
+      }
+    } else {
+      // Section-local relocation: symNum is 1-based section index
+      const sec = sectMap.get(reloc.symNum);
+      if (sec) {
+        return sec.wasmAddr + reloc.addend;
+      }
+    }
+    return undefined;
+  };
+
+  // Pre-collect required external host imports so import function indices [0..numImports-1] are fixed first
+  const importNames: string[] = [];
+  const importNameToIdx = new Map<string, number>();
+  const ensureHostImport = (symName: string): number | undefined => {
+    if (!allowedHostImports.has(symName)) return undefined;
+    const existing = importNameToIdx.get(symName);
+    if (existing !== undefined) return existing;
+    const idx = importNames.length;
+    importNames.push(symName);
+    importNameToIdx.set(symName, idx);
+    return idx;
+  };
+
+  // Discover all needed host imports across candidate BL/B relocations
+  for (const cand of candidates) {
+    const parsed = parsedObjects[cand.objIdx]!;
+    const localNameMap = objNameToLocalFuncIdx[cand.objIdx]!;
+    for (let k = 0; k < cand.insts.length; k++) {
+      const decoded = cand.insts[k]!;
+      if (decoded.op !== 'bl' && decoded.op !== 'b') continue;
+      const instByteOffset = cand.startOffsetInText + k * 4;
+      const relocSym = parsed.branchRelocs.get(instByteOffset);
+      if (relocSym && !localNameMap.has(relocSym) && !nameToLocalFuncIdx.has(relocSym)) {
+        ensureHostImport(relocSym);
+      }
+    }
+  }
+
+  const numImports = importNames.length;
+
+  // Pass 2: resolve BL/B targets, ADRP/ADD data relocations, and validate branch bounds
   const allFuncs: Array<{ name: string; insts: DecodedAArch64Inst[]; trapOnly?: boolean }> = [];
   const liftedSymbols: string[] = [];
   const fallbackSymbols: Array<{ name: string; reason: string }> = [];
 
   for (const cand of candidates) {
     const parsed = parsedObjects[cand.objIdx]!;
-    const localNameMap = objNameToFuncIdx[cand.objIdx]!;
-    const offsetMap = objOffsetToFuncIdx[cand.objIdx]!;
-    const resolveSym = (symName: string): number | undefined =>
-      localNameMap.get(symName) ?? nameToFuncIdx.get(symName);
+    const localNameMap = objNameToLocalFuncIdx[cand.objIdx]!;
+    const offsetMap = objOffsetToLocalFuncIdx[cand.objIdx]!;
+    const sectMap = objSectionBaseWasmAddr[cand.objIdx]!;
+    const resolveLocalFunc = (symName: string): number | undefined =>
+      localNameMap.get(symName) ?? nameToLocalFuncIdx.get(symName);
     let badReason: string | null = null;
 
     for (let k = 0; k < cand.insts.length; k++) {
       const decoded = cand.insts[k]!;
       const word = cand.words[k]!;
       const instByteOffset = cand.startOffsetInText + k * 4;
+      const reloc = parsed.textRelocs.get(instByteOffset);
       const hasAnyReloc = parsed.allRelocOffsets.has(instByteOffset);
       const relocSym = parsed.branchRelocs.get(instByteOffset);
 
       if (decoded.op === 'bl') {
-        let targetIdx: number | undefined;
+        let localTarget: number | undefined;
+        let importTarget: number | undefined;
         if (relocSym !== undefined) {
-          targetIdx = resolveSym(relocSym);
+          localTarget = resolveLocalFunc(relocSym);
+          if (localTarget === undefined) {
+            importTarget = importNameToIdx.get(relocSym);
+          }
         } else if (!hasAnyReloc) {
           const targetByteOffset = instByteOffset + decoded.offsetInsns * 4;
-          targetIdx = offsetMap.get(targetByteOffset);
+          localTarget = offsetMap.get(targetByteOffset);
         }
-        if (targetIdx !== undefined) {
-          decoded.targetFuncIdx = targetIdx;
+        if (localTarget !== undefined) {
+          decoded.targetFuncIdx = numImports + localTarget;
+          decoded.targetIsImport = false;
+        } else if (importTarget !== undefined) {
+          decoded.targetFuncIdx = importTarget;
+          decoded.targetIsImport = true;
         } else if (badReason === null) {
           badReason = relocSym
             ? `Unresolved BL target symbol ${relocSym}`
@@ -1242,9 +2168,14 @@ export function liftArm64BinaryToWasm(
         }
       } else if (decoded.op === 'b') {
         if (relocSym !== undefined) {
-          const targetIdx = resolveSym(relocSym);
-          if (targetIdx !== undefined) {
-            decoded.tailCallFuncIdx = targetIdx;
+          const localTarget = resolveLocalFunc(relocSym);
+          const importTarget = localTarget === undefined ? importNameToIdx.get(relocSym) : undefined;
+          if (localTarget !== undefined) {
+            decoded.tailCallFuncIdx = numImports + localTarget;
+            decoded.tailCallIsImport = false;
+          } else if (importTarget !== undefined) {
+            decoded.tailCallFuncIdx = importTarget;
+            decoded.tailCallIsImport = true;
           } else if (badReason === null) {
             badReason = `Unresolved B tail-call target symbol ${relocSym}`;
           }
@@ -1256,13 +2187,65 @@ export function liftArm64BinaryToWasm(
           const targetPc = k + decoded.offsetInsns;
           if (targetPc < 0 || targetPc >= cand.insts.length) {
             const targetByteOffset = instByteOffset + decoded.offsetInsns * 4;
-            const targetIdx = offsetMap.get(targetByteOffset);
-            if (targetIdx !== undefined) {
-              decoded.tailCallFuncIdx = targetIdx;
+            const localTarget = offsetMap.get(targetByteOffset);
+            if (localTarget !== undefined) {
+              decoded.tailCallFuncIdx = numImports + localTarget;
+              decoded.tailCallIsImport = false;
             } else if (badReason === null) {
               badReason = `Unresolved out-of-function B target offset 0x${targetByteOffset.toString(16)}`;
             }
           }
+        }
+      } else if (decoded.op === 'adrp') {
+        if (reloc && reloc.type === ARM64_RELOC_PAGE21) {
+          const addr = resolveRelocDataAddr(cand.objIdx, reloc);
+          if (addr !== undefined) {
+            decoded.resolvedPageAddr = addr & ~0xfff;
+          } else if (badReason === null) {
+            badReason = `Unresolved ADRP PAGE21 relocation at 0x${instByteOffset.toString(16)}`;
+          }
+        } else if (!hasAnyReloc) {
+          const pcVa = parsed.textVmAddr + instByteOffset;
+          const targetPageVa = (pcVa & ~0xfff) + decoded.immPageOffset;
+          let matched: number | undefined;
+          for (const sec of sectMap.values()) {
+            const secPageStart = sec.vmAddr & ~0xfff;
+            const secPageEnd = (sec.vmAddr + sec.size + 4095) & ~0xfff;
+            if (targetPageVa >= secPageStart && targetPageVa < secPageEnd) {
+              matched = (sec.wasmAddr + (targetPageVa - secPageStart)) & ~0xfff;
+              break;
+            }
+          }
+          if (matched !== undefined) {
+            decoded.resolvedPageAddr = matched;
+          } else if (badReason === null) {
+            badReason = `Unresolved ADRP target page 0x${targetPageVa.toString(16)}`;
+          }
+        } else if (badReason === null) {
+          badReason = `Unhandled relocation on ADRP at 0x${instByteOffset.toString(16)}`;
+        }
+      } else if (decoded.op === 'adr') {
+        const targetVa = parsed.textVmAddr + instByteOffset + decoded.byteOffset;
+        let matched: number | undefined;
+        for (const sec of sectMap.values()) {
+          if (targetVa >= sec.vmAddr && targetVa < sec.vmAddr + sec.size) {
+            matched = sec.wasmAddr + (targetVa - sec.vmAddr);
+            break;
+          }
+        }
+        if (matched !== undefined) {
+          decoded.resolvedAddr = matched;
+        } else if (badReason === null) {
+          badReason = `Unresolved ADR target 0x${targetVa.toString(16)}`;
+        }
+      } else if (reloc && reloc.type === ARM64_RELOC_PAGEOFF12) {
+        const addr = resolveRelocDataAddr(cand.objIdx, reloc);
+        if (addr !== undefined && decoded.op === 'add_imm') {
+          decoded.imm = addr & 0xfff;
+        } else if (addr !== undefined && (decoded.op === 'ldr_imm' || decoded.op === 'str_imm')) {
+          decoded.offset = addr & 0xfff;
+        } else if (badReason === null) {
+          badReason = `Unresolved PAGEOFF12 relocation on ${decoded.op} at 0x${instByteOffset.toString(16)}`;
         }
       } else if (hasAnyReloc) {
         if (badReason === null) {
@@ -1302,7 +2285,11 @@ export function liftArm64BinaryToWasm(
     }
   }
 
-  const wasmBytes = buildLiftedWasmBinary(allFuncs);
+  // Multi-page linear memory: >= 4 pages (256 KiB), automatically expanding if data segments grow
+  const minBytesNeeded = Math.max(4 * 65536, nextDataWasmAddr + 131072);
+  const memoryPages = Math.ceil(minBytesNeeded / 65536);
+
+  const wasmBytes = buildLiftedWasmBinary(allFuncs, importNames, dataSegments, memoryPages);
   const standInSwiftSource =
     fallbackSymbols.length > 0
       ? generateSwiftInterfaceStandIn(
@@ -1315,6 +2302,9 @@ export function liftArm64BinaryToWasm(
     wasmBytes,
     liftedSymbols,
     fallbackSymbols,
+    importedSymbols: importNames,
+    dataSegmentCount: dataSegments.length,
+    memoryPages,
     objcClassCount,
     objcSelRefCount,
     standInSwiftSource,
@@ -1324,9 +2314,12 @@ export function liftArm64BinaryToWasm(
 /**
  * Resolves the ARM64 binary slice inside an `.xcframework` bundle and lifts it to WebAssembly.
  */
-export function liftXcframeworkArm64ToWasm(xcframeworkDir: string): Arm64LiftResult & { sliceBinaryPath: string } {
+export function liftXcframeworkArm64ToWasm(
+  xcframeworkDir: string,
+  options: Arm64LiftOptions = {}
+): Arm64LiftResult & { sliceBinaryPath: string } {
   const root = path.resolve(xcframeworkDir);
-  const frameworkName = path.basename(root, '.xcframework');
+  const frameworkName = options.frameworkName ?? path.basename(root, '.xcframework');
   const candidates: string[] = [];
 
   const walk = (dir: string) => {
@@ -1348,7 +2341,6 @@ export function liftXcframeworkArm64ToWasm(xcframeworkDir: string): Arm64LiftRes
   };
   walk(root);
 
-  // Prefer arm64 slice (ios-arm64 or ios-arm64-simulator)
   const chosen =
     candidates.find((c) => /ios-arm64/i.test(c)) ??
     candidates.find((c) => /arm64/i.test(c)) ??
@@ -1359,7 +2351,7 @@ export function liftXcframeworkArm64ToWasm(xcframeworkDir: string): Arm64LiftRes
 
   const raw = new Uint8Array(fs.readFileSync(chosen));
   return {
-    ...liftArm64BinaryToWasm(raw, { frameworkName }),
+    ...liftArm64BinaryToWasm(raw, { ...options, frameworkName }),
     sliceBinaryPath: chosen,
   };
 }

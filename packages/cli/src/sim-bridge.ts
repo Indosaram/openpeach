@@ -36,8 +36,15 @@ import {
 } from '../../core/src/index.ts';
 import { createCounterApp } from '../../../examples/counter-app/app.ts';
 import { createReactNativeApp } from '../../../examples/rn-app/app.ts';
+import {
+  createDetoxDriver,
+  dispatchDetoxRpc,
+  type DetoxDriver,
+  type QARunnerLike,
+} from '../../detox/src/index.ts';
 import { isLoopbackHost } from './studio-access.ts';
 import { AgentSessionManager } from './agent-session-manager.ts';
+import type { AgentSession } from './commands/agent.ts';
 import type {
   AgentProviderId,
   ApprovalDecision,
@@ -4111,6 +4118,250 @@ export interface SimBridgeServerHandle {
   stop(): void;
 }
 
+export interface DetoxRpcServerHandle {
+  host: string;
+  port: number;
+  url: string;
+  driver: DetoxDriver;
+  stop(): void;
+}
+
+function createDetoxDriverForAgentSession(
+  session: AgentSession,
+  screenshotsDir?: string
+): DetoxDriver {
+  const qaProxy: QARunnerLike = {
+    get loop() {
+      return session.loop as unknown as QARunnerLike['loop'];
+    },
+    get trace() {
+      return session.qa.trace;
+    },
+    tap(target) {
+      return session.qa.tap(target);
+    },
+    typeText(testID, value) {
+      return session.qa.typeText(testID, value);
+    },
+    scroll(testID, deltaY) {
+      return session.qa.scroll(testID, deltaY);
+    },
+    advanceFrames(count) {
+      return session.qa.advanceFrames(count);
+    },
+  };
+
+  const outDir = screenshotsDir ?? path.join(os.tmpdir(), 'openpeach-detox-screenshots');
+  return createDetoxDriver(qaProxy, {
+    platform: session.device.os === 'android' ? 'android' : 'ios',
+    screenshotsDir: outDir,
+    deterministicWait: true,
+    onLaunchApp: async (opts) => {
+      if (opts?.newInstance || opts?.delete) {
+        await session.reset();
+      }
+      if (opts?.url) {
+        await session.openURL?.(opts.url);
+      }
+      await session.flushAsync?.();
+    },
+    onReloadReactNative: async () => {
+      await session.reset();
+    },
+    onOpenURL: async (url) => {
+      await session.openURL?.(url);
+      await session.flushAsync?.();
+    },
+    onScreenshot: async ({ name }) => {
+      if (!session.loop.scene) return '';
+      const rendered = await renderSceneWithSkia(session.loop.scene, {
+        device: session.device.id,
+        width: session.device.width,
+        height: session.device.height,
+        scale: session.device.scale,
+      });
+      fs.mkdirSync(outDir, { recursive: true });
+      const safe = name.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const filePath = path.join(outDir, safe.endsWith('.png') ? safe : `${safe}.png`);
+      fs.writeFileSync(filePath, rendered.png);
+      return {
+        name,
+        path: filePath,
+        width: rendered.width,
+        height: rendered.height,
+      };
+    },
+  });
+}
+
+function createDetoxDriverForManagedSim(
+  manager: SimBridgeManager,
+  simId?: string,
+  screenshotsDir?: string
+): DetoxDriver {
+  const loop = manager.getSimLoop(simId);
+  const device = manager.getSimDevice(simId);
+  const qa = new QARunner(loop);
+  const outDir = screenshotsDir ?? path.join(manager.evidenceDir, 'detox-screenshots');
+
+  return createDetoxDriver(qa as unknown as QARunnerLike, {
+    platform: device.os === 'android' ? 'android' : 'ios',
+    screenshotsDir: outDir,
+    deterministicWait: true,
+    onLaunchApp: async (opts) => {
+      if (opts?.newInstance || opts?.delete) {
+        await manager.resetSim(simId, { full: Boolean(opts.delete) });
+      }
+      if (opts?.permissions) {
+        for (const [k, v] of Object.entries(opts.permissions)) {
+          if ((PERMISSION_KINDS as readonly string[]).includes(k)) {
+            const mappedStatus: PermissionStatus =
+              v === 'YES' || v === 'allow' || v === 'always' || v === 'inuse'
+                ? 'authorized'
+                : v === 'NO' || v === 'deny'
+                  ? 'denied'
+                  : 'not-determined';
+            manager.setPermission(simId, k as PermissionKind, mappedStatus);
+          }
+        }
+      }
+    },
+    onReloadReactNative: async () => {
+      await manager.resetSim(simId);
+    },
+    onOpenURL: async (url) => {
+      manager.patchSettings(simId, { extra: { lastOpenURL: url } });
+    },
+    onSetLocation: async (lat, lon) => {
+      manager.setLocation(simId, { lat, lon });
+    },
+    onSendToHome: async () => {
+      manager.runShellAction(simId, 'home');
+    },
+    onShake: async () => {
+      manager.runShellAction(simId, 'shake');
+    },
+    onSetStatusBar: async (flags) => {
+      const time = typeof flags.time === 'string' ? flags.time : undefined;
+      manager.patchSettings(simId, {
+        ...(time ? { statusBarTime: time } : {}),
+        extra: { statusBar: flags },
+      });
+    },
+    onResetStatusBar: async () => {
+      manager.patchSettings(simId, { statusBarTime: '9:41', extra: { statusBar: null } });
+    },
+    onSetBiometricEnrollment: async (enrolled) => {
+      manager.setPermission(simId, 'face-id', enrolled ? 'authorized' : 'denied');
+    },
+    onSendUserNotification: async (params) => {
+      manager.sendPush(simId, {
+        title: typeof params.title === 'string' ? params.title : undefined,
+        body: typeof params.body === 'string' ? params.body : undefined,
+        rawPayload: params,
+      });
+    },
+    onScreenshot: async ({ name }) => {
+      const curLoop = manager.getSimLoop(simId);
+      const curDev = manager.getSimDevice(simId);
+      if (!curLoop.scene) return '';
+      const rendered = await renderSceneWithSkia(curLoop.scene, {
+        device: curDev.id,
+        width: curDev.width,
+        height: curDev.height,
+        scale: curDev.scale,
+      });
+      fs.mkdirSync(outDir, { recursive: true });
+      const safe = name.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const filePath = path.join(outDir, safe.endsWith('.png') ? safe : `${safe}.png`);
+      fs.writeFileSync(filePath, rendered.png);
+      return {
+        name,
+        path: filePath,
+        width: rendered.width,
+        height: rendered.height,
+      };
+    },
+  });
+}
+
+/**
+ * Starts a dedicated loopback HTTP server serving `POST /__openpeach__/detox`
+ * directly against a live `AgentSession` (for Detox Jest/Bun suites running over HTTP).
+ */
+export function startDetoxRpcServer(
+  session: AgentSession,
+  options: { port?: number; screenshotsDir?: string } = {}
+): DetoxRpcServerHandle {
+  const driver = createDetoxDriverForAgentSession(session, options.screenshotsDir);
+  const requestedPort = options.port ?? 0;
+
+  const server = Bun.serve({
+    hostname: DEFAULT_BRIDGE_HOST,
+    port: requestedPort,
+    async fetch(req): Promise<Response> {
+      const securityError = validateLoopbackRequest(req);
+      if (securityError) {
+        return Response.json(
+          { ok: false, code: 'FORBIDDEN_HOST', error: securityError },
+          { status: 403 }
+        );
+      }
+      const url = new URL(req.url);
+      if (req.method === 'GET' && url.pathname === '/health') {
+        return Response.json({
+          ok: true,
+          target: session.target,
+          appName: session.appName,
+          device: session.device.id,
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/__openpeach__/detox') {
+        if (!isBridgeJsonContentType(req)) {
+          return Response.json(
+            { ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', error: 'Content-Type must be application/json.' },
+            { status: 415 }
+          );
+        }
+        try {
+          const body = (await req.json()) as {
+            op?: string;
+            payload?: Record<string, unknown>;
+          };
+          if (!body.op || typeof body.op !== 'string') {
+            return Response.json(
+              { ok: false, error: 'Missing Detox RPC "op".' },
+              { status: 400 }
+            );
+          }
+          const result = await dispatchDetoxRpc(driver, body.op, body.payload ?? {});
+          await session.flushAsync?.();
+          return Response.json({ ok: true, result });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return Response.json({ ok: false, error: message }, { status: 400 });
+        }
+      }
+      return Response.json(
+        { ok: false, code: 'NOT_FOUND', error: `Route ${req.method} ${url.pathname} not found.` },
+        { status: 404 }
+      );
+    },
+  });
+
+  const actualPort = server.port ?? requestedPort;
+  const baseUrl = `http://${DEFAULT_BRIDGE_HOST}:${actualPort}`;
+  return {
+    host: DEFAULT_BRIDGE_HOST,
+    port: actualPort,
+    url: baseUrl,
+    driver,
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
 const PROXY_HEADERS = ['x-forwarded-for', 'cf-connecting-ip', 'forwarded', 'x-real-ip'];
 
 function validateLoopbackRequest(req: Request): string | null {
@@ -4180,6 +4431,7 @@ export function startSimBridgeServer(options: {
   port?: number;
   manager?: SimBridgeManager;
   agentSessionManager?: AgentSessionManager;
+  agentSession?: AgentSession;
   stateDir?: string;
   writeRecord?: boolean;
 } = {}): SimBridgeServerHandle {
@@ -4191,6 +4443,10 @@ export function startSimBridgeServer(options: {
   const agentSessions = options.agentSessionManager ?? new AgentSessionManager();
   const port = options.port ?? resolveBridgePort();
   let boundPort = port;
+  const detoxDriversBySim = new Map<string, DetoxDriver>();
+  const attachedSessionDriver = options.agentSession
+    ? createDetoxDriverForAgentSession(options.agentSession)
+    : null;
 
   const server = Bun.serve({
     hostname: DEFAULT_BRIDGE_HOST,
@@ -4397,6 +4653,44 @@ export function startSimBridgeServer(options: {
               }),
             });
           }
+        }
+
+        if (req.method === 'POST' && url.pathname === '/__openpeach__/detox') {
+          if (!isBridgeJsonContentType(req)) {
+            return Response.json(
+              { ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', error: 'Content-Type must be application/json.' },
+              { status: 415 }
+            );
+          }
+          const body = (await req.json()) as {
+            op?: string;
+            payload?: Record<string, unknown>;
+            simId?: string;
+          };
+          if (!body.op || typeof body.op !== 'string') {
+            return Response.json(
+              { ok: false, code: 'BAD_REQUEST', error: 'Missing Detox RPC "op".' },
+              { status: 400 }
+            );
+          }
+          let activeDriver = attachedSessionDriver;
+          if (!activeDriver) {
+            let targetSimId = body.simId ?? manager.getCurrentSimId() ?? undefined;
+            if (!targetSimId) {
+              const opened = await manager.openSim({ target: 'demo', identity });
+              targetSimId = opened.id;
+            }
+            activeDriver = detoxDriversBySim.get(targetSimId) ?? null;
+            if (!activeDriver) {
+              activeDriver = createDetoxDriverForManagedSim(manager, targetSimId);
+              detoxDriversBySim.set(targetSimId, activeDriver);
+            }
+          }
+          const result = await dispatchDetoxRpc(activeDriver, body.op, body.payload ?? {});
+          if (options.agentSession) {
+            await options.agentSession.flushAsync?.();
+          }
+          return Response.json({ ok: true, result });
         }
 
         if (req.method === 'POST' && url.pathname === '/rpc') {

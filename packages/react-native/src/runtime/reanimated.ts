@@ -14,6 +14,13 @@
 
 import React, { useEffect, useRef } from 'react';
 import type { FrameLoop, FrameTickCallback } from '../../../core/src/frameloop.ts';
+import type { CommitAnimation } from '../../../core/src/scene-commit-format.ts';
+import {
+  compileDeclarativeSpecToCommitOp,
+  resolveLayerTarget,
+  type DeclarativeBindingMapping,
+  type ReanimatedLayerProperty,
+} from '../reanimated-compositor-graph.ts';
 
 // ============================================================================
 // Brand Symbols & Public Types
@@ -2039,6 +2046,120 @@ export function evaluateCSSKeyframesStyle(
   }
   return out;
 }
+
+export interface ReanimatedCompositorGraphDescriptor {
+  readonly layerId: number;
+  readonly beginTimeSec: number;
+  readonly properties: ReanimatedLayerProperty[];
+  readonly ops: CommitAnimation[];
+}
+
+const STYLE_KEY_TO_COMPOSITOR_PROP: Readonly<Record<string, ReanimatedLayerProperty>> = {
+  opacity: 'opacity',
+  translateX: 'translateX',
+  translateY: 'translateY',
+  translateZ: 'translateZ',
+  scale: 'scale',
+  scaleX: 'scaleX',
+  scaleY: 'scaleY',
+  rotate: 'rotate',
+  rotateX: 'rotateX',
+  rotateY: 'rotateY',
+  rotateZ: 'rotateZ',
+  borderRadius: 'cornerRadius',
+  width: 'width',
+  height: 'height',
+};
+
+/**
+ * Exports a declarative compositor-graph descriptor (`CommitAnimation[]` OPCM ops)
+ * from a Reanimated `SharedValue` or `ReanimatedStyleHandle` by delegating to
+ * `compileDeclarativeSpecToCommitOp` in `reanimated-compositor-graph.ts`.
+ */
+export function buildReanimatedCompositorGraphDescriptor(options: {
+  layerId: number;
+  beginTimeSec?: number;
+  styleHandle?: ReanimatedStyleHandle;
+  bindings?: ReadonlyArray<{
+    sv: SharedValue<number>;
+    property: ReanimatedLayerProperty;
+    key?: string;
+    additive?: boolean;
+    mapping?: DeclarativeBindingMapping;
+  }>;
+}): ReanimatedCompositorGraphDescriptor {
+  const beginTimeSec = options.beginTimeSec ?? 0;
+  const ops: CommitAnimation[] = [];
+  const properties: ReanimatedLayerProperty[] = [];
+
+  if (options.bindings) {
+    for (const binding of options.bindings) {
+      const meta = getSharedValueAnimationMeta(binding.sv);
+      if (!meta || typeof meta.fromValue !== 'number') continue;
+      properties.push(binding.property);
+      ops.push(
+        compileDeclarativeSpecToCommitOp({
+          layerId: options.layerId,
+          key: binding.key ?? `reanimated:${options.layerId}:${binding.property}`,
+          property: binding.property,
+          fromValue: meta.fromValue,
+          spec: meta.spec,
+          beginTimeSec,
+          additive: binding.additive,
+          mapping: binding.mapping,
+        }),
+      );
+    }
+  }
+
+  if (options.styleHandle && isReanimatedStyleHandle(options.styleHandle)) {
+    const deps = getReanimatedStyleDeps(options.styleHandle);
+    const evaluated = options.styleHandle.evaluate();
+    const detectedProps: ReanimatedLayerProperty[] = [];
+    for (const key of Object.keys(evaluated)) {
+      if (key === 'transform' && Array.isArray(evaluated.transform)) {
+        for (const t of evaluated.transform as Array<Record<string, unknown>>) {
+          if (!t || typeof t !== 'object') continue;
+          for (const tk of Object.keys(t)) {
+            const mapped = STYLE_KEY_TO_COMPOSITOR_PROP[tk];
+            if (mapped && !detectedProps.includes(mapped)) detectedProps.push(mapped);
+          }
+        }
+      } else {
+        const mapped = STYLE_KEY_TO_COMPOSITOR_PROP[key];
+        if (mapped && !detectedProps.includes(mapped)) detectedProps.push(mapped);
+      }
+    }
+    const count = Math.min(deps.length, detectedProps.length);
+    for (let i = 0; i < count; i++) {
+      const sv = deps[i]!;
+      const prop = detectedProps[i]!;
+      const meta = getSharedValueAnimationMeta(sv);
+      if (!meta || typeof meta.fromValue !== 'number') continue;
+      properties.push(prop);
+      ops.push(
+        compileDeclarativeSpecToCommitOp({
+          layerId: options.layerId,
+          key: `reanimated:${options.layerId}:${prop}`,
+          property: prop,
+          fromValue: meta.fromValue,
+          spec: meta.spec,
+          beginTimeSec,
+        }),
+      );
+    }
+  }
+
+  return {
+    layerId: options.layerId,
+    beginTimeSec,
+    properties,
+    ops,
+  };
+}
+
+export { compileDeclarativeSpecToCommitOp, resolveLayerTarget };
+export type { DeclarativeBindingMapping, ReanimatedLayerProperty };
 
 export const Animated = {
   View: AnimatedView,

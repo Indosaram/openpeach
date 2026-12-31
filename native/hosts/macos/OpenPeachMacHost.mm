@@ -4,27 +4,175 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "op_compositor.h"
 #include "op_frame_loop.h"
 
+// Direct zero-copy Metal drawable presentation symbols exported by libopenpeach_compositor
+extern "C" {
+int32_t op_backend_metal_is_active(void);
+int32_t op_backend_metal_render_drawable(void* mtl_texture, uint32_t width, uint32_t height);
+int32_t op_backend_metal_present_drawable(void* mtl_drawable);
+}
+
 namespace {
 
 static constexpr NSUInteger kUploadRingCount = 3;
+static constexpr uint32_t kOpcmMagic = 0x4D43504Fu;  // 'OPCM'
+static constexpr size_t kOpcmHeaderBytes = 24u;
 
-static int RunHeadlessTrace(uint32_t frame_count) {
+/**
+ * Splits a raw byte stream into individual OPCM commit packets.
+ * Accepts both concatenated raw OPCM frames (magic 'OPCM' + byte_length at +12)
+ * and 4-byte little-endian length-prefixed OPCM frames.
+ */
+static std::vector<std::vector<uint8_t>> ParseOpcmStreamBuffer(const std::vector<uint8_t>& raw) {
+  std::vector<std::vector<uint8_t>> frames;
+  size_t pos = 0;
+  while (pos + 4 <= raw.size()) {
+    uint32_t word = 0;
+    std::memcpy(&word, raw.data() + pos, 4);
+    if (word == kOpcmMagic) {
+      if (pos + kOpcmHeaderBytes > raw.size()) break;
+      uint32_t byte_len = 0;
+      std::memcpy(&byte_len, raw.data() + pos + 12, 4);
+      if (byte_len < kOpcmHeaderBytes || pos + byte_len > raw.size()) break;
+      frames.emplace_back(raw.begin() + static_cast<std::ptrdiff_t>(pos),
+                          raw.begin() + static_cast<std::ptrdiff_t>(pos + byte_len));
+      pos += byte_len;
+    } else if (word >= kOpcmHeaderBytes && pos + 4 + word <= raw.size()) {
+      uint32_t inner_magic = 0;
+      std::memcpy(&inner_magic, raw.data() + pos + 4, 4);
+      if (inner_magic != kOpcmMagic) break;
+      frames.emplace_back(raw.begin() + static_cast<std::ptrdiff_t>(pos + 4),
+                          raw.begin() + static_cast<std::ptrdiff_t>(pos + 4 + word));
+      pos += 4 + word;
+    } else {
+      break;
+    }
+  }
+  return frames;
+}
+
+static std::vector<std::vector<uint8_t>> LoadOpcmFile(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+  if (!ifs.is_open()) return {};
+  const std::streamsize sz = ifs.tellg();
+  if (sz <= 0) return {};
+  std::vector<uint8_t> raw(static_cast<size_t>(sz));
+  ifs.seekg(0, std::ios::beg);
+  if (!ifs.read(reinterpret_cast<char*>(raw.data()), sz)) return {};
+  return ParseOpcmStreamBuffer(raw);
+}
+
+class OpcmIpcQueue {
+ public:
+  void enqueue(std::vector<uint8_t> frame) {
+    std::lock_guard<std::mutex> lock(mu_);
+    queue_.push_back(std::move(frame));
+  }
+
+  void enqueueAll(std::vector<std::vector<uint8_t>> frames) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& f : frames) {
+      queue_.push_back(std::move(f));
+    }
+  }
+
+  bool pop(std::vector<uint8_t>& out) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (queue_.empty()) return false;
+    out = std::move(queue_.front());
+    queue_.pop_front();
+    return true;
+  }
+
+  void startStdinReader() {
+    running_.store(true);
+    reader_thread_ = std::thread([this]() {
+      std::vector<uint8_t> header(4);
+      while (running_.load()) {
+        const size_t n = std::fread(header.data(), 1, 4, stdin);
+        if (n < 4) break;
+        uint32_t word = 0;
+        std::memcpy(&word, header.data(), 4);
+        if (word == kOpcmMagic) {
+          std::vector<uint8_t> rest_hdr(kOpcmHeaderBytes - 4);
+          if (std::fread(rest_hdr.data(), 1, rest_hdr.size(), stdin) < rest_hdr.size()) break;
+          uint32_t byte_len = 0;
+          std::memcpy(&byte_len, rest_hdr.data() + 8, 4);
+          if (byte_len < kOpcmHeaderBytes || byte_len > 64u * 1024u * 1024u) break;
+          std::vector<uint8_t> packet(byte_len);
+          std::memcpy(packet.data(), header.data(), 4);
+          std::memcpy(packet.data() + 4, rest_hdr.data(), rest_hdr.size());
+          const size_t body_len = byte_len - kOpcmHeaderBytes;
+          if (body_len > 0 && std::fread(packet.data() + kOpcmHeaderBytes, 1, body_len, stdin) < body_len) {
+            break;
+          }
+          enqueue(std::move(packet));
+        } else if (word >= kOpcmHeaderBytes && word <= 64u * 1024u * 1024u) {
+          std::vector<uint8_t> packet(word);
+          if (std::fread(packet.data(), 1, word, stdin) < word) break;
+          enqueue(std::move(packet));
+        } else {
+          break;
+        }
+      }
+    });
+    reader_thread_.detach();
+  }
+
+  void stop() { running_.store(false); }
+
+ private:
+  std::mutex mu_;
+  std::deque<std::vector<uint8_t>> queue_;
+  std::atomic<bool> running_{false};
+  std::thread reader_thread_;
+};
+
+static int RunHeadlessTrace(uint32_t frame_count, const std::string& opcm_file, bool read_stdin) {
   int32_t status = OP_COMP_OK;
   op_comp_handle_t comp = op_comp_create(393, 852, 1.0f, OP_COMP_BACKEND_AUTO, &status);
   if (!comp || status != OP_COMP_OK) {
     if (comp) op_comp_destroy(comp);
     std::fprintf(stderr, "[openpeach_mac_host] Failed to initialize compositor (status=%d)\n", status);
     return 1;
+  }
+
+  uint32_t commits_applied = 0;
+  if (!opcm_file.empty()) {
+    auto frames = LoadOpcmFile(opcm_file);
+    for (const auto& f : frames) {
+      if (op_comp_commit_and_render(comp, f.data(), f.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK) {
+        commits_applied += 1;
+      }
+    }
+  }
+  if (read_stdin) {
+    std::vector<uint8_t> raw;
+    uint8_t chunk[4096];
+    size_t got = 0;
+    while ((got = std::fread(chunk, 1, sizeof(chunk), stdin)) > 0) {
+      raw.insert(raw.end(), chunk, chunk + got);
+    }
+    for (const auto& f : ParseOpcmStreamBuffer(raw)) {
+      if (op_comp_commit_and_render(comp, f.data(), f.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK) {
+        commits_applied += 1;
+      }
+    }
   }
 
   op_frame_loop_handle_t loop = op_frame_loop_create(comp, 393.0f, 852.0f);
@@ -46,6 +194,7 @@ static int RunHeadlessTrace(uint32_t frame_count) {
 
   op_frame_batch_summary_t summary{};
   const int32_t rc = op_frame_loop_run_batch(loop, frame_count, 32.0, 1000.0 / 120.0, &summary);
+  const int32_t direct_metal = op_backend_metal_is_active();
   op_frame_loop_destroy(loop);
   op_comp_destroy(comp);
 
@@ -55,14 +204,16 @@ static int RunHeadlessTrace(uint32_t frame_count) {
   }
 
   std::printf(
-      "{\"host\":\"macos\",\"frames\":%u,\"under_budget\":%u,\"ts_boundary_calls\":%u,\"avg_us\":%.2f,\"p99_us\":%.2f,\"scroll_y\":%.2f,\"sheet_y\":%.2f}\n",
+      "{\"host\":\"macos\",\"frames\":%u,\"under_budget\":%u,\"ts_boundary_calls\":%u,\"avg_us\":%.2f,\"p99_us\":%.2f,\"scroll_y\":%.2f,\"sheet_y\":%.2f,\"commits_applied\":%u,\"direct_metal\":%s}\n",
       summary.frames_executed,
       summary.frames_under_budget,
       summary.ts_boundary_calls_total,
       summary.avg_frame_us,
       summary.p99_frame_us,
       summary.final_scroll_offset_y,
-      summary.final_sheet_detent_y);
+      summary.final_sheet_detent_y,
+      commits_applied,
+      direct_metal ? "true" : "false");
   return summary.ts_boundary_calls_total == 0 ? 0 : 3;
 }
 
@@ -84,6 +235,8 @@ static int RunHeadlessTrace(uint32_t frame_count) {
 @property (nonatomic, assign) uint64_t frameNumber;
 @property (nonatomic, strong) CADisplayLink* caDisplayLink API_AVAILABLE(macos(14.0));
 @property (nonatomic, assign) CVDisplayLinkRef cvDisplayLink;
+- (void)loadOpcmFileAtPath:(NSString*)filePath;
+- (void)enableOpcmStdinStream;
 - (void)stepOnMainThreadWithTimestampMs:(double)tsMs;
 - (void)stopDisplayLinks;
 @end
@@ -109,7 +262,6 @@ static CVReturn DisplayLinkCallback(
     CVOptionFlags*,
     void* ctx) {
   @autoreleasepool {
-    // ctx is a retained OpenPeachDisplayLinkProxy owned until after CVDisplayLinkStop/Release
     OpenPeachDisplayLinkProxy* proxy = (__bridge OpenPeachDisplayLinkProxy*)ctx;
     OpenPeachMetalView* targetView = proxy ? proxy.target : nil;
     if (!targetView) {
@@ -138,6 +290,17 @@ static CVReturn DisplayLinkCallback(
   NSUInteger _ringIndex;
   dispatch_semaphore_t _inFlightSemaphore;
   void* _cvDisplayLinkProxy;
+  OpcmIpcQueue _opcmQueue;
+}
+
+- (void)loadOpcmFileAtPath:(NSString*)filePath {
+  if (!filePath || filePath.length == 0) return;
+  auto frames = LoadOpcmFile(std::string([filePath UTF8String]));
+  _opcmQueue.enqueueAll(std::move(frames));
+}
+
+- (void)enableOpcmStdinStream {
+  _opcmQueue.startStdinReader();
 }
 
 - (void)configureSurfaceForLogicalSize:(NSSize)logicalSize scale:(CGFloat)scale {
@@ -148,7 +311,6 @@ static CVReturn DisplayLinkCallback(
     return;
   }
 
-  // Validate/apply compositor resize FIRST before mutating local pixel buffer & textures
   if (_compositor) {
     if (op_comp_resize(_compositor, newW, newH, static_cast<float>(safeScale)) != OP_COMP_OK) {
       return;
@@ -181,6 +343,7 @@ static CVReturn DisplayLinkCallback(
     op_frame_loop_set_scroll_bounds(_frameLoop, std::max<double>(2200.0, viewH), viewH);
   }
 
+  // Staging textures are retained for CPU backend fallback when Metal direct presentation is unavailable
   id<MTLDevice> device = _metalLayer.device;
   if (device) {
     MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -279,7 +442,6 @@ static CVReturn DisplayLinkCallback(
 
 - (void)keyDown:(NSEvent*)event {
   if (!_frameLoop) return;
-  // Do not swallow macOS Command/Control shortcuts as typed characters
   if (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) {
     [super keyDown:event];
     return;
@@ -299,7 +461,7 @@ static CVReturn DisplayLinkCallback(
   for (size_t i = 0; i < count; ++i) {
     const uint32_t cp = codepoints[i];
     if (cp >= 0xF700u && cp <= 0xF8FFu) {
-      continue;  // Ignore AppKit PUA function keys
+      continue;
     }
     if (cp == 0x7Fu || cp == 0x08u) {
       op_frame_loop_push_key(_frameLoop, 0x7Fu, 1u);
@@ -315,10 +477,39 @@ static CVReturn DisplayLinkCallback(
   if (!_frameLoop) return;
   _frameNumber += 1;
   const double effectiveTs = tsMs > 0.0 ? tsMs : static_cast<double>(_frameNumber) * (1000.0 / 120.0);
+
+  // Drain any incoming OPCM commits from CLI file / stdin IPC stream
+  if (_compositor) {
+    std::vector<uint8_t> opcmPacket;
+    while (_opcmQueue.pop(opcmPacket)) {
+      op_comp_commit_and_render(
+          _compositor,
+          opcmPacket.data(),
+          opcmPacket.size(),
+          effectiveTs / 1000.0,
+          OP_COMP_FLAG_NONE);
+    }
+  }
+
   op_frame_telemetry_t telemetry{};
   op_frame_loop_step(_frameLoop, _frameNumber, effectiveTs, &telemetry);
 
-  if (!_compositor || !_commandQueue || !_inFlightSemaphore || _pixelBuffer.empty()) {
+  if (!_compositor) {
+    return;
+  }
+
+  // Fast path: Zero-copy direct CAMetalDrawable Skia Metal presentation
+  // Eliminates per-frame CPU op_comp_read_pixels and RGBA->BGRA swizzle!
+  if (op_backend_metal_is_active()) {
+    id<CAMetalDrawable> directDrawable = [_metalLayer nextDrawable];
+    if (directDrawable &&
+        op_backend_metal_present_drawable((__bridge void*)directDrawable) == OP_COMP_OK) {
+      return;
+    }
+  }
+
+  // CPU backend fallback path (triple-buffered staging texture upload + GPU blit)
+  if (!_commandQueue || !_inFlightSemaphore || _pixelBuffer.empty()) {
     return;
   }
   if (dispatch_semaphore_wait(_inFlightSemaphore, DISPATCH_TIME_NOW) != 0) {
@@ -373,7 +564,6 @@ static CVReturn DisplayLinkCallback(
     [blitEncoder endEncoding];
   }
 
-  // Advance ring index ONLY after all fallible checks pass, immediately prior to GPU submission
   _ringIndex = (_ringIndex + 1) % kUploadRingCount;
   dispatch_semaphore_t sem = _inFlightSemaphore;
   [commandBuffer addCompletedHandler:^(__unused id<MTLCommandBuffer> buf) {
@@ -384,6 +574,7 @@ static CVReturn DisplayLinkCallback(
 }
 
 - (void)stopDisplayLinks {
+  _opcmQueue.stop();
   if (@available(macOS 14.0, *)) {
     if (_caDisplayLink) {
       [_caDisplayLink invalidate];
@@ -431,11 +622,22 @@ static CVReturn DisplayLinkCallback(
 
 int main(int argc, const char* argv[]) {
   @autoreleasepool {
+    uint32_t headlessFrames = 0;
+    std::string opcmFilePath;
+    bool opcmStdin = false;
+
     for (int i = 1; i < argc; ++i) {
       if (std::strcmp(argv[i], "--headless-frames") == 0 && i + 1 < argc) {
-        const uint32_t n = static_cast<uint32_t>(std::max(1, std::atoi(argv[i + 1])));
-        return RunHeadlessTrace(n);
+        headlessFrames = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+      } else if (std::strcmp(argv[i], "--opcm-file") == 0 && i + 1 < argc) {
+        opcmFilePath = argv[++i];
+      } else if (std::strcmp(argv[i], "--opcm-stdin") == 0) {
+        opcmStdin = true;
       }
+    }
+
+    if (headlessFrames > 0) {
+      return RunHeadlessTrace(headlessFrames, opcmFilePath, opcmStdin);
     }
 
     [NSApplication sharedApplication];
@@ -449,6 +651,12 @@ int main(int argc, const char* argv[]) {
                                                        defer:NO];
     window.title = @"OpenPeach Native 120Hz Host (Metal)";
     OpenPeachMetalView* view = [[OpenPeachMetalView alloc] initWithFrame:frame];
+    if (!opcmFilePath.empty()) {
+      [view loadOpcmFileAtPath:[NSString stringWithUTF8String:opcmFilePath.c_str()]];
+    }
+    if (opcmStdin) {
+      [view enableOpcmStdinStream];
+    }
     window.contentView = view;
     [window makeFirstResponder:view];
     [window center];

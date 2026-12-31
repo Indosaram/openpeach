@@ -658,10 +658,28 @@ export interface ParsedVersionCatalog {
   bundles: Record<string, string[]>;
 }
 
+export type GradleCapabilityClass = 'shim-supported' | 'gradle-supported' | 'unsupported';
+
+export interface GradleSettingsModule {
+  modulePath: string;
+  dir: string;
+}
+
+export interface ParseGradleOptions {
+  /**
+   * When `true`, enforces the closed shim-only Compose BOM closure (rejecting
+   * standard production plugins/dependencies such as Hilt, Retrofit, Room, KSP, etc.).
+   * Defaults to `false` (open production Gradle resolution where standard Android
+   * plugins and libraries are classified as `'gradle-supported'`).
+   */
+  strictComposeClosure?: boolean;
+}
+
 export interface GradlePluginEntry {
   id: string;
   version: string | null;
   fromCatalogAlias: string | null;
+  capability: GradleCapabilityClass;
   filePath: string;
   line: number;
 }
@@ -674,6 +692,7 @@ export interface GradleDependencyEntry {
   coordinate: string;
   isPlatformBom: boolean;
   fromCatalogAlias: string | null;
+  capability: GradleCapabilityClass;
   filePath: string;
   line: number;
 }
@@ -694,6 +713,7 @@ export interface GradleDiagnostic {
 
 export interface ParsedGradleProject {
   projectDir: string;
+  includedModules: GradleSettingsModule[];
   buildGradleFiles: string[];
   catalog: ParsedVersionCatalog;
   namespace: string | null;
@@ -709,6 +729,117 @@ export interface ParsedGradleProject {
   nonLiteralExpressions: GradleDiagnostic[];
   diagnostics: GradleDiagnostic[];
   ok: boolean;
+}
+
+/**
+ * Standard production Android / Kotlin Gradle plugins & dependency groups that are
+ * supported through real Gradle builds (`gradle-supported`) when open resolution is active.
+ */
+export const GRADLE_SUPPORTED_CAPABILITIES = {
+  plugins: new Set<string>([
+    'com.google.devtools.ksp',
+    'org.jetbrains.kotlin.kapt',
+    'kotlin-kapt',
+    'com.google.dagger.hilt.android',
+    'dagger.hilt.android.plugin',
+    'org.jetbrains.kotlin.plugin.serialization',
+    'org.jetbrains.kotlin.serialization',
+    'kotlinx-serialization',
+    'org.jetbrains.kotlin.plugin.parcelize',
+    'kotlin-parcelize',
+    'org.jetbrains.kotlin.jvm',
+    'com.google.gms.google-services',
+    'com.google.firebase.crashlytics',
+    'com.google.firebase.firebase-perf',
+    'androidx.room',
+    'androidx.navigation.safeargs',
+    'androidx.navigation.safeargs.kotlin',
+    'com.android.dynamic-feature',
+    'com.android.test',
+    'java-library',
+    'com.google.protobuf',
+    'com.apollographql.apollo',
+    'com.apollographql.apollo3',
+    'app.cash.sqldelight',
+  ]),
+  pluginPrefixes: [
+    'com.android.',
+    'androidx.',
+    'org.jetbrains.kotlin.',
+    'com.google.firebase.',
+    'com.google.devtools.ksp',
+    'com.google.dagger.hilt',
+  ],
+  dependencyGroups: new Set<string>([
+    'com.google.devtools.ksp',
+    'com.google.dagger',
+    'androidx.hilt',
+    'androidx.room',
+    'io.coil-kt',
+    'io.coil-kt.coil3',
+    'com.squareup.retrofit2',
+    'com.squareup.okhttp3',
+    'com.squareup.okio',
+    'com.squareup.moshi',
+    'io.ktor',
+    'com.airbnb.android',
+    'com.google.accompanist',
+    'androidx.recyclerview',
+    'androidx.appcompat',
+    'androidx.constraintlayout',
+    'androidx.media3',
+    'com.google.android.exoplayer',
+    'com.google.firebase',
+    'com.google.android.gms',
+    'com.google.android.play',
+    'com.google.code.gson',
+    'io.insert-koin',
+    'com.jakewharton.timber',
+    'com.github.bumptech.glide',
+    'javax.inject',
+    'jakarta.inject',
+    'project',
+  ]),
+  dependencyGroupPrefixes: [
+    'androidx.',
+    'io.coil-kt.',
+    'io.ktor.',
+    'com.squareup.retrofit2.',
+    'com.squareup.okhttp3.',
+    'com.squareup.moshi.',
+    'com.google.accompanist.',
+    'com.google.firebase.',
+    'com.google.android.gms.',
+    'com.google.android.exoplayer.',
+    'com.google.dagger.',
+  ],
+} as const;
+
+export function classifyGradlePlugin(pluginId: string): GradleCapabilityClass {
+  const id = pluginId.trim();
+  if (PINNED_COMPOSE_CLOSURE.supportedPlugins.has(id)) {
+    return 'shim-supported';
+  }
+  if (
+    GRADLE_SUPPORTED_CAPABILITIES.plugins.has(id) ||
+    GRADLE_SUPPORTED_CAPABILITIES.pluginPrefixes.some((prefix) => id.startsWith(prefix))
+  ) {
+    return 'gradle-supported';
+  }
+  return 'unsupported';
+}
+
+export function classifyGradleDependency(group: string, name: string): GradleCapabilityClass {
+  if (isSupportedDependency(group, name)) {
+    return 'shim-supported';
+  }
+  if (
+    GRADLE_SUPPORTED_CAPABILITIES.dependencyGroups.has(group) ||
+    GRADLE_SUPPORTED_CAPABILITIES.dependencyGroupPrefixes.some((prefix) => group.startsWith(prefix))
+  ) {
+    return 'gradle-supported';
+  }
+  return 'unsupported';
 }
 
 /**
@@ -1007,14 +1138,114 @@ function stripGradleLineComments(content: string): string[] {
   });
 }
 
-function findGradleBuildFiles(projectDir: string): string[] {
-  const candidates = [
-    path.join(projectDir, 'app', 'build.gradle.kts'),
-    path.join(projectDir, 'app', 'build.gradle'),
-    path.join(projectDir, 'build.gradle.kts'),
-    path.join(projectDir, 'build.gradle'),
+function normalizeGradleModulePath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('$') || trimmed.includes('..') || trimmed.includes('\0')) {
+    return null;
+  }
+  const normalized = trimmed.startsWith(':') ? trimmed : `:${trimmed}`;
+  if (!/^:[A-Za-z0-9_.:-]+$/.test(normalized)) return null;
+  return normalized;
+}
+
+function defaultModuleDirForPath(rootDir: string, modulePath: string): string {
+  const segments = modulePath.split(':').filter(Boolean);
+  return path.join(rootDir, ...segments);
+}
+
+/**
+ * Parses `settings.gradle.kts` / `settings.gradle` `include(...)` declarations
+ * (both Kotlin DSL and Groovy DSL, single-line and multi-line) plus optional
+ * `project(":mod").projectDir = file("...")` overrides.
+ */
+export function parseGradleSettingsIncludes(projectDir: string): GradleSettingsModule[] {
+  const rootDir = path.resolve(projectDir);
+  const settingsCandidates = [
+    path.join(rootDir, 'settings.gradle.kts'),
+    path.join(rootDir, 'settings.gradle'),
   ];
-  return candidates.filter((p) => isExistingFile(p));
+  const settingsFile = settingsCandidates.find((p) => isExistingFile(p));
+  if (!settingsFile) return [];
+
+  const content = fs.readFileSync(settingsFile, 'utf8');
+  const cleaned = stripGradleLineComments(content).join('\n');
+
+  const moduleOrder: string[] = [];
+  const seen = new Set<string>();
+  const addModule = (raw: string) => {
+    const modPath = normalizeGradleModulePath(raw);
+    if (!modPath || seen.has(modPath)) return;
+    seen.add(modPath);
+    moduleOrder.push(modPath);
+  };
+
+  // 1. Parenthesized include(":app", ":apps:mobile", ...) across one or multiple lines
+  const parenIncludeRe = /\binclude\s*\(([\s\S]*?)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = parenIncludeRe.exec(cleaned)) !== null) {
+    const body = m[1] ?? '';
+    for (const strMatch of body.matchAll(/["']([^"']+)["']/g)) {
+      addModule(strMatch[1]!);
+    }
+  }
+
+  // 2. Groovy unparenthesized `include ':app', ':core:ui'`
+  for (const line of cleaned.split('\n')) {
+    const trimmed = line.trim();
+    const groovyMatch = /^include\s+(?!\()(.+)$/.exec(trimmed);
+    if (!groovyMatch) continue;
+    for (const strMatch of groovyMatch[1]!.matchAll(/["']([^"']+)["']/g)) {
+      addModule(strMatch[1]!);
+    }
+  }
+
+  // 3. Optional `project(":foo").projectDir = file("...")` or `new File(rootDir, "...")`
+  const dirOverrides = new Map<string, string>();
+  const overrideRe =
+    /\bproject\s*\(\s*["']([^"']+)["']\s*\)\.projectDir\s*=\s*(?:(?:new\s+)?[Ff]ile\s*\(\s*(?:(?:rootDir|settingsDir)\s*,\s*)?["']([^"']+)["']\s*\))/g;
+  while ((m = overrideRe.exec(cleaned)) !== null) {
+    const modPath = normalizeGradleModulePath(m[1]!);
+    const relPath = m[2]!.trim();
+    if (!modPath || !relPath || relPath.includes('\0')) continue;
+    const candidate = path.resolve(rootDir, relPath);
+    if (candidate === rootDir || candidate.startsWith(rootDir + path.sep)) {
+      dirOverrides.set(modPath, candidate);
+    }
+  }
+
+  return moduleOrder.map((modulePath) => ({
+    modulePath,
+    dir: dirOverrides.get(modulePath) ?? defaultModuleDirForPath(rootDir, modulePath),
+  }));
+}
+
+export function findGradleBuildFiles(projectDir: string): string[] {
+  const rootDir = path.resolve(projectDir);
+  const includedModules = parseGradleSettingsIncludes(rootDir);
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+
+  const pushIfFile = (filePath: string) => {
+    const resolved = path.resolve(filePath);
+    if (seen.has(resolved)) return;
+    if (isExistingFile(resolved)) {
+      seen.add(resolved);
+      candidates.push(resolved);
+    }
+  };
+
+  for (const mod of includedModules) {
+    pushIfFile(path.join(mod.dir, 'build.gradle.kts'));
+    pushIfFile(path.join(mod.dir, 'build.gradle'));
+  }
+
+  // Preserve fallback discovery for projects without settings.gradle(.kts)
+  pushIfFile(path.join(rootDir, 'app', 'build.gradle.kts'));
+  pushIfFile(path.join(rootDir, 'app', 'build.gradle'));
+  pushIfFile(path.join(rootDir, 'build.gradle.kts'));
+  pushIfFile(path.join(rootDir, 'build.gradle'));
+
+  return candidates;
 }
 
 function countBracesOutsideQuotes(line: string): { opens: number; closes: number } {
@@ -1115,17 +1346,29 @@ function unwrapOuterParens(expr: string): string {
 }
 
 /**
- * Parses `gradle/libs.versions.toml` and `build.gradle` / `build.gradle.kts` files,
- * resolves Compose BOM (`platform(...)`), and validates plugins, dependencies, and
- * literal expressions against the pinned Compose closure with exact file & line reports.
+ * Parses `gradle/libs.versions.toml`, `settings.gradle(.kts)`, and `build.gradle(.kts)`
+ * files across single- and multi-module Gradle projects, resolves Compose BOM
+ * (`platform(...)`), and classifies plugins & dependencies.
+ *
+ * By default (`strictComposeClosure: false`), standard production Android/Kotlin plugins
+ * and libraries (`ksp`, `kapt`, `hilt`, `kotlin.serialization`, `google-services`, `room`,
+ * `coil`, `retrofit`, `okhttp`, `ktor`, `lottie`, `accompanist`, `recyclerview`, `appcompat`,
+ * `constraintlayout`, `exoplayer`/`media3`, and `project(":...")` module links) are
+ * classified as `'gradle-supported'`. Pass `{ strictComposeClosure: true }` to enforce
+ * closed shim-only Compose BOM validation.
  */
-export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
+export function parseGradleAndCatalog(
+  projectDir: string,
+  options: ParseGradleOptions = {},
+): ParsedGradleProject {
   const rootDir = path.resolve(projectDir);
+  const strictComposeClosure = options.strictComposeClosure ?? false;
   const catalogPath = path.join(rootDir, 'gradle', 'libs.versions.toml');
   const catalog: ParsedVersionCatalog = isExistingFile(catalogPath)
     ? parseVersionCatalogToml(fs.readFileSync(catalogPath, 'utf8'), catalogPath)
     : { filePath: null, versions: {}, libraries: {}, plugins: {}, bundles: {} };
 
+  const includedModules = parseGradleSettingsIncludes(rootDir);
   const buildGradleFiles = findGradleBuildFiles(rootDir);
 
   let namespace: string | null = null;
@@ -1153,9 +1396,12 @@ export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
     const trimmed = stmt.trim();
     if (!trimmed || trimmed === '}') return;
 
-    const aliasMatch = /^alias\s*\(\s*libs\.plugins\.([A-Za-z0-9_.-]+)\s*\)/.exec(trimmed);
-    const idMatch = /^id\s*(?:\(\s*)?["']([^"']+)["']\s*\)?(?:\s+version\s+["']([^"']+)["'])?/.exec(trimmed);
-    const kotlinShortMatch = /^kotlin\s*\(\s*["']([^"']+)["']\s*\)/.exec(trimmed);
+    const aliasMatch = /^alias\s*\(\s*libs\.plugins\.([A-Za-z0-9_.-]+)\s*\)(?:\s+apply\s+(?:true|false))?/.exec(trimmed);
+    const idMatch =
+      /^id\s*(?:\(\s*)?["']([^"']+)["']\s*\)?(?:\s+version\s+["']([^"']+)["'])?(?:\s+apply\s+(?:true|false))?/.exec(
+        trimmed,
+      );
+    const kotlinShortMatch = /^kotlin\s*\(\s*["']([^"']+)["']\s*\)(?:\s+version\s+["']([^"']+)["'])?(?:\s+apply\s+(?:true|false))?/.exec(trimmed);
 
     let pluginId: string | null = null;
     let pluginVersion: string | null = null;
@@ -1195,6 +1441,7 @@ export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
       pluginId = sub === 'android'
         ? 'org.jetbrains.kotlin.android'
         : `org.jetbrains.kotlin.${sub}`;
+      pluginVersion = kotlinShortMatch[2] ?? null;
     } else {
       pushDiag({
         kind: 'NON_LITERAL_EXPRESSION',
@@ -1206,14 +1453,19 @@ export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
     }
 
     if (pluginId) {
+      const capability = classifyGradlePlugin(pluginId);
       plugins.push({
         id: pluginId,
         version: pluginVersion,
         fromCatalogAlias: fromAlias,
+        capability,
         filePath: gradleFile,
         line: lineNo,
       });
-      if (!PINNED_COMPOSE_CLOSURE.supportedPlugins.has(pluginId)) {
+      const rejected = strictComposeClosure
+        ? capability !== 'shim-supported'
+        : capability === 'unsupported';
+      if (rejected) {
         pushDiag({
           kind: 'UNSUPPORTED_PLUGIN',
           id: pluginId,
@@ -1230,7 +1482,7 @@ export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
     if (!trimmed || trimmed === '}') return;
 
     const depPrefixMatch =
-      /^(implementation|api|runtimeOnly|compileOnly|debugImplementation|testImplementation|androidTestImplementation|ksp|kapt)(?=[\s(])([\s\S]*)$/.exec(
+      /^([A-Za-z0-9_]*(?:[Ii]mplementation|[Aa]pi|[Rr]untimeOnly|[Cc]ompileOnly)|ksp[A-Za-z0-9_]*|kapt[A-Za-z0-9_]*)(?=[\s(])([\s\S]*)$/.exec(
         trimmed,
       );
     if (!depPrefixMatch) return;
@@ -1253,9 +1505,16 @@ export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
     // Case B: version catalog `libs.foo.bar` or `libs.bundles.foo`
     const catalogBundleMatch = /^libs\.bundles\.([A-Za-z0-9_.-]+)$/.exec(innerArg);
     const catalogLibMatch = /^libs\.([A-Za-z0-9_.-]+)$/.exec(innerArg);
+    // Case C: multi-module `project(":core:ui")`
+    const projectDepMatch = /^project\s*\(\s*(?:path\s*=\s*)?["']([^"']+)["']\s*\)$/.exec(innerArg);
+
+    const isTestConfig =
+      PINNED_COMPOSE_CLOSURE.testConfigurations.has(config) ||
+      /^(?:test|androidTest)[A-Z]/.test(config);
 
     const recordDep = (group: string, name: string, version: string | null, fromAlias: string | null) => {
       const coord = version ? `${group}:${name}:${version}` : `${group}:${name}`;
+      const capability = classifyGradleDependency(group, name);
       dependencies.push({
         configuration: config,
         group,
@@ -1264,20 +1523,23 @@ export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
         coordinate: coord,
         isPlatformBom,
         fromCatalogAlias: fromAlias,
+        capability,
         filePath: gradleFile,
         line: lineNo,
       });
       if (isPlatformBom && group === 'androidx.compose' && name === 'compose-bom') {
         composeBomCoordinate = coord;
       }
-      if (
-        !PINNED_COMPOSE_CLOSURE.testConfigurations.has(config) &&
-        !isSupportedDependency(group, name)
-      ) {
+      const rejected =
+        !isTestConfig &&
+        (strictComposeClosure ? capability !== 'shim-supported' : capability === 'unsupported');
+      if (rejected) {
         pushDiag({
           kind: 'UNSUPPORTED_DEPENDENCY',
           id: coord,
-          message: `Unsupported dependency "${coord}" (${config}) at ${gradleFile}:${lineNo}; outside pinned Compose closure.`,
+          message: `Unsupported dependency "${coord}" (${config}) at ${gradleFile}:${lineNo}; outside ${
+            strictComposeClosure ? 'pinned Compose closure' : 'supported Gradle capabilities'
+          }.`,
           filePath: gradleFile,
           line: lineNo,
         });
@@ -1350,8 +1612,10 @@ export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
       } else {
         recordDep(lib.group, lib.name, lib.version, `libs.${alias}`);
       }
+    } else if (!strictComposeClosure && projectDepMatch && !projectDepMatch[1]!.includes('$')) {
+      recordDep('project', projectDepMatch[1]!, null, null);
     } else {
-      // Dynamic / non-literal expression (e.g. `project(":core")`, `fileTree(...)`, function call, variable)
+      // Dynamic / non-literal expression (e.g. `project(":core")` in strict mode, `fileTree(...)`, function call, variable)
       pushDiag({
         kind: 'NON_LITERAL_EXPRESSION',
         id: rawArg,
@@ -1454,6 +1718,7 @@ export function parseGradleAndCatalog(projectDir: string): ParsedGradleProject {
 
   return {
     projectDir: rootDir,
+    includedModules,
     buildGradleFiles,
     catalog,
     namespace,
@@ -1534,12 +1799,25 @@ function parseThemesXmlContent(xml: string): Record<string, AndroidThemeDefiniti
 }
 
 function findAndroidResDirs(projectDir: string): string[] {
+  const rootDir = path.resolve(projectDir);
+  const includedModules = parseGradleSettingsIncludes(rootDir);
   const candidates = [
-    path.join(projectDir, 'app', 'src', 'main', 'res'),
-    path.join(projectDir, 'src', 'main', 'res'),
-    path.join(projectDir, 'res'),
+    ...includedModules.map((mod) => path.join(mod.dir, 'src', 'main', 'res')),
+    path.join(rootDir, 'app', 'src', 'main', 'res'),
+    path.join(rootDir, 'src', 'main', 'res'),
+    path.join(rootDir, 'res'),
   ];
-  return candidates.filter((d) => isExistingDir(d));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of candidates) {
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved)) continue;
+    if (isExistingDir(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
 }
 
 function readValuesDir(

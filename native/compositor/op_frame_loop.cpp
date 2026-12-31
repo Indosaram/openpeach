@@ -1,4 +1,5 @@
 #include "op_frame_loop.h"
+#include "op_commit.h"
 
 #include <algorithm>
 #include <chrono>
@@ -55,6 +56,14 @@ struct Spring1D {
   }
 };
 
+struct ScrollViewState {
+  double offset_y = 0.0;
+  double velocity_y = 0.0;  // pt/sec
+  double content_height = 2400.0;
+  double viewport_height = 852.0;
+  double last_synced_offset_y = std::numeric_limits<double>::quiet_NaN();
+};
+
 struct TouchEvent {
   uint32_t phase;
   float x;
@@ -67,13 +76,149 @@ struct KeyEvent {
   uint32_t is_backspace;
 };
 
+struct TextInsertEvent {
+  std::string utf8;
+  bool clear_marked;
+};
+
 struct ComputedNodeRect {
   uint32_t node_id = 0;
+  uint32_t parent_id = 0;
   uint32_t flags = 0;
   float x = 0.0f;
   float y = 0.0f;
   float width = 0.0f;
   float height = 0.0f;
+};
+
+void appendUtf8Codepoint(std::string& out, uint32_t cp) {
+  // Reject surrogates, out-of-range scalars, and non-printable ASCII controls except \n and \t
+  if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return;
+  if (cp < 0x20u && cp != '\n' && cp != '\t') return;
+  if (cp == 0x7Fu) return;
+
+  if (cp <= 0x7Fu) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFu) {
+    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp <= 0xFFFFu) {
+    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else {
+    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  }
+}
+
+void popLastUtf8Codepoint(std::string& buf) {
+  if (buf.empty()) return;
+  size_t i = buf.size() - 1;
+  while (i > 0 && (static_cast<uint8_t>(buf[i]) & 0xC0u) == 0x80u) {
+    --i;
+  }
+  buf.resize(i);
+}
+
+uint32_t countUtf8Codepoints(const std::string& s) {
+  uint32_t count = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0u) != 0x80u) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+class SyncCommitBuilder {
+ public:
+  explicit SyncCommitBuilder(uint32_t seq) : seq_(seq) {
+    buf_.resize(OP_COMMIT_HEADER_SIZE, 0);
+  }
+
+  uint32_t opCount() const { return op_count_; }
+
+  void setBounds(uint32_t layer_id, double x, double y, double w, double h) {
+    const size_t start = beginRecord(OP_CODE_SET_LAYER);
+    appendU32(layer_id);
+    appendU32(1u);
+    appendU16(OP_FIELD_BOUNDS);
+    appendU8(OP_VT_RECT);
+    appendU8(0);
+    appendF64(x);
+    appendF64(y);
+    appendF64(w);
+    appendF64(h);
+    endRecord(start);
+  }
+
+  void setPosition(uint32_t layer_id, double cx, double cy) {
+    const size_t start = beginRecord(OP_CODE_SET_LAYER);
+    appendU32(layer_id);
+    appendU32(1u);
+    appendU16(OP_FIELD_POSITION);
+    appendU8(OP_VT_VEC2);
+    appendU8(0);
+    appendF64(cx);
+    appendF64(cy);
+    endRecord(start);
+  }
+
+  std::vector<uint8_t> finish() {
+    const uint32_t magic = OP_COMMIT_MAGIC;
+    const uint16_t major = OP_COMMIT_VERSION_MAJOR;
+    const uint16_t minor = OP_COMMIT_VERSION_MINOR;
+    const uint32_t hdr_size = OP_COMMIT_HEADER_SIZE;
+    const uint32_t byte_len = static_cast<uint32_t>(buf_.size());
+    std::memcpy(buf_.data() + 0, &magic, 4);
+    std::memcpy(buf_.data() + 4, &major, 2);
+    std::memcpy(buf_.data() + 6, &minor, 2);
+    std::memcpy(buf_.data() + 8, &hdr_size, 4);
+    std::memcpy(buf_.data() + 12, &byte_len, 4);
+    std::memcpy(buf_.data() + 16, &op_count_, 4);
+    std::memcpy(buf_.data() + 20, &seq_, 4);
+    return buf_;
+  }
+
+ private:
+  size_t beginRecord(uint16_t opcode) {
+    const size_t start = buf_.size();
+    appendU16(opcode);
+    appendU16(0);
+    appendU32(0);
+    return start;
+  }
+
+  void endRecord(size_t start) {
+    while ((buf_.size() & 3u) != 0) buf_.push_back(0);
+    const uint32_t rec_len = static_cast<uint32_t>(buf_.size() - start);
+    std::memcpy(buf_.data() + start + 4, &rec_len, 4);
+    ++op_count_;
+  }
+
+  void appendU8(uint8_t v) { buf_.push_back(v); }
+  void appendU16(uint16_t v) {
+    const size_t off = buf_.size();
+    buf_.resize(off + 2);
+    std::memcpy(buf_.data() + off, &v, 2);
+  }
+  void appendU32(uint32_t v) {
+    const size_t off = buf_.size();
+    buf_.resize(off + 4);
+    std::memcpy(buf_.data() + off, &v, 4);
+  }
+  void appendF64(double v) {
+    const size_t off = buf_.size();
+    buf_.resize(off + 8);
+    std::memcpy(buf_.data() + off, &v, 8);
+  }
+
+  uint32_t seq_ = 1;
+  uint32_t op_count_ = 0;
+  std::vector<uint8_t> buf_;
 };
 
 }  // namespace
@@ -82,14 +227,15 @@ struct op_frame_loop {
   op_comp_handle_t compositor = nullptr;
   float viewport_width = 393.0f;
   float viewport_height = 852.0f;
-  double content_height = 2400.0;
+  double default_content_height = 2400.0;
   double last_timestamp_ms = -1.0;
 
-  // Thread-safe locks: state_mu guards frame/layout state; input_mu guards lock-free input enqueue
+  // Thread-safe locks: state_mu guards frame/layout state; input_mu guards input enqueue
   std::mutex state_mu;
   std::mutex input_mu;
   std::vector<TouchEvent> pending_touches;
   std::vector<KeyEvent> pending_keys;
+  std::vector<TextInsertEvent> pending_utf8_inserts;
 
   // Gesture recognizer state
   bool pointer_down = false;
@@ -101,14 +247,21 @@ struct op_frame_loop {
   uint32_t gesture_state = OP_GESTURE_IDLE;
   uint32_t edge_back_triggered = 0;
 
-  // Scroll momentum + overscroll bounce-back spring
-  double scroll_offset_y = 0.0;
-  double scroll_velocity_y = 0.0;  // pt/sec
+  // Multiple independent scroll views keyed by layer_id (0 = legacy default scroll view)
+  std::unordered_map<uint32_t, ScrollViewState> scroll_views;
+  uint32_t primary_scroll_layer_id = 0;
+  uint32_t active_scroll_layer_id = 0;
+
+  // Sheet detent & keyboard height springs
   Spring1D sheet_spring{852.0, 0.0, 852.0, 320.0, 30.0, 1.0, 0.05};
   Spring1D keyboard_spring{0.0, 0.0, 0.0, 360.0, 34.0, 1.0, 0.05};
+  double last_synced_sheet_y = std::numeric_limits<double>::quiet_NaN();
+  uint32_t sync_commit_seq = 100000u;
 
-  // Software keyboard & caret state
+  // Full UTF-8 software keyboard & IME composition state
   std::string text_buffer;
+  std::string ime_marked_text;
+  uint32_t ime_cursor_offset = 0;
   uint32_t caret_pos = 0;
   uint32_t caret_visible = 1;
   bool keyboard_visible = false;
@@ -118,12 +271,67 @@ struct op_frame_loop {
   std::vector<ComputedNodeRect> presentation_rects;
   uint32_t last_hit_node_id = 0;
 
+  ScrollViewState& ensure_scroll_view(uint32_t layer_id) {
+    auto it = scroll_views.find(layer_id);
+    if (it != scroll_views.end()) return it->second;
+    ScrollViewState sv;
+    sv.content_height = default_content_height;
+    sv.viewport_height = static_cast<double>(viewport_height);
+    auto res = scroll_views.emplace(layer_id, sv);
+    return res.first->second;
+  }
+
+  ScrollViewState& active_scroll_view() {
+    const uint32_t target_id =
+        active_scroll_layer_id != 0 ? active_scroll_layer_id : primary_scroll_layer_id;
+    return ensure_scroll_view(target_id);
+  }
+
+  uint32_t find_scrollable_layer_at(float x, float y) const {
+    // 1. Check front-most hit node and walk ancestors for OP_FLEX_FLAG_SCROLLABLE
+    std::unordered_map<uint32_t, const ComputedNodeRect*> by_id;
+    by_id.reserve(presentation_rects.size());
+    for (const auto& r : presentation_rects) {
+      by_id[r.node_id] = &r;
+    }
+
+    for (auto it = presentation_rects.rbegin(); it != presentation_rects.rend(); ++it) {
+      const bool inside = (x >= it->x && x <= it->x + it->width &&
+                           y >= it->y && y <= it->y + it->height);
+      if (!inside) continue;
+
+      if (it->flags & OP_FLEX_FLAG_SCROLLABLE) {
+        return it->node_id;
+      }
+
+      // Walk up parent chain to find enclosing scroll container
+      uint32_t pid = it->parent_id;
+      int guard = 0;
+      while (pid != 0 && guard++ < 64) {
+        auto pit = by_id.find(pid);
+        if (pit == by_id.end()) break;
+        if (pit->second->flags & OP_FLEX_FLAG_SCROLLABLE) {
+          return pit->second->node_id;
+        }
+        pid = pit->second->parent_id;
+      }
+    }
+
+    // 2. Fallback: check scrollable containers directly by viewport bounding box
+    for (auto it = presentation_rects.rbegin(); it != presentation_rects.rend(); ++it) {
+      if ((it->flags & OP_FLEX_FLAG_SCROLLABLE) == 0) continue;
+      if (x >= it->x && x <= it->x + it->width) {
+        return it->node_id;
+      }
+    }
+    return primary_scroll_layer_id;
+  }
+
   void compute_flexbox_layout() {
     presentation_rects.clear();
     if (layout_inputs.empty()) return;
     presentation_rects.reserve(layout_inputs.size());
 
-    // Map parent_id -> children indices
     std::unordered_map<uint32_t, std::vector<size_t>> children_by_parent;
     std::unordered_map<uint32_t, size_t> index_by_id;
     for (size_t i = 0; i < layout_inputs.size(); ++i) {
@@ -134,25 +342,28 @@ struct op_frame_loop {
     std::vector<ComputedNodeRect> resolved(layout_inputs.size());
     std::vector<uint8_t> visited(layout_inputs.size(), 0);
 
-    auto layout_subtree = [&](auto&& self, size_t idx, float origin_x, float origin_y, float avail_w, float avail_h) -> void {
+    auto layout_subtree = [&](auto&& self, size_t idx, float origin_x, float origin_y,
+                              float avail_w, float avail_h) -> void {
       if (idx >= layout_inputs.size() || visited[idx]) return;
       visited[idx] = 1;
       const auto& node = layout_inputs[idx];
-      float w = node.width > 0.0f ? node.width : avail_w;
-      float h = node.height > 0.0f ? node.height : avail_h;
+      const float w = node.width > 0.0f ? node.width : avail_w;
+      const float h = node.height > 0.0f ? node.height : avail_h;
 
-      float pos_x = origin_x;
+      const float pos_x = origin_x;
       float pos_y = origin_y;
 
-      // Apply live presentation-layer transforms directly in C++!
+      // Apply per-layer scroll offset (each scroll view has independent state keyed by node_id!)
       if (node.flags & OP_FLEX_FLAG_SCROLLABLE) {
-        pos_y -= static_cast<float>(scroll_offset_y);
+        const auto sit = scroll_views.find(node.node_id);
+        const double offset_y = (sit != scroll_views.end()) ? sit->second.offset_y : 0.0;
+        pos_y -= static_cast<float>(offset_y);
       }
       if (node.flags & OP_FLEX_FLAG_SHEET) {
         pos_y = static_cast<float>(sheet_spring.value);
       }
 
-      resolved[idx] = ComputedNodeRect{node.node_id, node.flags, pos_x, pos_y, w, h};
+      resolved[idx] = ComputedNodeRect{node.node_id, node.parent_id, node.flags, pos_x, pos_y, w, h};
 
       auto it = children_by_parent.find(node.node_id);
       if (it == children_by_parent.end() || it->second.empty()) return;
@@ -184,11 +395,15 @@ struct op_frame_loop {
         const size_t ci = kids[k];
         if (visited[ci]) continue;
         const auto& c = layout_inputs[ci];
-        float cw = is_row
-            ? (c.flex_grow > 0.0f && total_grow > 0.0f ? rem_main * (c.flex_grow / total_grow) : (c.width > 0.0f ? c.width : inner_w))
+        const float cw = is_row
+            ? (c.flex_grow > 0.0f && total_grow > 0.0f
+                   ? rem_main * (c.flex_grow / total_grow)
+                   : (c.width > 0.0f ? c.width : inner_w))
             : (c.width > 0.0f ? c.width : inner_w);
-        float ch = !is_row
-            ? (c.flex_grow > 0.0f && total_grow > 0.0f ? rem_main * (c.flex_grow / total_grow) : (c.height > 0.0f ? c.height : inner_h))
+        const float ch = !is_row
+            ? (c.flex_grow > 0.0f && total_grow > 0.0f
+                   ? rem_main * (c.flex_grow / total_grow)
+                   : (c.height > 0.0f ? c.height : inner_h))
             : (c.height > 0.0f ? c.height : inner_h);
 
         const float cx = pos_x + pad + (is_row ? cursor : 0.0f);
@@ -198,7 +413,6 @@ struct op_frame_loop {
       }
     };
 
-    // Layout all roots (parent_id == 0 or unknown parent) and break any cycles safely
     for (size_t i = 0; i < layout_inputs.size(); ++i) {
       const uint32_t pid = layout_inputs[i].parent_id;
       if (pid == 0 || !index_by_id.count(pid)) {
@@ -215,7 +429,6 @@ struct op_frame_loop {
   }
 
   uint32_t hit_test_presentation(float x, float y) const {
-    // Reverse paint order (front-most hit-testable presentation layer wins)
     for (auto it = presentation_rects.rbegin(); it != presentation_rects.rend(); ++it) {
       if ((it->flags & OP_FLEX_FLAG_HIT_TESTABLE) == 0) continue;
       if (x >= it->x && x <= it->x + it->width && y >= it->y && y <= it->y + it->height) {
@@ -223,6 +436,64 @@ struct op_frame_loop {
       }
     }
     return 0;
+  }
+
+  // Sync changed scroll view bounds & sheet positions directly into op_compositor.
+  // Returns true if an OPCM commit was submitted and rendered; false if nothing to sync.
+  bool sync_compositor_layers_locked(double frame_time_sec, int32_t* out_rc) {
+    if (out_rc) *out_rc = OP_COMP_OK;
+#if defined(OP_FRAME_LOOP_STANDALONE)
+    (void)frame_time_sec;
+    return false;
+#else
+    if (compositor == nullptr) return false;
+
+    SyncCommitBuilder builder(++sync_commit_seq);
+
+    // 1. Sync every scroll view whose layer_id exists in the attached op_compositor
+    for (auto& kv : scroll_views) {
+      const uint32_t layer_id = kv.first;
+      if (layer_id == 0) continue;
+      auto& sv = kv.second;
+      if (std::isfinite(sv.last_synced_offset_y) &&
+          std::fabs(sv.last_synced_offset_y - sv.offset_y) < 1e-4) {
+        continue;
+      }
+      op_comp_presentation_t pres{};
+      if (op_comp_get_presentation_layer(compositor, layer_id, frame_time_sec, &pres) == OP_COMP_OK) {
+        builder.setBounds(layer_id, pres.bounds_x, sv.offset_y, pres.bounds_w, pres.bounds_h);
+        sv.last_synced_offset_y = sv.offset_y;
+      }
+    }
+
+    // 2. Sync any sheet node whose layer_id exists in the attached op_compositor
+    if (!std::isfinite(last_synced_sheet_y) ||
+        std::fabs(last_synced_sheet_y - sheet_spring.value) >= 1e-4) {
+      for (const auto& node : layout_inputs) {
+        if ((node.flags & OP_FLEX_FLAG_SHEET) == 0) continue;
+        op_comp_presentation_t pres{};
+        if (op_comp_get_presentation_layer(compositor, node.node_id, frame_time_sec, &pres) == OP_COMP_OK) {
+          const double h = pres.bounds_h > 0.0 ? pres.bounds_h : static_cast<double>(node.height);
+          builder.setPosition(node.node_id, pres.pos_x, sheet_spring.value + h * 0.5);
+          last_synced_sheet_y = sheet_spring.value;
+        }
+      }
+    }
+
+    if (builder.opCount() == 0) {
+      return false;
+    }
+
+    auto commit_buf = builder.finish();
+    const int32_t rc = op_comp_commit_and_render(
+        compositor,
+        commit_buf.data(),
+        commit_buf.size(),
+        frame_time_sec,
+        OP_COMP_FLAG_NONE);
+    if (out_rc) *out_rc = rc;
+    return true;
+#endif
   }
 };
 
@@ -242,6 +513,7 @@ OP_COMP_API op_frame_loop_handle_t op_frame_loop_create(
   loop->viewport_height = viewport_height;
   loop->sheet_spring.value = static_cast<double>(viewport_height);
   loop->sheet_spring.target = static_cast<double>(viewport_height);
+  loop->ensure_scroll_view(0);
   return loop;
 }
 
@@ -257,6 +529,26 @@ OP_COMP_API int32_t op_frame_loop_set_layout_nodes(
   if (count > 0 && !nodes) return OP_COMP_ERR_INVALID_ARG;
   std::lock_guard<std::mutex> lock(handle->state_mu);
   handle->layout_inputs.assign(nodes, nodes + count);
+
+  uint32_t first_scrollable = 0;
+  for (const auto& n : handle->layout_inputs) {
+    if ((n.flags & OP_FLEX_FLAG_SCROLLABLE) == 0) continue;
+    if (first_scrollable == 0) first_scrollable = n.node_id;
+    auto it = handle->scroll_views.find(n.node_id);
+    if (it == handle->scroll_views.end()) {
+      ScrollViewState sv;
+      sv.content_height = n.height > 0.0f ? static_cast<double>(n.height) : handle->default_content_height;
+      sv.viewport_height = static_cast<double>(handle->viewport_height);
+      handle->scroll_views.emplace(n.node_id, sv);
+    }
+  }
+  if (first_scrollable != 0) {
+    handle->primary_scroll_layer_id = first_scrollable;
+    if (handle->active_scroll_layer_id == 0) {
+      handle->active_scroll_layer_id = first_scrollable;
+    }
+  }
+
   handle->compute_flexbox_layout();
   return OP_COMP_OK;
 }
@@ -270,8 +562,61 @@ OP_COMP_API int32_t op_frame_loop_set_scroll_bounds(
     return OP_COMP_ERR_INVALID_ARG;
   }
   std::lock_guard<std::mutex> lock(handle->state_mu);
-  handle->content_height = content_height;
+  handle->default_content_height = content_height;
   handle->viewport_height = static_cast<float>(viewport_height);
+  auto& primary = handle->ensure_scroll_view(handle->primary_scroll_layer_id);
+  primary.content_height = content_height;
+  primary.viewport_height = viewport_height;
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_frame_loop_set_layer_scroll_bounds(
+    op_frame_loop_handle_t handle,
+    uint32_t layer_id,
+    double content_height,
+    double viewport_height) {
+  if (!handle || !std::isfinite(content_height) || !std::isfinite(viewport_height) ||
+      content_height < 0.0 || viewport_height <= 0.0) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(handle->state_mu);
+  auto& sv = handle->ensure_scroll_view(layer_id);
+  sv.content_height = content_height;
+  sv.viewport_height = viewport_height;
+  if (handle->primary_scroll_layer_id == 0 && layer_id != 0) {
+    handle->primary_scroll_layer_id = layer_id;
+  }
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_frame_loop_set_layer_scroll_offset(
+    op_frame_loop_handle_t handle,
+    uint32_t layer_id,
+    double offset_y,
+    double velocity_y) {
+  if (!handle || !std::isfinite(offset_y) || !std::isfinite(velocity_y)) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(handle->state_mu);
+  auto& sv = handle->ensure_scroll_view(layer_id);
+  sv.offset_y = offset_y;
+  sv.velocity_y = velocity_y;
+  handle->compute_flexbox_layout();
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_frame_loop_get_layer_scroll_offset(
+    op_frame_loop_handle_t handle,
+    uint32_t layer_id,
+    double* out_offset_y,
+    double* out_velocity_y) {
+  if (!handle) return OP_COMP_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lock(handle->state_mu);
+  const auto it = handle->scroll_views.find(layer_id);
+  const double off = (it != handle->scroll_views.end()) ? it->second.offset_y : 0.0;
+  const double vel = (it != handle->scroll_views.end()) ? it->second.velocity_y : 0.0;
+  if (out_offset_y) *out_offset_y = off;
+  if (out_velocity_y) *out_velocity_y = vel;
   return OP_COMP_OK;
 }
 
@@ -317,6 +662,65 @@ OP_COMP_API int32_t op_frame_loop_push_key(
   return OP_COMP_OK;
 }
 
+OP_COMP_API int32_t op_frame_loop_push_utf8(
+    op_frame_loop_handle_t handle,
+    const char* utf8,
+    size_t len) {
+  if (!handle || (len > 0 && !utf8)) return OP_COMP_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lock(handle->input_mu);
+  handle->pending_utf8_inserts.push_back(TextInsertEvent{std::string(utf8, len), false});
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_frame_loop_set_ime_marked_text(
+    op_frame_loop_handle_t handle,
+    const char* utf8,
+    size_t len,
+    uint32_t cursor_offset) {
+  if (!handle || (len > 0 && !utf8)) return OP_COMP_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lock(handle->state_mu);
+  handle->ime_marked_text.assign(utf8 ? utf8 : "", len);
+  handle->ime_cursor_offset = cursor_offset;
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_frame_loop_commit_ime_text(
+    op_frame_loop_handle_t handle,
+    const char* utf8,
+    size_t len) {
+  if (!handle || (len > 0 && !utf8)) return OP_COMP_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lock(handle->input_mu);
+  handle->pending_utf8_inserts.push_back(TextInsertEvent{std::string(utf8 ? utf8 : "", len), true});
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_frame_loop_get_ime_marked_text(
+    op_frame_loop_handle_t handle,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len) {
+  if (!handle) return OP_COMP_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lock(handle->state_mu);
+  const size_t len = handle->ime_marked_text.size();
+  if (out_len) *out_len = len;
+  if (out_buf && out_cap > 0) {
+    const size_t n = std::min(len, out_cap - 1);
+    if (n > 0) std::memcpy(out_buf, handle->ime_marked_text.data(), n);
+    out_buf[n] = '\0';
+  }
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_frame_loop_sync_compositor_layers(
+    op_frame_loop_handle_t handle,
+    double frame_time_sec) {
+  if (!handle || !std::isfinite(frame_time_sec)) return OP_COMP_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lock(handle->state_mu);
+  int32_t rc = OP_COMP_OK;
+  handle->sync_compositor_layers_locked(frame_time_sec, &rc);
+  return rc;
+}
+
 OP_COMP_API int32_t op_frame_loop_step(
     op_frame_loop_handle_t handle,
     uint64_t frame_number,
@@ -335,13 +739,15 @@ OP_COMP_API int32_t op_frame_loop_step(
   const double dt_sec = dt_ms / 1000.0;
   handle->last_timestamp_ms = display_timestamp_ms;
 
-  // 1. Drain C++ input queues (touches & software keyboard keys)
+  // 1. Drain C++ input queues (touches, Unicode keys & IME UTF-8 inserts)
   std::vector<TouchEvent> touches;
   std::vector<KeyEvent> keys;
+  std::vector<TextInsertEvent> utf8_inserts;
   {
     std::lock_guard<std::mutex> lock(handle->input_mu);
     touches.swap(handle->pending_touches);
     keys.swap(handle->pending_keys);
+    utf8_inserts.swap(handle->pending_utf8_inserts);
   }
 
   handle->edge_back_triggered = 0;
@@ -350,7 +756,7 @@ OP_COMP_API int32_t op_frame_loop_step(
     handle->gesture_state = OP_GESTURE_IDLE;
   }
 
-  // 2. Gesture recognizer (tap, pan/scroll drag, left-edge interactive back swipe)
+  // 2. Gesture recognizer (tap, per-scroll-view pan/scroll drag, left-edge interactive back swipe)
   for (const auto& ev : touches) {
     if (ev.phase == OP_TOUCH_BEGAN) {
       handle->pointer_down = true;
@@ -359,30 +765,32 @@ OP_COMP_API int32_t op_frame_loop_step(
       handle->last_x = ev.x;
       handle->last_y = ev.y;
       handle->last_touch_ms = ev.timestamp_ms;
-      handle->scroll_velocity_y = 0.0;
       handle->gesture_state = OP_GESTURE_IDLE;
       handle->last_hit_node_id = handle->hit_test_presentation(ev.x, ev.y);
+      handle->active_scroll_layer_id = handle->find_scrollable_layer_at(ev.x, ev.y);
+      handle->active_scroll_view().velocity_y = 0.0;
     } else if (ev.phase == OP_TOUCH_MOVED && handle->pointer_down) {
       const float dy = ev.y - handle->last_y;
       const float total_dx = ev.x - handle->start_x;
       const float total_dy = ev.y - handle->start_y;
       const double ev_dt_sec = std::max(0.001, (ev.timestamp_ms - handle->last_touch_ms) / 1000.0);
 
-      if (handle->start_x <= kEdgeBackMarginPt && total_dx > 12.0f && std::fabs(total_dx) > std::fabs(total_dy)) {
+      if (handle->start_x <= kEdgeBackMarginPt && total_dx > 12.0f &&
+          std::fabs(total_dx) > std::fabs(total_dy)) {
         handle->gesture_state = OP_GESTURE_EDGE_BACK;
         if (total_dx >= kEdgeBackTriggerDeltaPt) {
           handle->edge_back_triggered = 1;
         }
       } else if (std::fabs(total_dy) > kTapSlopPt || handle->gesture_state == OP_GESTURE_PAN_SCROLL) {
         handle->gesture_state = OP_GESTURE_PAN_SCROLL;
-        // Dragging finger upward (dy < 0) scrolls content downward (scroll_offset_y increases)
-        const double max_scroll = std::max(0.0, handle->content_height - static_cast<double>(handle->viewport_height));
+        auto& sv = handle->active_scroll_view();
+        const double max_scroll = std::max(0.0, sv.content_height - sv.viewport_height);
         double delta_scroll = -static_cast<double>(dy);
-        if (handle->scroll_offset_y < 0.0 || handle->scroll_offset_y > max_scroll) {
+        if (sv.offset_y < 0.0 || sv.offset_y > max_scroll) {
           delta_scroll *= 0.55;  // iOS rubber-band resistance
         }
-        handle->scroll_offset_y += delta_scroll;
-        handle->scroll_velocity_y = delta_scroll / ev_dt_sec;
+        sv.offset_y += delta_scroll;
+        sv.velocity_y = delta_scroll / ev_dt_sec;
       }
 
       handle->last_x = ev.x;
@@ -391,6 +799,7 @@ OP_COMP_API int32_t op_frame_loop_step(
     } else if ((ev.phase == OP_TOUCH_ENDED || ev.phase == OP_TOUCH_CANCELLED) && handle->pointer_down) {
       const float total_dx = ev.x - handle->start_x;
       const float total_dy = ev.y - handle->start_y;
+      const auto& sv = handle->active_scroll_view();
       if (handle->gesture_state == OP_GESTURE_IDLE &&
           std::hypot(total_dx, total_dy) <= kTapSlopPt &&
           ev.phase == OP_TOUCH_ENDED) {
@@ -400,7 +809,7 @@ OP_COMP_API int32_t op_frame_loop_step(
         if (total_dx >= kEdgeBackTriggerDeltaPt) {
           handle->edge_back_triggered = 1;
         }
-      } else if (handle->gesture_state == OP_GESTURE_PAN_SCROLL && std::fabs(handle->scroll_velocity_y) > 20.0) {
+      } else if (handle->gesture_state == OP_GESTURE_PAN_SCROLL && std::fabs(sv.velocity_y) > 20.0) {
         handle->gesture_state = OP_GESTURE_MOMENTUM;
       } else {
         handle->gesture_state = OP_GESTURE_IDLE;
@@ -409,67 +818,91 @@ OP_COMP_API int32_t op_frame_loop_step(
     }
   }
 
-  // 3. Software keyboard & caret processing
+  // 3. Full UTF-8 & IME software keyboard + caret processing (no ASCII-only drop!)
   for (const auto& k : keys) {
     if (k.is_backspace) {
-      if (!handle->text_buffer.empty()) {
-        handle->text_buffer.pop_back();
+      if (!handle->ime_marked_text.empty()) {
+        popLastUtf8Codepoint(handle->ime_marked_text);
+      } else {
+        popLastUtf8Codepoint(handle->text_buffer);
       }
-    } else if (k.codepoint >= 32 && k.codepoint < 127) {
-      handle->text_buffer.push_back(static_cast<char>(k.codepoint));
+    } else {
+      appendUtf8Codepoint(handle->text_buffer, k.codepoint);
     }
-    handle->caret_pos = static_cast<uint32_t>(handle->text_buffer.size());
   }
+  for (const auto& ins : utf8_inserts) {
+    if (ins.clear_marked) {
+      handle->ime_marked_text.clear();
+      handle->ime_cursor_offset = 0;
+    }
+    handle->text_buffer.append(ins.utf8);
+  }
+  handle->caret_pos = countUtf8Codepoints(handle->text_buffer);
+
   const double blink_mod = std::fmod(std::max(0.0, display_timestamp_ms), 2.0 * kCaretBlinkPeriodMs);
   handle->caret_visible = handle->keyboard_visible ? (blink_mod < kCaretBlinkPeriodMs ? 1u : 0u) : 0u;
 
-  // 4. Scroll momentum & rubber-band spring + sheet detent + keyboard height springs
+  // 4. Independent multi-scroll-view momentum & rubber-band springs + sheet & keyboard springs
   uint32_t active_springs = 0;
-  const double max_scroll = std::max(0.0, handle->content_height - static_cast<double>(handle->viewport_height));
-  if (!handle->pointer_down) {
-    if (handle->scroll_offset_y < 0.0 || handle->scroll_offset_y > max_scroll) {
-      // Overscroll bounce-back spring toward clamped boundary
-      const double target = (handle->scroll_offset_y < 0.0) ? 0.0 : max_scroll;
-      Spring1D bounce{handle->scroll_offset_y, handle->scroll_velocity_y, target, 240.0, 28.0, 1.0, 0.1};
+  bool any_scroll_momentum = false;
+  for (auto& kv : handle->scroll_views) {
+    const uint32_t lid = kv.first;
+    auto& sv = kv.second;
+    if (handle->pointer_down && lid == handle->active_scroll_layer_id) {
+      continue;
+    }
+    const double max_scroll = std::max(0.0, sv.content_height - sv.viewport_height);
+    if (sv.offset_y < 0.0 || sv.offset_y > max_scroll) {
+      const double target = (sv.offset_y < 0.0) ? 0.0 : max_scroll;
+      Spring1D bounce{sv.offset_y, sv.velocity_y, target, 240.0, 28.0, 1.0, 0.1};
       const bool running = bounce.step(dt_sec);
-      handle->scroll_offset_y = bounce.value;
-      handle->scroll_velocity_y = bounce.velocity;
+      sv.offset_y = bounce.value;
+      sv.velocity_y = bounce.velocity;
       if (running) {
         active_springs += 1;
-        handle->gesture_state = OP_GESTURE_MOMENTUM;
-      } else {
-        handle->gesture_state = OP_GESTURE_IDLE;
+        any_scroll_momentum = true;
       }
-    } else if (std::fabs(handle->scroll_velocity_y) > 5.0) {
+    } else if (std::fabs(sv.velocity_y) > 5.0) {
       // iOS UIScrollView normal deceleration rate: 0.998^dt_ms
       const double decay = std::pow(0.998, dt_ms);
-      handle->scroll_offset_y += handle->scroll_velocity_y * dt_sec;
-      handle->scroll_velocity_y *= decay;
-      if (std::fabs(handle->scroll_velocity_y) <= 5.0) {
-        handle->scroll_velocity_y = 0.0;
-        handle->gesture_state = OP_GESTURE_IDLE;
+      sv.offset_y += sv.velocity_y * dt_sec;
+      sv.velocity_y *= decay;
+      if (std::fabs(sv.velocity_y) <= 5.0) {
+        sv.velocity_y = 0.0;
       } else {
         active_springs += 1;
-        handle->gesture_state = OP_GESTURE_MOMENTUM;
+        any_scroll_momentum = true;
       }
     }
+  }
+  if (!handle->pointer_down && handle->gesture_state == OP_GESTURE_MOMENTUM && !any_scroll_momentum) {
+    handle->gesture_state = OP_GESTURE_IDLE;
+  } else if (!handle->pointer_down && any_scroll_momentum &&
+             handle->gesture_state == OP_GESTURE_IDLE) {
+    handle->gesture_state = OP_GESTURE_MOMENTUM;
   }
 
   if (handle->sheet_spring.step(dt_sec)) active_springs += 1;
   if (handle->keyboard_spring.step(dt_sec)) active_springs += 1;
 
-  // 5. C++ Flexbox Layout (applying live scroll & sheet presentation offsets)
+  // 5. C++ Flexbox Layout (applying live per-layer scroll & sheet presentation offsets)
   handle->compute_flexbox_layout();
 
-  // 6. Paint & Present via native Skia compositor (when attached)
+  // 6. Sync live layers into op_compositor & Paint/Present (when attached)
   uint32_t presented = 0;
 #if !defined(OP_FRAME_LOOP_STANDALONE)
   if (handle->compositor != nullptr) {
-    const int32_t rc = op_comp_tick_and_render(
-        handle->compositor,
-        display_timestamp_ms / 1000.0,
-        OP_COMP_FLAG_NONE);
-    presented = (rc == OP_COMP_OK) ? 1u : 0u;
+    const double frame_time_sec = display_timestamp_ms / 1000.0;
+    int32_t sync_rc = OP_COMP_OK;
+    if (handle->sync_compositor_layers_locked(frame_time_sec, &sync_rc)) {
+      presented = (sync_rc == OP_COMP_OK) ? 1u : 0u;
+    } else {
+      const int32_t rc = op_comp_tick_and_render(
+          handle->compositor,
+          frame_time_sec,
+          OP_COMP_FLAG_NONE);
+      presented = (rc == OP_COMP_OK) ? 1u : 0u;
+    }
   } else {
     presented = 1u;
   }
@@ -481,14 +914,15 @@ OP_COMP_API int32_t op_frame_loop_step(
   const double duration_us =
       std::chrono::duration<double, std::micro>(t1 - t0).count();
 
+  const auto& active_sv = handle->active_scroll_view();
   if (out_telemetry != nullptr) {
     out_telemetry->struct_size = static_cast<uint32_t>(sizeof(op_frame_telemetry_t));
     out_telemetry->ts_boundary_calls = 0u;  // Strictly ZERO JS/TS boundary calls in C++ frame loop!
     out_telemetry->frame_number = frame_number;
     out_telemetry->display_timestamp_ms = display_timestamp_ms;
     out_telemetry->frame_duration_us = duration_us;
-    out_telemetry->scroll_offset_y = handle->scroll_offset_y;
-    out_telemetry->scroll_velocity_y = handle->scroll_velocity_y;
+    out_telemetry->scroll_offset_y = active_sv.offset_y;
+    out_telemetry->scroll_velocity_y = active_sv.velocity_y;
     out_telemetry->sheet_detent_y = handle->sheet_spring.value;
     out_telemetry->keyboard_height = handle->keyboard_spring.value;
     out_telemetry->active_springs = active_springs;

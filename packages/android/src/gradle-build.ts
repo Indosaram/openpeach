@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { resolvePackageRoot } from '../../core/src/package-paths.ts';
 import { runCommandAsync, type KotlincDiagnostic } from './jvm-worker.ts';
+import { parseGradleSettingsIncludes } from './manifest-gradle.ts';
 
 /** Robolectric (MIT) runs the real Android framework on a JVM: https://github.com/robolectric/robolectric/releases/tag/robolectric-4.16.1 */
 export const ROBOLECTRIC_VERSION = '4.16.1';
@@ -26,6 +27,7 @@ export interface CmakeBuild {
 export interface GradleExport {
   module: string;
   moduleDir: string;
+  variant?: string;
   namespace: string;
   classpath: string[];
   minSdk: number | null;
@@ -35,6 +37,17 @@ export interface GradleExport {
   ndkBuild: string | null;
   /** Folders outside the Gradle project whose files its tasks read. */
   sourceDirs: string[];
+}
+
+export interface BuildWithGradleOptions {
+  projectDir: string;
+  cacheDir: string;
+  timeoutMs: number;
+  /** Optional Gradle module path (e.g. `:apps:mobile` or `apps:mobile`). */
+  module?: string;
+  /** Optional Android build variant name (e.g. `freeDebug`, `stagingDebug`, `debug`). */
+  variant?: string;
+  signal?: AbortSignal;
 }
 
 export class GradleBuildError extends Error {
@@ -49,15 +62,63 @@ export class GradleBuildError extends Error {
 
 const APPLICATION_PLUGIN = /com\.android\.application|\bandroid\.application\b/;
 
+function normalizeModuleArg(modulePath: string): string {
+  const trimmed = modulePath.trim();
+  if (!trimmed || /[\s\0]/.test(trimmed)) {
+    throw new GradleBuildError(`Invalid Gradle module path: "${modulePath}"`);
+  }
+  const normalized = trimmed.startsWith(':') ? trimmed : `:${trimmed}`;
+  if (!/^:[A-Za-z0-9_.:-]*$/.test(normalized)) {
+    throw new GradleBuildError(`Invalid Gradle module path: "${modulePath}"`);
+  }
+  return normalized;
+}
+
+function normalizeVariantArg(variant: string): string {
+  const trimmed = variant.trim();
+  if (!trimmed || !/^[A-Za-z][A-Za-z0-9_]*$/.test(trimmed)) {
+    throw new GradleBuildError(`Invalid Android build variant: "${variant}"`);
+  }
+  return trimmed;
+}
+
 /**
  * True when a directory is an Android app with its own Gradle wrapper, so its own build can produce the
  * classes, resources and generated files the app really ships with.
+ * Discovers both single-module (`app/`) and multi-module (`settings.gradle(.kts)` `include(...)`) layouts.
  */
-export function isGradleApplication(projectDir: string): boolean {
+export function isGradleApplication(
+  projectDir: string,
+  options: { module?: string } = {}
+): boolean {
   if (!fs.existsSync(path.join(projectDir, 'gradlew'))) return false;
-  const modules = [projectDir];
+  const included = parseGradleSettingsIncludes(projectDir);
+  if (options.module) {
+    const wanted = normalizeModuleArg(options.module);
+    const matched = included.find((m) => m.modulePath === wanted);
+    const targetDir = matched
+      ? matched.dir
+      : path.join(projectDir, ...wanted.split(':').filter(Boolean));
+    return ['build.gradle.kts', 'build.gradle'].some((name) => {
+      const file = path.join(targetDir, name);
+      return fs.existsSync(file) && APPLICATION_PLUGIN.test(fs.readFileSync(file, 'utf8'));
+    });
+  }
+
+  const seen = new Set<string>();
+  const modules: string[] = [];
+  const addDir = (dir: string) => {
+    const resolved = path.resolve(dir);
+    if (!seen.has(resolved) && fs.existsSync(resolved)) {
+      seen.add(resolved);
+      modules.push(resolved);
+    }
+  };
+
+  for (const mod of included) addDir(mod.dir);
+  addDir(projectDir);
   for (const entry of fs.readdirSync(projectDir, { withFileTypes: true })) {
-    if (entry.isDirectory() && !entry.name.startsWith('.')) modules.push(path.join(projectDir, entry.name));
+    if (entry.isDirectory() && !entry.name.startsWith('.')) addDir(path.join(projectDir, entry.name));
   }
   return modules.some((dir) =>
     ['build.gradle.kts', 'build.gradle'].some((name) => {
@@ -120,36 +181,65 @@ function gradleFailure(output: string, exitCode: number | null): GradleBuildErro
 }
 
 /**
- * Runs the project's own wrapper with OpenPeach's init script. Only the tasks behind the app's debug classes
- * and resources run, which includes whatever the project generates for them.
+ * Builds the exact `gradlew` argument vector for `openpeachExport`, supporting
+ * arbitrary multi-module paths (`-Dopenpeach.module=:apps:mobile`) and Android
+ * build variants (`-Dopenpeach.variant=freeDebug`).
  */
-export async function buildWithGradle(options: {
+export function buildGradleExportArgs(options: {
   projectDir: string;
   cacheDir: string;
-  timeoutMs: number;
-  signal?: AbortSignal;
-}): Promise<GradleExport> {
-  const { projectDir, cacheDir, timeoutMs, signal } = options;
+  exportFile: string;
+  hostDir?: string;
+  module?: string;
+  variant?: string;
+}): string[] {
+  const { projectDir, cacheDir, exportFile } = options;
+  const hostDir = options.hostDir ?? resolveAndroidHostDir();
+  const normalizedModule = options.module ? normalizeModuleArg(options.module) : null;
+  const normalizedVariant = options.variant ? normalizeVariantArg(options.variant) : null;
+  const taskName = normalizedModule
+    ? normalizedModule === ':'
+      ? ':openpeachExport'
+      : `${normalizedModule}:openpeachExport`
+    : 'openpeachExport';
+
+  return [
+    path.join(projectDir, 'gradlew'),
+    '-p', projectDir,
+    '--console=plain',
+    '--init-script', path.join(hostDir, 'openpeach.init.gradle'),
+    '--project-cache-dir', path.join(cacheDir, 'gradle'),
+    `-Pkotlin.project.persistent.dir=${path.join(cacheDir, 'kotlin')}`,
+    `-Dopenpeach.buildRoot=${path.join(cacheDir, 'build')}`,
+    `-Dopenpeach.hostSources=${path.join(hostDir, 'java')}`,
+    `-Dopenpeach.exportFile=${exportFile}`,
+    `-Dopenpeach.robolectric=${ROBOLECTRIC_VERSION}`,
+    ...(normalizedModule ? [`-Dopenpeach.module=${normalizedModule}`] : []),
+    ...(normalizedVariant ? [`-Dopenpeach.variant=${normalizedVariant}`] : []),
+    taskName,
+  ];
+}
+
+/**
+ * Runs the project's own wrapper with OpenPeach's init script. Only the tasks behind the app's
+ * requested variant (or default debug variant) classes and resources run, including generated files.
+ */
+export async function buildWithGradle(options: BuildWithGradleOptions): Promise<GradleExport> {
+  const { projectDir, cacheDir, timeoutMs, module, variant, signal } = options;
   const exportFile = path.join(cacheDir, 'gradle-export.json');
   fs.mkdirSync(cacheDir, { recursive: true });
   fs.rmSync(exportFile, { force: true });
-  const hostDir = resolveAndroidHostDir();
   const sdk = resolveAndroidSdk();
+  const args = buildGradleExportArgs({
+    projectDir,
+    cacheDir,
+    exportFile,
+    module,
+    variant,
+  });
   const result = await runCommandAsync(
     'sh',
-    [
-      path.join(projectDir, 'gradlew'),
-      '-p', projectDir,
-      '--console=plain',
-      '--init-script', path.join(hostDir, 'openpeach.init.gradle'),
-      '--project-cache-dir', path.join(cacheDir, 'gradle'),
-      `-Pkotlin.project.persistent.dir=${path.join(cacheDir, 'kotlin')}`,
-      `-Dopenpeach.buildRoot=${path.join(cacheDir, 'build')}`,
-      `-Dopenpeach.hostSources=${path.join(hostDir, 'java')}`,
-      `-Dopenpeach.exportFile=${exportFile}`,
-      `-Dopenpeach.robolectric=${ROBOLECTRIC_VERSION}`,
-      'openpeachExport',
-    ],
+    args,
     timeoutMs,
     { cwd: projectDir, env: { ...process.env, ...(sdk ? { ANDROID_HOME: sdk } : {}) }, signal }
   );

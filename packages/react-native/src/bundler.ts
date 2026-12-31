@@ -53,6 +53,11 @@ export interface BundleReactNativeOptions {
   /** Whether to minify the output bundle. Defaults to `false`. */
   minify?: boolean;
   /**
+   * When `true`, fail loudly if any module falls back to the generic
+   * `openpeach-rn-community-stub` proxy during bundling. Defaults to `false`.
+   */
+  strictModules?: boolean;
+  /**
    * Optional extra Bun plugins (e.g. `createProjectResolverPlugin`).
    * Executed AFTER authoritative registry bridges (`createMetroCompatPlugin`)
    * and BEFORE generic `openpeach-rn-community-stub` fallbacks.
@@ -68,6 +73,8 @@ export interface BundledReactNativeApp {
   durationMs: number;
   /** Structured build-time diagnostics (e.g. unshimmed community modules routed to fallback stub). */
   diagnostics: BundlerDiagnostic[];
+  /** Deduplicated sorted list of module specifiers that fell back to `openpeach-rn-community-stub`. */
+  unshimmedModules: string[];
   /** Dynamically imports the freshly bundled ESM module in Bun. */
   loadModule: <T extends Record<string, unknown> = Record<string, unknown>>() => Promise<T>;
 }
@@ -265,30 +272,253 @@ export function createMetroCompatPlugin(
 
       // 1b. Flow-typed internal `react-native/*` subpath shims (e.g. `react-native/Libraries/*`,
       // `react-native/src/*`, `react-native/unstable-internals-do-not-use`) imported by
-      // Expo SDK 52+, react-native-screens, or community libraries.
+      // Expo SDK 52+, react-native-screens, Ignite, MealsToGo, RN Community Template, etc.
       build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-subpath' }, (args) => {
-        const sub = args.path;
-        if (sub === 'react-native/package.json') {
+        const sub = args.path.replace(/\.(js|jsx|ts|tsx|mjs|cjs)$/, '');
+        const rnLit = JSON.stringify(OPENPEACH_RN_RUNTIME_PATH);
+        if (args.path === 'react-native/package.json') {
           return {
             contents: JSON.stringify({ name: 'react-native', version: '0.79.0' }),
             loader: 'json',
           };
         }
-        if (sub.endsWith('AppContainer')) {
+        if (sub.endsWith('/AppContainer') || sub === 'react-native/AppContainer') {
           return {
-            contents: `export default function AppContainer(props) { return props && props.children ? props.children : null; }\n`,
+            contents: `export function AppContainer(props) { return props && props.children ? props.children : null; }\nexport default AppContainer;\n`,
             loader: 'js',
           };
         }
-        if (sub.endsWith('ReactNativeStyleAttributes')) {
+        if (sub.endsWith('/ReactNativeStyleAttributes')) {
           return {
-            contents: `const attrs = new Proxy({}, { get: () => true });\nexport default attrs;\n`,
+            contents: `const ReactNativeStyleAttributes = new Proxy({}, { get: () => true });\nexport { ReactNativeStyleAttributes };\nexport default ReactNativeStyleAttributes;\n`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/codegenNativeCommands')) {
+          return {
+            contents: `import * as rn from ${rnLit};
+export function codegenNativeCommands(options) {
+  const supported = Array.isArray(options && options.supportedCommands) ? options.supportedCommands : [];
+  const base = {};
+  const dispatch = (cmd) => (ref, ...cmdArgs) => {
+    if (rn.UIManager && typeof rn.UIManager.dispatchViewManagerCommand === 'function') {
+      try {
+        const handle = typeof rn.findNodeHandle === 'function' ? rn.findNodeHandle(ref) : ref;
+        rn.UIManager.dispatchViewManagerCommand(handle, cmd, cmdArgs);
+      } catch {}
+    }
+  };
+  for (const name of supported) {
+    base[name] = dispatch(name);
+  }
+  return new Proxy(base, {
+    get(target, prop) {
+      if (typeof prop === 'string') {
+        if (prop in target) return target[prop];
+        return dispatch(prop);
+      }
+      return undefined;
+    },
+  });
+}
+export default codegenNativeCommands;
+`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/codegenNativeComponent') || sub.endsWith('/requireNativeComponent')) {
+          return {
+            contents: `import * as rn from ${rnLit};
+export function codegenNativeComponent(componentName, options) {
+  return rn.codegenNativeComponent(componentName, options);
+}
+export const requireNativeComponent = codegenNativeComponent;
+export default codegenNativeComponent;
+`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/getDevServer')) {
+          return {
+            contents: `import * as rn from ${rnLit};
+export function getDevServer() {
+  if (typeof rn.getDevServer === 'function') return rn.getDevServer();
+  return { url: 'http://localhost:8081/', fullBundleUrl: null, bundleLoadedFromServer: false };
+}
+export default getDevServer;
+`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/NativeComponentRegistry')) {
+          return {
+            contents: `import * as rn from ${rnLit};
+let _configProvider = null;
+export function setRuntimeConfigProvider(provider) { _configProvider = provider; }
+export function get(name, _viewConfigProvider) {
+  return rn.codegenNativeComponent(name);
+}
+export function getWithFallback_DEPRECATED(name, viewConfigProvider) {
+  return get(name, viewConfigProvider);
+}
+export function unstable_hasStaticViewConfig(_name) { return true; }
+export const NativeComponentRegistry = {
+  get,
+  getWithFallback_DEPRECATED,
+  setRuntimeConfigProvider,
+  unstable_hasStaticViewConfig,
+  getRuntimeConfigProvider: () => _configProvider,
+};
+export default NativeComponentRegistry;
+`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/Pressability') || sub.endsWith('/usePressability')) {
+          return {
+            contents: `export class Pressability {
+  constructor(config) { this._config = config || {}; }
+  configure(config) { this._config = config || {}; }
+  reset() {}
+  getEventHandlers() {
+    const cfg = this._config || {};
+    return {
+      onPress: cfg.onPress,
+      onPressIn: cfg.onPressIn,
+      onPressOut: cfg.onPressOut,
+      onLongPress: cfg.onLongPress,
+      onBlur: cfg.onBlur,
+      onFocus: cfg.onFocus,
+    };
+  }
+}
+export function usePressability(config) {
+  return new Pressability(config).getEventHandlers();
+}
+export default Pressability;
+`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/StyleSheet')) {
+          return {
+            contents: `import { StyleSheet } from ${rnLit};
+export { StyleSheet };
+export const { create, flatten, compose, hairlineWidth, absoluteFill, absoluteFillObject } = StyleSheet;
+export default StyleSheet;
+`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/UIManager')) {
+          return {
+            contents: `import { UIManager } from ${rnLit};
+export { UIManager };
+export const getViewManagerConfig = UIManager.getViewManagerConfig;
+export const hasViewManagerConfig = UIManager.hasViewManagerConfig;
+export const setLayoutAnimationEnabledExperimental = UIManager.setLayoutAnimationEnabledExperimental;
+export default UIManager;
+`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/Platform')) {
+          return {
+            contents: `import { Platform } from ${rnLit};
+export { Platform };
+export const { OS, Version, isTV, isTesting, constants, select } = Platform;
+export default Platform;
+`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('/TurboModuleRegistry')) {
+          return {
+            contents: `import { TurboModuleRegistry } from ${rnLit};
+export { TurboModuleRegistry };
+export const get = TurboModuleRegistry.get;
+export const getEnforcing = TurboModuleRegistry.getEnforcing;
+export default TurboModuleRegistry;
+`,
             loader: 'js',
           };
         }
         return {
-          contents: `import * as rn from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
-const fallback = new Proxy(rn || {}, {
+          contents: `import * as rn from ${rnLit};
+export function codegenNativeCommands(options) {
+  const supported = Array.isArray(options && options.supportedCommands) ? options.supportedCommands : [];
+  const base = {};
+  for (const name of supported) base[name] = () => {};
+  return new Proxy(base, {
+    get(target, prop) {
+      if (typeof prop === 'string') return prop in target ? target[prop] : () => {};
+      return undefined;
+    },
+  });
+}
+export const codegenNativeComponent = rn.codegenNativeComponent;
+export const requireNativeComponent = rn.requireNativeComponent;
+export const getDevServer = rn.getDevServer;
+export const NativeComponentRegistry = {
+  get: (name) => rn.codegenNativeComponent(name),
+  getWithFallback_DEPRECATED: (name) => rn.codegenNativeComponent(name),
+  setRuntimeConfigProvider: () => {},
+};
+export class Pressability {
+  constructor(config) { this._config = config || {}; }
+  configure(config) { this._config = config || {}; }
+  reset() {}
+  getEventHandlers() {
+    const cfg = this._config || {};
+    return { onPress: cfg.onPress, onPressIn: cfg.onPressIn, onPressOut: cfg.onPressOut, onLongPress: cfg.onLongPress };
+  }
+}
+export const StyleSheet = rn.StyleSheet;
+export const UIManager = rn.UIManager;
+export const Platform = rn.Platform;
+export const TurboModuleRegistry = rn.TurboModuleRegistry;
+export const NativeModules = rn.NativeModules;
+export const Dimensions = rn.Dimensions;
+export const PixelRatio = rn.PixelRatio;
+export const Appearance = rn.Appearance;
+export const AppState = rn.AppState;
+export const AppRegistry = rn.AppRegistry;
+export const Linking = rn.Linking;
+export const Keyboard = rn.Keyboard;
+export const BackHandler = rn.BackHandler;
+export const AccessibilityInfo = rn.AccessibilityInfo;
+export const InteractionManager = rn.InteractionManager;
+export const DeviceEventEmitter = rn.DeviceEventEmitter;
+export const NativeEventEmitter = rn.NativeEventEmitter;
+export const PlatformColor = rn.PlatformColor;
+export const DynamicColorIOS = rn.DynamicColorIOS;
+export const processColor = rn.processColor;
+export const findNodeHandle = rn.findNodeHandle;
+export const View = rn.View;
+export const Text = rn.Text;
+export const Image = rn.Image;
+export const ScrollView = rn.ScrollView;
+export const TextInput = rn.TextInput;
+export const Pressable = rn.Pressable;
+export const TouchableOpacity = rn.TouchableOpacity;
+export const FlatList = rn.FlatList;
+export const SectionList = rn.SectionList;
+export const VirtualizedList = rn.VirtualizedList;
+export const Modal = rn.Modal;
+export const Animated = rn.Animated;
+export const Easing = rn.Easing;
+export const Switch = rn.Switch;
+export const ActivityIndicator = rn.ActivityIndicator;
+
+const namedBundle = {
+  ...rn,
+  codegenNativeCommands,
+  codegenNativeComponent,
+  getDevServer,
+  NativeComponentRegistry,
+  Pressability,
+};
+const fallback = new Proxy(namedBundle, {
   get(target, prop) {
     if (prop === '__esModule') return true;
     if (prop === 'default') return fallback;
@@ -415,6 +645,16 @@ export default fallback;
         registerCommunityStubFallback(build, extraAliases, options.diagnosticsSink);
       }
 
+      // Preprocess Tailwind CSS v4 / NativeWind v4 / Uniwind `.css` files before Bun's CSS parser
+      // so `@theme { ... }` custom properties and `@custom-variant ...` at-rules compile cleanly.
+      build.onLoad({ filter: /\.css$/ }, async (args) => {
+        const raw = await Bun.file(args.path).text();
+        return {
+          contents: preprocessTailwindCssForBun(raw),
+          loader: 'css',
+        };
+      });
+
       // Metro parses `.js` files as JSX by default (e.g., Expo's `App.js`), strips
       // Flow type annotations from plain `.js` files (including inside `node_modules`),
       // and tolerates Babel/bob-emitted ESM re-exports pointing at empty type-only `.js` files.
@@ -485,10 +725,26 @@ export async function bundleReactNativeApp(
     );
   }
 
-  const primaryOutput = buildResult.outputs[0]!;
+  const primaryOutput =
+    buildResult.outputs.find((o) => o.kind === 'entry-point' && !o.path.endsWith('.css')) ??
+    buildResult.outputs.find((o) => !o.path.endsWith('.css')) ??
+    buildResult.outputs[0]!;
   const bundlePath = primaryOutput.path;
   const code = await Bun.file(bundlePath).text();
   const bytes = Buffer.byteLength(code, 'utf8');
+  const unshimmedModules = Array.from(
+    new Set(
+      diagnostics
+        .filter((d) => d.code === 'OPENPEACH_RN_UNSHIMMED_MODULE')
+        .map((d) => d.module),
+    ),
+  ).sort();
+
+  if (options.strictModules && unshimmedModules.length > 0) {
+    throw new Error(
+      `bundleReactNativeApp (strictModules=true): unshimmed community modules fell back to openpeach-rn-community-stub: ${unshimmedModules.join(', ')}`,
+    );
+  }
 
   return {
     entryPath: resolvedEntry,
@@ -497,6 +753,7 @@ export async function bundleReactNativeApp(
     bytes,
     durationMs,
     diagnostics,
+    unshimmedModules,
     loadModule: async <T extends Record<string, unknown> = Record<string, unknown>>() => {
       // Append cache-busting query so repeated bundle executions always evaluate fresh code.
       const url = pathToFileURL(bundlePath);
@@ -504,6 +761,118 @@ export async function bundleReactNativeApp(
       return (await import(url.href)) as T;
     },
   };
+}
+
+// ============================================================================
+// Tailwind CSS v4 / NativeWind v4 CSS Preprocessor for Bun.build
+// ============================================================================
+
+/**
+ * Strips a braced at-rule block starting at `startIdx` (pointing at `@`), returning the index
+ * immediately after the closing `}` or `;`.
+ */
+function findAtRuleEnd(source: string, startIdx: number): number {
+  let i = startIdx;
+  const n = source.length;
+  let inSingle = false;
+  let inDouble = false;
+  let depth = 0;
+  let seenBrace = false;
+
+  while (i < n) {
+    const ch = source[i]!;
+    if (inSingle) {
+      if (ch === '\\') i += 2;
+      else {
+        if (ch === "'") inSingle = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') i += 2;
+      else {
+        if (ch === '"') inDouble = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+      seenBrace = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      depth -= 1;
+      i += 1;
+      if (seenBrace && depth <= 0) return i;
+      continue;
+    }
+    if (ch === ';' && !seenBrace) {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return n;
+}
+
+/**
+ * Transforms Tailwind CSS v4 / NativeWind v4 / Uniwind CSS into standard CSS accepted cleanly
+ * by `Bun.build`'s CSS parser:
+ *   - Converts `@theme [inline|static|default|reference] { ... }` blocks (top-level or nested inside `@media`)
+ *     into `:root { ... }` custom property blocks.
+ *   - Strips `@custom-variant`, `@source`, `@plugin`, `@config`, and `@tailwind` at-rules.
+ *   - Strips virtual package `@import 'tailwindcss'` / `@import 'uniwind'` / `@import 'nativewind'` directives.
+ */
+export function preprocessTailwindCssForBun(cssSource: string): string {
+  if (!cssSource) return cssSource;
+  let out = cssSource;
+
+  // 1. Strip virtual Tailwind / NativeWind / Uniwind package @import statements (preserve relative ./ imports)
+  out = out.replace(
+    /@import\s+(?:url\(\s*)?['"](?:tailwindcss(?:\/[^'"]*)?|uniwind(?:\/[^'"]*)?|nativewind(?:\/[^'"]*)?)['"]\s*\)?[^;]*;/gi,
+    '/* openpeach: stripped tailwind/nativewind @import */',
+  );
+
+  // 2. Rewrite `@theme [inline|static|default|reference] {` to `:root {` (handles nested inside @media)
+  out = out.replace(
+    /@theme(?:\s+(?:inline|static|default|reference))*\s*\{/gi,
+    ':root {',
+  );
+
+  // 3. Strip `@custom-variant`, `@source`, `@plugin`, `@config`, `@tailwind` rules (semicolon or braced)
+  const stripPattern = /@(?:custom-variant|source|plugin|config|tailwind)\b/gi;
+  let result = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = stripPattern.exec(out)) !== null) {
+    const start = match.index;
+    if (start < cursor) continue;
+    result += out.slice(cursor, start);
+    const end = findAtRuleEnd(out, start);
+    cursor = end;
+    stripPattern.lastIndex = end;
+  }
+  result += out.slice(cursor);
+
+  return result;
 }
 
 // ============================================================================

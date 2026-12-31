@@ -40,11 +40,27 @@ export interface LlmFlowPlanResponse {
   rationale: string;
 }
 
+export interface AiFlowAttemptDiagnostics {
+  attempt: number;
+  yaml: string;
+  validationErrors: string[];
+  error?: string;
+  failedStep?: {
+    index: number;
+    verb: string;
+    args?: unknown;
+    error?: string;
+  };
+  currentScreen?: AiFlowScreenSnapshot;
+}
+
 export type LlmFlowPlannerFn = (input: {
   provider: AiFlowProvider;
   model?: string;
   goal: string;
   screen: AiFlowScreenSnapshot;
+  attempt?: number;
+  previousAttempt?: AiFlowAttemptDiagnostics;
 }) => Promise<LlmFlowPlanResponse>;
 
 export interface GenerateAndVerifyFlowOptions {
@@ -59,8 +75,18 @@ export interface GenerateAndVerifyFlowOptions {
   screen: AiFlowScreenSnapshot;
   driver: MaestroTargetDriver;
   planner?: LlmFlowPlannerFn;
+  /** Maximum explore-verify-repair iterations (default 3). */
+  maxAttempts?: number;
   fetchImpl?: typeof fetch;
   env?: Record<string, string | undefined>;
+}
+
+export interface AiFlowAttemptRecord {
+  attempt: number;
+  passed: boolean;
+  validationErrors: string[];
+  error?: string;
+  stepCount: number;
 }
 
 export interface GenerateAndVerifyFlowResult {
@@ -77,6 +103,8 @@ export interface GenerateAndVerifyFlowResult {
   flowResult: MaestroFlowResult | null;
   stepCount: number;
   durationMs: number;
+  attempts: number;
+  attemptHistory: AiFlowAttemptRecord[];
 }
 
 export function slugifyGoal(goal: string): string {
@@ -116,14 +144,16 @@ export function extractYamlFromLlmOutput(raw: string): { yaml: string; rationale
  */
 export function buildDeterministicLocalFlowPlan(
   goal: string,
-  screen: AiFlowScreenSnapshot
+  screen: AiFlowScreenSnapshot,
+  previousAttempt?: AiFlowAttemptDiagnostics
 ): LlmFlowPlanResponse {
+  const effectiveScreen = previousAttempt?.currentScreen ?? screen;
   const lowerGoal = goal.toLowerCase();
-  const lines: string[] = [`appId: ${screen.appId || 'com.openpeach.app'}`, '---'];
+  const lines: string[] = [`appId: ${effectiveScreen.appId || 'com.openpeach.app'}`, '---'];
   const reasons: string[] = [];
 
-  // Match interactive elements mentioned by goal keywords, or tap the primary CTA
-  const interactives = screen.elements.filter(
+  // If repairing a failed attempt, prefer elements confirmed present on the live screen
+  const interactives = effectiveScreen.elements.filter(
     (e) =>
       e.interactive ||
       e.type === 'Button' ||
@@ -132,6 +162,7 @@ export function buildDeterministicLocalFlowPlan(
       e.type === 'TextInput'
   );
 
+  const failedErrorText = (previousAttempt?.error ?? '').toLowerCase();
   const scored = interactives
     .map((el) => {
       const hay = `${el.testID ?? ''} ${el.id ?? ''} ${el.text ?? ''} ${el.label ?? ''}`.toLowerCase();
@@ -140,11 +171,15 @@ export function buildDeterministicLocalFlowPlan(
         if (hay.includes(word)) score += 3;
       }
       if (el.testID || el.id) score += 1;
+      // Demote selector that failed on previous attempt
+      if (previousAttempt && el.testID && failedErrorText.includes(el.testID.toLowerCase())) {
+        score -= 5;
+      }
       return { el, score };
     })
     .sort((a, b) => b.score - a.score);
 
-  const visibleTarget = screen.elements.find((e) => e.testID || e.text);
+  const visibleTarget = effectiveScreen.elements.find((e) => e.testID || e.text);
   if (visibleTarget?.testID) {
     lines.push('- assertVisible:');
     lines.push(`    id: ${JSON.stringify(visibleTarget.testID)}`);
@@ -155,7 +190,9 @@ export function buildDeterministicLocalFlowPlan(
   }
 
   const chosen = scored[0]?.el;
-  if (chosen) {
+  // On final repair fallback if previous tap failed, keep safe visibility + screenshot flow
+  const skipRiskyAction = Boolean(previousAttempt && previousAttempt.attempt >= 2);
+  if (chosen && !skipRiskyAction) {
     if (chosen.type === 'TextInput') {
       if (chosen.testID) {
         lines.push('- tapOn:');
@@ -192,11 +229,12 @@ export async function requestByoLlmFlowPlan(options: {
   endpoint?: string;
   goal: string;
   screen: AiFlowScreenSnapshot;
+  previousAttempt?: AiFlowAttemptDiagnostics;
   fetchImpl?: typeof fetch;
   env?: Record<string, string | undefined>;
 }): Promise<LlmFlowPlanResponse> {
   if (options.provider === 'local') {
-    return buildDeterministicLocalFlowPlan(options.goal, options.screen);
+    return buildDeterministicLocalFlowPlan(options.goal, options.screen, options.previousAttempt);
   }
 
   const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -208,13 +246,34 @@ export async function requestByoLlmFlowPlan(options: {
     'Include a single comment line `# Rationale: <why this path verifies the goal>` followed by valid Maestro YAML inside a ```yaml block.',
   ].join(' ');
 
+  const effectiveScreen = options.previousAttempt?.currentScreen ?? options.screen;
+  const repairLines = options.previousAttempt
+    ? [
+        '',
+        `Previous attempt #${options.previousAttempt.attempt} failed and needs repair:`,
+        ...(options.previousAttempt.validationErrors.length > 0
+          ? [`Validation errors: ${options.previousAttempt.validationErrors.join('; ')}`]
+          : []),
+        ...(options.previousAttempt.error ? [`Runtime error: ${options.previousAttempt.error}`] : []),
+        ...(options.previousAttempt.failedStep
+          ? [
+              `Failed step #${options.previousAttempt.failedStep.index} (${options.previousAttempt.failedStep.verb}): ${options.previousAttempt.failedStep.error ?? ''}`,
+            ]
+          : []),
+        'Previous YAML:',
+        options.previousAttempt.yaml,
+        'Fix the failing step(s) using only elements present on the live screen below.',
+      ]
+    : [];
+
   const userPrompt = [
     `Goal: ${options.goal}`,
-    `App ID: ${options.screen.appId}`,
-    `Device: ${options.screen.device ?? 'iphone-17-pro'}`,
+    `App ID: ${effectiveScreen.appId}`,
+    `Device: ${effectiveScreen.device ?? 'iphone-17-pro'}`,
+    ...repairLines,
     '',
     'Current screen accessibility tree:',
-    options.screen.describeText,
+    effectiveScreen.describeText,
   ].join('\n');
 
   if (options.provider === 'openai' || options.provider === 'custom') {
@@ -364,142 +423,260 @@ export async function requestByoLlmFlowPlan(options: {
   return extractYamlFromLlmOutput(data.response ?? '');
 }
 
+function snapshotElementsFromA11y(
+  node: Record<string, any> | null | undefined,
+  out: AiFlowScreenSnapshot['elements'] = []
+): AiFlowScreenSnapshot['elements'] {
+  if (!node || typeof node !== 'object') return out;
+  const role = typeof node.role === 'string' ? node.role : typeof node.type === 'string' ? node.type : undefined;
+  const testID = typeof node.testID === 'string' ? node.testID : undefined;
+  const text = typeof node.text === 'string' ? node.text : undefined;
+  const label = typeof node.label === 'string' ? node.label : undefined;
+  const interactive = Boolean(node.interactive || role === 'button' || role === 'textbox' || role === 'switch');
+  if (testID || text || label || interactive) {
+    out.push({
+      id: testID,
+      testID,
+      type: role === 'button' ? 'Button' : role === 'textbox' ? 'TextInput' : role,
+      text,
+      label,
+      interactive,
+    });
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) snapshotElementsFromA11y(child, out);
+  }
+  return out;
+}
+
 export async function generateAndVerifyMaestroFlow(
   options: GenerateAndVerifyFlowOptions
 ): Promise<GenerateAndVerifyFlowResult> {
   const provider: AiFlowProvider = options.provider ?? 'local';
+  const maxAttempts = Math.max(
+    1,
+    Math.min(5, Math.floor(options.maxAttempts ?? 3))
+  );
   const startedAt = Date.now();
-
-  const plan = options.planner
-    ? await options.planner({
-        provider,
-        model: options.model,
-        goal: options.goal,
-        screen: options.screen,
-      })
-    : await requestByoLlmFlowPlan({
-        provider,
-        model: options.model,
-        apiKey: options.apiKey,
-        endpoint: options.endpoint,
-        goal: options.goal,
-        screen: options.screen,
-        fetchImpl: options.fetchImpl,
-        env: options.env,
-      });
-
   const failureDir = path.resolve(
     options.failureDir ?? path.join(path.dirname(options.outPath), '.openpeach-gen-failures')
   );
   fs.mkdirSync(failureDir, { recursive: true });
   const candidatePath = path.join(failureDir, `${slugifyGoal(options.goal)}.candidate.yaml`);
-  fs.writeFileSync(candidatePath, plan.yaml);
 
-  const validation = validateMaestroFlow(candidatePath);
+  const attemptHistory: AiFlowAttemptRecord[] = [];
+  let previousAttempt: AiFlowAttemptDiagnostics | undefined;
+  let lastPlan: LlmFlowPlanResponse = { yaml: '', rationale: '' };
+  let lastValidationErrors: string[] = [];
+  let lastFlowResult: MaestroFlowResult | null = null;
+  let lastStepCount = 0;
 
-  if (!validation.valid) {
-    const partialPath = path.join(failureDir, `${slugifyGoal(options.goal)}.partial.yaml`);
-    fs.writeFileSync(partialPath, plan.yaml);
-    fs.writeFileSync(
-      path.join(failureDir, 'validation-errors.json'),
-      JSON.stringify({ goal: options.goal, errors: validation.errors }, null, 2)
-    );
-    return {
-      passed: false,
-      provider,
-      goal: options.goal,
-      rationale: plan.rationale,
-      yaml: plan.yaml,
-      outPath: null,
-      partialFlowPath: partialPath,
-      failureBundleDir: failureDir,
-      recordingPath: null,
-      validationErrors: validation.errors,
-      flowResult: null,
-      stepCount: validation.commandCount,
-      durationMs: Date.now() - startedAt,
-    };
-  }
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (attempt > 1) {
+      await options.driver.launchApp({ appId: options.screen.appId, clearState: true }).catch(() => {});
+    }
 
-  // Run verified candidate flow through real MaestroRunner
-  const runner = new MaestroRunner({
-    driver: options.driver,
-    failureOutDir: failureDir,
-    deterministicWait: true,
-  });
-  const flowResult = await runner.runFlowFile(candidatePath);
-  const durationMs = Date.now() - startedAt;
-
-  if (!flowResult.passed) {
-    const partialPath = path.join(failureDir, `${slugifyGoal(options.goal)}.partial.yaml`);
-    fs.writeFileSync(partialPath, plan.yaml);
-    return {
-      passed: false,
-      provider,
-      goal: options.goal,
-      rationale: plan.rationale,
-      yaml: plan.yaml,
-      outPath: null,
-      partialFlowPath: partialPath,
-      failureBundleDir: flowResult.failureBundle?.dir ?? failureDir,
-      recordingPath: null,
-      validationErrors: [],
-      flowResult,
-      stepCount: flowResult.steps.length,
-      durationMs,
-    };
-  }
-
-  // Passed: save deterministic flow to requested outPath and emit recording manifest
-  const resolvedOut = path.resolve(options.outPath);
-  fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-  fs.writeFileSync(resolvedOut, plan.yaml);
-
-  let recordingPath: string | null = null;
-  if (options.recordingOutPath) {
-    recordingPath = path.resolve(options.recordingOutPath);
-    fs.mkdirSync(path.dirname(recordingPath), { recursive: true });
-    fs.writeFileSync(
-      recordingPath,
-      JSON.stringify(
-        {
-          format: 'openpeach-oprec/v1',
+    const plan = options.planner
+      ? await options.planner({
+          provider,
+          model: options.model,
           goal: options.goal,
-          rationale: plan.rationale,
-          flowPath: resolvedOut,
-          stepCount: flowResult.steps.length,
-          durationMs,
-          steps: flowResult.steps.map((s) => ({
-            verb: s.verb,
-            passed: s.status === 'passed',
-            durationMs: s.durationMs,
-          })),
-        },
-        null,
-        2
-      )
-    );
+          screen: previousAttempt?.currentScreen ?? options.screen,
+          attempt,
+          previousAttempt,
+        })
+      : await requestByoLlmFlowPlan({
+          provider,
+          model: options.model,
+          apiKey: options.apiKey,
+          endpoint: options.endpoint,
+          goal: options.goal,
+          screen: previousAttempt?.currentScreen ?? options.screen,
+          previousAttempt,
+          fetchImpl: options.fetchImpl,
+          env: options.env,
+        });
+
+    lastPlan = plan;
+    fs.writeFileSync(candidatePath, plan.yaml);
+
+    const validation = validateMaestroFlow(candidatePath);
+    if (!validation.valid) {
+      lastValidationErrors = validation.errors;
+      lastFlowResult = null;
+      lastStepCount = validation.commandCount;
+      attemptHistory.push({
+        attempt,
+        passed: false,
+        validationErrors: validation.errors,
+        stepCount: validation.commandCount,
+      });
+
+      if (attempt < maxAttempts) {
+        previousAttempt = {
+          attempt,
+          yaml: plan.yaml,
+          validationErrors: validation.errors,
+          currentScreen: options.screen,
+        };
+        continue;
+      }
+
+      const partialPath = path.join(failureDir, `${slugifyGoal(options.goal)}.partial.yaml`);
+      fs.writeFileSync(partialPath, plan.yaml);
+      fs.writeFileSync(
+        path.join(failureDir, 'validation-errors.json'),
+        JSON.stringify({ goal: options.goal, attempts: attemptHistory, errors: validation.errors }, null, 2)
+      );
+      return {
+        passed: false,
+        provider,
+        goal: options.goal,
+        rationale: plan.rationale,
+        yaml: plan.yaml,
+        outPath: null,
+        partialFlowPath: partialPath,
+        failureBundleDir: failureDir,
+        recordingPath: null,
+        validationErrors: validation.errors,
+        flowResult: null,
+        stepCount: validation.commandCount,
+        durationMs: Date.now() - startedAt,
+        attempts: attempt,
+        attemptHistory,
+      };
+    }
+
+    // Run verified candidate flow through real MaestroRunner
+    const runner = new MaestroRunner({
+      driver: options.driver,
+      failureOutDir: failureDir,
+      deterministicWait: true,
+      writeFailureBundleOnError: attempt === maxAttempts,
+    });
+    const flowResult = await runner.runFlowFile(candidatePath);
+    lastValidationErrors = [];
+    lastFlowResult = flowResult;
+    lastStepCount = flowResult.steps.length;
+
+    attemptHistory.push({
+      attempt,
+      passed: flowResult.passed,
+      validationErrors: [],
+      ...(flowResult.error ? { error: flowResult.error } : {}),
+      stepCount: flowResult.steps.length,
+    });
+
+    if (flowResult.passed) {
+      const durationMs = Date.now() - startedAt;
+      const resolvedOut = path.resolve(options.outPath);
+      fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+      fs.writeFileSync(resolvedOut, plan.yaml);
+
+      let recordingPath: string | null = null;
+      if (options.recordingOutPath) {
+        recordingPath = path.resolve(options.recordingOutPath);
+        fs.mkdirSync(path.dirname(recordingPath), { recursive: true });
+        fs.writeFileSync(
+          recordingPath,
+          JSON.stringify(
+            {
+              format: 'openpeach-oprec/v1',
+              goal: options.goal,
+              rationale: plan.rationale,
+              flowPath: resolvedOut,
+              stepCount: flowResult.steps.length,
+              attempts: attempt,
+              durationMs,
+              steps: flowResult.steps.map((s) => ({
+                verb: s.verb,
+                passed: s.status === 'passed',
+                durationMs: s.durationMs,
+              })),
+            },
+            null,
+            2
+          )
+        );
+      }
+
+      try {
+        fs.unlinkSync(candidatePath);
+      } catch {
+        // ignore cleanup errors
+      }
+
+      return {
+        passed: true,
+        provider,
+        goal: options.goal,
+        rationale: plan.rationale,
+        yaml: plan.yaml,
+        outPath: resolvedOut,
+        partialFlowPath: null,
+        failureBundleDir: null,
+        recordingPath,
+        validationErrors: [],
+        flowResult,
+        stepCount: flowResult.steps.length,
+        durationMs,
+        attempts: attempt,
+        attemptHistory,
+      };
+    }
+
+    // Build live screen diagnostics for next repair iteration
+    if (attempt < maxAttempts) {
+      const liveA11y = await options.driver.getAccessibilityTree().catch(() => null);
+      const liveElements = liveA11y ? snapshotElementsFromA11y(liveA11y as Record<string, any>) : [];
+      const currentScreen: AiFlowScreenSnapshot =
+        liveElements.length > 0
+          ? {
+              appId: options.screen.appId,
+              device: options.screen.device,
+              describeText: JSON.stringify(liveA11y, null, 2),
+              elements: liveElements,
+            }
+          : options.screen;
+      const failedStep = flowResult.steps.find((s) => s.status === 'failed');
+      previousAttempt = {
+        attempt,
+        yaml: plan.yaml,
+        validationErrors: [],
+        error: flowResult.error,
+        ...(failedStep
+          ? {
+              failedStep: {
+                index: failedStep.index,
+                verb: failedStep.verb,
+                args: failedStep.args,
+                error: failedStep.error,
+              },
+            }
+          : {}),
+        currentScreen,
+      };
+    }
   }
 
-  try {
-    fs.unlinkSync(candidatePath);
-  } catch {
-    // ignore cleanup errors
-  }
-
+  const durationMs = Date.now() - startedAt;
+  const partialPath = path.join(failureDir, `${slugifyGoal(options.goal)}.partial.yaml`);
+  fs.writeFileSync(partialPath, lastPlan.yaml);
   return {
-    passed: true,
+    passed: false,
     provider,
     goal: options.goal,
-    rationale: plan.rationale,
-    yaml: plan.yaml,
-    outPath: resolvedOut,
-    partialFlowPath: null,
-    failureBundleDir: null,
-    recordingPath,
-    validationErrors: [],
-    flowResult,
-    stepCount: flowResult.steps.length,
+    rationale: lastPlan.rationale,
+    yaml: lastPlan.yaml,
+    outPath: null,
+    partialFlowPath: partialPath,
+    failureBundleDir: lastFlowResult?.failureBundle?.dir ?? failureDir,
+    recordingPath: null,
+    validationErrors: lastValidationErrors,
+    flowResult: lastFlowResult,
+    stepCount: lastStepCount,
     durationMs,
+    attempts: attemptHistory.length,
+    attemptHistory,
   };
 }

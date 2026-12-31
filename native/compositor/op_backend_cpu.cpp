@@ -97,8 +97,10 @@ std::unique_ptr<CompositorBackend> createCpuBackend() {
 
 std::unique_ptr<CompositorBackend> createBackend(uint32_t backend_hint) {
   uint32_t requested = backend_hint;
+  const std::string env = toLowerTrim(std::getenv("OPENPEACH_COMPOSITOR_BACKEND"));
+  bool prefer_dawn = false;
+
   if (requested == OP_COMP_BACKEND_AUTO) {
-    const std::string env = toLowerTrim(std::getenv("OPENPEACH_COMPOSITOR_BACKEND"));
     if (env == "cpu" || env == "raster" || env == "simd") {
       requested = OP_COMP_BACKEND_CPU;
     } else if (env == "metal") {
@@ -107,12 +109,27 @@ std::unique_ptr<CompositorBackend> createBackend(uint32_t backend_hint) {
       requested = OP_COMP_BACKEND_VULKAN;
     } else if (env == "egl" || env == "gl") {
       requested = OP_COMP_BACKEND_EGL;
+    } else if (env == "dawn" || env == "graphite" || env == "webgpu") {
+      prefer_dawn = true;
     }
   }
 
   if (requested == OP_COMP_BACKEND_CPU) {
     return createCpuBackend();
   }
+
+#if defined(OPENPEACH_GRAPHITE_DAWN)
+  if (prefer_dawn || requested == OP_COMP_BACKEND_AUTO) {
+    if (auto dawn = createDawnGraphiteBackend()) {
+      return dawn;
+    }
+    if (prefer_dawn) {
+      return nullptr;
+    }
+  }
+#else
+  (void)prefer_dawn;
+#endif
 
 #if defined(__APPLE__)
   if (requested == OP_COMP_BACKEND_METAL || requested == OP_COMP_BACKEND_AUTO) {

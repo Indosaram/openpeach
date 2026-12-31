@@ -15,10 +15,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { compareRgbaBuffers } from './pixel-diff.ts';
+import { compareRgbaBuffers, type IgnoreRect } from './pixel-diff.ts';
 import { decodePngToRgba, encodeRgbaToPng } from './simctl-oracle.ts';
+import type { A11yAuditSummary } from './a11y-auditor.ts';
 
-export type ReportCardMode = 'full' | 'minimal';
+export type ReportCardMode = 'full' | 'minimal' | 'self-check-only';
 export type ReportAppearance = 'light' | 'dark';
 export type ReportLetterGrade = 'A+' | 'A' | 'A-' | 'B+' | 'B' | 'C' | 'D' | 'F';
 
@@ -110,7 +111,8 @@ export interface ReportCardGradeResult {
   grade: ReportLetterGrade | null;
   score: number | null;
   passed: boolean;
-  reason?: 'appearance-mismatch' | 'no-data';
+  reason?: 'appearance-mismatch' | 'no-data' | 'self-check-only';
+  warning?: string;
   threshold: number;
   appearance?: {
     ios?: ReportAppearance;
@@ -170,10 +172,19 @@ export interface GenerateReportCardOptions {
   mode?: ReportCardMode;
   threshold?: number;
   channelThreshold?: number;
+  ignoreTopPx?: number;
+  ignoreBottomPx?: number;
+  ignoreRects?: IgnoreRect[];
   minPassScore?: number;
   iosResultsDir?: string;
+  /** Optional saved baseline screenshot directory (used like `iosResultsDir` when grading against golden PNGs). */
+  baselineDir?: string;
   ios?: ReportCardSideInput;
   openpeach: ReportCardSideInput;
+  /** Optional automated WCAG 2.1 accessibility audit summary to embed in report JSON & HTML. */
+  wcagAudit?: A11yAuditSummary;
+  /** Optional explicit warning banner (e.g. for `self-check-only` mode). */
+  warning?: string;
 }
 
 export interface ReportCardPairedScreenshotDetail {
@@ -182,7 +193,9 @@ export interface ReportCardPairedScreenshotDetail {
   height: number;
   diffPixels: number;
   totalPixels: number;
+  gradedPixels?: number;
   diffPercent: number;
+  ssim?: number;
   threshold: number;
   passed: boolean;
   iosPath?: string;
@@ -193,14 +206,21 @@ export interface ReportCardPairedScreenshotDetail {
 
 export interface FullReportCardDocument {
   schemaVersion: 1;
-  mode: 'full';
+  mode: 'full' | 'self-check-only';
   title: string;
   generatedAt: string;
   grade: ReportLetterGrade | null;
   score: number | null;
   passed: boolean;
   reason?: string;
+  warning?: string;
   threshold: number;
+  diffConfig?: {
+    channelThreshold: number;
+    ignoreTopPx: number;
+    ignoreBottomPx: number;
+    ignoreRectsCount: number;
+  };
   timing: {
     iosDurationMs: number | null;
     openpeachDurationMs: number | null;
@@ -214,16 +234,18 @@ export interface FullReportCardDocument {
   tests: ReportCardTestPair[];
   screenshots: ReportCardPairedScreenshotDetail[];
   accessibilityDeltas: AccessibilityDeltaEntry[];
+  wcagAudit?: A11yAuditSummary;
 }
 
 export interface MinimalReportCardSummary {
   schemaVersion: 1;
-  mode: 'minimal';
+  mode: 'minimal' | 'self-check-only';
   generatedAt: string;
   grade: ReportLetterGrade | null;
   score: number | null;
   passed: boolean;
   reason?: string;
+  warning?: string;
   threshold: number;
   speedupRatio: number | null;
   summary: {
@@ -234,6 +256,8 @@ export interface MinimalReportCardSummary {
     maxDiffPercent: number | null;
     a11yAvailable: boolean;
     a11yMatchPercent: number | null;
+    wcagPassed?: boolean;
+    wcagViolationCount?: number;
   };
   weights: {
     tests: number;
@@ -945,7 +969,13 @@ function renderReportCardHtml(
       ? `${doc.score.toFixed(1)} / 100`
       : doc.reason === 'appearance-mismatch'
         ? 'Appearance Mismatch (Light vs Dark)'
-        : 'Ungraded';
+        : doc.mode === 'self-check-only'
+          ? 'Self-Check Only (No Baseline)'
+          : 'Ungraded';
+
+  const warningBanner = doc.warning
+    ? `<div class="warn-banner"><strong>Notice:</strong> ${escapeHtml(doc.warning)}</div>`
+    : '';
 
   const speedupBanner =
     doc.timing.speedupRatio !== null
@@ -1033,6 +1063,23 @@ function renderReportCardHtml(
           )
           .join('\n');
 
+  const wcagSection = doc.wcagAudit
+    ? `<section>
+      <h2>WCAG 2.1 Accessibility Audit (${doc.wcagAudit.passed ? 'PASS' : `${doc.wcagAudit.violationCount} Violation(s)`})</h2>
+      <p class="meta">Platform: ${escapeHtml(doc.wcagAudit.platform)} &middot; Nodes audited: ${doc.wcagAudit.nodesAudited} &middot; Text checked: ${doc.wcagAudit.textNodesChecked} &middot; Interactive checked: ${doc.wcagAudit.interactiveNodesChecked}</p>
+      ${
+        doc.wcagAudit.violations.length === 0
+          ? '<p class="empty">Zero WCAG AA violations detected.</p>'
+          : `<table><thead><tr><th>Kind</th><th>Node</th><th>Details</th></tr></thead><tbody>${doc.wcagAudit.violations
+              .map(
+                (v) =>
+                  `<tr><td><code>${escapeHtml(v.kind)}</code></td><td>${escapeHtml(v.nodeType)}${v.testID ? ` #${escapeHtml(v.testID)}` : ''}</td><td>${escapeHtml(v.message)}</td></tr>`
+              )
+              .join('\n')}</tbody></table>`
+      }
+    </section>`
+    : '';
+
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1070,11 +1117,13 @@ function renderReportCardHtml(
   figure img { max-width: 100%; max-height: 360px; border-radius: 8px; border: 1px solid #334155; background: #020617; }
   figcaption { font-size: 12px; color: #94A3B8; margin-top: 6px; }
   .img-placeholder { height: 120px; display: flex; align-items: center; justify-content: center; background: #1E293B; border-radius: 8px; color: #64748B; font-size: 12px; }
+  .warn-banner { background: #422006; border: 1px solid #D97706; color: #FDE68A; border-radius: 12px; padding: 12px 16px; margin-bottom: 18px; font-size: 13px; }
   .empty { color: #94A3B8; font-style: italic; text-align: center; }
 </style>
 </head>
 <body>
   <div class="wrap">
+    ${warningBanner}
     <header class="hero">
       <div>
         <h1>${escapeHtml(doc.title)}</h1>
@@ -1108,6 +1157,7 @@ function renderReportCardHtml(
         <tbody>${a11yRows}</tbody>
       </table>
     </section>
+    ${wcagSection}
   </div>
 </body>
 </html>
@@ -1204,11 +1254,16 @@ export async function generateReportCard(
   const mode: ReportCardMode = opts.mode ?? 'full';
   const threshold = opts.threshold ?? DEFAULT_REPORT_CARD_THRESHOLD;
   const channelThreshold = opts.channelThreshold ?? 0;
+  const ignoreTopPx = opts.ignoreTopPx ?? 0;
+  const ignoreBottomPx = opts.ignoreBottomPx ?? 0;
+  const ignoreRects = opts.ignoreRects ?? [];
   const title = opts.title ?? 'OpenPeach vs Native iOS';
 
-  let iosSide: ReportCardSideInput = opts.ios ?? {};
-  if (opts.iosResultsDir) {
-    const loaded = await loadSavedIosResults(opts.iosResultsDir);
+  const isSelfCheckOnly = mode === 'self-check-only';
+  const effectiveBaselineDir = opts.iosResultsDir ?? opts.baselineDir;
+  let iosSide: ReportCardSideInput = isSelfCheckOnly ? {} : (opts.ios ?? {});
+  if (!isSelfCheckOnly && effectiveBaselineDir) {
+    const loaded = await loadSavedIosResults(effectiveBaselineDir);
     iosSide = {
       tests: iosSide.tests ?? loaded.tests,
       screenshots:
@@ -1269,23 +1324,32 @@ export async function generateReportCard(
 
     let diffPixels: number;
     let totalPixels: number;
+    let gradedPixels: number;
     let diffPercent: number;
+    let ssim: number;
     let diffHeatmapPng: Uint8Array | undefined;
     let dimensionMismatch = false;
 
     if (iosImg.width !== opImg.width || iosImg.height !== opImg.height) {
       dimensionMismatch = true;
       totalPixels = Math.max(iosImg.width * iosImg.height, opImg.width * opImg.height);
+      gradedPixels = totalPixels;
       diffPixels = totalPixels;
       diffPercent = 100;
+      ssim = 0;
     } else {
       const cmp = compareRgbaBuffers(opImg.rgba, iosImg.rgba, iosImg.width, iosImg.height, {
         threshold: channelThreshold,
         maxDiffPercent: threshold,
+        ignoreTopPx,
+        ignoreBottomPx,
+        ignoreRects,
       });
       diffPixels = cmp.diffPixels;
       totalPixels = cmp.totalPixels;
+      gradedPixels = cmp.gradedPixels;
       diffPercent = Math.round(cmp.diffPercent * 10000) / 10000;
+      ssim = cmp.ssim;
       if (mode === 'full') {
         diffHeatmapPng = await encodeRgbaToPng(cmp.diffHeatmap, iosImg.width, iosImg.height);
       }
@@ -1319,7 +1383,9 @@ export async function generateReportCard(
       height: iosImg.height,
       diffPixels,
       totalPixels,
+      gradedPixels,
       diffPercent,
+      ssim,
       threshold,
       passed: !dimensionMismatch && diffPercent <= threshold,
       ...(iosShot.pngPath ? { iosPath: iosShot.pngPath } : {}),
@@ -1346,30 +1412,76 @@ export async function generateReportCard(
     }
   }
 
-  const gradeResult = computeReportCardGrade({
-    tests: pairedTests,
-    screenshots: pairedShots.map((s) => ({
-      name: s.name,
-      diffPercent: s.diffPercent,
-      diffPixels: s.diffPixels,
-      totalPixels: s.totalPixels,
-      width: s.width,
-      height: s.height,
-    })),
-    accessibilityPairs: a11yPairs.length > 0 ? a11yPairs : undefined,
-    threshold,
-    minPassScore: opts.minPassScore,
-    appearance: {
-      ...(iosSide.appearance ? { ios: iosSide.appearance } : {}),
-      ...(opts.openpeach.appearance ? { openpeach: opts.openpeach.appearance } : {}),
-    },
-  });
+  const selfCheckWarning =
+    opts.warning ??
+    'Self-check only: no --ios-results or --baseline-dir provided. Parity grade is omitted (grade: null); pass --ios-results <dir> or --baseline-dir <dir> for real parity grading.';
 
-  const iosDurationMs =
-    iosSide.durationMs ??
-    (pairedTests.some((t) => t.iosDurationMs !== undefined)
-      ? pairedTests.reduce((acc, t) => acc + (t.iosDurationMs ?? 0), 0)
-      : null);
+  const opOwnTests = opts.openpeach.tests ?? [];
+  const gradeResult: ReportCardGradeResult = isSelfCheckOnly
+    ? {
+        grade: null,
+        score: null,
+        passed: opOwnTests.length === 0 ? true : opOwnTests.every((t) => t.passed),
+        reason: 'self-check-only',
+        warning: selfCheckWarning,
+        threshold,
+        ...(opts.openpeach.appearance ? { appearance: { openpeach: opts.openpeach.appearance } } : {}),
+        categories: {
+          tests: {
+            available: false,
+            baseWeight: REPORT_CARD_WEIGHTS.tests,
+            effectiveWeight: 0,
+            rawPercent: null,
+            weightedPoints: 0,
+            passedCount: opOwnTests.filter((t) => t.passed).length,
+            totalCount: opOwnTests.length,
+          },
+          pixels: {
+            available: false,
+            baseWeight: REPORT_CARD_WEIGHTS.pixels,
+            effectiveWeight: 0,
+            rawPercent: null,
+            weightedPoints: 0,
+            passedCount: 0,
+            totalCount: 0,
+          },
+          accessibility: {
+            available: false,
+            baseWeight: REPORT_CARD_WEIGHTS.accessibility,
+            effectiveWeight: 0,
+            rawPercent: null,
+            weightedPoints: 0,
+            passedCount: 0,
+            totalCount: 0,
+          },
+        },
+        accessibilityDeltas: [],
+      }
+    : computeReportCardGrade({
+        tests: pairedTests,
+        screenshots: pairedShots.map((s) => ({
+          name: s.name,
+          diffPercent: s.diffPercent,
+          diffPixels: s.diffPixels,
+          totalPixels: s.totalPixels,
+          width: s.width,
+          height: s.height,
+        })),
+        accessibilityPairs: a11yPairs.length > 0 ? a11yPairs : undefined,
+        threshold,
+        minPassScore: opts.minPassScore,
+        appearance: {
+          ...(iosSide.appearance ? { ios: iosSide.appearance } : {}),
+          ...(opts.openpeach.appearance ? { openpeach: opts.openpeach.appearance } : {}),
+        },
+      });
+
+  const iosDurationMs = isSelfCheckOnly
+    ? null
+    : iosSide.durationMs ??
+      (pairedTests.some((t) => t.iosDurationMs !== undefined)
+        ? pairedTests.reduce((acc, t) => acc + (t.iosDurationMs ?? 0), 0)
+        : null);
   const openpeachDurationMs =
     opts.openpeach.durationMs ??
     (pairedTests.some((t) => t.openpeachDurationMs !== undefined)
@@ -1388,14 +1500,21 @@ export async function generateReportCard(
 
   const report: FullReportCardDocument = {
     schemaVersion: 1,
-    mode: 'full',
+    mode: isSelfCheckOnly ? 'self-check-only' : 'full',
     title,
     generatedAt,
     grade: gradeResult.grade,
     score: gradeResult.score,
     passed: gradeResult.passed,
     ...(gradeResult.reason ? { reason: gradeResult.reason } : {}),
+    ...(gradeResult.warning ? { warning: gradeResult.warning } : {}),
     threshold,
+    diffConfig: {
+      channelThreshold,
+      ignoreTopPx,
+      ignoreBottomPx,
+      ignoreRectsCount: ignoreRects.length,
+    },
     timing: {
       iosDurationMs,
       openpeachDurationMs,
@@ -1409,16 +1528,18 @@ export async function generateReportCard(
     tests: pairedTests,
     screenshots: pairedShots,
     accessibilityDeltas: gradeResult.accessibilityDeltas,
+    ...(opts.wcagAudit ? { wcagAudit: opts.wcagAudit } : {}),
   };
 
   const minimalSummary: MinimalReportCardSummary = {
     schemaVersion: 1,
-    mode: 'minimal',
+    mode: isSelfCheckOnly ? 'self-check-only' : 'minimal',
     generatedAt,
     grade: gradeResult.grade,
     score: gradeResult.score,
     passed: gradeResult.passed,
     ...(gradeResult.reason ? { reason: gradeResult.reason } : {}),
+    ...(gradeResult.warning ? { warning: gradeResult.warning } : {}),
     threshold,
     speedupRatio,
     summary: {
@@ -1432,6 +1553,12 @@ export async function generateReportCard(
           : null,
       a11yAvailable: gradeResult.categories.accessibility.available,
       a11yMatchPercent: gradeResult.categories.accessibility.rawPercent,
+      ...(opts.wcagAudit
+        ? {
+            wcagPassed: opts.wcagAudit.passed,
+            wcagViolationCount: opts.wcagAudit.violationCount,
+          }
+        : {}),
     },
     weights: {
       tests: gradeResult.categories.tests.effectiveWeight,

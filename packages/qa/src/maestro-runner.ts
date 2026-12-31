@@ -20,6 +20,8 @@ import {
   type Rect,
 } from '../../core/src/scene.ts';
 import type { QARunnerLike, SceneNode } from '../../detox/src/index.ts';
+import { createMulberry32 } from './deterministic-runtime.ts';
+import type { NetworkReplayTape } from './network-replay.ts';
 
 // ---------------------------------------------------------------------------
 // Compatibility Matrix
@@ -70,8 +72,10 @@ export const MAESTRO_COMPAT_MATRIX: readonly MaestroCompatEntry[] = [
   { verb: 'clearState', status: 'supported', notes: 'Clears app state via driver hook' },
   { verb: 'clearKeychain', status: 'supported', notes: 'Clears simulated keychain via driver hook' },
   { verb: 'addMedia', status: 'supported', notes: 'Registers media assets with target driver' },
-  { verb: 'setAirplaneMode', status: 'partial', notes: 'No-op on iOS Simulator; logs caveat and continues' },
-  { verb: 'toggleAirplaneMode', status: 'partial', notes: 'No-op on iOS Simulator; logs caveat and continues' },
+  { verb: 'setPermissions', status: 'supported', notes: 'Configures app permissions via target driver' },
+  { verb: 'setOrientation', status: 'supported', notes: 'Updates simulated device orientation (portrait/landscape)' },
+  { verb: 'setAirplaneMode', status: 'partial', notes: 'Dispatches to driver hook when available; otherwise logs caveat and continues' },
+  { verb: 'toggleAirplaneMode', status: 'partial', notes: 'Dispatches to driver hook when available; otherwise logs caveat and continues' },
   { verb: 'startRecording', status: 'partial', notes: 'Use OpenPeach .oprec recording instead of MP4 capture' },
   { verb: 'stopRecording', status: 'partial', notes: 'No-op in headless FrameLoop mode' },
   { verb: 'assertWithAI', status: 'unsupported', notes: 'Requires external vision LLM; use assertVisible or assertTrue' },
@@ -1122,6 +1126,7 @@ const BLOCKED_SANDBOX_KEYS = new Set([
   'maestro',
   'json',
   'env',
+  'http',
 ]);
 
 function resolveRealPathPreservingMissing(absPath: string, depth = 0): string {
@@ -1252,12 +1257,45 @@ function fromSandboxValue(
   return plain;
 }
 
+export interface MaestroSandboxHttpResponse {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export interface MaestroSandboxHttpHandler {
+  request(
+    method: string,
+    url: string,
+    options?: { headers?: Record<string, string>; body?: string }
+  ): MaestroSandboxHttpResponse;
+}
+
+function createNetworkTapeHttpHandler(tape: NetworkReplayTape): MaestroSandboxHttpHandler {
+  return {
+    request(method, url, options) {
+      const recorded = tape.replay(method, url, options?.body, options?.headers);
+      if (!recorded) {
+        throw new Error(`Maestro http.${method.toLowerCase()} miss: unrecorded request ${method.toUpperCase()} ${url}`);
+      }
+      return {
+        ok: recorded.status >= 200 && recorded.status < 300,
+        status: recorded.status,
+        headers: { ...recorded.headers },
+        body: recorded.body,
+      };
+    },
+  };
+}
+
 function runInMaestroSandbox(
   code: string,
   env: Record<string, unknown>,
   output: Record<string, unknown>,
   maestroCtx?: MaestroRuntimeContext,
-  syncMutations = false
+  syncMutations = false,
+  httpHandler?: MaestroSandboxHttpHandler
 ): unknown {
   const sandbox = Object.create(null) as Record<string, unknown>;
   sandbox.ShadowRealm = undefined;
@@ -1277,6 +1315,57 @@ function runInMaestroSandbox(
     ctx,
     { timeout: MAESTRO_VM_TIMEOUT_MS }
   ) as () => unknown[];
+
+  // Tape-routed synchronous http client bridged into the VM realm without leaking host prototypes
+  const dispatchHttp = (
+    method: string,
+    rawUrl: unknown,
+    rawOpts?: unknown
+  ): unknown => {
+    const url = String(rawUrl ?? '');
+    if (!httpHandler) {
+      throw new Error(
+        `Maestro http.${method.toLowerCase()}("${url}") requires a NetworkReplayTape (pass --network-tape or MaestroRunnerOptions.networkTape)`
+      );
+    }
+    const optsObj =
+      rawOpts && typeof rawOpts === 'object' && !Array.isArray(rawOpts)
+        ? (rawOpts as Record<string, unknown>)
+        : undefined;
+    const headers: Record<string, string> = {};
+    if (optsObj?.headers && typeof optsObj.headers === 'object') {
+      for (const [k, v] of Object.entries(optsObj.headers as Record<string, unknown>)) {
+        if (v !== undefined) headers[k] = String(v);
+      }
+    }
+    const body =
+      optsObj?.body === undefined || optsObj?.body === null
+        ? undefined
+        : typeof optsObj.body === 'string'
+          ? optsObj.body
+          : JSON.stringify(fromSandboxValue(optsObj.body));
+    const res = httpHandler.request(method, url, { headers, body });
+    return toSandboxSafeValue(res, makeVmArray);
+  };
+
+  sandbox.__opHttpBridge = dispatchHttp;
+  vm.runInContext(
+    `const http = (function(bridge) {
+      return Object.freeze({
+        get: function(url, opts) { return bridge('GET', url, opts); },
+        post: function(url, opts) { return bridge('POST', url, opts); },
+        put: function(url, opts) { return bridge('PUT', url, opts); },
+        delete: function(url, opts) { return bridge('DELETE', url, opts); },
+        request: function(url, opts) {
+          var m = (opts && opts.method) ? String(opts.method) : 'GET';
+          return bridge(m, url, opts);
+        }
+      });
+    })(__opHttpBridge);`,
+    ctx,
+    { timeout: MAESTRO_VM_TIMEOUT_MS }
+  );
+  delete sandbox.__opHttpBridge;
 
   const safeOutput = toSandboxSafeValue(output, makeVmArray) as Record<string, unknown>;
   const safeMaestro = toSandboxSafeValue(
@@ -1501,7 +1590,8 @@ function executeMaestroScript(
   scriptBody: string,
   env: Record<string, unknown>,
   output: Record<string, unknown>,
-  maestroCtx: MaestroRuntimeContext
+  maestroCtx: MaestroRuntimeContext,
+  httpHandler?: MaestroSandboxHttpHandler
 ): unknown {
   let code = scriptBody.trim();
   const singleExpr = extractSingleWrappedExpression(code);
@@ -1513,7 +1603,8 @@ function executeMaestroScript(
     env,
     output,
     maestroCtx,
-    true
+    true,
+    httpHandler
   );
 }
 
@@ -1603,6 +1694,13 @@ export interface MaestroLaunchAppOptions {
   arguments?: Record<string, unknown>;
 }
 
+export type MaestroOrientation =
+  | 'portrait'
+  | 'landscape'
+  | 'portrait-upside-down'
+  | 'landscape-left'
+  | 'landscape-right';
+
 export interface MaestroTargetDriver {
   platform: 'ios' | 'android';
   getScene(): Promise<SceneNode | null>;
@@ -1610,7 +1708,9 @@ export interface MaestroTargetDriver {
   getViewport(): Promise<{ width: number; height: number }>;
   stepFrame?(dtMs?: number): Promise<void>;
   getSceneHash?(): Promise<string>;
+  getFrameNumber?(): Promise<number>;
   getConsoleLogs?(): Promise<string[]>;
+  getRuntimeErrors?(): Promise<string[]>;
   tapPoint(x: number, y: number): Promise<void>;
   doubleTapPoint(x: number, y: number): Promise<void>;
   longPressPoint(x: number, y: number, durationMs?: number): Promise<void>;
@@ -1632,6 +1732,10 @@ export interface MaestroTargetDriver {
   killApp(appId?: string): Promise<void>;
   openLink(url: string): Promise<void>;
   setLocation(latitude: number, longitude: number): Promise<void>;
+  travel?(waypoints: Array<{ lat: number; lon: number }>, speed?: number): Promise<void>;
+  setPermissions?(permissions: Record<string, string>): Promise<void>;
+  setOrientation?(orientation: MaestroOrientation): Promise<void>;
+  setAirplaneMode?(enabled: boolean): Promise<void>;
   clearState(appId?: string): Promise<void>;
   clearKeychain(): Promise<void>;
   addMedia(files: string[]): Promise<void>;
@@ -1641,15 +1745,20 @@ export interface MaestroTargetDriver {
 export interface LocalMaestroDriverOptions {
   platform?: 'ios' | 'android';
   consoleLogs?: string[];
+  getRuntimeErrors?: () => Promise<string[]> | string[];
   onLaunchApp?: (opts?: MaestroLaunchAppOptions) => Promise<void> | void;
   onStopApp?: (appId?: string) => Promise<void> | void;
   onKillApp?: (appId?: string) => Promise<void> | void;
   onOpenLink?: (url: string) => Promise<void> | void;
   onSetLocation?: (lat: number, lon: number) => Promise<void> | void;
+  onTravel?: (waypoints: Array<{ lat: number; lon: number }>, speed?: number) => Promise<void> | void;
   onClearState?: (appId?: string) => Promise<void> | void;
   onClearKeychain?: () => Promise<void> | void;
   onAddMedia?: (files: string[]) => Promise<void> | void;
   onBack?: () => Promise<void> | void;
+  onSetPermissions?: (permissions: Record<string, string>) => Promise<void> | void;
+  onSetOrientation?: (orientation: MaestroOrientation) => Promise<void> | void;
+  onSetAirplaneMode?: (enabled: boolean) => Promise<void> | void;
   onScreenshot?: (name: string, scene: SceneNode | null) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
 }
 
@@ -1724,8 +1833,19 @@ export function createLocalMaestroDriver(
       return qaRunner.loop.computeSceneHash?.() ?? String(qaRunner.loop.frameNumber ?? 0);
     },
 
+    async getFrameNumber(): Promise<number> {
+      return qaRunner.loop.frameNumber ?? 0;
+    },
+
     async getConsoleLogs(): Promise<string[]> {
       return [...consoleLogs];
+    },
+
+    async getRuntimeErrors(): Promise<string[]> {
+      if (options.getRuntimeErrors) {
+        return [...(await options.getRuntimeErrors())];
+      }
+      return [];
     },
 
     async tapPoint(x: number, y: number): Promise<void> {
@@ -1765,7 +1885,11 @@ export function createLocalMaestroDriver(
         qaRunner.loop.step();
         return;
       }
-      const nextText = `${typeof node.text === 'string' ? node.text : ''}${text}`;
+      const isPlaceholderOnly = Boolean(
+        (node.style as Record<string, unknown> | undefined)?.__preferPlaceholder
+      );
+      const existing = !isPlaceholderOnly && typeof node.text === 'string' ? node.text : '';
+      const nextText = `${existing}${text}`;
       if (node.testID) {
         qaRunner.typeText(node.testID, nextText);
       } else {
@@ -1926,6 +2050,43 @@ export function createLocalMaestroDriver(
     async setLocation(latitude: number, longitude: number): Promise<void> {
       await options.onSetLocation?.(latitude, longitude);
     },
+
+    ...(options.onTravel
+      ? {
+          async travel(waypoints: Array<{ lat: number; lon: number }>, speed?: number): Promise<void> {
+            await options.onTravel!(waypoints, speed);
+          },
+        }
+      : {}),
+
+    async setPermissions(permissions: Record<string, string>): Promise<void> {
+      await options.onSetPermissions?.(permissions);
+    },
+
+    async setOrientation(orientation: MaestroOrientation): Promise<void> {
+      const profile = qaRunner.loop.profile;
+      if (profile) {
+        const isLandscape =
+          orientation === 'landscape' ||
+          orientation === 'landscape-left' ||
+          orientation === 'landscape-right';
+        if (isLandscape && profile.width < profile.height) {
+          qaRunner.loop.profile = { ...profile, width: profile.height, height: profile.width };
+        } else if (!isLandscape && profile.width > profile.height) {
+          qaRunner.loop.profile = { ...profile, width: profile.height, height: profile.width };
+        }
+      }
+      await options.onSetOrientation?.(orientation);
+      qaRunner.loop.step(0);
+    },
+
+    ...(options.onSetAirplaneMode
+      ? {
+          async setAirplaneMode(enabled: boolean): Promise<void> {
+            await options.onSetAirplaneMode!(enabled);
+          },
+        }
+      : {}),
 
     async clearState(appId?: string): Promise<void> {
       await options.onClearState?.(appId);
@@ -2394,10 +2555,26 @@ export interface MaestroStepResult {
   args: unknown;
   status: 'passed' | 'failed' | 'skipped';
   durationMs: number;
+  frameNumber?: number;
+  frameTimingMs?: number;
+  runtimeErrors?: string[];
   warning?: string;
   error?: string;
   details?: Record<string, unknown>;
   children?: MaestroStepResult[];
+}
+
+export interface MaestroFlowTelemetry {
+  totalSteps: number;
+  avgStepMs: number;
+  maxStepMs: number;
+  totalRuntimeErrors: number;
+}
+
+export interface MaestroPassAtK {
+  attempts: number;
+  passedAttempts: number;
+  passRate: number;
 }
 
 export interface MaestroFlowResult {
@@ -2410,6 +2587,11 @@ export interface MaestroFlowResult {
   warnings: string[];
   error?: string;
   failureBundle?: FailureBundleInfo;
+  attempts?: number;
+  flaky?: boolean;
+  passAtK?: MaestroPassAtK;
+  runtimeErrors?: string[];
+  telemetry?: MaestroFlowTelemetry;
 }
 
 export interface MaestroSuiteResult {
@@ -2419,6 +2601,8 @@ export interface MaestroSuiteResult {
   passedFlows: number;
   failedFlows: number;
   skippedFlows: number;
+  flakyFlows?: number;
+  retriesConfigured?: number;
   flows: MaestroFlowResult[];
 }
 
@@ -2433,6 +2617,14 @@ export interface MaestroRunnerOptions {
   maxScrollIterations?: number;
   defaultWaitTimeoutMs?: number;
   deterministicWait?: boolean;
+  /** Optional Mulberry32 seed for deterministic `inputRandom*` verbs. */
+  seed?: number;
+  /** Optional NetworkReplayTape backing synchronous `http.get`/`http.post` in `evalScript`/`runScript`. */
+  networkTape?: NetworkReplayTape;
+  /** Optional custom synchronous HTTP handler for `evalScript`/`runScript`. */
+  httpHandler?: MaestroSandboxHttpHandler;
+  /** Number of retry attempts after an initial flow failure (default 0). Tracks `flaky` and `passAtK`. */
+  retries?: number;
   renderScreenshot?: (scene: SceneNode | null) => Promise<Uint8Array | null> | Uint8Array | null;
 }
 
@@ -2448,19 +2640,19 @@ function extractCommandVerbAndArgs(cmd: MaestroCommand): { verb: string; rawArgs
   return { verb, rawArgs: cmd[verb] };
 }
 
-function randomDigits(len: number): string {
+function randomDigits(len: number, nextRand: () => number): string {
   let out = '';
   for (let i = 0; i < len; i++) {
-    out += String(Math.floor(Math.random() * 10));
+    out += String(Math.floor(nextRand() * 10));
   }
   return out;
 }
 
-function randomAlphaNum(len: number): string {
+function randomAlphaNum(len: number, nextRand: () => number): string {
   const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   let out = '';
   for (let i = 0; i < len; i++) {
-    out += chars[Math.floor(Math.random() * chars.length)]!;
+    out += chars[Math.floor(nextRand() * chars.length)]!;
   }
   return out;
 }
@@ -2483,9 +2675,14 @@ export class MaestroRunner {
   private readonly maxScrollIterations: number;
   private readonly defaultWaitTimeoutMs: number;
   private readonly deterministicWait: boolean;
+  private readonly seed: number | undefined;
+  private readonly httpHandler: MaestroSandboxHttpHandler | undefined;
+  private readonly retries: number;
   private readonly renderScreenshot?: (
     scene: SceneNode | null
   ) => Promise<Uint8Array | null> | Uint8Array | null;
+  private prngNext: () => number;
+  private airplaneModeState = false;
 
   constructor(options: MaestroRunnerOptions) {
     this.driver = options.driver;
@@ -2498,7 +2695,25 @@ export class MaestroRunner {
     this.maxScrollIterations = options.maxScrollIterations ?? 40;
     this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 3000;
     this.deterministicWait = options.deterministicWait ?? false;
+    this.seed = options.seed;
+    this.httpHandler =
+      options.httpHandler ??
+      (options.networkTape ? createNetworkTapeHttpHandler(options.networkTape) : undefined);
+    this.retries =
+      typeof options.retries === 'number' && Number.isFinite(options.retries) && options.retries > 0
+        ? Math.floor(options.retries)
+        : 0;
     this.renderScreenshot = options.renderScreenshot;
+    this.prngNext =
+      this.seed !== undefined ? createMulberry32(this.seed).next : () => Math.random();
+  }
+
+  private resetPrngForFlow(attemptOffset = 0): void {
+    if (this.seed !== undefined) {
+      this.prngNext = createMulberry32((this.seed + attemptOffset) >>> 0).next;
+    } else {
+      this.prngNext = () => Math.random();
+    }
   }
 
   async runFlowFile(
@@ -2525,12 +2740,16 @@ export class MaestroRunner {
 
   async runWorkspace(
     dirOrFile: string,
-    options: DiscoverMaestroWorkspaceOptions & { env?: Record<string, string> } = {}
+    options: DiscoverMaestroWorkspaceOptions & { env?: Record<string, string>; retries?: number } = {}
   ): Promise<MaestroSuiteResult> {
     const startedAt = Date.now();
     const workspace = discoverMaestroWorkspace(dirOrFile, options);
     const flowResults: MaestroFlowResult[] = [];
     let skippedFlows = 0;
+    const effectiveRetries =
+      typeof options.retries === 'number' && Number.isFinite(options.retries) && options.retries >= 0
+        ? Math.floor(options.retries)
+        : this.retries;
 
     for (let i = 0; i < workspace.flows.length; i++) {
       const flowFile = workspace.flows[i]!;
@@ -2538,7 +2757,14 @@ export class MaestroRunner {
         ...(workspace.config.env ?? {}),
         ...(options.env ?? {}),
       };
-      const res = await this.runFlowFile(flowFile, mergedEnv, workspace.rootDir);
+      const resolved = path.resolve(flowFile);
+      const parsed = parseMaestroYaml(fs.readFileSync(resolved, 'utf8'), resolved);
+      const res = await this.runParsedFlowWithRetries(
+        parsed,
+        mergedEnv,
+        workspace.rootDir,
+        effectiveRetries
+      );
       flowResults.push(res);
 
       if (!res.passed && !workspace.continueOnFailure) {
@@ -2549,6 +2775,7 @@ export class MaestroRunner {
 
     const passedFlows = flowResults.filter((f) => f.passed).length;
     const failedFlows = flowResults.filter((f) => !f.passed).length;
+    const flakyFlows = flowResults.filter((f) => f.flaky === true).length;
 
     return {
       passed: failedFlows === 0,
@@ -2557,6 +2784,8 @@ export class MaestroRunner {
       passedFlows,
       failedFlows,
       skippedFlows,
+      flakyFlows,
+      retriesConfigured: effectiveRetries,
       flows: flowResults,
     };
   }
@@ -2565,6 +2794,55 @@ export class MaestroRunner {
     flow: ParsedMaestroFlow,
     extraEnv: Record<string, string> = {},
     confinementRoot?: string
+  ): Promise<MaestroFlowResult> {
+    return this.runParsedFlowWithRetries(flow, extraEnv, confinementRoot, this.retries);
+  }
+
+  private async runParsedFlowWithRetries(
+    flow: ParsedMaestroFlow,
+    extraEnv: Record<string, string>,
+    confinementRoot: string | undefined,
+    retries: number
+  ): Promise<MaestroFlowResult> {
+    const maxAttempts = Math.max(1, retries + 1);
+    let attempts = 0;
+    let passedAttempts = 0;
+    let lastResult: MaestroFlowResult | null = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      attempts++;
+      this.resetPrngForFlow(attempt);
+      if (attempt > 0) {
+        await this.driver.launchApp({ appId: flow.appId, clearState: true }).catch(() => {});
+      }
+      const isFinalAttempt = attempt === maxAttempts - 1;
+      const res = await this.runParsedFlowOnce(flow, extraEnv, confinementRoot, isFinalAttempt);
+      lastResult = res;
+      if (res.passed) {
+        passedAttempts++;
+        break;
+      }
+    }
+
+    const finalRes = lastResult!;
+    const flaky = finalRes.passed && attempts > 1;
+    return {
+      ...finalRes,
+      attempts,
+      flaky,
+      passAtK: {
+        attempts,
+        passedAttempts,
+        passRate: attempts > 0 ? Math.round((passedAttempts / attempts) * 10000) / 10000 : 0,
+      },
+    };
+  }
+
+  private async runParsedFlowOnce(
+    flow: ParsedMaestroFlow,
+    extraEnv: Record<string, string> = {},
+    confinementRoot?: string,
+    allowFailureBundle = true
   ): Promise<MaestroFlowResult> {
     const startedAt = Date.now();
     const flowName =
@@ -2582,16 +2860,37 @@ export class MaestroRunner {
     };
     const steps: MaestroStepResult[] = [];
     const warnings: string[] = [];
+    const allRuntimeErrors: string[] = [];
     let flowError: Error | null = null;
     let failedStep: { index: number; verb: string; args: unknown } | null = null;
     const baseDir = flow.filePath ? path.dirname(path.resolve(flow.filePath)) : process.cwd();
     const rootDir = this.workspaceRoot ?? (confinementRoot ? path.resolve(confinementRoot) : baseDir);
 
-    try {
-      for (let i = 0; i < flow.onFlowStart.length; i++) {
+    const readDriverErrors = async (): Promise<string[]> => {
+      try {
+        return (await this.driver.getRuntimeErrors?.()) ?? [];
+      } catch {
+        return [];
+      }
+    };
+
+    const runStepWithTelemetry = async (
+      cmd: MaestroCommand,
+      stepIdx: number
+    ): Promise<MaestroStepResult> => {
+      const prevDriverErrCount = (await readDriverErrors()).length;
+      const stepRejections: string[] = [];
+      const onRejection = (reason: unknown) => {
+        stepRejections.push(reason instanceof Error ? reason.message : String(reason));
+      };
+      if (typeof process !== 'undefined' && typeof process.on === 'function') {
+        process.on('unhandledRejection', onRejection);
+      }
+      const t0 = performance.now();
+      try {
         const res = await this.executeCommand(
-          flow.onFlowStart[i]!,
-          i,
+          cmd,
+          stepIdx,
           env,
           output,
           maestroCtx,
@@ -2600,34 +2899,53 @@ export class MaestroRunner {
           warnings,
           0
         );
+        const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+        const postDriverErrors = await readDriverErrors();
+        const newDriverErrors = postDriverErrors.slice(prevDriverErrCount);
+        const stepErrors = [...newDriverErrors, ...stepRejections];
+        if (stepErrors.length > 0) {
+          allRuntimeErrors.push(...stepErrors);
+        }
+        const frameNumber = await this.driver.getFrameNumber?.().catch(() => undefined);
+        return {
+          ...res,
+          frameTimingMs: elapsedMs,
+          ...(frameNumber !== undefined ? { frameNumber } : {}),
+          ...(stepErrors.length > 0 ? { runtimeErrors: stepErrors } : {}),
+        };
+      } finally {
+        if (typeof process !== 'undefined' && typeof process.off === 'function') {
+          process.off('unhandledRejection', onRejection);
+        }
+      }
+    };
+
+    try {
+      for (let i = 0; i < flow.onFlowStart.length; i++) {
+        const res = await runStepWithTelemetry(flow.onFlowStart[i]!, i);
         steps.push(res);
       }
 
       for (let i = 0; i < flow.commands.length; i++) {
         const cmd = flow.commands[i]!;
         const { verb, rawArgs } = extractCommandVerbAndArgs(cmd);
+        const t0 = performance.now();
         try {
-          const res = await this.executeCommand(
-            cmd,
-            steps.length,
-            env,
-            output,
-            maestroCtx,
-            baseDir,
-            rootDir,
-            warnings,
-            0
-          );
+          const res = await runStepWithTelemetry(cmd, steps.length);
           steps.push(res);
         } catch (err) {
           const errObj = err instanceof Error ? err : new Error(String(err));
           const stepIndex = steps.length;
+          const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+          const frameNumber = await this.driver.getFrameNumber?.().catch(() => undefined);
           steps.push({
             index: stepIndex,
             verb,
             args: rawArgs,
             status: 'failed',
-            durationMs: 0,
+            durationMs: Math.round(elapsedMs),
+            frameTimingMs: elapsedMs,
+            ...(frameNumber !== undefined ? { frameNumber } : {}),
             error: errObj.message,
           });
           flowError = errObj;
@@ -2643,17 +2961,7 @@ export class MaestroRunner {
     } finally {
       for (let i = 0; i < flow.onFlowComplete.length; i++) {
         try {
-          const res = await this.executeCommand(
-            flow.onFlowComplete[i]!,
-            steps.length,
-            env,
-            output,
-            maestroCtx,
-            baseDir,
-            rootDir,
-            warnings,
-            0
-          );
+          const res = await runStepWithTelemetry(flow.onFlowComplete[i]!, steps.length);
           steps.push(res);
         } catch (hookErr) {
           warnings.push(
@@ -2666,7 +2974,7 @@ export class MaestroRunner {
     }
 
     let failureBundle: FailureBundleInfo | undefined;
-    if (flowError && this.writeFailureBundleOnError) {
+    if (flowError && this.writeFailureBundleOnError && allowFailureBundle) {
       const scene = await this.driver.getScene().catch(() => null);
       const a11yTree = await this.driver.getAccessibilityTree().catch(() => null);
       const logs = (await this.driver.getConsoleLogs?.().catch(() => [])) ?? [];
@@ -2692,6 +3000,14 @@ export class MaestroRunner {
       });
     }
 
+    const stepTimings = steps.map((s) => s.frameTimingMs ?? s.durationMs);
+    const avgStepMs =
+      stepTimings.length > 0
+        ? Math.round((stepTimings.reduce((a, b) => a + b, 0) / stepTimings.length) * 100) / 100
+        : 0;
+    const maxStepMs =
+      stepTimings.length > 0 ? Math.round(Math.max(...stepTimings) * 100) / 100 : 0;
+
     return {
       name: flowName,
       ...(flow.filePath ? { filePath: flow.filePath } : {}),
@@ -2700,6 +3016,13 @@ export class MaestroRunner {
       steps,
       output,
       warnings,
+      ...(allRuntimeErrors.length > 0 ? { runtimeErrors: allRuntimeErrors } : {}),
+      telemetry: {
+        totalSteps: steps.length,
+        avgStepMs,
+        maxStepMs,
+        totalRuntimeErrors: allRuntimeErrors.length,
+      },
       ...(flowError ? { error: flowError.message } : {}),
       ...(failureBundle ? { failureBundle } : {}),
     };
@@ -2756,7 +3079,17 @@ export class MaestroRunner {
     verb: string
   ): Promise<{ x: number; y: number; entry?: MatchedSceneEntry } | null> {
     const vp = await this.driver.getViewport();
-    if (selector.point) {
+    const hasElementCriteria =
+      selector.id !== undefined ||
+      selector.text !== undefined ||
+      selector.childOf !== undefined ||
+      selector.containsChild !== undefined ||
+      selector.below !== undefined ||
+      selector.above !== undefined ||
+      selector.leftOf !== undefined ||
+      selector.rightOf !== undefined;
+
+    if (selector.point && !hasElementCriteria) {
       const pt = parsePointCoordinate(selector.point, vp);
       return pt;
     }
@@ -2771,6 +3104,20 @@ export class MaestroRunner {
         `Maestro.${verb}: element matching ${JSON.stringify(selector)} not found`
       );
     }
+
+    // Element-relative point when both element matcher (`id`/`text`/...) and `point` are present
+    if (selector.point) {
+      const rel = parsePointCoordinate(selector.point, {
+        width: hit.rect.width,
+        height: hit.rect.height,
+      });
+      return {
+        x: hit.rect.x + rel.x,
+        y: hit.rect.y + rel.y,
+        entry: hit,
+      };
+    }
+
     return {
       x: hit.rect.x + hit.rect.width / 2,
       y: hit.rect.y + hit.rect.height / 2,
@@ -2926,7 +3273,7 @@ export class MaestroRunner {
       }
 
       case 'inputRandomEmail': {
-        const email = `qa_${randomAlphaNum(8).toLowerCase()}@example.com`;
+        const email = `qa_${randomAlphaNum(8, this.prngNext).toLowerCase()}@example.com`;
         await this.driver.inputText(email);
         return done({ details: { value: email } });
       }
@@ -2936,14 +3283,14 @@ export class MaestroRunner {
           (args && typeof args === 'object'
             ? coerceNumber((args as Record<string, unknown>).length)
             : coerceNumber(args)) ?? 8;
-        const val = randomDigits(Math.max(1, len));
+        const val = randomDigits(Math.max(1, len), this.prngNext);
         await this.driver.inputText(val);
         return done({ details: { value: val } });
       }
 
       case 'inputRandomPersonName': {
-        const first = SAMPLE_FIRST_NAMES[Math.floor(Math.random() * SAMPLE_FIRST_NAMES.length)]!;
-        const last = SAMPLE_LAST_NAMES[Math.floor(Math.random() * SAMPLE_LAST_NAMES.length)]!;
+        const first = SAMPLE_FIRST_NAMES[Math.floor(this.prngNext() * SAMPLE_FIRST_NAMES.length)]!;
+        const last = SAMPLE_LAST_NAMES[Math.floor(this.prngNext() * SAMPLE_LAST_NAMES.length)]!;
         const name = `${first} ${last}`;
         await this.driver.inputText(name);
         return done({ details: { value: name } });
@@ -2954,7 +3301,7 @@ export class MaestroRunner {
           (args && typeof args === 'object'
             ? coerceNumber((args as Record<string, unknown>).length)
             : coerceNumber(args)) ?? 8;
-        const val = randomAlphaNum(Math.max(1, len));
+        const val = randomAlphaNum(Math.max(1, len), this.prngNext);
         await this.driver.inputText(val);
         return done({ details: { value: val } });
       }
@@ -3278,6 +3625,9 @@ export class MaestroRunner {
             visited.push({ lat, lon });
           }
         }
+        if (this.driver.travel) {
+          await this.driver.travel(visited, speed);
+        }
         return done({ details: { waypointCount: visited.length, waypoints: visited } });
       }
 
@@ -3343,7 +3693,7 @@ export class MaestroRunner {
 
       case 'evalScript': {
         const scriptStr = typeof rawArgs === 'string' ? rawArgs : String(rawArgs ?? '');
-        executeMaestroScript(scriptStr, env, output, maestroCtx);
+        executeMaestroScript(scriptStr, env, output, maestroCtx, this.httpHandler);
         return done();
       }
 
@@ -3367,7 +3717,7 @@ export class MaestroRunner {
             ? normalizeStringRecord((args as Record<string, unknown>).env)
             : {};
         const scriptBody = fs.readFileSync(scriptPath, 'utf8');
-        executeMaestroScript(scriptBody, { ...env, ...extraEnv }, output, maestroCtx);
+        executeMaestroScript(scriptBody, { ...env, ...extraEnv }, output, maestroCtx, this.httpHandler);
         return done({ details: { file: scriptPath } });
       }
 
@@ -3589,11 +3939,70 @@ export class MaestroRunner {
         return done();
       }
 
+      case 'setPermissions': {
+        const rawPerms =
+          args && typeof args === 'object' && !Array.isArray(args)
+            ? ((args as Record<string, unknown>).permissions &&
+              typeof (args as Record<string, unknown>).permissions === 'object'
+                ? ((args as Record<string, unknown>).permissions as Record<string, unknown>)
+                : (args as Record<string, unknown>))
+            : null;
+        if (!rawPerms) {
+          throw new Error('Maestro.setPermissions requires a map of permissions (e.g. { camera: "allow" })');
+        }
+        const perms = normalizeStringRecord(rawPerms);
+        await this.driver.setPermissions?.(perms);
+        return done({ details: { permissions: perms } });
+      }
+
+      case 'setOrientation': {
+        const rawOri =
+          typeof args === 'string'
+            ? args
+            : args && typeof args === 'object'
+              ? String((args as Record<string, unknown>).orientation ?? '')
+              : '';
+        const norm = rawOri.trim().toLowerCase().replace(/_/g, '-');
+        const valid: readonly MaestroOrientation[] = [
+          'portrait',
+          'landscape',
+          'portrait-upside-down',
+          'landscape-left',
+          'landscape-right',
+        ];
+        if (!valid.includes(norm as MaestroOrientation)) {
+          throw new Error(
+            `Maestro.setOrientation: invalid orientation "${rawOri}". Expected portrait or landscape.`
+          );
+        }
+        const orientation = norm as MaestroOrientation;
+        await this.driver.setOrientation?.(orientation);
+        return done({ details: { orientation } });
+      }
+
       case 'setAirplaneMode':
       case 'toggleAirplaneMode': {
+        let enabled: boolean;
+        if (verb === 'toggleAirplaneMode') {
+          enabled = !this.airplaneModeState;
+        } else if (typeof args === 'boolean') {
+          enabled = args;
+        } else if (typeof args === 'string') {
+          enabled = args.trim().toLowerCase() === 'enabled' || args.trim().toLowerCase() === 'true';
+        } else if (args && typeof args === 'object') {
+          const v = (args as Record<string, unknown>).value ?? (args as Record<string, unknown>).enabled;
+          enabled = coerceBoolean(v) ?? String(v ?? '').toLowerCase() === 'enabled';
+        } else {
+          enabled = true;
+        }
+        this.airplaneModeState = enabled;
+        if (this.driver.setAirplaneMode) {
+          await this.driver.setAirplaneMode(enabled);
+          return done({ details: { enabled } });
+        }
         const caveat = `${verb} is not supported on iOS Simulator; continuing without changing network state`;
         warnings.push(caveat);
-        return done({ warning: caveat, details: { mode: args ?? 'toggle' } });
+        return done({ warning: caveat, details: { mode: args ?? 'toggle', enabled } });
       }
 
       case 'addMedia': {
@@ -3651,13 +4060,36 @@ export function formatMaestroJUnitXml(suiteResult: MaestroSuiteResult): string {
     const flowSec = (flow.durationMs / 1000).toFixed(3);
     const className = escapeXml(flow.filePath ? path.basename(flow.filePath) : flow.name);
     const testName = escapeXml(flow.name);
+    const telemetryLine = [
+      `steps=${flow.steps.length}`,
+      `attempts=${flow.attempts ?? 1}`,
+      `flaky=${flow.flaky ? 'true' : 'false'}`,
+      `avgStepMs=${flow.telemetry?.avgStepMs ?? 0}`,
+      `maxStepMs=${flow.telemetry?.maxStepMs ?? 0}`,
+      `runtimeErrors=${flow.runtimeErrors?.length ?? 0}`,
+    ].join(' ');
+    const safeOut = telemetryLine.replace(/\]\]>/g, ']]]]><![CDATA[>');
+    const errOut =
+      flow.runtimeErrors && flow.runtimeErrors.length > 0
+        ? flow.runtimeErrors.join('\n').replace(/\]\]>/g, ']]]]><![CDATA[>')
+        : null;
+
     if (flow.passed) {
-      lines.push(`    <testcase classname="${className}" name="${testName}" time="${flowSec}" />`);
+      lines.push(`    <testcase classname="${className}" name="${testName}" time="${flowSec}">`);
+      lines.push(`      <system-out><![CDATA[${safeOut}]]></system-out>`);
+      if (errOut) {
+        lines.push(`      <system-err><![CDATA[${errOut}]]></system-err>`);
+      }
+      lines.push(`    </testcase>`);
     } else {
       const msg = escapeXml(flow.error ?? 'Maestro flow failed');
       const details = (flow.error ?? 'Maestro flow failed').replace(/\]\]>/g, ']]]]><![CDATA[>');
       lines.push(`    <testcase classname="${className}" name="${testName}" time="${flowSec}">`);
       lines.push(`      <failure message="${msg}" type="MaestroFlowError"><![CDATA[${details}]]></failure>`);
+      lines.push(`      <system-out><![CDATA[${safeOut}]]></system-out>`);
+      if (errOut) {
+        lines.push(`      <system-err><![CDATA[${errOut}]]></system-err>`);
+      }
       lines.push(`    </testcase>`);
     }
   }

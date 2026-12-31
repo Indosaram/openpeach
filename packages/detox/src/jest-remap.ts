@@ -393,6 +393,7 @@ function createBridgeDriver() {
       index,
       atIndex: (i) => makeElement(matcher, i),
       tap: (pt) => rpc('element.tap', { ...ref, point: pt }),
+      tapAtPoint: (pt) => rpc('element.tapAtPoint', { ...ref, point: pt }),
       multiTap: (times) => rpc('element.multiTap', { ...ref, times }),
       longPress: (durationMs) => rpc('element.longPress', { ...ref, durationMs }),
       longPressAndDrag: (durationMs, startX, startY, targetEl, endX, endY) =>
@@ -414,6 +415,8 @@ function createBridgeDriver() {
         rpc('element.swipe', { ...ref, direction, speed, percentage }),
       pinch: (scale, speed, angle) => rpc('element.pinch', { ...ref, scale, speed, angle }),
       rotate: (radians, speed) => rpc('element.rotate', { ...ref, radians, speed }),
+      adjustSliderToPosition: (position) =>
+        rpc('element.adjustSliderToPosition', { ...ref, position }),
       takeScreenshot: (name) => rpc('element.takeScreenshot', { ...ref, name }),
       getAttributes: () => rpc('element.getAttributes', ref),
     };
@@ -514,10 +517,20 @@ function createBridgeDriver() {
     setLocation: (lat, lon) => rpc('device.setLocation', { lat, lon }),
     sendToHome: () => rpc('device.sendToHome', {}),
     setOrientation: (orientation) => rpc('device.setOrientation', { orientation }),
-    installApp: async () => {},
-    uninstallApp: async () => {},
-    shake: async () => {},
-    setURLBlacklist: async () => {},
+    installApp: () => rpc('device.installApp', {}),
+    uninstallApp: () => rpc('device.uninstallApp', {}),
+    shake: () => rpc('device.shake', {}),
+    setURLBlacklist: (urls) => rpc('device.setURLBlacklist', { urls: Array.isArray(urls) ? urls : [] }),
+    setStatusBar: (flags) => rpc('device.setStatusBar', { flags: flags || {} }),
+    resetStatusBar: () => rpc('device.resetStatusBar', {}),
+    setBiometricEnrollment: (enrolled) => rpc('device.setBiometricEnrollment', { enrolled: Boolean(enrolled) }),
+    matchFace: () => rpc('device.matchFace', {}),
+    unmatchFace: () => rpc('device.unmatchFace', {}),
+    matchFinger: () => rpc('device.matchFinger', {}),
+    unmatchFinger: () => rpc('device.unmatchFinger', {}),
+    sendUserNotification: (params) => rpc('device.sendUserNotification', params || {}),
+    disableSynchronization: () => rpc('device.disableSynchronization', {}),
+    enableSynchronization: () => rpc('device.enableSynchronization', {}),
   };
 
   return {

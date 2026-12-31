@@ -2,7 +2,9 @@
 
 #if defined(OPENPEACH_GRAPHITE_DAWN)
 
+#include "include/core/SkColorSpace.h"
 #include "include/core/SkSurface.h"
+#include "include/core/SkSurfaceProps.h"
 #include "include/gpu/graphite/Context.h"
 #include "include/gpu/graphite/ContextOptions.h"
 #include "include/gpu/graphite/Recorder.h"
@@ -49,8 +51,10 @@ class DawnGraphiteBackend final : public CompositorBackend {
         static_cast<int>(width),
         static_cast<int>(height),
         kRGBA_8888_SkColorType,
-        kPremul_SkAlphaType);
-    return SkSurfaces::RenderTarget(recorder_.get(), info);
+        kPremul_SkAlphaType,
+        SkColorSpace::MakeSRGB());
+    SkSurfaceProps props(0, kRGB_H_SkPixelGeometry);
+    return SkSurfaces::RenderTarget(recorder_.get(), info, skgpu::Mipmapped::kNo, &props);
   }
 
   void flush(SkSurface* /*surface*/) override {

@@ -1,20 +1,28 @@
 /**
- * @openpeach/android — Interactive React Native `.apk` Session Runner (`apk-rn-runner.ts`)
+ * @openpeach/android — Production Interactive React Native `.apk` Session Runner (`apk-rn-runner.ts`)
  *
  * Boots an Android `.apk` directly into an interactive OpenPeach `SceneNode` session:
  *   1. Uses `inspectApkBytes` / `extractApkZipEntries` (inheriting zip-slip, duplicate-entry,
  *      total uncompressed byte limit, and zip-bomb ratio enforcement).
  *   2. Detects `assets/index.android.bundle` and distinguishes plain JS bundles from
- *      Hermes bytecode (`.hbc` magic `c6 1f bc 03 c1 03 19 1f`), surfacing a structured
- *      diagnostic & interactive fallback scene instead of crashing on `.hbc`.
- *   3. Evaluates plain JS bundles inside a `node:vm` sandbox wired with OpenPeach RN
- *      primitives (`View`, `Text`, `Button`, `TouchableOpacity`, `TextInput`, `ScrollView`,
- *      `AppRegistry`, plus stateful `React.useState` / `createElement` hooks).
+ *      Hermes bytecode (`.hbc` magic `c6 1f bc 03 c1 03 19 1f`). When a compatible Meta
+ *      Hermes runtime (`hvm`/`hermes` or `openpeach-hermes-jsi-host`) is installed,
+ *      executes `.hbc` bundles via `packages/qa/src/hermes-vm.ts` to produce a live rendered
+ *      scene; otherwise surfaces a structured diagnostic scene with `openpeach setup` hint.
+ *   3. Evaluates plain JS bundles inside a security-hardened `node:vm` sandbox wired with
+ *      rich React Native primitives (`View`, `Text`, `ScrollView`, `FlatList`, `SectionList`,
+ *      `Image` resolving APK `res/`/`assets/` bytes, `Pressable`, `TouchableOpacity`,
+ *      `Button`, `TextInput`, `Switch`, `Modal`, `SafeAreaView`, `StyleSheet`, `Animated`,
+ *      `AppRegistry`, and stateful `React` hooks + Context).
  *   4. Computes real OpenPeach flexbox layout (`computeLayout`) and renders RGBA8888
- *      frames via `createApkCanvasStreamer` + OPCM v2.1 native Skia compositor.
+ *      frames via `createApkCanvasStreamer` + full OPCM v2.1 native Skia compositor.
  */
 
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import vm from 'node:vm';
 import {
   resolveDevicePreset,
@@ -23,17 +31,31 @@ import {
 } from '../../core/src/device-presets.ts';
 import {
   computeLayout,
+  type NodeStyle,
   type SceneNode,
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
 import {
+  convertFabricTreeToSceneInput,
+  findHermesJsiHost,
+  findHermesToolchain,
+  runHermesBytecode,
+  type FabricCommittedTree,
+  type HermesSceneNode,
+  type HermesScenePayload,
+} from '../../qa/src/hermes-vm.ts';
+import {
   createApkCanvasStreamer,
+  detectApkAssetMimeType,
   extractApkZipEntries,
   inspectApkBytes,
+  resolveApkAssetEntry,
   type ApkCanvasFrame,
+  type ApkZipEntry,
   type InspectedApk,
 } from './apk-loader.ts';
 import {
+  collectComposeNodeImages,
   encodeComposeOpcmV21Frame,
   renderComposeOpcmNative,
   type ComposeWasmNode,
@@ -47,6 +69,9 @@ import {
 export const HERMES_BYTECODE_MAGIC = new Uint8Array([
   0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f,
 ]);
+
+/** Minimum size of a real Meta Hermes `.hbc` file header (matching `hermes-vm.ts`). */
+const MIN_EXECUTABLE_HBC_BYTES = 48;
 
 export type RnApkBundleKind = 'plain-js' | 'hermes-bytecode' | 'none';
 
@@ -71,6 +96,8 @@ export interface RnApkMetadata {
   readonly bundleBytes: number;
   readonly registeredAppKeys: readonly string[];
   readonly hermesDiagnostic: HermesBytecodeDiagnostic | null;
+  readonly hermesExecuted: boolean;
+  readonly hermesRuntimeBin: string | null;
   readonly evalError: string | null;
   readonly dexFiles: readonly string[];
   readonly nativeAbis: readonly string[];
@@ -101,6 +128,14 @@ export interface BootRnApkOptions {
   readonly height?: number;
   readonly apkPath?: string;
   readonly evalTimeoutMs?: number;
+  /** Optional custom Meta Hermes binary override for `.hbc` execution. */
+  readonly hermesBin?: string;
+  /** Optional custom OpenPeach Hermes JSI host binary override for `.hbc` execution. */
+  readonly jsiHostBin?: string;
+  /** Execute `.hbc` bundles via `hermes-vm.ts` when a compatible runtime binary is installed (default: `true`). */
+  readonly executeHermes?: boolean;
+  /** Prefer `openpeach-hermes-jsi-host` over `hvm`/`hermes -b` when available (default: `true`). */
+  readonly preferJsiHost?: boolean;
 }
 
 export interface RnApkSession {
@@ -116,7 +151,7 @@ export interface RnApkSession {
 }
 
 // ============================================================================
-// Hermes Bytecode Detection
+// Hermes Bytecode Detection & `hermes-vm.ts` Bridge
 // ============================================================================
 
 export function isHermesBytecode(bytes: Uint8Array): boolean {
@@ -143,9 +178,247 @@ export function inspectHermesBytecodeDiagnostic(bytes: Uint8Array): HermesByteco
     magicHex,
     bytecodeVersion,
     sizeBytes: bytes.byteLength,
-    message: `Detected compiled Hermes bytecode (.hbc ${versionText}, ${bytes.byteLength} bytes) in assets/index.android.bundle. Direct JS VM execution requires a plain JavaScript bundle; running diagnostic fallback scene.`,
+    message: `Detected compiled Hermes bytecode (.hbc ${versionText}, ${bytes.byteLength} bytes) in assets/index.android.bundle. No compatible local Hermes runtime executed this bundle; running diagnostic fallback scene. Run \`openpeach setup\` to install a matching Hermes runtime.`,
     remediation:
-      'Rebuild the debug APK with `hermesEnabled=false` in android/gradle.properties or bundle with `react-native bundle --platform android --dev false` to enable interactive JS execution.',
+      'Run `openpeach setup` to install a compatible Meta Hermes runtime for .hbc execution, or rebuild the debug APK with `hermesEnabled=false` in android/gradle.properties.',
+  };
+}
+
+function convertHermesSceneNodeToSceneInput(node: HermesSceneNode): SceneNodeInput {
+  const style: NodeStyle = { ...(node.style ?? {}) };
+  const children = (node.children ?? []).map(convertHermesSceneNodeToSceneInput);
+  if (node.type === 'text') {
+    return {
+      type: 'Text',
+      testID: node.id,
+      text: node.text ?? '',
+      accessibilityRole: 'text',
+      accessibilityLabel: node.accessibilityLabel ?? node.text,
+      style: { color: '#111827', fontSize: 16, ...style },
+      children: [],
+    };
+  }
+  if (node.type === 'button') {
+    const btnChildren =
+      children.length > 0
+        ? children
+        : node.text
+          ? [
+              {
+                type: 'Text',
+                text: node.text,
+                style: { color: '#FFFFFF', fontSize: 16, fontWeight: '600' },
+                children: [],
+              },
+            ]
+          : [];
+    return {
+      type: 'Button',
+      testID: node.id,
+      text: node.text,
+      accessibilityRole: 'button',
+      accessibilityLabel: node.accessibilityLabel ?? node.text ?? 'Button',
+      style: {
+        backgroundColor: '#2563EB',
+        borderRadius: 8,
+        paddingVertical: 12,
+        paddingHorizontal: 16,
+        alignItems: 'center',
+        justifyContent: 'center',
+        ...style,
+      },
+      children: btnChildren,
+    };
+  }
+  if (node.type === 'input') {
+    return {
+      type: 'TextInput',
+      testID: node.id,
+      text: node.text ?? '',
+      placeholder: node.placeholder ?? '',
+      editable: true,
+      accessibilityRole: 'textbox',
+      accessibilityLabel: node.accessibilityLabel ?? node.placeholder ?? 'TextInput',
+      style: {
+        backgroundColor: '#F3F4F6',
+        borderRadius: 8,
+        paddingVertical: 10,
+        paddingHorizontal: 12,
+        fontSize: 16,
+        color: '#111827',
+        ...style,
+      },
+      children: [],
+    };
+  }
+  return {
+    type: node.type === 'scroll' ? 'ScrollView' : 'View',
+    testID: node.id,
+    accessibilityLabel: node.accessibilityLabel,
+    style: { flexDirection: 'column', ...style },
+    children,
+  };
+}
+
+interface HermesExecResult {
+  readonly executed: boolean;
+  readonly runtimeBin: string | null;
+  readonly sceneInput: SceneNodeInput | null;
+  readonly appKeys: string[];
+  readonly diagnosticOverride: string | null;
+}
+
+function wrapHermesRootScene(
+  viewport: { width: number; height: number },
+  child: SceneNodeInput
+): SceneNodeInput {
+  return {
+    type: 'View',
+    testID: 'apk-root',
+    style: {
+      width: viewport.width,
+      height: viewport.height,
+      backgroundColor: '#FFFFFF',
+      flexDirection: 'column',
+    },
+    children: [child],
+  };
+}
+
+/**
+ * Synchronously executes a real `.hbc` payload via installed Meta Hermes (`openpeach-hermes-jsi-host`
+ * or `hvm`/`hermes -b`, discovered via `packages/qa/src/hermes-vm.ts`) when a bytecode-version-matching
+ * runtime binary exists on the host.
+ */
+function tryExecuteHermesHbcSync(
+  hbcBytes: Uint8Array,
+  bytecodeVersion: number | null,
+  viewport: { width: number; height: number },
+  deviceId: DevicePresetId,
+  options: BootRnApkOptions
+): HermesExecResult {
+  if (options.executeHermes === false || hbcBytes.byteLength < MIN_EXECUTABLE_HBC_BYTES) {
+    return { executed: false, runtimeBin: null, sceneInput: null, appKeys: [], diagnosticOverride: null };
+  }
+
+  const targetVer = bytecodeVersion ?? undefined;
+  const jsiHost =
+    options.preferJsiHost !== false
+      ? findHermesJsiHost(targetVer, options.jsiHostBin)
+      : null;
+  const toolchain = findHermesToolchain(options.hermesBin, targetVer);
+
+  const matchingJsi = jsiHost && (targetVer === undefined || jsiHost.hbcVersion === targetVer)
+    ? jsiHost
+    : null;
+  const matchingTc =
+    toolchain && (targetVer === undefined || toolchain.hbcVersion === targetVer)
+      ? toolchain
+      : null;
+
+  if (!matchingJsi && !matchingTc) {
+    return {
+      executed: false,
+      runtimeBin: toolchain?.hermesBin ?? jsiHost?.binPath ?? null,
+      sceneInput: null,
+      appKeys: [],
+      diagnosticOverride: null,
+    };
+  }
+
+  const preset = resolveDevicePreset(deviceId);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-apk-hbc-'));
+  const tmpHbcPath = path.join(tmpDir, 'index.android.bundle');
+  const tmpTreePath = path.join(tmpDir, 'fabric-tree.json');
+  const timeoutMs = Math.max(2000, options.evalTimeoutMs ?? 15_000);
+
+  try {
+    fs.writeFileSync(tmpHbcPath, hbcBytes);
+
+    // 1. Prefer native Hermes JSI host if installed and version-matched
+    if (matchingJsi) {
+      const hostArgs = [
+        '--bundle',
+        tmpHbcPath,
+        '--platform',
+        'android',
+        '--width',
+        String(viewport.width),
+        '--height',
+        String(viewport.height),
+        '--scale',
+        String(preset.scale),
+        '--tree-out',
+        tmpTreePath,
+      ];
+      const proc = spawnSync(matchingJsi.binPath, hostArgs, {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+      });
+      if (!proc.error && proc.status === 0 && fs.existsSync(tmpTreePath)) {
+        try {
+          const fabricTree = JSON.parse(fs.readFileSync(tmpTreePath, 'utf8')) as FabricCommittedTree;
+          if (fabricTree && fabricTree.nodeCount > 0) {
+            const converted = convertFabricTreeToSceneInput(fabricTree, {
+              width: viewport.width,
+              height: viewport.height,
+              scale: preset.scale,
+              platform: 'android',
+              safeArea: preset.safeArea,
+              baseDir: tmpDir,
+            });
+            return {
+              executed: true,
+              runtimeBin: matchingJsi.binPath,
+              sceneInput: wrapHermesRootScene(viewport, converted),
+              appKeys: ['HermesFabricApp'],
+              diagnosticOverride: null,
+            };
+          }
+        } catch {
+          // Fall through to hvm/hermes if tree JSON could not be parsed
+        }
+      }
+    }
+
+    // 2. Fallback to Meta Hermes VM (`hvm` / `hermes -b`)
+    if (matchingTc) {
+      const bin = matchingTc.hvmBin ?? matchingTc.hermesBin;
+      const args = matchingTc.hvmBin ? [tmpHbcPath] : ['-b', tmpHbcPath];
+      const proc = spawnSync(bin, args, {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+      });
+      if (!proc.error && proc.status === 0) {
+        const marker = '__OPENPEACH_SCENE_JSON__:';
+        const line = (proc.stdout ?? '').split('\n').find((l) => l.startsWith(marker));
+        if (line) {
+          const payload = JSON.parse(line.slice(marker.length)) as HermesScenePayload;
+          if (payload?.root) {
+            const converted = convertHermesSceneNodeToSceneInput(payload.root);
+            return {
+              executed: true,
+              runtimeBin: bin,
+              sceneInput: wrapHermesRootScene(viewport, converted),
+              appKeys: payload.appKey ? [payload.appKey] : ['HermesApp'],
+              diagnosticOverride: null,
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // Cleanly fall back to structured diagnostic screen below
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  return {
+    executed: false,
+    runtimeBin: matchingJsi?.binPath ?? matchingTc?.hermesBin ?? null,
+    sceneInput: null,
+    appKeys: [],
+    diagnosticOverride: null,
   };
 }
 
@@ -215,21 +488,43 @@ function safeFormatValue(val: unknown): string {
   return '[Object]';
 }
 
+function unwrapAnimatedScalar(val: unknown): unknown {
+  if (val !== null && typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    if (obj.$$openpeachAnimated === true) {
+      if (typeof obj.__getValue === 'function') {
+        return (obj.__getValue as () => unknown)();
+      }
+      if (typeof obj._value === 'number') {
+        return obj._value + (typeof obj._offset === 'number' ? obj._offset : 0);
+      }
+    }
+  }
+  return val;
+}
+
 function createSandboxRuntime(
   viewport: { width: number; height: number },
-  metadata: { packageName: string | null; launchActivity: string | null }
+  metadata: {
+    packageName: string | null;
+    launchActivity: string | null;
+    safeArea: { top: number; bottom: number; left: number; right: number };
+    apkEntries: ReadonlyMap<string, ApkZipEntry>;
+  }
 ): SandboxRuntime {
   const registeredComponents = new Map<string, () => unknown>();
   const consoleLogs: string[] = [];
 
   // Per-component-path hook state store so useState / useReducer / useRef persist across re-renders
   const hookStore = new Map<string, unknown[]>();
+  const contextValues = new WeakMap<object, unknown[]>();
   let activeHookPath = 'root';
   let activeHookIndex = 0;
 
   // Track authentic host-constructed elements so spoofed guest objects cannot masquerade as SandboxElements
   const validElements = new WeakSet<object>();
   const elementHostChildren = new WeakMap<object, unknown[]>();
+  const validContextProviders = new WeakMap<object, object>();
 
   let makeGuestPair: (a: unknown, b: unknown) => [unknown, unknown] = (a, b) => [a, b];
   let makeGuestArray: (items: readonly unknown[], len: number) => unknown[] = (items) => [...items];
@@ -389,6 +684,35 @@ function createSandboxRuntime(
     // No-op in deterministic synchronous evaluation
   });
 
+  const createContext = guardHostFn(<T>(defaultValue: T) => {
+    const Provider = guardHostFn((props: Record<string, unknown>) => props?.children ?? null);
+    const ctx = Object.freeze(
+      nullProto({
+        _defaultValue: defaultValue,
+        Provider,
+      })
+    );
+    validContextProviders.set(Provider, ctx);
+    contextValues.set(ctx, [defaultValue]);
+    return ctx;
+  });
+
+  const useContext = guardHostFn(<T>(ctx: unknown): T => {
+    if (ctx && typeof ctx === 'object') {
+      const stack = contextValues.get(ctx);
+      if (stack && stack.length > 0) return stack[stack.length - 1] as T;
+      return (ctx as { _defaultValue?: T })._defaultValue as T;
+    }
+    return undefined as T;
+  });
+
+  const memo = guardHostFn(<T>(comp: T): T => comp);
+
+  const forwardRef = guardHostFn(
+    (render: (props: Record<string, unknown>, ref: unknown) => unknown) =>
+      guardHostFn((props: Record<string, unknown>) => render(props, props?.ref ?? null))
+  );
+
   const ReactApi = Object.freeze(
     nullProto({
       createElement,
@@ -399,19 +723,32 @@ function createSandboxRuntime(
       useMemo,
       useCallback,
       useEffect,
+      createContext,
+      useContext,
+      memo,
+      forwardRef,
     })
   );
 
   // Primitive component tokens
   const View = 'View';
-  const SafeAreaView = 'View';
+  const SafeAreaView = 'SafeAreaView';
   const Text = 'Text';
   const Button = 'Button';
   const TouchableOpacity = 'TouchableOpacity';
+  const TouchableHighlight = 'TouchableOpacity';
+  const TouchableWithoutFeedback = 'Pressable';
   const Pressable = 'Pressable';
   const TextInput = 'TextInput';
   const ScrollView = 'ScrollView';
+  const FlatList = 'FlatList';
+  const SectionList = 'SectionList';
   const Image = 'Image';
+  const Switch = 'Switch';
+  const Modal = 'Modal';
+  const ActivityIndicator = 'ActivityIndicator';
+  const StatusBar = 'StatusBar';
+  const KeyboardAvoidingView = 'View';
 
   function flattenStyleInternal(
     style: unknown,
@@ -431,7 +768,32 @@ function createSandboxRuntime(
       }
       return acc;
     }
-    if (typeof style === 'object') return sanitizePlainRecord(style);
+    if (typeof style === 'object') {
+      const raw = sanitizePlainRecord(style);
+      const out: Record<string, unknown> = Object.create(null);
+      for (const key of Object.keys(raw)) {
+        const val = raw[key];
+        if (key === 'transform' && Array.isArray(val)) {
+          for (let t = 0; t < val.length; t++) {
+            const entry = val[t];
+            if (!entry || typeof entry !== 'object') continue;
+            const rec = sanitizePlainRecord(entry);
+            for (const tk of Object.keys(rec)) {
+              const unwrapped = unwrapAnimatedScalar(rec[tk]);
+              if (typeof unwrapped === 'number' && Number.isFinite(unwrapped)) {
+                out[tk] = unwrapped;
+              } else if (tk === 'rotate' && typeof unwrapped === 'string') {
+                const deg = Number.parseFloat(unwrapped);
+                if (Number.isFinite(deg)) out.rotate = deg;
+              }
+            }
+          }
+        } else {
+          out[key] = unwrapAnimatedScalar(val);
+        }
+      }
+      return out;
+    }
     return Object.create(null);
   }
 
@@ -439,14 +801,18 @@ function createSandboxRuntime(
     flattenStyleInternal(style, 0, { count: 0 })
   );
 
+  const absoluteFillObject = Object.freeze(
+    nullProto({ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 })
+  );
+
   const StyleSheet = Object.freeze(
     nullProto({
       create: guardHostFn(<T extends Record<string, unknown>>(styles: T): T => styles),
       flatten: flattenStyle,
+      compose: guardHostFn((s1: unknown, s2: unknown) => makeGuestArray([s1, s2], 2)),
       hairlineWidth: 1,
-      absoluteFillObject: Object.freeze(
-        nullProto({ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 })
-      ),
+      absoluteFillObject,
+      absoluteFill: absoluteFillObject,
     })
   );
 
@@ -489,32 +855,6 @@ function createSandboxRuntime(
     })
   );
 
-  const ReactNativeApi = Object.freeze(
-    nullProto({
-      View,
-      SafeAreaView,
-      Text,
-      Button,
-      TouchableOpacity,
-      Pressable,
-      TextInput,
-      ScrollView,
-      Image,
-      StyleSheet,
-      Platform,
-      Dimensions,
-      AppRegistry,
-    })
-  );
-
-  const sandboxRequire = guardHostFn((modName: string): unknown => {
-    if (modName === 'react') return ReactApi;
-    if (modName === 'react-native') return ReactNativeApi;
-    throw makeGuestError(
-      `Module "${safeFormatValue(modName)}" is not available in the OpenPeach APK sandbox.`
-    );
-  });
-
   const logWithLevel = (level: string, args: unknown[]) => {
     if (consoleLogs.length >= MAX_CONSOLE_LOGS) return;
     const parts: string[] = [];
@@ -540,6 +880,17 @@ function createSandboxRuntime(
     })
   );
 
+  // Placeholder filled after guest-realm bootstrap constructs Animated safely inside VM realm
+  let ReactNativeApi: Record<string, unknown> = Object.create(null);
+
+  const sandboxRequire = guardHostFn((modName: string): unknown => {
+    if (modName === 'react') return ReactApi;
+    if (modName === 'react-native') return ReactNativeApi;
+    throw makeGuestError(
+      `Module "${safeFormatValue(modName)}" is not available in the OpenPeach APK sandbox.`
+    );
+  });
+
   const sandboxGlobal: Record<string, unknown> = nullProto({
     React: ReactApi,
     View,
@@ -547,10 +898,19 @@ function createSandboxRuntime(
     Text,
     Button,
     TouchableOpacity,
+    TouchableHighlight,
+    TouchableWithoutFeedback,
     Pressable,
     TextInput,
     ScrollView,
+    FlatList,
+    SectionList,
     Image,
+    Switch,
+    Modal,
+    ActivityIndicator,
+    StatusBar,
+    KeyboardAvoidingView,
     StyleSheet,
     Platform,
     Dimensions,
@@ -578,8 +938,8 @@ function createSandboxRuntime(
   });
 
   // Bind an unguessable lexical const inside the VM context (NOT on globalThis / not enumerable)
-  // so vm.Script.runInContext enforces { timeout } while keeping pendingCall non-reentrant and
-  // never returning host-realm objects into guest code.
+  // AND construct Animated strictly inside the guest realm so `new Animated.Value(0)` works
+  // without exposing any host-realm prototype or `Function` constructor.
   const invokeIdent = `__op_inv_${crypto.randomBytes(12).toString('hex')}__`;
   const bootstrapHelpers = new vm.Script(
     `const ${invokeIdent} = (() => {
@@ -593,10 +953,178 @@ function createSandboxRuntime(
       const GArray = Array;
       const GError = Error;
       ${invokeIdent}.bind(runPendingHost);
+
+      function lerpRange(input, inRange, outRange, extrapolate) {
+        if (!inRange || !outRange || inRange.length === 0 || outRange.length === 0) return input;
+        const n = Math.min(inRange.length, outRange.length);
+        if (n === 1) return outRange[0];
+        let seg = 0;
+        if (input <= inRange[0]) {
+          if (extrapolate === 'clamp') return outRange[0];
+          seg = 0;
+        } else if (input >= inRange[n - 1]) {
+          if (extrapolate === 'clamp') return outRange[n - 1];
+          seg = n - 2;
+        } else {
+          for (let i = 0; i < n - 1; i++) {
+            if (input >= inRange[i] && input <= inRange[i + 1]) { seg = i; break; }
+          }
+        }
+        const inMin = inRange[seg];
+        const inMax = inRange[seg + 1];
+        const t = inMax === inMin ? 0 : (input - inMin) / (inMax - inMin);
+        const o0 = outRange[seg];
+        const o1 = outRange[seg + 1];
+        if (typeof o0 === 'number' && typeof o1 === 'number') {
+          return o0 + (o1 - o0) * t;
+        }
+        return t < 0.5 ? o0 : o1;
+      }
+
+      class AnimatedValue {
+        constructor(initial) {
+          this.$$openpeachAnimated = true;
+          this._value = typeof initial === 'number' ? initial : 0;
+          this._offset = 0;
+          this._listeners = {};
+          this._nextListenerId = 1;
+        }
+        __getValue() { return this._value + this._offset; }
+        setValue(v) {
+          this._value = typeof v === 'number' ? v : 0;
+          const cur = this.__getValue();
+          for (const k of Object.keys(this._listeners)) {
+            try { this._listeners[k]({ value: cur }); } catch {}
+          }
+        }
+        setOffset(o) { this._offset = typeof o === 'number' ? o : 0; }
+        flattenOffset() { this._value += this._offset; this._offset = 0; }
+        extractOffset() { this._offset += this._value; this._value = 0; }
+        addListener(cb) {
+          const id = String(this._nextListenerId++);
+          if (typeof cb === 'function') this._listeners[id] = cb;
+          return id;
+        }
+        removeListener(id) { delete this._listeners[String(id)]; }
+        removeAllListeners() { this._listeners = {}; }
+        stopAnimation(cb) { if (typeof cb === 'function') cb(this.__getValue()); }
+        interpolate(config) {
+          const parent = this;
+          const cfg = config || {};
+          return {
+            $$openpeachAnimated: true,
+            __getValue() {
+              return lerpRange(parent.__getValue(), cfg.inputRange, cfg.outputRange, cfg.extrapolate || 'extend');
+            },
+          };
+        }
+      }
+
+      class AnimatedValueXY {
+        constructor(init) {
+          this.$$openpeachAnimated = true;
+          this.x = new AnimatedValue(init && typeof init.x === 'number' ? init.x : 0);
+          this.y = new AnimatedValue(init && typeof init.y === 'number' ? init.y : 0);
+        }
+        setValue(v) {
+          if (v && typeof v === 'object') {
+            if (typeof v.x === 'number') this.x.setValue(v.x);
+            if (typeof v.y === 'number') this.y.setValue(v.y);
+          }
+        }
+        __getValue() { return { x: this.x.__getValue(), y: this.y.__getValue() }; }
+        getLayout() { return { left: this.x, top: this.y }; }
+        getTranslateTransform() { return [{ translateX: this.x }, { translateY: this.y }]; }
+      }
+
+      function makeCompositeAnim(target, config) {
+        return {
+          start(cb) {
+            if (target && config && config.toValue !== undefined) {
+              if (typeof target.setValue === 'function') {
+                const tv = config.toValue;
+                target.setValue(tv && typeof tv.__getValue === 'function' ? tv.__getValue() : tv);
+              }
+            }
+            if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+          reset() {},
+        };
+      }
+
+      const Animated = Object.freeze({
+        Value: AnimatedValue,
+        ValueXY: AnimatedValueXY,
+        View: 'View',
+        Text: 'Text',
+        Image: 'Image',
+        ScrollView: 'ScrollView',
+        FlatList: 'FlatList',
+        createAnimatedComponent: (comp) => comp,
+        timing: makeCompositeAnim,
+        spring: makeCompositeAnim,
+        decay: makeCompositeAnim,
+        delay: () => ({ start(cb) { if (typeof cb === 'function') cb({ finished: true }); }, stop() {} }),
+        sequence: (anims) => ({
+          start(cb) {
+            if (Array.isArray(anims)) {
+              for (let i = 0; i < anims.length; i++) {
+                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
+              }
+            }
+            if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+        }),
+        parallel: (anims) => ({
+          start(cb) {
+            if (Array.isArray(anims)) {
+              for (let i = 0; i < anims.length; i++) {
+                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
+              }
+            }
+            if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+        }),
+        stagger: (_ms, anims) => ({
+          start(cb) {
+            if (Array.isArray(anims)) {
+              for (let i = 0; i < anims.length; i++) {
+                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
+              }
+            }
+            if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+        }),
+        loop: (anim) => ({
+          start(cb) {
+            if (anim && typeof anim.start === 'function') anim.start(cb);
+            else if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+        }),
+        add: (a, b) => ({
+          $$openpeachAnimated: true,
+          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) + (b && b.__getValue ? b.__getValue() : Number(b) || 0),
+        }),
+        subtract: (a, b) => ({
+          $$openpeachAnimated: true,
+          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) - (b && b.__getValue ? b.__getValue() : Number(b) || 0),
+        }),
+        multiply: (a, b) => ({
+          $$openpeachAnimated: true,
+          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) * (b && b.__getValue ? b.__getValue() : Number(b) || 0),
+        }),
+      });
+
       return {
         makePair: (a, b) => { const r = new GArray(2); r[0] = a; r[1] = b; return r; },
         makeArray: (items, len) => { const r = new GArray(len); for (let i = 0; i < len; i++) r[i] = items[i]; return r; },
         makeError: (msg) => new GError(typeof msg === 'string' ? msg : 'Sandbox error'),
+        Animated,
       };
     })`,
     { filename: 'openpeach-sandbox-bootstrap.js' }
@@ -604,6 +1132,7 @@ function createSandboxRuntime(
     makePair: (a: unknown, b: unknown) => [unknown, unknown];
     makeArray: (items: readonly unknown[], len: number) => unknown[];
     makeError: (msg: string) => unknown;
+    Animated: Record<string, unknown>;
   };
 
   const runPendingHost = guardHostFn(() => {
@@ -622,6 +1151,37 @@ function createSandboxRuntime(
   makeGuestPair = guestHelpers.makePair;
   makeGuestArray = guestHelpers.makeArray;
   makeGuestError = guestHelpers.makeError;
+
+  const Animated = guestHelpers.Animated;
+  sandboxGlobal.Animated = Animated;
+
+  ReactNativeApi = Object.freeze(
+    nullProto({
+      View,
+      SafeAreaView,
+      Text,
+      Button,
+      TouchableOpacity,
+      TouchableHighlight,
+      TouchableWithoutFeedback,
+      Pressable,
+      TextInput,
+      ScrollView,
+      FlatList,
+      SectionList,
+      Image,
+      Switch,
+      Modal,
+      ActivityIndicator,
+      StatusBar,
+      KeyboardAvoidingView,
+      StyleSheet,
+      Platform,
+      Dimensions,
+      AppRegistry,
+      Animated,
+    })
+  );
 
   const guardedInvokeScript = new vm.Script(`${invokeIdent}.run();`, {
     filename: 'openpeach-sandbox-invoke.js',
@@ -651,6 +1211,56 @@ function createSandboxRuntime(
       pendingResult = prevResult;
       pendingHostError = prevErr;
       hasPendingHostError = prevHasErr;
+    }
+  }
+
+  function renderOptionalComponentSlot(
+    slot: unknown,
+    slotPath: string,
+    scrollOffsets: Map<string, number>,
+    textOverrides: Map<string, string>,
+    depth: number,
+    counter: { count: number }
+  ): SceneNodeInput | null {
+    if (!slot) return null;
+    if (typeof slot === 'function') {
+      const el = createElement(slot as (props: Record<string, unknown>) => unknown, nullProto({}));
+      return toSceneNodeInput(el, slotPath, scrollOffsets, textOverrides, depth + 1, counter);
+    }
+    return toSceneNodeInput(slot, slotPath, scrollOffsets, textOverrides, depth + 1, counter);
+  }
+
+  function collectTextChildren(children: readonly unknown[], depth = 0): string {
+    if (depth > MAX_FLATTEN_DEPTH) return '';
+    const parts: string[] = [];
+    for (let i = 0; i < children.length; i++) {
+      const ch = children[i];
+      if (typeof ch === 'string' || typeof ch === 'number') {
+        parts.push(String(ch));
+      } else if (Array.isArray(ch)) {
+        parts.push(collectTextChildren(ch, depth + 1));
+      } else if (ch && typeof ch === 'object' && validElements.has(ch)) {
+        const el = ch as SandboxElement;
+        if (el.type === 'Text') {
+          const nested = elementHostChildren.get(ch) ?? [];
+          parts.push(collectTextChildren(nested, depth + 1));
+        }
+      }
+    }
+    return parts.join('');
+  }
+
+  function normalizeResizeMode(mode: unknown): 'cover' | 'contain' | 'fill' {
+    switch (mode) {
+      case 'contain':
+      case 'center':
+        return 'contain';
+      case 'stretch':
+      case 'fill':
+        return 'fill';
+      case 'cover':
+      default:
+        return 'cover';
     }
   }
 
@@ -707,13 +1317,35 @@ function createSandboxRuntime(
 
     // Function component element (only authentic host-constructed elements)
     if (isAuthenticElement && typeof candidate.type === 'function') {
+      const ctxObj = validContextProviders.get(candidate.type);
+      const safeProps: Record<string, unknown> =
+        candidate.props && typeof candidate.props === 'object'
+          ? (candidate.props as Record<string, unknown>)
+          : nullProto({});
+      if (ctxObj) {
+        const stack = contextValues.get(ctxObj) ?? [];
+        stack.push(safeProps.value);
+        contextValues.set(ctxObj, stack);
+        try {
+          const rendered = candidate.type(safeProps);
+          return toSceneNodeInput(
+            rendered,
+            `${pathKey}.ctx`,
+            scrollOffsets,
+            textOverrides,
+            depth + 1,
+            counter
+          );
+        } finally {
+          stack.pop();
+        }
+      }
+
       const prevPath = activeHookPath;
       const prevIdx = activeHookIndex;
       activeHookPath = pathKey;
       activeHookIndex = 0;
       try {
-        const safeProps =
-          candidate.props && typeof candidate.props === 'object' ? candidate.props : nullProto({});
         const rendered = candidate.type(safeProps);
         return toSceneNodeInput(
           rendered,
@@ -742,11 +1374,23 @@ function createSandboxRuntime(
         ? candidate.children
         : [];
 
-    const flatStyle = flattenStyleInternal(props.style, 0, { count: 0 });
+    if (rawType === 'StatusBar') return null;
+
+    if (rawType === 'Modal' && props.visible === false) {
+      return null;
+    }
+
+    const rawStyleProp =
+      rawType === 'Pressable' && typeof props.style === 'function'
+        ? (props.style as (state: Record<string, unknown>) => unknown)(nullProto({ pressed: false }))
+        : props.style;
+    const flatStyle = flattenStyleInternal(rawStyleProp, 0, { count: 0 });
     const testID = typeof props.testID === 'string' ? props.testID : undefined;
     const accessibilityLabel =
       typeof props.accessibilityLabel === 'string' ? props.accessibilityLabel : undefined;
-    const onPress = typeof props.onPress === 'function' ? (props.onPress as () => void) : undefined;
+    const disabled = props.disabled === true;
+    const onPress =
+      !disabled && typeof props.onPress === 'function' ? (props.onPress as () => void) : undefined;
     const onChangeText =
       typeof props.onChangeText === 'function'
         ? (props.onChangeText as (value: string) => void)
@@ -772,6 +1416,7 @@ function createSandboxRuntime(
           minHeight: 44,
           alignItems: 'center',
           justifyContent: 'center',
+          opacity: disabled ? 0.5 : 1,
           ...flatStyle,
         },
         children: [
@@ -781,6 +1426,87 @@ function createSandboxRuntime(
             style: { color: '#FFFFFF', fontSize: 16, fontWeight: '600' },
           },
         ],
+      };
+    }
+
+    if (rawType === 'Switch') {
+      const checked = Boolean(props.value);
+      const onValueChange =
+        !disabled && typeof props.onValueChange === 'function'
+          ? (props.onValueChange as (next: boolean) => void)
+          : undefined;
+      return {
+        type: 'Switch',
+        testID,
+        text: checked ? 'true' : 'false',
+        accessibilityRole: 'switch',
+        accessibilityLabel: accessibilityLabel ?? (checked ? 'On' : 'Off'),
+        props: { value: checked, checked, disabled },
+        onPress: onValueChange ? () => onValueChange(!checked) : undefined,
+        style: {
+          width: 52,
+          height: 32,
+          borderRadius: 16,
+          backgroundColor: checked ? '#2563EB' : '#CBD5E1',
+          opacity: disabled ? 0.5 : 1,
+          ...flatStyle,
+        },
+      };
+    }
+
+    if (rawType === 'ActivityIndicator') {
+      const color = typeof props.color === 'string' ? props.color : '#2563EB';
+      const sz = props.size === 'large' ? 36 : typeof props.size === 'number' ? props.size : 24;
+      return {
+        type: 'View',
+        testID,
+        accessibilityRole: 'progressbar',
+        accessibilityLabel: accessibilityLabel ?? 'Loading',
+        props: { animating: props.animating !== false },
+        style: {
+          width: sz,
+          height: sz,
+          borderRadius: sz / 2,
+          borderWidth: 3,
+          borderColor: color,
+          ...flatStyle,
+        },
+      };
+    }
+
+    if (rawType === 'Image') {
+      let sourceRef = '';
+      if (typeof props.source === 'string') {
+        sourceRef = props.source;
+      } else if (props.source && typeof props.source === 'object') {
+        const sObj = sanitizePlainRecord(props.source);
+        if (typeof sObj.uri === 'string') sourceRef = sObj.uri;
+        else if (typeof sObj.name === 'string') sourceRef = sObj.name;
+      }
+      const apkEntry = sourceRef ? resolveApkAssetEntry(metadata.apkEntries, sourceRef) : null;
+      const contentMode = normalizeResizeMode(props.resizeMode ?? flatStyle.resizeMode);
+      return {
+        type: 'Image',
+        testID,
+        imagePath: apkEntry ? apkEntry.name : sourceRef || undefined,
+        imageBytes: apkEntry ? apkEntry.data : undefined,
+        imageBase64: apkEntry ? Buffer.from(apkEntry.data).toString('base64') : undefined,
+        contentMode,
+        accessibilityRole: 'image',
+        accessibilityLabel,
+        props: apkEntry
+          ? {
+              resolvedApkAsset: apkEntry.name,
+              assetMimeType: detectApkAssetMimeType(apkEntry.data, apkEntry.name),
+            }
+          : sourceRef
+            ? { sourceUri: sourceRef }
+            : undefined,
+        style: {
+          width: 48,
+          height: 48,
+          ...flatStyle,
+        },
       };
     }
 
@@ -821,12 +1547,8 @@ function createSandboxRuntime(
       if (typeof props.text === 'string') {
         textParts.push(props.text);
       }
-      for (let i = 0; i < rawChildren.length; i++) {
-        const ch = rawChildren[i];
-        if (typeof ch === 'string' || typeof ch === 'number') {
-          textParts.push(String(ch));
-        }
-      }
+      const nested = collectTextChildren(rawChildren);
+      if (nested) textParts.push(nested);
       const textVal = textParts.join('');
       return {
         type: 'Text',
@@ -843,10 +1565,224 @@ function createSandboxRuntime(
       };
     }
 
+    if (rawType === 'FlatList') {
+      const scrollKey = testID ?? pathKey;
+      const offset = scrollOffsets.get(scrollKey) ?? 0;
+      const horizontal = props.horizontal === true;
+      const listChildren: SceneNodeInput[] = [];
+      const header = renderOptionalComponentSlot(
+        props.ListHeaderComponent,
+        `${pathKey}.hdr`,
+        scrollOffsets,
+        textOverrides,
+        depth,
+        counter
+      );
+      if (header) listChildren.push(header);
+
+      const data = Array.isArray(props.data) ? props.data : [];
+      const renderItem = typeof props.renderItem === 'function'
+        ? (props.renderItem as (info: Record<string, unknown>) => unknown)
+        : null;
+
+      if (data.length === 0) {
+        const empty = renderOptionalComponentSlot(
+          props.ListEmptyComponent,
+          `${pathKey}.empty`,
+          scrollOffsets,
+          textOverrides,
+          depth,
+          counter
+        );
+        if (empty) listChildren.push(empty);
+      } else if (renderItem) {
+        const itemCount = Math.min(data.length, MAX_NODE_COUNT);
+        for (let i = 0; i < itemCount; i++) {
+          if (i > 0 && props.ItemSeparatorComponent) {
+            const sep = renderOptionalComponentSlot(
+              props.ItemSeparatorComponent,
+              `${pathKey}.sep.${i}`,
+              scrollOffsets,
+              textOverrides,
+              depth,
+              counter
+            );
+            if (sep) listChildren.push(sep);
+          }
+          const rendered = renderItem(nullProto({ item: data[i], index: i }));
+          const mapped = toSceneNodeInput(
+            rendered,
+            `${pathKey}.item.${i}`,
+            scrollOffsets,
+            textOverrides,
+            depth + 1,
+            counter
+          );
+          if (mapped !== null) listChildren.push(mapped);
+        }
+      }
+
+      const footer = renderOptionalComponentSlot(
+        props.ListFooterComponent,
+        `${pathKey}.ftr`,
+        scrollOffsets,
+        textOverrides,
+        depth,
+        counter
+      );
+      if (footer) listChildren.push(footer);
+
+      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, { count: 0 });
+      return {
+        type: 'ScrollView',
+        testID,
+        accessibilityRole: 'list',
+        accessibilityLabel,
+        props: { __scrollKey: scrollKey, component: 'FlatList', horizontal, itemCount: data.length },
+        scrollOffset: offset,
+        onScroll,
+        style: {
+          flex: 1,
+          flexDirection: horizontal ? 'row' : 'column',
+          ...contentStyle,
+          ...flatStyle,
+        },
+        children: listChildren,
+      };
+    }
+
+    if (rawType === 'SectionList') {
+      const scrollKey = testID ?? pathKey;
+      const offset = scrollOffsets.get(scrollKey) ?? 0;
+      const listChildren: SceneNodeInput[] = [];
+      const header = renderOptionalComponentSlot(
+        props.ListHeaderComponent,
+        `${pathKey}.hdr`,
+        scrollOffsets,
+        textOverrides,
+        depth,
+        counter
+      );
+      if (header) listChildren.push(header);
+
+      const sections = Array.isArray(props.sections) ? props.sections : [];
+      const defaultRenderItem =
+        typeof props.renderItem === 'function'
+          ? (props.renderItem as (info: Record<string, unknown>) => unknown)
+          : null;
+      const renderSectionHeader =
+        typeof props.renderSectionHeader === 'function'
+          ? (props.renderSectionHeader as (info: Record<string, unknown>) => unknown)
+          : null;
+      const renderSectionFooter =
+        typeof props.renderSectionFooter === 'function'
+          ? (props.renderSectionFooter as (info: Record<string, unknown>) => unknown)
+          : null;
+
+      if (sections.length === 0) {
+        const empty = renderOptionalComponentSlot(
+          props.ListEmptyComponent,
+          `${pathKey}.empty`,
+          scrollOffsets,
+          textOverrides,
+          depth,
+          counter
+        );
+        if (empty) listChildren.push(empty);
+      } else {
+        const secLimit = Math.min(sections.length, MAX_NODE_COUNT);
+        for (let s = 0; s < secLimit; s++) {
+          const sec = sections[s];
+          if (!sec || typeof sec !== 'object') continue;
+          const secObj = sanitizePlainRecord(sec);
+          if (renderSectionHeader) {
+            const hdrEl = renderSectionHeader(nullProto({ section: secObj }));
+            const mappedHdr = toSceneNodeInput(
+              hdrEl,
+              `${pathKey}.sec.${s}.hdr`,
+              scrollOffsets,
+              textOverrides,
+              depth + 1,
+              counter
+            );
+            if (mappedHdr) listChildren.push(mappedHdr);
+          }
+          const secData = Array.isArray(secObj.data) ? secObj.data : [];
+          const itemFn =
+            typeof secObj.renderItem === 'function'
+              ? (secObj.renderItem as (info: Record<string, unknown>) => unknown)
+              : defaultRenderItem;
+          if (itemFn) {
+            const itemLimit = Math.min(secData.length, MAX_NODE_COUNT);
+            for (let i = 0; i < itemLimit; i++) {
+              const itemEl = itemFn(nullProto({ item: secData[i], index: i, section: secObj }));
+              const mappedItem = toSceneNodeInput(
+                itemEl,
+                `${pathKey}.sec.${s}.item.${i}`,
+                scrollOffsets,
+                textOverrides,
+                depth + 1,
+                counter
+              );
+              if (mappedItem) listChildren.push(mappedItem);
+            }
+          }
+          if (renderSectionFooter) {
+            const ftrEl = renderSectionFooter(nullProto({ section: secObj }));
+            const mappedFtr = toSceneNodeInput(
+              ftrEl,
+              `${pathKey}.sec.${s}.ftr`,
+              scrollOffsets,
+              textOverrides,
+              depth + 1,
+              counter
+            );
+            if (mappedFtr) listChildren.push(mappedFtr);
+          }
+        }
+      }
+
+      const footer = renderOptionalComponentSlot(
+        props.ListFooterComponent,
+        `${pathKey}.ftr`,
+        scrollOffsets,
+        textOverrides,
+        depth,
+        counter
+      );
+      if (footer) listChildren.push(footer);
+
+      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, { count: 0 });
+      return {
+        type: 'ScrollView',
+        testID,
+        accessibilityRole: 'list',
+        accessibilityLabel,
+        props: { __scrollKey: scrollKey, component: 'SectionList', sectionCount: sections.length },
+        scrollOffset: offset,
+        onScroll,
+        style: {
+          flex: 1,
+          flexDirection: 'column',
+          ...contentStyle,
+          ...flatStyle,
+        },
+        children: listChildren,
+      };
+    }
+
+    // Handle Pressable render-prop children: `children: ({ pressed }) => element`
+    const effectiveRawChildren: unknown[] =
+      rawType === 'Pressable' &&
+      rawChildren.length === 1 &&
+      typeof rawChildren[0] === 'function'
+        ? [(rawChildren[0] as (state: Record<string, unknown>) => unknown)(nullProto({ pressed: false }))]
+        : rawChildren;
+
     const mappedChildren: SceneNodeInput[] = [];
-    for (let idx = 0; idx < rawChildren.length; idx++) {
+    for (let idx = 0; idx < effectiveRawChildren.length; idx++) {
       const mapped = toSceneNodeInput(
-        rawChildren[idx],
+        effectiveRawChildren[idx],
         `${pathKey}.${idx}`,
         scrollOffsets,
         textOverrides,
@@ -859,16 +1795,64 @@ function createSandboxRuntime(
     if (rawType === 'ScrollView') {
       const scrollKey = testID ?? pathKey;
       const offset = scrollOffsets.get(scrollKey) ?? 0;
+      const horizontal = props.horizontal === true;
+      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, { count: 0 });
       return {
         type: 'ScrollView',
         testID,
-        props: { __scrollKey: scrollKey },
+        props: { __scrollKey: scrollKey, horizontal },
         accessibilityLabel,
         scrollOffset: offset,
         onScroll,
         style: {
           flex: 1,
+          flexDirection: horizontal ? 'row' : 'column',
+          ...contentStyle,
+          ...flatStyle,
+        },
+        children: mappedChildren,
+      };
+    }
+
+    if (rawType === 'Modal') {
+      const transparent = props.transparent === true;
+      return {
+        type: 'View',
+        testID,
+        overlayRole: 'modal',
+        trapsHitTest: true,
+        accessibilityRole: 'dialog',
+        accessibilityLabel,
+        props: {
+          component: 'Modal',
+          visible: true,
+          transparent,
+        },
+        style: {
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
           flexDirection: 'column',
+          backgroundColor: transparent ? 'rgba(0, 0, 0, 0.45)' : '#FFFFFF',
+          ...flatStyle,
+        },
+        children: mappedChildren,
+      };
+    }
+
+    if (rawType === 'SafeAreaView') {
+      return {
+        type: 'View',
+        testID,
+        accessibilityLabel,
+        props: { component: 'SafeAreaView' },
+        style: {
+          flex: 1,
+          flexDirection: 'column',
+          paddingTop: metadata.safeArea.top,
+          paddingBottom: metadata.safeArea.bottom,
           ...flatStyle,
         },
         children: mappedChildren,
@@ -891,6 +1875,7 @@ function createSandboxRuntime(
               paddingHorizontal: 14,
               borderRadius: 8,
               backgroundColor: '#1D4ED8',
+              ...(disabled ? { opacity: 0.5 } : {}),
             }
           : {}),
         ...flatStyle,
@@ -1042,28 +2027,59 @@ function parseCssColorToArgb(color: unknown): number {
   return 0;
 }
 
+function parseFontWeightNumber(fw: unknown): number {
+  if (typeof fw === 'number' && Number.isFinite(fw)) return fw;
+  if (typeof fw === 'string') {
+    if (fw === 'bold') return 700;
+    if (fw === 'normal') return 400;
+    const n = Number.parseFloat(fw);
+    if (Number.isFinite(n)) return n;
+  }
+  return 400;
+}
+
 function collectSceneComposeNodes(root: SceneNode): ComposeWasmNode[] {
   const out: ComposeWasmNode[] = [];
   let nextId = 1;
 
   const visit = (node: SceneNode) => {
     const bg = parseCssColorToArgb(node.style?.backgroundColor);
-    const fallbackColor =
-      bg !== 0
-        ? bg
-        : node.type === 'Text' && node.text
-          ? parseCssColorToArgb(node.style?.color) || 0xff111827
-          : 0;
+    const borderColor = parseCssColorToArgb(node.style?.borderColor);
+    const borderWidth = typeof node.style?.borderWidth === 'number' ? node.style.borderWidth : 0;
+    const cornerRadius = typeof node.style?.borderRadius === 'number' ? node.style.borderRadius : 0;
+    const opacity = typeof node.style?.opacity === 'number' ? node.style.opacity : 1;
+    const clipsToBounds = node.style?.overflow === 'hidden';
+    const isImage = node.type === 'Image' && (Boolean(node.imagePath) || Boolean(node.imageBytes));
+    const isText = node.type === 'Text' && typeof node.text === 'string' && node.text.length > 0;
+    const textColor = isText ? parseCssColorToArgb(node.style?.color) || 0xff111827 : 0;
 
-    if (node.modelRect.width > 0 && node.modelRect.height > 0 && (fallbackColor !== 0 || node.text)) {
+    if (
+      node.modelRect.width > 0 &&
+      node.modelRect.height > 0 &&
+      (bg !== 0 || isText || isImage || borderWidth > 0)
+    ) {
       out.push({
         id: nextId++,
         x: node.modelRect.x,
         y: node.modelRect.y,
         width: node.modelRect.width,
         height: node.modelRect.height,
-        argbColor: fallbackColor,
-        text: node.text ?? null,
+        argbColor: bg,
+        text: isText ? node.text! : null,
+        fontSize: typeof node.style?.fontSize === 'number' ? node.style.fontSize : 16,
+        fontWeight: parseFontWeightNumber(node.style?.fontWeight),
+        fontFamily: typeof node.style?.fontFamily === 'string' ? node.style.fontFamily : '',
+        textColor,
+        textAlign: node.style?.textAlign,
+        lineHeight: typeof node.style?.lineHeight === 'number' ? node.style.lineHeight : 0,
+        imageUri: isImage ? node.imagePath ?? null : null,
+        imageBytes: isImage ? node.imageBytes ?? null : null,
+        contentMode: isImage ? node.contentMode ?? 'cover' : undefined,
+        cornerRadius,
+        borderWidth,
+        borderColor,
+        opacity,
+        clipsToBounds,
       });
     }
     for (const child of node.children) {
@@ -1139,15 +2155,13 @@ function buildDiagnosticFallbackScene(
 }
 
 // ============================================================================
-// Public Entrypoint: bootRnApkSession
+// Public Entrypoints: bootRnApkSession & bootRnApkSessionAsync
 // ============================================================================
 
-/**
- * Boots an Android `.apk` buffer into an interactive OpenPeach React Native session.
- */
-export function bootRnApkSession(
+function createRnApkSessionInternal(
   apkBytes: Uint8Array,
-  options: BootRnApkOptions = {}
+  options: BootRnApkOptions,
+  precomputedHermes?: HermesExecResult | null
 ): RnApkSession {
   const apkPath = options.apkPath ?? 'app.apk';
   // Security-validated ZIP extraction + binary AXML/resources inspection
@@ -1164,6 +2178,10 @@ export function bootRnApkSession(
   const bundleEntry = entries.get('assets/index.android.bundle') ?? null;
   let bundleKind: RnApkBundleKind = 'none';
   let hermesDiagnostic: HermesBytecodeDiagnostic | null = null;
+  let hermesSceneInput: SceneNodeInput | null = null;
+  let hermesExecuted = false;
+  let hermesRuntimeBin: string | null = null;
+  let hermesAppKeys: string[] = [];
   let evalError: string | null = null;
 
   const scrollOffsets = new Map<string, number>();
@@ -1171,6 +2189,8 @@ export function bootRnApkSession(
   const runtime = createSandboxRuntime(viewport, {
     packageName: apk.manifest?.packageName ?? null,
     launchActivity: apk.manifest?.launchActivity ?? null,
+    safeArea: preset.safeArea,
+    apkEntries: entries,
   });
 
   const evalTimeoutMs = options.evalTimeoutMs ?? 2000;
@@ -1180,6 +2200,24 @@ export function bootRnApkSession(
     if (hbcDiag) {
       bundleKind = 'hermes-bytecode';
       hermesDiagnostic = hbcDiag;
+      const execRes =
+        precomputedHermes !== undefined
+          ? precomputedHermes
+          : tryExecuteHermesHbcSync(
+              bundleEntry.data,
+              hbcDiag.bytecodeVersion,
+              viewport,
+              deviceId,
+              options
+            );
+      if (execRes?.executed && execRes.sceneInput) {
+        hermesExecuted = true;
+        hermesRuntimeBin = execRes.runtimeBin;
+        hermesSceneInput = execRes.sceneInput;
+        hermesAppKeys = execRes.appKeys;
+      } else if (execRes?.runtimeBin) {
+        hermesRuntimeBin = execRes.runtimeBin;
+      }
     } else {
       bundleKind = 'plain-js';
       const jsSource = new TextDecoder('utf-8').decode(bundleEntry.data);
@@ -1193,7 +2231,9 @@ export function bootRnApkSession(
 
   const computeCurrentScene = (): SceneNode => {
     let rootInput: SceneNodeInput;
-    if (hermesDiagnostic) {
+    if (hermesSceneInput) {
+      rootInput = hermesSceneInput;
+    } else if (hermesDiagnostic) {
       rootInput = buildDiagnosticFallbackScene(
         viewport,
         apk,
@@ -1373,13 +2413,16 @@ export function bootRnApkSession(
     renderFrame(): RnApkRenderedFrame {
       const frame = streamer.stepFrame();
       const composeNodes = collectSceneComposeNodes(currentScene);
+      const images = collectComposeNodeImages(composeNodes);
       const opcmBytes = encodeComposeOpcmV21Frame(
         frame.frameNumber,
         viewport.width,
         viewport.height,
         composeNodes
       );
-      const rendered = renderComposeOpcmNative(opcmBytes, viewport.width, viewport.height);
+      const rendered = renderComposeOpcmNative(opcmBytes, viewport.width, viewport.height, {
+        images,
+      });
       return {
         frame,
         width: rendered.width,
@@ -1392,6 +2435,7 @@ export function bootRnApkSession(
     },
 
     getMetadata(): RnApkMetadata {
+      const jsKeys = Array.from(runtime.registeredComponents.keys());
       return {
         apkPath: apk.apkPath,
         packageName: apk.manifest?.packageName ?? null,
@@ -1402,8 +2446,10 @@ export function bootRnApkSession(
         bundleKind,
         bundlePath: apk.reactNativeBundlePath,
         bundleBytes: apk.reactNativeBundleBytes,
-        registeredAppKeys: Array.from(runtime.registeredComponents.keys()),
+        registeredAppKeys: jsKeys.length > 0 ? jsKeys : hermesAppKeys,
         hermesDiagnostic,
+        hermesExecuted,
+        hermesRuntimeBin,
         evalError,
         dexFiles: [...apk.dexFiles],
         nativeAbis: [...apk.nativeAbis],
@@ -1420,4 +2466,129 @@ export function bootRnApkSession(
       streamer.stop();
     },
   };
+}
+
+/**
+ * Boots an Android `.apk` buffer into an interactive OpenPeach React Native session.
+ * Executes `.hbc` bundles via installed Meta Hermes when available, or falls back to
+ * the structured diagnostic screen with `openpeach setup` hint.
+ */
+export function bootRnApkSession(
+  apkBytes: Uint8Array,
+  options: BootRnApkOptions = {}
+): RnApkSession {
+  return createRnApkSessionInternal(apkBytes, options, undefined);
+}
+
+/**
+ * Async variant of `bootRnApkSession` that runs `runHermesBytecode` from
+ * `packages/qa/src/hermes-vm.ts` (including full JSI host / Fabric tree conversion
+ * and `hvm`/`hermes -b` execution) when an APK contains a `.hbc` bundle.
+ */
+export async function bootRnApkSessionAsync(
+  apkBytes: Uint8Array,
+  options: BootRnApkOptions = {}
+): Promise<RnApkSession> {
+  const entries = extractApkZipEntries(apkBytes);
+  const bundleEntry = entries.get('assets/index.android.bundle') ?? null;
+  if (
+    !bundleEntry ||
+    options.executeHermes === false ||
+    bundleEntry.data.byteLength < MIN_EXECUTABLE_HBC_BYTES ||
+    !isHermesBytecode(bundleEntry.data)
+  ) {
+    return createRnApkSessionInternal(apkBytes, options, undefined);
+  }
+
+  const hbcDiag = inspectHermesBytecodeDiagnostic(bundleEntry.data);
+  const deviceId = resolveAndroidDeviceId(options.device);
+  const preset = resolveDevicePreset(deviceId);
+  const viewport = {
+    width: Math.max(1, Math.round(options.width ?? preset.width)),
+    height: Math.max(1, Math.round(options.height ?? preset.height)),
+  };
+
+  const targetVer = hbcDiag?.bytecodeVersion ?? undefined;
+  const jsiHost =
+    options.preferJsiHost !== false ? findHermesJsiHost(targetVer, options.jsiHostBin) : null;
+  const matchingJsi = jsiHost && (targetVer === undefined || jsiHost.hbcVersion === targetVer)
+    ? jsiHost
+    : null;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-apk-hbc-async-'));
+  const tmpHbcPath = path.join(tmpDir, 'index.android.bundle');
+  let precomputed: HermesExecResult = {
+    executed: false,
+    runtimeBin: null,
+    sceneInput: null,
+    appKeys: [],
+    diagnosticOverride: null,
+  };
+
+  try {
+    fs.writeFileSync(tmpHbcPath, bundleEntry.data);
+
+    if (matchingJsi) {
+      const jsiRes = await runHermesBytecode({
+        hbcPath: tmpHbcPath,
+        platform: 'android',
+        device: deviceId,
+        viewport,
+        useJsiHost: true,
+        jsiHostBin: matchingJsi.binPath,
+        timeoutMs: Math.max(2000, options.evalTimeoutMs ?? 15_000),
+      });
+      if (jsiRes.fabricTree && jsiRes.fabricTree.nodeCount > 0) {
+        const converted = convertFabricTreeToSceneInput(jsiRes.fabricTree, {
+          width: viewport.width,
+          height: viewport.height,
+          scale: preset.scale,
+          platform: 'android',
+          safeArea: preset.safeArea,
+          baseDir: tmpDir,
+        });
+        precomputed = {
+          executed: true,
+          runtimeBin: jsiRes.hermesBin,
+          sceneInput: wrapHermesRootScene(viewport, converted),
+          appKeys: jsiRes.jsiReport?.registeredAppKeys?.length
+            ? jsiRes.jsiReport.registeredAppKeys
+            : ['HermesFabricApp'],
+          diagnosticOverride: null,
+        };
+      }
+    }
+
+    if (!precomputed.executed) {
+      const vmRes = await runHermesBytecode({
+        hbcPath: tmpHbcPath,
+        platform: 'android',
+        device: deviceId,
+        viewport,
+        hermesBin: options.hermesBin,
+        timeoutMs: Math.max(2000, options.evalTimeoutMs ?? 15_000),
+      });
+      if (vmRes.success && vmRes.scene?.root) {
+        precomputed = {
+          executed: true,
+          runtimeBin: vmRes.hermesBin,
+          sceneInput: wrapHermesRootScene(
+            viewport,
+            convertHermesSceneNodeToSceneInput(vmRes.scene.root)
+          ),
+          appKeys: vmRes.scene.appKey ? [vmRes.scene.appKey] : ['HermesApp'],
+          diagnosticOverride: null,
+        };
+      } else if (vmRes.hermesBin) {
+        precomputed = {
+          ...precomputed,
+          runtimeBin: vmRes.hermesBin,
+        };
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  return createRnApkSessionInternal(apkBytes, options, precomputed);
 }

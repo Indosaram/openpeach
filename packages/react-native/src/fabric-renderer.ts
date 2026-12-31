@@ -40,12 +40,14 @@ import { setAnimationFrameBatcher } from './runtime/animated-driver.ts';
 import { isReanimatedStyleHandle } from './runtime/reanimated.ts';
 import {
   DEFAULT_SAFE_AREA_INSETS,
+  Dimensions,
   SafeAreaInsetsContext,
   setWindowDimensions,
   StyleSheet,
   type SceneNode,
   type WindowMetrics,
 } from './index.ts';
+import { globalVirtualKeyboardController } from '../../core/src/virtual-keyboard.ts';
 
 // ============================================================================
 // Upstream ReactFabric Resolution
@@ -336,11 +338,15 @@ function enrichSceneNodeWithFabricNode(
   if (typeof rawProps.accessibilityRole === 'string' && !sceneNode.accessibilityRole) {
     sceneNode.accessibilityRole = rawProps.accessibilityRole;
   }
-  if (typeof rawProps.onPress === 'function' && !sceneNode.onPress) {
+  if (typeof rawProps.onPress === 'function') {
     sceneNode.onPress = rawProps.onPress as () => void;
+  } else if (sceneNode.onPress) {
+    delete sceneNode.onPress;
   }
-  if (typeof rawProps.onChangeText === 'function' && !sceneNode.onChangeText) {
+  if (typeof rawProps.onChangeText === 'function') {
     sceneNode.onChangeText = rawProps.onChangeText as (text: string) => void;
+  } else if (sceneNode.onChangeText) {
+    delete sceneNode.onChangeText;
   }
   if (
     fabricNode.viewName === 'RCTSinglelineTextInputView' ||
@@ -356,6 +362,24 @@ function enrichSceneNodeWithFabricNode(
       if (valueStr !== '' || sceneNode.text === undefined) {
         sceneNode.text = valueStr;
       }
+    }
+    if (typeof rawProps.editable === 'boolean') {
+      (sceneNode as { editable?: boolean }).editable = rawProps.editable;
+    }
+    if (typeof props.focused === 'boolean') {
+      (sceneNode as { focused?: boolean }).focused = props.focused;
+    }
+    if (typeof rawProps.selectionStart === 'number') {
+      (sceneNode as { selectionStart?: number }).selectionStart = rawProps.selectionStart;
+    }
+    if (typeof rawProps.selectionEnd === 'number') {
+      (sceneNode as { selectionEnd?: number }).selectionEnd = rawProps.selectionEnd;
+    }
+    if (typeof rawProps.secureTextEntry === 'boolean') {
+      (sceneNode as { secureTextEntry?: boolean }).secureTextEntry = rawProps.secureTextEntry;
+    }
+    if (typeof rawProps.multiline === 'boolean') {
+      (sceneNode as { multiline?: boolean }).multiline = rawProps.multiline;
     }
     // On iOS RCTSinglelineTextInputView, non-string `value` (e.g. numeric 0) or empty value
     // renders `placeholder` in `placeholderTextColor` while preserving `sceneNode.text`.
@@ -384,14 +408,20 @@ function enrichSceneNodeWithFabricNode(
       }
     }
   }
-  if (typeof rawProps.onValueChange === 'function' && !(sceneNode as { onValueChange?: unknown }).onValueChange) {
+  if (typeof rawProps.onValueChange === 'function') {
     (sceneNode as { onValueChange?: unknown }).onValueChange = rawProps.onValueChange;
+  } else if ((sceneNode as { onValueChange?: unknown }).onValueChange) {
+    delete (sceneNode as { onValueChange?: unknown }).onValueChange;
   }
-  if (typeof rawProps.disabled === 'boolean' && sceneNode.disabled === undefined) {
+  if (typeof rawProps.disabled === 'boolean') {
     sceneNode.disabled = rawProps.disabled;
+  } else if (sceneNode.disabled !== undefined) {
+    delete sceneNode.disabled;
   }
-  if (rawProps.gesture && !(sceneNode as { gesture?: unknown }).gesture) {
+  if (rawProps.gesture) {
     (sceneNode as { gesture?: unknown }).gesture = rawProps.gesture;
+  } else if ((sceneNode as { gesture?: unknown }).gesture) {
+    delete (sceneNode as { gesture?: unknown }).gesture;
   }
   if (props.vectorDrawList && typeof props.vectorDrawList === 'object') {
     (sceneNode as { vectorDrawList?: unknown }).vectorDrawList = props.vectorDrawList;
@@ -399,6 +429,27 @@ function enrichSceneNodeWithFabricNode(
       ...(sceneNode.props ?? {}),
       vectorDrawList: props.vectorDrawList as NonNullable<SceneNode['props']>['vectorDrawList'],
     };
+  }
+  if (rawProps.keyboardAvoiding && typeof rawProps.keyboardAvoiding === 'object') {
+    sceneNode.props = {
+      ...(sceneNode.props ?? {}),
+      keyboardAvoiding: rawProps.keyboardAvoiding as NonNullable<SceneNode['props']>['keyboardAvoiding'],
+    };
+  }
+  if (rawProps.mapRegion && typeof rawProps.mapRegion === 'object') {
+    (sceneNode as { mapRegion?: unknown }).mapRegion = rawProps.mapRegion;
+  }
+  if (rawProps.webViewSource && typeof rawProps.webViewSource === 'object') {
+    (sceneNode as { webViewSource?: unknown }).webViewSource = rawProps.webViewSource;
+  }
+  if (rawProps.webViewState && typeof rawProps.webViewState === 'object') {
+    (sceneNode as { webViewState?: unknown }).webViewState = rawProps.webViewState;
+  }
+  if (rawProps.maskedView === true) {
+    (sceneNode as { maskedView?: boolean }).maskedView = true;
+  }
+  if (rawProps.linearGradient && typeof rawProps.linearGradient === 'object' && sceneNode.style) {
+    (sceneNode.style as Record<string, unknown>).linearGradient = rawProps.linearGradient;
   }
   const isImageView =
     fabricNode.viewName === 'RCTImageView' ||
@@ -639,11 +690,52 @@ export class ReactFabricHostComponent {
   }
 
   focus(): void {
+    const evTarget = this.nodeHandle.eventTarget as Partial<FabricEventTargetRecord> | undefined;
+    const rawProps = evTarget?.props ?? this.nodeHandle.props;
+    if (rawProps?.editable === false) return;
     this.ui.dispatchCommand(this.nodeHandle, 'focus', []);
+    (this.nodeHandle.props as Record<string, unknown>).focused = true;
+    const win = Dimensions.get('window');
+    globalVirtualKeyboardController.notifyShow(win.width, win.height, () => {
+      this.blur();
+    });
+    const onFocus = rawProps?.onFocus;
+    if (typeof onFocus === 'function') {
+      const textVal =
+        typeof rawProps?.value === 'string'
+          ? rawProps.value
+          : typeof rawProps?.defaultValue === 'string'
+            ? rawProps.defaultValue
+            : '';
+      flushFabricSync(() => {
+        (onFocus as (e: unknown) => void)({
+          nativeEvent: { target: this._nativeTag, text: textVal },
+        });
+      });
+    }
   }
 
   blur(): void {
+    const evTarget = this.nodeHandle.eventTarget as Partial<FabricEventTargetRecord> | undefined;
+    const rawProps = evTarget?.props ?? this.nodeHandle.props;
     this.ui.dispatchCommand(this.nodeHandle, 'blur', []);
+    (this.nodeHandle.props as Record<string, unknown>).focused = false;
+    const win = Dimensions.get('window');
+    globalVirtualKeyboardController.notifyHide(win.width, win.height);
+    const onBlur = rawProps?.onBlur;
+    if (typeof onBlur === 'function') {
+      const textVal =
+        typeof rawProps?.value === 'string'
+          ? rawProps.value
+          : typeof rawProps?.defaultValue === 'string'
+            ? rawProps.defaultValue
+            : '';
+      flushFabricSync(() => {
+        (onBlur as (e: unknown) => void)({
+          nativeEvent: { target: this._nativeTag, text: textVal },
+        });
+      });
+    }
   }
 
   setNativeProps(nativeProps: Record<string, unknown>): void {
@@ -709,7 +801,7 @@ const FABRIC_EVENT_TO_PROP: Readonly<Record<string, string>> = {
   onValueChange: 'onValueChange',
 };
 
-function normalizeHostViewName(type: string): string {
+function normalizeHostViewName(type: string, props?: Record<string, unknown>): string {
   switch (type) {
     case 'View':
     case 'TouchableOpacity':
@@ -723,7 +815,9 @@ function normalizeHostViewName(type: string): string {
     case 'Image':
       return 'RCTImageView';
     case 'TextInput':
-      return 'RCTSinglelineTextInputView';
+      return props?.multiline === true
+        ? 'RCTMultilineTextInputView'
+        : 'RCTSinglelineTextInputView';
     case 'SafeAreaView':
       return 'RNCSafeAreaView';
     default:
@@ -864,7 +958,7 @@ const fabricHostConfig: Record<string, unknown> = {
     rootContainer: FabricContainer,
   ): FabricHostInstance {
     const reactTag = allocateFabricReactTag();
-    const viewName = normalizeHostViewName(type);
+    const viewName = normalizeHostViewName(type, props);
     const normalizedProps = normalizeHostProps(type, props);
     const eventTarget: FabricEventTargetRecord = {
       reactTag,
