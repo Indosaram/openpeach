@@ -73,7 +73,9 @@ jobs:
           for f in \
             native/shader-compiler/target/release/libopenpeach_shader_compiler.{a,rlib,so,dylib} \
             native/arm64-wasm/target/release/libopenpeach_arm64_wasm.{a,rlib,so,dylib}; do
-            cp "$f" dist-rust-crates/
+            if [ -f "$f" ]; then
+              cp "$f" dist-rust-crates/
+            fi
           done
           ls -la dist-rust-crates
 

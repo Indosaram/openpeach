@@ -346,11 +346,11 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
       dynamicTypeScale: 1.5,
     });
 
-    // React Native setter also clamps safely
-    expect(setDynamicTypeScale(0.2)).toBe(0.85);
-    expect(getDynamicTypeScale()).toBe(0.85);
-    expect(setDynamicTypeScale(3.5)).toBe(1.5);
-    expect(getDynamicTypeScale()).toBe(1.5);
+    // React Native setter clamps safely to iOS AX5 Dynamic Type bounds [0.82, 3.1]
+    expect(setDynamicTypeScale(0.2)).toBe(0.82);
+    expect(getDynamicTypeScale()).toBe(0.82);
+    expect(setDynamicTypeScale(3.5)).toBe(3.1);
+    expect(getDynamicTypeScale()).toBe(3.1);
     expect(setDynamicTypeScale(Number.NaN)).toBe(1.0);
     expect(getDynamicTypeScale()).toBe(1.0);
   });
@@ -383,9 +383,18 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
           RNText as any,
           {
             testID: 'rn-theme-label',
-            style: { color: tokens.label, fontSize: scaleFontSize(16, dtScale) },
+            style: { color: tokens.label, fontSize: 16 },
           },
           `Scheme: ${scheme}`
+        ),
+        React.createElement(
+          RNText as any,
+          {
+            testID: 'rn-theme-manual-label',
+            allowFontScaling: false,
+            style: { color: tokens.label, fontSize: scaleFontSize(16, dtScale) },
+          },
+          `Manual: ${dtScale}`
         )
       );
     }
@@ -418,6 +427,8 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
       const label = findByTestId(layoutRootTree(), 'rn-theme-label');
       expect(['#FFFFFF', 'rgba(255, 255, 255, 1)']).toContain(label?.style?.color ?? '');
       expect(label?.style?.fontSize).toBeCloseTo(20.8, 1);
+      const manualLabel = findByTestId(layoutRootTree(), 'rn-theme-manual-label');
+      expect(manualLabel?.style?.fontSize).toBeCloseTo(20.8, 1);
 
       expect(observedEvents.length).toBeGreaterThanOrEqual(2);
       expect(observedEvents[observedEvents.length - 1]).toEqual({

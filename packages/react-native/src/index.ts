@@ -408,6 +408,7 @@ export function Text(
         const scaled = applyDynamicTypeToStyle(flat, tp.allowFontScaling, tp.maxFontSizeMultiplier);
         return React.createElement('Text', {
           ...(tp as Record<string, unknown>),
+          allowFontScaling: false,
           style: scaled,
         }) as unknown as SceneNode;
       }
@@ -428,18 +429,21 @@ export function Text(
       color: '#000000',
       ...resolveStyle(maybeProps?.style),
     };
+    const scaledStyle = applyDynamicTypeToStyle(
+      baseStyle,
+      maybeProps?.allowFontScaling,
+      maybeProps?.maxFontSizeMultiplier,
+    );
+    const alreadyScaled = activeDynamicTypeScale !== 1 && maybeProps?.allowFontScaling !== false;
     return {
       type: 'Text',
       key: maybeProps?.key,
       testID: maybeProps?.testID,
       text: textValue,
+      ...(alreadyScaled || maybeProps?.allowFontScaling === false ? { allowFontScaling: false } : {}),
       accessibilityRole: maybeProps?.accessibilityRole ?? 'text',
       accessibilityLabel: maybeProps?.accessibilityLabel ?? textValue,
-      style: applyDynamicTypeToStyle(
-        baseStyle,
-        maybeProps?.allowFontScaling,
-        maybeProps?.maxFontSizeMultiplier,
-      ),
+      style: scaledStyle,
       children: [],
     };
   }
@@ -458,14 +462,22 @@ export function Text(
     ...resolveStyle(props.style),
   };
 
+  const scaledStyle = applyDynamicTypeToStyle(
+    baseStyle,
+    props.allowFontScaling,
+    props.maxFontSizeMultiplier,
+  );
+  const alreadyScaled = activeDynamicTypeScale !== 1 && props.allowFontScaling !== false;
+
   return {
     type: 'Text',
     key: props.key,
     testID: props.testID,
     text: textValue,
+    ...(alreadyScaled || props.allowFontScaling === false ? { allowFontScaling: false } : {}),
     accessibilityRole: props.accessibilityRole ?? 'text',
     accessibilityLabel: props.accessibilityLabel ?? textValue,
-    style: applyDynamicTypeToStyle(baseStyle, props.allowFontScaling, props.maxFontSizeMultiplier),
+    style: scaledStyle,
     children: [],
   };
 }
@@ -782,8 +794,10 @@ export function TextInput(props: TextInputProps = {}): SceneNode {
     const displayValue =
       secureTextEntry && clampedValue.length > 0 ? '•'.repeat(clampedValue.length) : clampedValue;
 
+    const alreadyScaled = activeDynamicTypeScale !== 1 && props.allowFontScaling !== false;
     const hostProps: Record<string, unknown> = {
       ...(props as Record<string, unknown>),
+      ...(alreadyScaled ? { allowFontScaling: false } : {}),
       editable,
       multiline,
       secureTextEntry,
@@ -846,12 +860,14 @@ export function TextInput(props: TextInputProps = {}): SceneNode {
       ? (next: string) => props.onChangeText!(clampTextLength(String(next ?? ''), props.maxLength))
       : undefined;
 
+  const alreadyScaled = activeDynamicTypeScale !== 1 && props.allowFontScaling !== false;
   return {
     type: 'TextInput',
     key: props.key,
     testID: props.testID,
     text: value,
     placeholder: props.placeholder ?? '',
+    ...(alreadyScaled || props.allowFontScaling === false ? { allowFontScaling: false } : {}),
     editable,
     selectionStart: sel.start,
     selectionEnd: sel.end,
