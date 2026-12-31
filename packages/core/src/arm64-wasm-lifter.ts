@@ -144,7 +144,7 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
         : { op: 'stp', rt: rd, rt2, rn, offset: imm7 * stride, stride, mode };
     }
   }
-  // LDR / STR unsigned offset (8/16/32/64-bit, including LDRSW/LDRSB/LDRSH)
+  // LDR / STR unsigned offset (8/16/32/64-bit, including LDRSW/LDRSB/LDRSH; PRFM is hint nop)
   if (((u >>> 24) & 0x3f) === 0b111001) {
     const size = (u >>> 30) & 3;
     const opc = (u >>> 22) & 3;
@@ -157,11 +157,14 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
     if (opc === 1) {
       return { op: 'ldr_imm', rt: rd, rn, offset, bytes, signed: false, mode: 'offset' };
     }
-    if (opc === 2 || (opc === 3 && size < 2)) {
+    if (opc === 2 && size === 3) {
+      return { op: 'nop' }; // PRFM prefetch hint
+    }
+    if ((opc === 2 && size < 3) || (opc === 3 && size < 2)) {
       return { op: 'ldr_imm', rt: rd, rn, offset, bytes, signed: true, mode: 'offset' };
     }
   }
-  // LDR / STR unscaled (LDUR/STUR), post-index, and pre-index
+  // LDR / STR unscaled (LDUR/STUR), post-index, and pre-index (PRFUM is hint nop)
   if (((u >>> 24) & 0x3f) === 0b111000 && ((u >>> 21) & 1) === 0) {
     const modeBits = (u >>> 10) & 3;
     const mode: Arm64AddrMode | null =
@@ -177,12 +180,15 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
       if (opc === 1) {
         return { op: 'ldr_imm', rt: rd, rn, offset: imm9, bytes, signed: false, mode };
       }
-      if (opc === 2 || (opc === 3 && size < 2)) {
+      if (opc === 2 && size === 3 && mode === 'offset') {
+        return { op: 'nop' }; // PRFUM prefetch hint
+      }
+      if ((opc === 2 && size < 3) || (opc === 3 && size < 2)) {
         return { op: 'ldr_imm', rt: rd, rn, offset: imm9, bytes, signed: true, mode };
       }
     }
   }
-  // LDR / STR register offset ([Xn, Xm, lsl #shift])
+  // LDR / STR register offset ([Xn, Xm, lsl #shift]; PRFM reg is hint nop)
   if (((u >>> 24) & 0x3f) === 0b111000 && ((u >>> 21) & 1) === 1 && ((u >>> 10) & 3) === 0b10) {
     const size = (u >>> 30) & 3;
     const opc = (u >>> 22) & 3;
@@ -195,7 +201,10 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
     if (opc === 1) {
       return { op: 'ldr_reg', rt: rd, rn, rm, shift, bytes, signed: false };
     }
-    if (opc === 2 || (opc === 3 && size < 2)) {
+    if (opc === 2 && size === 3) {
+      return { op: 'nop' }; // PRFM (register) prefetch hint
+    }
+    if ((opc === 2 && size < 3) || (opc === 3 && size < 2)) {
       return { op: 'ldr_reg', rt: rd, rn, rm, shift, bytes, signed: true };
     }
   }
@@ -542,6 +551,7 @@ const LOCAL_LHS = 33;
 const LOCAL_RHS = 34;
 const LOCAL_SP = 35;
 const LOCAL_TMP = 36;
+const LOCAL_ENTRY_SP = 37;
 const INITIAL_STACK_POINTER = 65536 - 16;
 
 function emitGetReg(b: number[], reg: number): void {
@@ -627,6 +637,8 @@ function emitSingleInstWasm(b: number[], inst: DecodedAArch64Inst, pc: number): 
       setNextPc(pc + 1);
       break;
     case 'ret':
+      // Always restore global[0] stack pointer to entry value before returning
+      b.push(0x20, LOCAL_ENTRY_SP, 0x24, 0x00);
       emitGetReg(b, 0);
       b.push(0x0f); // return
       break;
@@ -782,6 +794,8 @@ function emitSingleInstWasm(b: number[], inst: DecodedAArch64Inst, pc: number): 
         b.push(0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3);
         b.push(0x10);
         pushUleb(b, inst.tailCallFuncIdx);
+        // Restore entry global[0] stack pointer without disturbing return i32 on stack
+        b.push(0x20, LOCAL_ENTRY_SP, 0x24, 0x00);
         b.push(0x0f); // return callee result directly (tail call)
       } else {
         setNextPc(pc + inst.offsetInsns);
@@ -1033,14 +1047,14 @@ function buildLiftedWasmBinary(funcs: Array<{ name: string; insts: DecodedAArch6
   pushUleb(codeSec, funcs.length);
   for (const f of funcs) {
     const body: number[] = [1]; // 1 local group
-    pushUleb(body, 33); // locals 4..36 (x4..x30, x31, pc, lhs, rhs, sp, tmp)
+    pushUleb(body, 34); // locals 4..37 (x4..x30, x31, pc, lhs, rhs, sp, tmp, entry_sp)
     body.push(0x7f);
 
     if (f.trapOnly) {
       body.push(0x00, 0x0b); // unreachable; end
     } else {
-      // sp = global[0] (65536 - 16 at top-level entry; caller SP on BL)
-      body.push(0x23, 0x00, 0x21, LOCAL_SP);
+      // entry_sp = sp = global[0] (65536 - 16 at top-level entry; caller SP on BL)
+      body.push(0x23, 0x00, 0x22, LOCAL_ENTRY_SP, 0x21, LOCAL_SP);
       // pc = 0
       body.push(0x41, 0, 0x21, LOCAL_PC);
       // loop (blocktype empty = 0x40)
@@ -1056,6 +1070,7 @@ function buildLiftedWasmBinary(funcs: Array<{ name: string; insts: DecodedAArch6
         body.push(0x0b); // end if
       }
       body.push(0x0b); // end loop
+      body.push(0x20, LOCAL_ENTRY_SP, 0x24, 0x00);
       emitGetReg(body, 0);
       body.push(0x0b); // end func
     }

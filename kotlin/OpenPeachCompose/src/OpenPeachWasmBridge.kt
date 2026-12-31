@@ -125,7 +125,7 @@ object OpenPeachWasmBridge {
         opCount += 1
         w.writeRecord(OP_CODE_SET_LAYER) {
             writeInt32LE(1)
-            writeInt32LE(1) // 1 field: BOUNDS
+            writeInt32LE(2) // 2 fields: BOUNDS + POSITION (center so root origin is (0, 0))
             writeUInt16LE(OP_FIELD_BOUNDS)
             writeUInt8(OP_FIELD_BOUNDS_TYPE)
             writeUInt8(0)
@@ -133,6 +133,11 @@ object OpenPeachWasmBridge {
             writeFloat64LE(0.0)
             writeFloat64LE(width.toDouble())
             writeFloat64LE(height.toDouble())
+            writeUInt16LE(OP_FIELD_POSITION)
+            writeUInt8(OP_FIELD_POSITION_TYPE)
+            writeUInt8(0)
+            writeFloat64LE(width.toDouble() * 0.5)
+            writeFloat64LE(height.toDouble() * 0.5)
         }
         opCount += 1
 

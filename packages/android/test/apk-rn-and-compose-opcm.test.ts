@@ -247,6 +247,69 @@ describe('Interactive RN Android .apk Runner', () => {
     ]);
     expect(() => bootRnApkSession(evilApk)).toThrow(ApkSecurityError);
   });
+
+  test('blocks VM sandbox prototype/codeGeneration escapes and bounds recursive/throwing guest apps', () => {
+    const escapeBundle = `
+      const { AppRegistry, View, Text } = require('react-native');
+      let leaked = 'blocked';
+      try {
+        const fn = require.constructor;
+        if (typeof fn === 'function') leaked = String(fn('return typeof process')());
+      } catch {}
+      try {
+        const fn2 = this.constructor && this.constructor.constructor;
+        if (typeof fn2 === 'function') leaked = String(fn2('return typeof process')());
+      } catch {}
+      AppRegistry.registerComponent('EscapeCheck', () => () =>
+        React.createElement(View, null, React.createElement(Text, { testID: 'escape-res' }, leaked))
+      );
+    `;
+    const escapeApk = buildMinimalZip([
+      { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_PLAIN_MANIFEST) },
+      { name: 'assets/index.android.bundle', data: new TextEncoder().encode(escapeBundle) },
+    ]);
+    const escapeSession = bootRnApkSession(escapeApk, { width: 200, height: 200 });
+    expect(findByTestId(escapeSession.getScene(), 'escape-res')?.text).toBe('blocked');
+    escapeSession.close();
+
+    // Infinite recursion inside component render must fall back safely without crashing host
+    const recursiveBundle = `
+      const React = require('react');
+      const { AppRegistry } = require('react-native');
+      function Loop() { return React.createElement(Loop, null); }
+      AppRegistry.registerComponent('LoopApp', () => Loop);
+    `;
+    const recursiveApk = buildMinimalZip([
+      { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_PLAIN_MANIFEST) },
+      { name: 'assets/index.android.bundle', data: new TextEncoder().encode(recursiveBundle) },
+    ]);
+    const recSession = bootRnApkSession(recursiveApk, { width: 200, height: 200 });
+    expect(recSession.getMetadata().evalError).toContain('maximum depth');
+    expect(findByTestId(recSession.getScene(), 'apk-diagnostic-title')?.text).toContain('Render Error');
+    recSession.close();
+
+    // Throwing guest onPress callback must be caught cleanly instead of crashing host
+    const throwingTapBundle = `
+      const React = require('react');
+      const { AppRegistry, TouchableOpacity, Text } = require('react-native');
+      AppRegistry.registerComponent('ThrowApp', () => () =>
+        React.createElement(
+          TouchableOpacity,
+          { testID: 'boom-btn', onPress: () => { throw new Error('guest boom'); } },
+          React.createElement(Text, null, 'Boom')
+        )
+      );
+    `;
+    const throwApk = buildMinimalZip([
+      { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_PLAIN_MANIFEST) },
+      { name: 'assets/index.android.bundle', data: new TextEncoder().encode(throwingTapBundle) },
+    ]);
+    const throwSession = bootRnApkSession(throwApk, { width: 200, height: 200 });
+    const tapRes = throwSession.tap('boom-btn');
+    expect(tapRes.matched).toBe(true);
+    expect(throwSession.getMetadata().evalError).toContain('guest boom');
+    throwSession.close();
+  });
 });
 
 describe('Kotlin/Wasm Compose OPCM v2.1 Encoder, Decoder & Native Compositor E2E', () => {
@@ -303,6 +366,52 @@ describe('Kotlin/Wasm Compose OPCM v2.1 Encoder, Decoder & Native Compositor E2E
     ]);
     const truncated = valid.slice(0, valid.byteLength - 16);
     expect(() => decodeOpcmV21Commit(truncated)).toThrow(OpcmDecodeError);
+
+    // Trailing undeclared bytes (byteLength > end of last record) must be rejected
+    const withTrailing = new Uint8Array(valid.byteLength + 4);
+    withTrailing.set(valid, 0);
+    new DataView(withTrailing.buffer).setUint32(12, withTrailing.byteLength, true);
+    expect(() => decodeOpcmV21Commit(withTrailing)).toThrow(OpcmDecodeError);
+
+    // OP_VT_BYTES 32-bit length overflow (0xfffffffd) must be rejected instead of wrapping align4
+    const overflowBuf = new Uint8Array(24 + 24);
+    const ov = new DataView(overflowBuf.buffer);
+    ov.setUint32(0, OPCM_MAGIC, true);
+    ov.setUint16(4, OPCM_VERSION_MAJOR, true);
+    ov.setUint16(6, OPCM_VERSION_MINOR, true);
+    ov.setUint32(8, 24, true);
+    ov.setUint32(12, 48, true);
+    ov.setUint32(16, 1, true);
+    ov.setUint32(20, 1, true);
+    // SET_LAYER record (24 bytes): header(8) + layerId(4) + fieldCount(4) + fieldHdr(4: id=1, type=7 OP_VT_BYTES) + len(4: 0xfffffffd)
+    ov.setUint16(24, OP_CODE_SET_LAYER, true);
+    ov.setUint32(28, 24, true);
+    ov.setUint32(32, 1, true);
+    ov.setUint32(36, 1, true);
+    ov.setUint16(40, 1, true);
+    overflowBuf[42] = 7; // OP_VT_BYTES
+    ov.setUint32(44, 0xfffffffd, true);
+    expect(() => decodeOpcmV21Commit(overflowBuf)).toThrow(OpcmDecodeError);
+
+    // Cyclic layer insertion (layer 2 -> layer 3 -> layer 2) must throw OpcmDecodeError
+    const cyclicCommit = {
+      header: {
+        magic: OPCM_MAGIC,
+        versionMajor: OPCM_VERSION_MAJOR,
+        versionMinor: OPCM_VERSION_MINOR,
+        headerSize: OPCM_HEADER_SIZE,
+        byteLength: 24,
+        opCount: 4,
+        sequence: 1,
+      },
+      records: [
+        { opcode: OP_CODE_CREATE as typeof OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: 1, kind: 5 },
+        { opcode: OP_CODE_CREATE as typeof OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: 2, kind: 1 },
+        { opcode: OP_CODE_INSERT as typeof OP_CODE_INSERT, flags: 0, recordLength: 20, parentId: 1, layerId: 2, index: 0 },
+        { opcode: OP_CODE_INSERT as typeof OP_CODE_INSERT, flags: 0, recordLength: 20, parentId: 2, layerId: 1, index: 0 },
+      ],
+    };
+    expect(() => opcmV21ToSceneTree(cyclicCommit)).toThrow(OpcmDecodeError);
   });
 
   test('feeds real OPCM v2.1 bytes into NativeCompositorSession.commitAndRender and reads back non-empty RGBA pixels', () => {

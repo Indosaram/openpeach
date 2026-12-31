@@ -122,6 +122,8 @@ export type Top100ProbeKind =
   | 'animated-driver'
   | 'mock-bridge-bus';
 
+export type Top100ProbeMatch = 'direct' | 'category-smoke';
+
 export interface Top100RnEntryProof {
   readonly name: string;
   readonly rank: number;
@@ -134,6 +136,7 @@ export interface Top100RnEntryProof {
   readonly visualProof: boolean;
   readonly probeId: string;
   readonly probeKind: Top100ProbeKind;
+  readonly probeMatch: Top100ProbeMatch;
   readonly invariantsValid: boolean;
   readonly passed: boolean;
   readonly durationMs: number;
@@ -141,8 +144,19 @@ export interface Top100RnEntryProof {
   readonly error?: string;
 }
 
+export interface Top100RnStatusBreakdown {
+  readonly supported: number;
+  readonly partial: number;
+  readonly light: number;
+  readonly unsupported: number;
+}
+
 export interface Top100RnHarnessReport {
   readonly verifiedCount: number;
+  readonly supportedVerifiedCount: number;
+  readonly statusBreakdown: Top100RnStatusBreakdown;
+  readonly directProbesCount: number;
+  readonly categorySmokeCount: number;
   readonly totalSelected: number;
   readonly essentialsCount: number;
   readonly essentialsVerifiedCount: number;
@@ -519,33 +533,34 @@ function probeMockBridgeBus(pkgName: string): ProbeOutcome {
   };
 }
 
-function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome {
+function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome & { probeMatch: Top100ProbeMatch } {
   const name = entry.name;
+  const direct = (outcome: ProbeOutcome) => ({ ...outcome, probeMatch: 'direct' as const });
+  const smoke = (outcome: ProbeOutcome) => ({ ...outcome, probeMatch: 'category-smoke' as const });
 
   // Direct package-matched probes
   if (name === 'react-native-reanimated' || name === 'react-native-worklets') {
-    return probeReanimated();
+    return direct(probeReanimated());
   }
   if (name === 'react-native-gesture-handler') {
-    return probeGestureHandler();
+    return direct(probeGestureHandler());
   }
   if (name === 'react-native-svg' || name.includes('svg')) {
-    return probeSvg();
+    return direct(probeSvg());
   }
   if (
     name === '@react-native-async-storage/async-storage' ||
     name === 'expo-secure-store' ||
-    name === 'react-native-mmkv' ||
-    entry.category === 'storage'
+    name === 'react-native-mmkv'
   ) {
-    return probeStorage(name);
+    return direct(probeStorage(name));
   }
   if (
     name === 'expo-router' ||
     name.startsWith('@react-navigation/') ||
     name === 'react-native-screens'
   ) {
-    return probeExpoRouter();
+    return direct(probeExpoRouter());
   }
   if (
     name === 'expo-local-authentication' ||
@@ -553,13 +568,13 @@ function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome {
     name === 'expo-glass-effect' ||
     name === '@callstack/liquid-glass'
   ) {
-    return probeIosSystemPrompts();
+    return direct(probeIosSystemPrompts());
   }
   if (name === 'react-native-nitro-modules' || name.includes('nitro')) {
-    return probeNitroHost();
+    return direct(probeNitroHost());
   }
   if (name === 'one' || name === 'vxrn') {
-    return probeOneAdapter();
+    return direct(probeOneAdapter());
   }
   if (
     name === 'expo-location' ||
@@ -568,7 +583,7 @@ function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome {
     name === 'expo-image-picker' ||
     name === 'expo-linking'
   ) {
-    return probeExpoCore();
+    return direct(probeExpoCore());
   }
   if (
     name === 'expo-haptics' ||
@@ -580,7 +595,7 @@ function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome {
     name === 'expo-notifications' ||
     name === 'expo-camera'
   ) {
-    return probeExpoExtended();
+    return direct(probeExpoExtended());
   }
   if (
     name === 'react' ||
@@ -589,17 +604,19 @@ function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome {
     name === 'react-native-web' ||
     name === 'react-native-safe-area-context'
   ) {
-    return probeFabricRenderer(name);
+    return direct(probeFabricRenderer(name));
   }
 
-  // Category-routed real runtime probes for remaining Top-100 packages
+  // Category-routed real runtime smoke probes for remaining Top-100 packages
   switch (entry.category) {
+    case 'storage':
+      return smoke(probeStorage(name));
     case 'animation':
-      return probeAnimatedDriver();
+      return smoke(probeAnimatedDriver());
     case 'gestures':
-      return probeGestureHandler();
+      return smoke(probeGestureHandler());
     case 'navigation':
-      return probeExpoRouter();
+      return smoke(probeExpoRouter());
     case 'graphics':
     case 'icons':
     case 'ui':
@@ -607,13 +624,13 @@ function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome {
     case 'forms':
     case 'lists':
     case 'styling':
-      return probeFabricRenderer(name);
+      return smoke(probeFabricRenderer(name));
     case 'media':
     case 'camera':
     case 'device':
     case 'sensors':
     case 'system':
-      return name.startsWith('expo-') ? probeExpoExtended() : probeMockBridgeBus(name);
+      return smoke(name.startsWith('expo-') ? probeExpoExtended() : probeMockBridgeBus(name));
     case 'networking':
     case 'auth':
     case 'analytics':
@@ -622,9 +639,9 @@ function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome {
     case 'location':
     case 'maps':
     case 'notifications':
-      return probeMockBridgeBus(name);
+      return smoke(probeMockBridgeBus(name));
     default:
-      return name.startsWith('expo-') ? probeExpoCore() : probeFabricRenderer(name);
+      return smoke(name.startsWith('expo-') ? probeExpoCore() : probeFabricRenderer(name));
   }
 }
 
@@ -658,12 +675,19 @@ export function runTop100RnProofHarness(
   let passedProbes = 0;
   let failedProbes = 0;
   let verifiedCount = 0;
+  let supportedVerifiedCount = 0;
+  let directProbesCount = 0;
+  let categorySmokeCount = 0;
   let essentialsCount = 0;
   let essentialsVerifiedCount = 0;
+  const statusBreakdown = { supported: 0, partial: 0, light: 0, unsupported: 0 };
 
   for (const { entry, rank } of selectedMap.values()) {
     const isEssential = Boolean(entry.essential || RN_ESSENTIALS_SET.has(entry.name));
     if (isEssential) essentialsCount += 1;
+    if (entry.status in statusBreakdown) {
+      statusBreakdown[entry.status] += 1;
+    }
 
     const itemStart = performance.now();
     const inv = validateRegistryInvariants(entry);
@@ -671,6 +695,7 @@ export function runTop100RnProofHarness(
 
     let probeId = 'registry-invariant-only';
     let probeKind: Top100ProbeKind = 'mock-bridge-bus';
+    let probeMatch: Top100ProbeMatch = 'category-smoke';
     let detail = '';
     let error: string | undefined;
     let passed = false;
@@ -679,6 +704,7 @@ export function runTop100RnProofHarness(
       const outcome = runPackageProbe(entry);
       probeId = outcome.probeId;
       probeKind = outcome.probeKind;
+      probeMatch = outcome.probeMatch;
       detail = outcome.detail;
       if (inv.valid) {
         passed = true;
@@ -691,9 +717,16 @@ export function runTop100RnProofHarness(
     }
 
     const durationMs = roundMs(performance.now() - itemStart);
+    if (probeMatch === 'direct') {
+      directProbesCount += 1;
+    } else {
+      categorySmokeCount += 1;
+    }
+
     if (passed) {
       passedProbes += 1;
       verifiedCount += 1;
+      if (entry.status === 'supported') supportedVerifiedCount += 1;
       if (isEssential) essentialsVerifiedCount += 1;
     } else {
       failedProbes += 1;
@@ -711,6 +744,7 @@ export function runTop100RnProofHarness(
       visualProof: entry.visualProof,
       probeId,
       probeKind,
+      probeMatch,
       invariantsValid: inv.valid,
       passed,
       durationMs,
@@ -721,6 +755,10 @@ export function runTop100RnProofHarness(
 
   return {
     verifiedCount,
+    supportedVerifiedCount,
+    statusBreakdown,
+    directProbesCount,
+    categorySmokeCount,
     totalSelected: entries.length,
     essentialsCount,
     essentialsVerifiedCount,

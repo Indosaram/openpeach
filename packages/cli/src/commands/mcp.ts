@@ -11,6 +11,7 @@
  * that lives in this process.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -496,11 +497,17 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [...MCP_CORE_TOOLS, ...CL
 
 export function buildMcpbManifest(options: {
   command?: string;
+  args?: readonly string[];
   version?: string;
 } = {}): Record<string, unknown> {
   const version = options.version ?? readServerVersion();
   const command = options.command ?? (Bun.which('openpeach') ?? 'bunx');
-  const args = command === 'bunx' ? ['@openpeach/cli', 'mcp'] : ['mcp'];
+  const args =
+    options.args && options.args.length > 0
+      ? [...options.args]
+      : command === 'bunx'
+        ? ['@openpeach/cli', 'mcp']
+        : ['mcp'];
   return {
     dxt_version: '0.1',
     name: 'openpeach',
@@ -1114,6 +1121,14 @@ function resolveMcpServerCommand(customCommand?: string): { command: string; arg
   if (!trimmed) {
     return { command: 'bunx', args: ['-y', '@openpeach/cli', 'mcp'] };
   }
+  // Preserve valid executable paths containing spaces without splitting them
+  if (fs.existsSync(trimmed)) {
+    const base = path.basename(trimmed).toLowerCase();
+    if (base === 'bunx' || base === 'bunx.exe') {
+      return { command: trimmed, args: ['-y', '@openpeach/cli', 'mcp'] };
+    }
+    return { command: trimmed, args: ['mcp'] };
+  }
   const parts = trimmed.split(/\s+/).filter(Boolean);
   if (parts.length > 1) {
     return { command: parts[0]!, args: parts.slice(1) };
@@ -1191,12 +1206,107 @@ function mergeJsonMcpConfig(
 }
 
 function tomlEscapeString(value: string): string {
-  return value
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t');
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    const code = value.charCodeAt(i);
+    if (ch === '\\') out += '\\\\';
+    else if (ch === '"') out += '\\"';
+    else if (ch === '\b') out += '\\b';
+    else if (ch === '\f') out += '\\f';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (code < 0x20 || code === 0x7f) {
+      out += `\\u${code.toString(16).padStart(4, '0')}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function parseTomlHeaderKeyParts(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('[')) return null;
+  // Strip inline comment outside quotes
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  let closeIdx = -1;
+  const isArrayTable = trimmed.startsWith('[[');
+  const startIdx = isArrayTable ? 2 : 1;
+  for (let i = startIdx; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote) {
+      if (quote === '"' && ch === '\\' && !escaped) {
+        escaped = true;
+        continue;
+      }
+      if (ch === quote && !escaped) {
+        quote = null;
+      }
+      escaped = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ']') {
+      if (isArrayTable) {
+        if (trimmed[i + 1] === ']') {
+          closeIdx = i;
+          break;
+        }
+      } else {
+        closeIdx = i;
+        break;
+      }
+    } else if (ch === '#') {
+      return null;
+    }
+  }
+  if (closeIdx === -1) return null;
+  const afterClose = trimmed.slice(closeIdx + (isArrayTable ? 2 : 1)).trim();
+  if (afterClose.length > 0 && !afterClose.startsWith('#')) return null;
+
+  const inner = trimmed.slice(startIdx, closeIdx).trim();
+  if (!inner) return null;
+  const parts: string[] = [];
+  let cur = '';
+  quote = null;
+  escaped = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (quote) {
+      if (quote === '"' && ch === '\\' && !escaped) {
+        escaped = true;
+        continue;
+      }
+      if (ch === quote && !escaped) {
+        quote = null;
+        continue;
+      }
+      escaped = false;
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '.') {
+      parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (quote !== null) return null;
+  parts.push(cur.trim());
+  return parts.every((p) => p.length > 0) ? parts : null;
+}
+
+function validateTomlContent(content: string): void {
+  if (typeof Bun !== 'undefined' && Bun.TOML && typeof Bun.TOML.parse === 'function') {
+    Bun.TOML.parse(content);
+  }
 }
 
 function mergeCodexTomlMcpConfig(
@@ -1211,41 +1321,130 @@ function mergeCodexTomlMcpConfig(
   ];
 
   if (existingRaw === null || existingRaw.trim().length === 0) {
-    return `${sectionLines.join('\n')}\n`;
+    const fresh = `${sectionLines.join('\n')}\n`;
+    validateTomlContent(fresh);
+    return fresh;
   }
+
+  validateTomlContent(existingRaw);
 
   const normalized = existingRaw.replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
-  const headerRe = /^\s*\[mcp_servers\.openpeach\]\s*(?:#.*)?$/;
-  const anyTableHeaderRe = /^\s*\[.+\]\s*(?:#.*)?$/;
 
-  const startIdx = lines.findIndex((line) => headerRe.test(line));
-  if (startIdx !== -1) {
-    let endIdx = lines.length;
-    for (let i = startIdx + 1; i < lines.length; i++) {
-      if (anyTableHeaderRe.test(lines[i]!)) {
-        endIdx = i;
-        break;
+  // Identify real top-level table header lines while skipping multiline strings and multiline arrays
+  const tableHeaders: Array<{ lineIdx: number; parts: string[] }> = [];
+  let multilineDelim: '"""' | "'''" | null = null;
+  let arrayBracketDepth = 0;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]!;
+    if (multilineDelim === null && arrayBracketDepth === 0) {
+      const parts = parseTomlHeaderKeyParts(line);
+      if (parts) {
+        tableHeaders.push({ lineIdx: idx, parts });
+        continue;
       }
     }
+
+    // Track multiline strings and bracket depth across value lines
+    let i = 0;
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+    let escaped = false;
+    while (i < line.length) {
+      if (multilineDelim !== null) {
+        if (multilineDelim === '"""' && line[i] === '\\' && !escaped) {
+          escaped = true;
+          i += 1;
+          continue;
+        }
+        if (!escaped && line.startsWith(multilineDelim, i)) {
+          multilineDelim = null;
+          i += 3;
+          continue;
+        }
+        escaped = false;
+        i += 1;
+        continue;
+      }
+      if (inDoubleQuote) {
+        if (line[i] === '\\' && !escaped) {
+          escaped = true;
+        } else if (line[i] === '"' && !escaped) {
+          inDoubleQuote = false;
+        } else {
+          escaped = false;
+        }
+        i += 1;
+        continue;
+      }
+      if (inSingleQuote) {
+        if (line[i] === "'") inSingleQuote = false;
+        i += 1;
+        continue;
+      }
+      if (line[i] === '#') break;
+      if (line.startsWith('"""', i)) {
+        multilineDelim = '"""';
+        i += 3;
+        continue;
+      }
+      if (line.startsWith("'''", i)) {
+        multilineDelim = "'''";
+        i += 3;
+        continue;
+      }
+      if (line[i] === '"') {
+        inDoubleQuote = true;
+      } else if (line[i] === "'") {
+        inSingleQuote = true;
+      } else if (line[i] === '[') {
+        arrayBracketDepth += 1;
+      } else if (line[i] === ']') {
+        arrayBracketDepth = Math.max(0, arrayBracketDepth - 1);
+      }
+      i += 1;
+    }
+  }
+
+  const targetHeaderIdx = tableHeaders.findIndex(
+    (h) => h.parts.length === 2 && h.parts[0] === 'mcp_servers' && h.parts[1] === 'openpeach'
+  );
+
+  let merged: string;
+  if (targetHeaderIdx !== -1) {
+    const startIdx = tableHeaders[targetHeaderIdx]!.lineIdx;
+    const nextHeader = tableHeaders[targetHeaderIdx + 1];
+    const endIdx = nextHeader ? nextHeader.lineIdx : lines.length;
     const before = lines.slice(0, startIdx);
     const after = lines.slice(endIdx);
     const replacement = after.length > 0 ? [...sectionLines, ''] : sectionLines;
-    const merged = [...before, ...replacement, ...after].join('\n').replace(/\n+$/, '');
-    return `${merged}\n`;
+    merged = `${[...before, ...replacement, ...after].join('\n').replace(/\n+$/, '')}\n`;
+  } else {
+    const trimmedEnd = normalized.replace(/\n+$/, '');
+    merged = `${trimmedEnd}\n\n${sectionLines.join('\n')}\n`;
   }
 
-  const trimmedEnd = normalized.replace(/\n+$/, '');
-  return `${trimmedEnd}\n\n${sectionLines.join('\n')}\n`;
+  validateTomlContent(merged);
+  return merged;
 }
 
 function writeFileAtomic0600(targetPath: string, content: string): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-  fs.chmodSync(tmpPath, 0o600);
-  fs.renameSync(tmpPath, targetPath);
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 export function installOpenPeachMcpConfig(
@@ -1295,7 +1494,7 @@ export function installOpenPeachMcpConfig(
     mcpbManifestPath = /\.(json|mcpb)$/i.test(resolvedOut)
       ? resolvedOut
       : path.join(resolvedOut, 'manifest.json');
-    const manifest = buildMcpbManifest({ command: server.command });
+    const manifest = buildMcpbManifest({ command: server.command, args: server.args });
     const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
     if (!dryRun) {
       writeFileAtomic0600(mcpbManifestPath, manifestJson);

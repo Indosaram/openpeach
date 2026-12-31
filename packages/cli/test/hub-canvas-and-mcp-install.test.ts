@@ -94,6 +94,26 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
       hub.stop();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
+
+    // Wildcard bind (0.0.0.0) emits empty data-hub-url so browser resolves window.location.origin,
+    // and whitespace-only secret falls back to a strong generated secret.
+    const wildcardDataDir = makeTempDir('openpeach-hub-wildcard-');
+    const wildcardHub = startHubServer({
+      host: '0.0.0.0',
+      port: 0,
+      dataDir: wildcardDataDir,
+      secret: '   ',
+    });
+    try {
+      const wildcardRes = await fetch(`http://127.0.0.1:${wildcardHub.port}/canvas`);
+      expect(wildcardRes.status).toBe(200);
+      const wildcardHtml = await wildcardRes.text();
+      expect(wildcardHtml).toContain('data-hub-url=""');
+      expect(wildcardHtml).not.toContain('http://0.0.0.0:');
+    } finally {
+      wildcardHub.stop();
+      fs.rmSync(wildcardDataDir, { recursive: true, force: true });
+    }
   });
 
   test('docker/hub Dockerfile, docker-compose.yml, and README.md satisfy self-hosted invariants', () => {
@@ -108,6 +128,7 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
     const dockerfile = fs.readFileSync(dockerfilePath, 'utf8');
     expect(dockerfile).toMatch(/FROM\s+oven\/bun:1-(alpine|slim)\s+AS\s+builder/i);
     expect(dockerfile).toMatch(/FROM\s+oven\/bun:1-(alpine|slim)\s+AS\s+runtime/i);
+    expect(dockerfile).toContain('COPY examples ./examples');
     expect(dockerfile).toContain('USER openpeach');
     expect(dockerfile).toContain('HEALTHCHECK');
     expect(dockerfile).toContain('http://127.0.0.1:4400/health');
@@ -119,7 +140,8 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
 
     const compose = fs.readFileSync(composePath, 'utf8');
     expect(compose).toContain('openpeach-hub-data:/data');
-    expect(compose).toContain('OPENPEACH_HUB_SECRET');
+    expect(compose).toContain('OPENPEACH_HUB_SECRET:?');
+    expect(compose).not.toContain('change-me');
     expect(compose).toContain('restart:');
     expect(compose).toContain('4400:4400');
 
@@ -237,17 +259,52 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
       expect(codexToml).toContain('args = ["-y", "@openpeach/cli", "mcp"]');
       expect(fs.statSync(codexPath).mode & 0o777).toBe(0o600);
 
-      // Re-run with custom command to verify idempotent TOML update (no duplicate header)
-      installOpenPeachMcpConfig({
+      // Re-run with quoted Codex table header and multiline array to verify safe TOML merging
+      fs.writeFileSync(
+        codexPath,
+        [
+          'model = "o3"',
+          '',
+          '[mcp_servers."openpeach"]',
+          'command = "old"',
+          'args = [',
+          '  "[not-a-header]",',
+          '  "mcp"',
+          ']',
+          '',
+          '[mcp_servers.existing_tool]',
+          'command = "node"',
+          'args = ["tool.js"]',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+      const customRes = installOpenPeachMcpConfig({
         client: 'codex',
         configDir: tmpDir,
-        command: '/usr/local/bin/openpeach',
+        command: '/usr/local/bin/openpeach mcp --device pixel-9',
+        mcpbOutPath: path.join(mcpbDir, 'custom.manifest.json'),
       });
       const codexUpdated = fs.readFileSync(codexPath, 'utf8');
-      expect(codexUpdated.match(/\[mcp_servers\.openpeach\]/g)?.length).toBe(1);
-      expect(codexUpdated).toContain('[mcp_servers.existing_tool]');
-      expect(codexUpdated).toContain('command = "/usr/local/bin/openpeach"');
-      expect(codexUpdated).toContain('args = ["mcp"]');
+      const parsedCodex = Bun.TOML.parse(codexUpdated) as {
+        mcp_servers: Record<string, { command: string; args: string[] }>;
+      };
+      expect(parsedCodex.mcp_servers.openpeach).toEqual({
+        command: '/usr/local/bin/openpeach',
+        args: ['mcp', '--device', 'pixel-9'],
+      });
+      expect(parsedCodex.mcp_servers.existing_tool).toEqual({
+        command: 'node',
+        args: ['tool.js'],
+      });
+      // Custom args must propagate into .mcpb manifest
+      const customManifest = JSON.parse(
+        fs.readFileSync(customRes.mcpbManifestPath!, 'utf8')
+      ) as { server: { mcp_config: { command: string; args: string[] } } };
+      expect(customManifest.server.mcp_config).toEqual({
+        command: '/usr/local/bin/openpeach',
+        args: ['mcp', '--device', 'pixel-9'],
+      });
 
       // Verify .mcpb manifest was written with 0o600 perms
       const manifestPath = path.join(mcpbDir, 'manifest.json');

@@ -8,7 +8,7 @@ services:
     ports:
       - "4400:4400"
     environment:
-      OPENPEACH_HUB_SECRET: "${OPENPEACH_HUB_SECRET:-change-me-before-production}"
+      OPENPEACH_HUB_SECRET: "${OPENPEACH_HUB_SECRET:?Set OPENPEACH_HUB_SECRET before starting}"
     volumes:
       - openpeach-hub-data:/data
     restart: unless-stopped

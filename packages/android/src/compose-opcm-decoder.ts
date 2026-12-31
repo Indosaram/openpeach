@@ -392,7 +392,8 @@ export function encodeComposeOpcmV21Frame(
 // ============================================================================
 
 function align4(n: number): number {
-  return (n + 3) & ~3;
+  const rem = n % 4;
+  return rem === 0 ? n : n + (4 - rem);
 }
 
 function readTypedFieldValue(
@@ -488,9 +489,15 @@ function readTypedFieldValue(
         throw new OpcmDecodeError(`Truncated OP_VT_BYTES length at offset ${offset}`);
       }
       const len = view.getUint32(offset, true);
-      const padded = align4(len);
-      if (offset + 4 + padded > limit) {
+      const available = limit - (offset + 4);
+      if (len > available) {
         throw new OpcmDecodeError(`Truncated OP_VT_BYTES payload (${len} bytes) at offset ${offset}`);
+      }
+      const padded = align4(len);
+      if (padded > available) {
+        throw new OpcmDecodeError(
+          `Truncated OP_VT_BYTES padded payload (${padded} bytes) at offset ${offset}`
+        );
       }
       return {
         payload: {
@@ -541,6 +548,12 @@ export function decodeOpcmV21Commit(bytes: Uint8Array): DecodedOpcmV21Commit {
       `Invalid OPCM byte_length ${byteLength} for buffer of ${bytes.byteLength} bytes`
     );
   }
+  const maxPossibleOps = Math.floor((byteLength - headerSize) / OPCM_RECORD_HEADER_SIZE);
+  if (opCount > maxPossibleOps) {
+    throw new OpcmDecodeError(
+      `Invalid OPCM op_count ${opCount} exceeds maximum ${maxPossibleOps} records for ${byteLength - headerSize} payload bytes`
+    );
+  }
 
   const records: DecodedOpcmRecord[] = [];
   let pos = headerSize;
@@ -557,7 +570,7 @@ export function decodeOpcmV21Commit(bytes: Uint8Array): DecodedOpcmV21Commit {
     if (
       recordLength < OPCM_RECORD_HEADER_SIZE ||
       (recordLength & 3) !== 0 ||
-      pos + recordLength > byteLength
+      recordLength > byteLength - pos
     ) {
       throw new OpcmDecodeError(
         `Invalid OPCM record_length ${recordLength} at record #${i} (offset=${pos}, byte_length=${byteLength})`
@@ -627,6 +640,12 @@ export function decodeOpcmV21Commit(bytes: Uint8Array): DecodedOpcmV21Commit {
         const fieldCount = view.getUint32(payloadStart + 4, true);
         const fields: DecodedOpcmLayerField[] = [];
         let fpos = payloadStart + 8;
+        const maxPossibleFields = Math.floor((recordEnd - fpos) / 4);
+        if (fieldCount > maxPossibleFields) {
+          throw new OpcmDecodeError(
+            `Invalid OP_CODE_SET_LAYER field_count ${fieldCount} at offset ${pos}`
+          );
+        }
         for (let f = 0; f < fieldCount; f++) {
           if (fpos + 4 > recordEnd) {
             throw new OpcmDecodeError(
@@ -661,6 +680,12 @@ export function decodeOpcmV21Commit(bytes: Uint8Array): DecodedOpcmV21Commit {
     }
 
     pos = recordEnd;
+  }
+
+  if (pos !== byteLength) {
+    throw new OpcmDecodeError(
+      `OPCM trailing bytes after ${opCount} records: decoded ${pos} of ${byteLength} declared bytes`
+    );
   }
 
   return {
@@ -775,6 +800,21 @@ export function opcmV21ToSceneTree(decoded: DecodedOpcmV21Commit): SceneNode {
         const parent = layers.get(insertRec.parentId);
         const child = layers.get(insertRec.layerId);
         if (parent && child) {
+          if (parent.id === child.id) {
+            throw new OpcmDecodeError(`Cyclic OPCM layer insert: layer ${child.id} cannot be its own parent`);
+          }
+          // Reject ancestor-into-descendant cycles
+          let cursor: MutableLayerState | undefined = parent;
+          let hops = 0;
+          while (cursor && cursor.parentId != null && hops <= layers.size) {
+            if (cursor.parentId === child.id) {
+              throw new OpcmDecodeError(
+                `Cyclic OPCM layer insert: layer ${child.id} is an ancestor of parent ${parent.id}`
+              );
+            }
+            cursor = layers.get(cursor.parentId);
+            hops += 1;
+          }
           if (child.parentId != null) {
             const oldParent = layers.get(child.parentId);
             if (oldParent) {
@@ -819,63 +859,76 @@ export function opcmV21ToSceneTree(decoded: DecodedOpcmV21Commit): SceneNode {
     }
   }
 
-  const buildNode = (layer: MutableLayerState, parentAbsX: number, parentAbsY: number): SceneNode => {
-    const localX =
-      layer.position != null ? layer.position.x - layer.bounds.width * 0.5 : layer.bounds.x;
-    const localY =
-      layer.position != null ? layer.position.y - layer.bounds.height * 0.5 : layer.bounds.y;
-    const absX = parentAbsX + localX;
-    const absY = parentAbsY + localY;
-    const rect = {
-      x: absX,
-      y: absY,
-      width: layer.bounds.width,
-      height: layer.bounds.height,
-    };
-    const effectiveOpacity = layer.hidden ? 0 : layer.opacity;
-    const style: Record<string, unknown> = {
-      width: layer.bounds.width,
-      height: layer.bounds.height,
-      opacity: effectiveOpacity,
-    };
-    if (layer.backgroundColor) {
-      style.backgroundColor = opcmColorToCss(layer.backgroundColor);
+  const buildNode = (
+    layer: MutableLayerState,
+    parentAbsX: number,
+    parentAbsY: number,
+    visited: Set<number>
+  ): SceneNode => {
+    if (visited.has(layer.id)) {
+      throw new OpcmDecodeError(`Cyclic OPCM layer tree detected at layer ${layer.id}`);
     }
-    if (layer.cornerRadius > 0) {
-      style.borderRadius = layer.cornerRadius;
-    }
-
-    const childNodes: SceneNode[] = [];
-    for (const cid of layer.children) {
-      const childLayer = layers.get(cid);
-      if (childLayer) {
-        childNodes.push(buildNode(childLayer, absX, absY));
-      }
-    }
-
-    return {
-      type: opcmKindToNodeType(layer.kind),
-      testID: layer.kind === OP_KIND_ROOT ? 'opcm-root' : `opcm-layer-${layer.id}`,
-      style,
-      modelRect: rect,
-      presentationRect: { ...rect },
-      presentationTransform: {
-        translateX: 0,
-        translateY: 0,
-        scale: 1,
-        scaleX: 1,
-        scaleY: 1,
-        rotate: 0,
-        anchorX: 0.5,
-        anchorY: 0.5,
+    visited.add(layer.id);
+    try {
+      const localX =
+        layer.position != null ? layer.position.x - layer.bounds.width * 0.5 : layer.bounds.x;
+      const localY =
+        layer.position != null ? layer.position.y - layer.bounds.height * 0.5 : layer.bounds.y;
+      const absX = parentAbsX + localX;
+      const absY = parentAbsY + localY;
+      const rect = {
+        x: absX,
+        y: absY,
+        width: layer.bounds.width,
+        height: layer.bounds.height,
+      };
+      const effectiveOpacity = layer.hidden ? 0 : layer.opacity;
+      const style: Record<string, unknown> = {
+        width: layer.bounds.width,
+        height: layer.bounds.height,
         opacity: effectiveOpacity,
-      },
-      children: childNodes,
-    };
+      };
+      if (layer.backgroundColor) {
+        style.backgroundColor = opcmColorToCss(layer.backgroundColor);
+      }
+      if (layer.cornerRadius > 0) {
+        style.borderRadius = layer.cornerRadius;
+      }
+
+      const childNodes: SceneNode[] = [];
+      for (const cid of layer.children) {
+        const childLayer = layers.get(cid);
+        if (childLayer) {
+          childNodes.push(buildNode(childLayer, absX, absY, visited));
+        }
+      }
+
+      return {
+        type: opcmKindToNodeType(layer.kind),
+        testID: layer.kind === OP_KIND_ROOT ? 'opcm-root' : `opcm-layer-${layer.id}`,
+        style,
+        modelRect: rect,
+        presentationRect: { ...rect },
+        presentationTransform: {
+          translateX: 0,
+          translateY: 0,
+          scale: 1,
+          scaleX: 1,
+          scaleY: 1,
+          rotate: 0,
+          anchorX: 0.5,
+          anchorY: 0.5,
+          opacity: effectiveOpacity,
+        },
+        children: childNodes,
+      };
+    } finally {
+      visited.delete(layer.id);
+    }
   };
 
   if (rootLayerId != null && layers.has(rootLayerId)) {
-    return buildNode(layers.get(rootLayerId)!, 0, 0);
+    return buildNode(layers.get(rootLayerId)!, 0, 0, new Set<number>());
   }
 
   return {

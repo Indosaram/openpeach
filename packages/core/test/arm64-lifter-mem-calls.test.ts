@@ -50,6 +50,12 @@ describe('ARM64 → Wasm Lifter: Stack Frames, Linear Memory, and Direct Calls (
       op: 'bl',
       offsetInsns: 4,
     });
+    // PRFM pldl1keep, [x0] -> 0xf9800000 (size=3, opc=2 must decode as nop, NOT ldr_imm)
+    expect(decodeAArch64Instruction(0xf9800000)).toEqual({ op: 'nop' });
+    // PRFUM pldl1keep, [x0, #0] -> 0xf8800000 (unscaled prefetch hint must decode as nop)
+    expect(decodeAArch64Instruction(0xf8800000)).toEqual({ op: 'nop' });
+    // PRFM register -> 0xf8a16800 (size=3, opc=2 register offset must decode as nop)
+    expect(decodeAArch64Instruction(0xf8a16800)).toEqual({ op: 'nop' });
   });
 
   test('lifts REAL clang -O0 ARM64 Mach-O with stack frames (STP/LDP/STR/LDR), linear memory arrays, and BL calls', async () => {
@@ -147,6 +153,11 @@ describe('ARM64 → Wasm Lifter: Stack Frames, Linear Memory, and Direct Calls (
       // Mutate linear memory from JS and re-read in lifted ARM64 function
       memView[2] = 100; // replaces 30 -> delta +70
       expect(exports.sum_array(basePtr, 5, 0, 0)).toBe(220);
+
+      // Verify global[0] stack pointer is restored on return (5,000 repeated BL calls must never underflow stack)
+      for (let i = 0; i < 5000; i++) {
+        expect(exports.stack_and_call(5, 4, 0, 0)).toBe(46);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

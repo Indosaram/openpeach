@@ -878,10 +878,10 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
   const dbPath = path.join(dataDir, 'hub-state.json');
   fs.mkdirSync(appsDir, { recursive: true });
 
+  const rawSecret = options.secret ?? process.env.OPENPEACH_HUB_SECRET;
+  const trimmedSecret = typeof rawSecret === 'string' ? rawSecret.trim() : '';
   const secret =
-    options.secret ??
-    process.env.OPENPEACH_HUB_SECRET ??
-    crypto.randomBytes(32).toString('hex');
+    trimmedSecret.length > 0 ? trimmedSecret : crypto.randomBytes(32).toString('hex');
 
   const simManager =
     options.simManager ??
@@ -1276,7 +1276,9 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
 
       // ---- Multi-Sim Canvas UI route ----
       if (req.method === 'GET' && url.pathname === '/canvas') {
-        return new Response(buildHubCanvasHtml(`http://${host}:${boundPort}`), {
+        const isWildcardHost = host === '0.0.0.0' || host === '::' || host === '[::]';
+        const canvasHubUrl = isWildcardHost ? '' : `http://${host}:${boundPort}`;
+        return new Response(buildHubCanvasHtml(canvasHubUrl), {
           headers: {
             'content-type': 'text/html; charset=utf-8',
             'x-content-type-options': 'nosniff',

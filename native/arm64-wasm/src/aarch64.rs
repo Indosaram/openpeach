@@ -83,7 +83,7 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
             }
         }
     }
-    // LDR / STR unsigned offset (8/16/32/64-bit, including LDRSW/LDRSB/LDRSH)
+    // LDR / STR unsigned offset (8/16/32/64-bit, including LDRSW/LDRSB/LDRSH; PRFM is hint nop)
     if ((word >> 24) & 0x3F) == 0b111001 {
         let size = ((word >> 30) & 3) as u8;
         let opc = (word >> 22) & 3;
@@ -96,11 +96,14 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
         if opc == 1 {
             return AArch64Inst::LdrImm { rt: rd, rn, offset, bytes, signed: false, mode: AddrMode::Offset };
         }
-        if opc == 2 || (opc == 3 && size < 2) {
+        if opc == 2 && size == 3 {
+            return AArch64Inst::Nop;
+        }
+        if (opc == 2 && size < 3) || (opc == 3 && size < 2) {
             return AArch64Inst::LdrImm { rt: rd, rn, offset, bytes, signed: true, mode: AddrMode::Offset };
         }
     }
-    // LDR / STR unscaled (LDUR/STUR), post-index, and pre-index
+    // LDR / STR unscaled (LDUR/STUR), post-index, and pre-index (PRFUM is hint nop)
     if ((word >> 24) & 0x3F) == 0b111000 && ((word >> 21) & 1) == 0 {
         let mode = match (word >> 10) & 3 {
             0b00 => Some(AddrMode::Offset),
@@ -119,12 +122,15 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
             if opc == 1 {
                 return AArch64Inst::LdrImm { rt: rd, rn, offset: imm9, bytes, signed: false, mode };
             }
-            if opc == 2 || (opc == 3 && size < 2) {
+            if opc == 2 && size == 3 && mode == AddrMode::Offset {
+                return AArch64Inst::Nop;
+            }
+            if (opc == 2 && size < 3) || (opc == 3 && size < 2) {
                 return AArch64Inst::LdrImm { rt: rd, rn, offset: imm9, bytes, signed: true, mode };
             }
         }
     }
-    // LDR / STR register offset ([Xn, Xm, lsl #shift])
+    // LDR / STR register offset ([Xn, Xm, lsl #shift]; PRFM reg is hint nop)
     if ((word >> 24) & 0x3F) == 0b111000 && ((word >> 21) & 1) == 1 && ((word >> 10) & 3) == 0b10 {
         let size = ((word >> 30) & 3) as u8;
         let opc = (word >> 22) & 3;
@@ -137,7 +143,10 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
         if opc == 1 {
             return AArch64Inst::LdrReg { rt: rd, rn, rm, shift, bytes, signed: false };
         }
-        if opc == 2 || (opc == 3 && size < 2) {
+        if opc == 2 && size == 3 {
+            return AArch64Inst::Nop;
+        }
+        if (opc == 2 && size < 3) || (opc == 3 && size < 2) {
             return AArch64Inst::LdrReg { rt: rd, rn, rm, shift, bytes, signed: true };
         }
     }

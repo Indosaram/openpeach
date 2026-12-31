@@ -19,6 +19,16 @@ describe('Track 1: Top-100 RN Execution Harness', () => {
 
     expect(report.totalSelected).toBeGreaterThanOrEqual(100);
     expect(report.verifiedCount).toBe(report.totalSelected);
+    expect(report.supportedVerifiedCount).toBeGreaterThan(0);
+    expect(report.supportedVerifiedCount).toBeLessThanOrEqual(report.verifiedCount);
+    expect(report.directProbesCount).toBeGreaterThan(0);
+    expect(report.directProbesCount + report.categorySmokeCount).toBe(report.totalSelected);
+    expect(
+      report.statusBreakdown.supported +
+        report.statusBreakdown.partial +
+        report.statusBreakdown.light +
+        report.statusBreakdown.unsupported
+    ).toBe(report.totalSelected);
     expect(report.passedProbes).toBe(report.totalSelected);
     expect(report.failedProbes).toBe(0);
     expect(report.essentialsCount).toBe(14);
@@ -152,6 +162,11 @@ describe('Track 1: Live Real-App Proof Corpus Runner & Dashboard', () => {
         expect(app.diffPct).toBeLessThan(corpus.diffThresholdPct);
         expect(app.bootMs).toBeGreaterThan(0);
         expect(app.avgFrameMs).toBeGreaterThan(0);
+        expect(app.nonBgPixels).toBeGreaterThan(500);
+        expect(app.rgbaSha256).toMatch(/^[0-9a-f]{64}$/);
+        if (app.platform === 'rn') {
+          expect(app.verificationMode).toBe('fabric-vs-canonical');
+        }
         expect(Number.isFinite(Date.parse(app.verifiedAt))).toBe(true);
         expect(app.commit).toBe(corpus.commit);
       }

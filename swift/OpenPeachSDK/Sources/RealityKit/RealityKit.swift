@@ -1,4 +1,15 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif os(WASI)
+import WASILibc
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(CRT)
+import CRT
+#endif
 import simd
 import SwiftUI
 
@@ -113,7 +124,7 @@ private func yawFromQuaternion(_ q: simd_quatf) -> Float {
     let v = q.vector
     let sinyCosp = 2.0 * (v.w * v.y + v.x * v.z)
     let cosyCosp = 1.0 - 2.0 * (v.y * v.y + v.z * v.z)
-    return atan2(sinyCosp, cosyCosp)
+    return Float(atan2(Double(sinyCosp), Double(cosyCosp)))
 }
 
 private func extractRealityMaterial(_ materials: [any Material]) -> RealityKitMaterialDescriptor {

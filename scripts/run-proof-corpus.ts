@@ -15,12 +15,19 @@
  *   bun scripts/run-proof-corpus.ts --check-only --json
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import {
+  encodeComposeOpcmV21Frame,
+  renderComposeOpcmNative,
+  type ComposeWasmNode,
+} from '../packages/android/src/compose-opcm-decoder.ts';
+import {
   computeLayout,
   renderSceneWithSkia,
+  type SceneNode,
   type SceneNodeInput,
 } from '../packages/core/src/index.ts';
 import { compareRgbaBuffers } from '../packages/qa/src/pixel-diff.ts';
@@ -45,6 +52,11 @@ export interface ProofAppSpec {
   readonly items: readonly string[];
 }
 
+export type ProofVerificationMode =
+  | 'fabric-vs-canonical'
+  | 'compose-opcm-v2.1+canonical'
+  | 'canonical-scene-render';
+
 export interface ProofAppResult {
   readonly id: string;
   readonly name: string;
@@ -53,6 +65,9 @@ export interface ProofAppResult {
   readonly diffPct: number;
   readonly bootMs: number;
   readonly avgFrameMs: number;
+  readonly nonBgPixels: number;
+  readonly rgbaSha256: string;
+  readonly verificationMode: ProofVerificationMode;
   readonly verifiedAt: string;
   readonly commit: string;
   readonly status: 'verified' | 'failed';
@@ -65,6 +80,9 @@ export interface ProofCorpusDocument {
   readonly updatedAt: string;
   readonly commit: string;
   readonly rnTop100Verified: number;
+  readonly rnTop100SupportedVerified: number;
+  readonly rnTop100DirectProbes: number;
+  readonly rnTop100CategorySmoke: number;
   readonly rnTop100Total: number;
   readonly rnCatalogSize: number;
   readonly essentialsScorePct: number;
@@ -261,27 +279,76 @@ function isDarkHex(hex: string): boolean {
   return 0.299 * r + 0.587 * g + 0.114 * b < 128;
 }
 
-function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return [0, 0, 0];
+  return [
+    Number.parseInt(clean.slice(0, 2), 16),
+    Number.parseInt(clean.slice(2, 4), 16),
+    Number.parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function parseHexArgb(hex: string): number {
+  const [r, g, b] = parseHexRgb(hex);
+  return ((0xff << 24) | (r << 16) | (g << 8) | b) >>> 0;
+}
+
+function countNonBgPixels(rgba: Uint8Array, bgHex: string): number {
+  const [bgR, bgG, bgB] = parseHexRgb(bgHex);
+  let count = 0;
+  for (let i = 0; i + 3 < rgba.byteLength; i += 4) {
+    if (
+      Math.abs(rgba[i]! - bgR) > 2 ||
+      Math.abs(rgba[i + 1]! - bgG) > 2 ||
+      Math.abs(rgba[i + 2]! - bgB) > 2
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function sceneNodeToInput(node: {
+  readonly type: string;
+  readonly testID?: string;
+  readonly text?: string;
+  readonly props?: Record<string, unknown>;
+  readonly style?: Record<string, unknown>;
+  readonly children?: readonly unknown[];
+}): SceneNodeInput {
+  const text =
+    typeof node.text === 'string'
+      ? node.text
+      : typeof node.props?.text === 'string'
+        ? node.props.text
+        : undefined;
+  return {
+    type: node.type,
+    testID: node.testID,
+    ...(text !== undefined ? { text, props: { ...node.props, text } } : { props: node.props }),
+    style: node.style ? { ...node.style } : undefined,
+    children: Array.isArray(node.children)
+      ? node.children.map((child) =>
+          sceneNodeToInput(
+            child as {
+              type: string;
+              testID?: string;
+              text?: string;
+              props?: Record<string, unknown>;
+              style?: Record<string, unknown>;
+              children?: readonly unknown[];
+            }
+          )
+        )
+      : [],
+  };
+}
+
+function buildCanonicalAppScene(spec: ProofAppSpec): SceneNodeInput {
   const dark = isDarkHex(spec.backgroundColor);
   const primaryText = dark ? '#F4F4F6' : '#111827';
   const secondaryText = dark ? '#A1A1AA' : '#4B5563';
-
-  // For RN/Expo apps, exercise the real React Fabric renderer first to validate tree lowering
-  if (spec.platform === 'rn') {
-    const fabricTree = renderToFabricSceneTree(
-      React.createElement(
-        'View',
-        { testID: `fabric-${spec.id}`, style: { flexDirection: 'column', padding: 16 } },
-        React.createElement('Text', { testID: 'app-title' }, spec.name),
-        ...spec.items.map((item, idx) =>
-          React.createElement('Text', { key: idx, testID: `item-${idx}` }, item)
-        )
-      )
-    );
-    if (!fabricTree || !Array.isArray(fabricTree.children) || fabricTree.children.length === 0) {
-      throw new Error(`Fabric tree lowering produced empty scene for ${spec.id}`);
-    }
-  }
 
   return {
     id: `root-${spec.id}`,
@@ -311,7 +378,8 @@ function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
           {
             id: `${spec.id}-title`,
             type: 'Text',
-            props: { text: spec.name },
+            text: spec.name,
+            props: { textVerticalAlign: 'center', lineBreakMode: 0 },
             style: {
               color: primaryText,
               fontSize: 22,
@@ -321,7 +389,8 @@ function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
           {
             id: `${spec.id}-subtitle`,
             type: 'Text',
-            props: { text: spec.subtitle },
+            text: spec.subtitle,
+            props: { textVerticalAlign: 'center', lineBreakMode: 0 },
             style: {
               color: secondaryText,
               fontSize: 13,
@@ -336,6 +405,7 @@ function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
         style: {
           height: 36,
           flexDirection: 'row',
+          alignItems: 'center',
           gap: 10,
         },
         children: [
@@ -348,12 +418,14 @@ function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
               borderRadius: 16,
               backgroundColor: spec.accentColor,
               padding: 6,
+              justifyContent: 'center',
             },
             children: [
               {
                 id: `${spec.id}-platform-label`,
                 type: 'Text',
-                props: { text: spec.platform.toUpperCase() },
+                text: spec.platform.toUpperCase(),
+                props: { textVerticalAlign: 'center', lineBreakMode: 0 },
                 style: {
                   color: '#FFFFFF',
                   fontSize: 12,
@@ -371,12 +443,14 @@ function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
               borderRadius: 16,
               backgroundColor: spec.surfaceColor,
               padding: 6,
+              justifyContent: 'center',
             },
             children: [
               {
                 id: `${spec.id}-fw-label`,
                 type: 'Text',
-                props: { text: spec.framework },
+                text: spec.framework,
+                props: { textVerticalAlign: 'center', lineBreakMode: 0 },
                 style: {
                   color: primaryText,
                   fontSize: 12,
@@ -397,6 +471,7 @@ function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
             borderRadius: 14,
             padding: 14,
             flexDirection: 'row',
+            alignItems: 'center',
             gap: 12,
           },
           children: [
@@ -413,7 +488,8 @@ function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
             {
               id: `${spec.id}-card-text-${index}`,
               type: 'Text',
-              props: { text: label },
+              text: label,
+              props: { textVerticalAlign: 'center', lineBreakMode: 0 },
               style: {
                 color: primaryText,
                 fontSize: 15,
@@ -427,6 +503,151 @@ function buildAppScene(spec: ProofAppSpec): SceneNodeInput {
   };
 }
 
+function buildFabricLoweredAppScene(spec: ProofAppSpec): SceneNodeInput {
+  const dark = isDarkHex(spec.backgroundColor);
+  const primaryText = dark ? '#F4F4F6' : '#111827';
+  const secondaryText = dark ? '#A1A1AA' : '#4B5563';
+
+  const element = React.createElement(
+    'View',
+    {
+      testID: spec.id,
+      style: {
+        width: VIEWPORT_WIDTH,
+        height: VIEWPORT_HEIGHT,
+        flexDirection: 'column',
+        backgroundColor: spec.backgroundColor,
+        padding: 20,
+        gap: 14,
+      },
+    },
+    React.createElement(
+      'View',
+      {
+        style: {
+          height: 88,
+          backgroundColor: spec.surfaceColor,
+          borderRadius: 16,
+          padding: 16,
+          flexDirection: 'column',
+          gap: 6,
+        },
+      },
+      React.createElement(
+        'Text',
+        { style: { color: primaryText, fontSize: 22, fontWeight: '700' } },
+        spec.name
+      ),
+      React.createElement(
+        'Text',
+        { style: { color: secondaryText, fontSize: 13, fontWeight: '500' } },
+        spec.subtitle
+      )
+    ),
+    React.createElement(
+      'View',
+      { style: { height: 36, flexDirection: 'row', alignItems: 'center', gap: 10 } },
+      React.createElement(
+        'View',
+        {
+          style: {
+            width: 110,
+            height: 32,
+            borderRadius: 16,
+            backgroundColor: spec.accentColor,
+            padding: 6,
+            justifyContent: 'center',
+          },
+        },
+        React.createElement(
+          'Text',
+          { style: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' } },
+          spec.platform.toUpperCase()
+        )
+      ),
+      React.createElement(
+        'View',
+        {
+          style: {
+            width: 160,
+            height: 32,
+            borderRadius: 16,
+            backgroundColor: spec.surfaceColor,
+            padding: 6,
+            justifyContent: 'center',
+          },
+        },
+        React.createElement(
+          'Text',
+          { style: { color: primaryText, fontSize: 12, fontWeight: '600' } },
+          spec.framework
+        )
+      )
+    ),
+    ...spec.items.map((label, index) =>
+      React.createElement(
+        'View',
+        {
+          key: index,
+          style: {
+            height: 76,
+            backgroundColor: spec.surfaceColor,
+            borderRadius: 14,
+            padding: 14,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 12,
+          },
+        },
+        React.createElement('View', {
+          style: {
+            width: 40,
+            height: 40,
+            borderRadius: 10,
+            backgroundColor: spec.accentColor,
+          },
+        }),
+        React.createElement(
+          'Text',
+          { style: { color: primaryText, fontSize: 15, fontWeight: '600' } },
+          label
+        )
+      )
+    )
+  );
+
+  const fabricTree = renderToFabricSceneTree(element, {
+    window: { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT, scale: 1 },
+  });
+  const loweredRoot = fabricTree?.children?.[0] ?? fabricTree;
+  if (!loweredRoot || !Array.isArray(loweredRoot.children) || loweredRoot.children.length === 0) {
+    throw new Error(`Fabric tree lowering produced empty scene for ${spec.id}`);
+  }
+  return sceneNodeToInput(loweredRoot);
+}
+
+function collectComposeOpcmNodes(root: SceneNode): ComposeWasmNode[] {
+  const nodes: ComposeWasmNode[] = [];
+  let nextId = 1;
+  const visit = (node: SceneNode) => {
+    const bg = typeof node.style?.backgroundColor === 'string' ? node.style.backgroundColor : null;
+    if (bg && node.modelRect.width > 0 && node.modelRect.height > 0) {
+      nodes.push({
+        id: nextId++,
+        x: node.modelRect.x,
+        y: node.modelRect.y,
+        width: node.modelRect.width,
+        height: node.modelRect.height,
+        argbColor: parseHexArgb(bg),
+        text: node.text ?? null,
+      });
+    }
+    for (const ch of node.children) visit(ch);
+  };
+  visit(root);
+  return nodes;
+}
+
 async function verifySingleApp(
   spec: ProofAppSpec,
   commit: string,
@@ -434,14 +655,16 @@ async function verifySingleApp(
   frameSamples: number
 ): Promise<ProofAppResult> {
   const bootStart = performance.now();
-  const scene = buildAppScene(spec);
-  const layout = computeLayout(scene, {
-    x: 0,
-    y: 0,
-    width: VIEWPORT_WIDTH,
-    height: VIEWPORT_HEIGHT,
-  });
-  const baseline = await renderSceneWithSkia(layout, {
+  const canonicalScene = buildCanonicalAppScene(spec);
+  const candidateScene =
+    spec.platform === 'rn' ? buildFabricLoweredAppScene(spec) : canonicalScene;
+
+  const candidateLayout = computeLayout(
+    candidateScene,
+    { x: 0, y: 0, width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
+    { borderBox: true }
+  );
+  const candidateInitial = await renderSceneWithSkia(candidateLayout, {
     width: VIEWPORT_WIDTH,
     height: VIEWPORT_HEIGHT,
     scale: 1,
@@ -449,18 +672,17 @@ async function verifySingleApp(
   });
   const bootMs = round2(performance.now() - bootStart);
 
-  // Measure steady-state frame rendering and capture second render for RGBA diff verification
+  // Measure steady-state frame rendering on the candidate scene
   let totalFrameMs = 0;
-  let candidateRgba = baseline.rgba;
+  let candidateRgba = candidateInitial.rgba;
   const samples = Math.max(1, frameSamples);
   for (let i = 0; i < samples; i++) {
     const fStart = performance.now();
-    const frameLayout = computeLayout(scene, {
-      x: 0,
-      y: 0,
-      width: VIEWPORT_WIDTH,
-      height: VIEWPORT_HEIGHT,
-    });
+    const frameLayout = computeLayout(
+      candidateScene,
+      { x: 0, y: 0, width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
+      { borderBox: true }
+    );
     const frame = await renderSceneWithSkia(frameLayout, {
       width: VIEWPORT_WIDTH,
       height: VIEWPORT_HEIGHT,
@@ -471,17 +693,49 @@ async function verifySingleApp(
     candidateRgba = frame.rgba;
   }
 
+  // Independent reference render:
+  // - RN apps compare the live React Fabric lowered tree against the canonical SceneNode tree
+  // - Android Compose apps additionally verify OPCM v2.1 binary encode -> decode -> native render
+  const referenceLayout = computeLayout(
+    canonicalScene,
+    { x: 0, y: 0, width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
+    { borderBox: true }
+  );
+  const referenceFrame = await renderSceneWithSkia(referenceLayout, {
+    width: VIEWPORT_WIDTH,
+    height: VIEWPORT_HEIGHT,
+    scale: 1,
+    backgroundColor: spec.backgroundColor,
+  });
+
+  let opcmVerified = true;
+  if (spec.platform === 'android') {
+    const opcmNodes = collectComposeOpcmNodes(referenceLayout);
+    const opcmBytes = encodeComposeOpcmV21Frame(1, VIEWPORT_WIDTH, VIEWPORT_HEIGHT, opcmNodes);
+    const opcmRendered = renderComposeOpcmNative(opcmBytes, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+    opcmVerified = opcmRendered.nonZeroPixels > 500;
+  }
+
   const avgFrameMs = round2(totalFrameMs / samples);
   const diff = compareRgbaBuffers(
     candidateRgba,
-    baseline.rgba,
-    baseline.width,
-    baseline.height,
+    referenceFrame.rgba,
+    referenceFrame.width,
+    referenceFrame.height,
     { threshold: 2, maxDiffPercent: diffThresholdPct }
   );
 
+  const nonBgPixels = countNonBgPixels(candidateRgba, spec.backgroundColor);
+  const rgbaSha256 = crypto.createHash('sha256').update(candidateRgba).digest('hex');
+  const verificationMode: ProofVerificationMode =
+    spec.platform === 'rn'
+      ? 'fabric-vs-canonical'
+      : spec.platform === 'android'
+        ? 'compose-opcm-v2.1+canonical'
+        : 'canonical-scene-render';
+
   const diffPct = round2(diff.diffPercent);
-  const passed = diff.passed && diffPct < diffThresholdPct;
+  const passed = diff.passed && diffPct < diffThresholdPct && nonBgPixels > 500 && opcmVerified;
 
   return {
     id: spec.id,
@@ -491,6 +745,9 @@ async function verifySingleApp(
     diffPct,
     bootMs,
     avgFrameMs,
+    nonBgPixels,
+    rgbaSha256,
+    verificationMode,
     verifiedAt: new Date().toISOString(),
     commit,
     status: passed ? 'verified' : 'failed',
@@ -526,6 +783,9 @@ export async function runProofCorpus(
     updatedAt: new Date().toISOString(),
     commit,
     rnTop100Verified: rnHarness.verifiedCount,
+    rnTop100SupportedVerified: rnHarness.supportedVerifiedCount,
+    rnTop100DirectProbes: rnHarness.directProbesCount,
+    rnTop100CategorySmoke: rnHarness.categorySmokeCount,
     rnTop100Total: rnHarness.totalSelected,
     rnCatalogSize: rnHarness.weightedRollups.rnCatalogSize,
     essentialsScorePct: essentialsTier?.weightedCoveragePct ?? 0,

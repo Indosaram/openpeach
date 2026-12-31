@@ -120,8 +120,11 @@ describe('SceneKit / RealityKit Real 3D Pixel Bridge + macOS Metal Host', () => 
 
     const hostSrc = readFileSync(join(REPO_ROOT, 'native/hosts/macos/OpenPeachMacHost.mm'), 'utf8');
     expect(hostSrc).toContain('id<MTLCommandQueue> commandQueue');
-    expect(hostSrc).toContain('id<MTLTexture> uploadTexture');
-    expect(hostSrc).toContain('MTLPixelFormatRGBA8Unorm');
+    expect(hostSrc).toContain('_uploadTextures[kUploadRingCount]');
+    expect(hostSrc).toContain('MTLPixelFormatBGRA8Unorm');
+    expect(hostSrc).toContain('dispatch_semaphore_t _inFlightSemaphore');
+    expect(hostSrc).toContain('addCompletedHandler:');
+    expect(hostSrc).toContain('viewDidChangeBackingProperties');
     expect(hostSrc).toContain('op_comp_read_pixels');
     expect(hostSrc).toContain('replaceRegion:');
     expect(hostSrc).toContain('MTLBlitCommandEncoder');

@@ -11,6 +11,7 @@ COPY scripts ./scripts
 COPY docs ./docs
 COPY swift ./swift
 COPY kotlin ./kotlin
+COPY examples ./examples
 
 RUN bun install --frozen-lockfile
 RUN OPENPEACH_SOURCEMAP=0 bun run build:cli

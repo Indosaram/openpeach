@@ -194,6 +194,8 @@
       const freshApps = apps.filter((a) => isAppFresh(a, now, maxAgeMs) && Number(a.diffPct) < threshold);
 
       const rnVerified = Number.isFinite(Number(data.rnTop100Verified)) ? Number(data.rnTop100Verified) : 0;
+      const rnSupported = Number.isFinite(Number(data.rnTop100SupportedVerified)) ? Number(data.rnTop100SupportedVerified) : null;
+      const rnDirect = Number.isFinite(Number(data.rnTop100DirectProbes)) ? Number(data.rnTop100DirectProbes) : null;
       const rnTotal = Number.isFinite(Number(data.rnTop100Total)) ? Number(data.rnTop100Total) : 100;
       const essentialsPct = Number.isFinite(Number(data.essentialsScorePct)) ? Number(data.essentialsScorePct).toFixed(1) : '—';
       const top100Pct = Number.isFinite(Number(data.top100ScorePct)) ? Number(data.top100ScorePct).toFixed(1) : '—';
@@ -205,6 +207,11 @@
       const metaEl = document.getElementById('corpus-meta');
       metaEl.textContent = `Commit ${data.commit || 'HEAD'} · Updated ${data.updatedAt || '—'}`;
 
+      const rnDetailSuffix =
+        rnSupported !== null && rnDirect !== null
+          ? ` · ${rnSupported} full / ${rnDirect} direct probes`
+          : '';
+
       const cards = [
         {
           label: 'Verified Apps',
@@ -215,7 +222,7 @@
         {
           label: 'Top 100 RN Execution Proof',
           value: `${rnVerified} / ${rnTotal}`,
-          sub: `Essentials ${essentialsPct}% · Top-100 ${top100Pct}%`,
+          sub: `Essentials ${essentialsPct}% · Top-100 ${top100Pct}%${rnDetailSuffix}`,
           highlight: true,
         },
         {
