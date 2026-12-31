@@ -1,0 +1,48 @@
+name: Proof Corpus & Top-100 RN Verification
+
+on:
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: openpeach-proof-corpus-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-proof-corpus:
+    name: Verify Live Proof Corpus & Top-100 RN Harness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run Live Proof Corpus check & Top-100 RN report
+        run: |
+          mkdir -p artifacts/proof
+          bun scripts/run-proof-corpus.ts --check-only --rn-report artifacts/proof/rn-top100-report.json --json > artifacts/proof/proof-corpus-snapshot.json
+
+      - name: Run Proof Corpus & iOS Interface Parity tests
+        run: bun test packages/qa/test/proof-runner-and-top100.test.ts packages/qa/test/ios-interface-and-proof.test.ts
+
+      - name: Upload Proof Corpus JSON artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openpeach-proof-corpus
+          path: |
+            benchmarks/proof-corpus.json
+            artifacts/proof/proof-corpus-snapshot.json
+            artifacts/proof/rn-top100-report.json
+          retention-days: 30

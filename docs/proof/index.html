@@ -3,57 +3,332 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OpenPeach Proof — Verified Apps, Packages &amp; iOS SDK Parity</title>
+  <title>OpenPeach Proof — Verified Apps, Top-100 RN Harness &amp; iOS SDK Parity</title>
   <style>
-    :root { --bg: #0b0b0d; --surface: #141418; --border: #27272d; --ink: #f4f4f6; --muted: #a1a1aa; }
+    :root {
+      --bg: #0b0b0d;
+      --surface: #141418;
+      --surface-2: #1b1b22;
+      --border: #27272d;
+      --ink: #f4f4f6;
+      --muted: #a1a1aa;
+      --accent: #f97316;
+      --accent-soft: rgba(249, 115, 22, 0.14);
+      --ok: #86efac;
+      --ok-border: #166534;
+      --bad: #fca5a5;
+      --bad-border: #7f1d1d;
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; background: var(--bg); color: var(--ink); line-height: 1.5; }
-    main { max-width: 1080px; margin: 0 auto; padding: 40px 20px 64px; }
-    h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.02em; }
-    p.lead { color: var(--muted); margin: 0 0 28px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 28px; }
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-    .card span { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .card strong { display: block; font-size: 26px; margin-top: 6px; font-variant-numeric: tabular-nums; }
-    table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-    th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; }
-    th { color: var(--muted); font-weight: 600; font-size: 12px; }
-    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); font-size: 11px; }
-    .pill-fresh { color: #e4e4e7; }
-    .pill-stale { color: #fca5a5; border-color: #7f1d1d; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    main { max-width: 1140px; margin: 0 auto; padding: 40px 20px 64px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px; margin-bottom: 24px; }
+    h1 { font-size: 28px; margin: 0 0 6px; letter-spacing: -0.02em; }
+    p.lead { color: var(--muted); margin: 0; max-width: 720px; font-size: 14px; }
+    .meta-tag { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 24px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card-highlight {
+      border-color: rgba(249, 115, 22, 0.45);
+      background: linear-gradient(180deg, rgba(249, 115, 22, 0.08) 0%, var(--surface) 100%);
+    }
+    .card span.label { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .card strong { display: block; font-size: 24px; margin-top: 6px; font-variant-numeric: tabular-nums; }
+    .card small { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+    }
+    .seg-group { display: inline-flex; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .seg-btn {
+      appearance: none;
+      background: transparent;
+      border: 0;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .seg-btn[aria-pressed="true"] {
+      background: var(--accent-soft);
+      color: var(--ink);
+      box-shadow: inset 0 0 0 1px rgba(249, 115, 22, 0.4);
+    }
+    .ctrl-input, .ctrl-select {
+      background: var(--bg);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font-size: 13px;
+    }
+    .ctrl-input { flex: 1 1 220px; min-width: 180px; }
+    .ctrl-select { min-width: 140px; }
+    .match-count { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; min-width: 760px; }
+    th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; font-variant-numeric: tabular-nums; }
+    tbody tr:last-child td { border-bottom: 0; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; background: var(--surface-2); }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); font-size: 11px; font-weight: 600; }
+    .pill-fresh { color: var(--ok); border-color: var(--ok-border); }
+    .pill-stale { color: var(--bad); border-color: var(--bad-border); }
+    .empty-row { text-align: center; color: var(--muted); padding: 24px 14px; }
   </style>
 </head>
 <body>
   <main>
-    <h1>OpenPeach Proof</h1>
-    <p class="lead">Continuous pixel-verified parity corpus (strict 30-day freshness window and &lt; 1.0% pixel diff threshold).</p>
-    <div class="cards" id="proof-summary"></div>
-    <table>
-      <thead>
-        <tr><th>Application</th><th>Platform</th><th>Framework</th><th>Pixel Diff</th><th>Commit</th><th>Freshness</th></tr>
-      </thead>
-      <tbody id="proof-rows"></tbody>
-    </table>
+    <header>
+      <div>
+        <h1>OpenPeach Proof</h1>
+        <p class="lead">Continuous pixel-verified parity corpus (strict 30-day freshness window and &lt; 1.0% pixel diff threshold) plus live Top-100 React Native &amp; Expo execution probes.</p>
+      </div>
+      <div class="meta-tag" id="corpus-meta">Loading corpus…</div>
+    </header>
+
+    <section class="cards" id="proof-summary" aria-label="Proof Summary"></section>
+
+    <section class="controls" aria-label="Filter Applications">
+      <div class="seg-group" role="group" aria-label="Platform filter" id="platform-filters">
+        <button type="button" class="seg-btn" data-platform="all" aria-pressed="true">All</button>
+        <button type="button" class="seg-btn" data-platform="ios" aria-pressed="false">iOS</button>
+        <button type="button" class="seg-btn" data-platform="android" aria-pressed="false">Android</button>
+        <button type="button" class="seg-btn" data-platform="cross" aria-pressed="false">Cross-Platform</button>
+      </div>
+      <input
+        type="search"
+        id="filter-framework"
+        class="ctrl-input"
+        placeholder="Filter by framework or app (swiftui, expo, compose…)"
+        aria-label="Filter by framework or app name"
+      />
+      <select id="filter-freshness" class="ctrl-select" aria-label="Filter by freshness">
+        <option value="all">Freshness: All</option>
+        <option value="fresh">Fresh only</option>
+        <option value="stale">Expired only</option>
+      </select>
+      <span class="match-count" id="match-count"></span>
+    </section>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Application</th>
+            <th>Platform</th>
+            <th>Framework</th>
+            <th>Pixel Diff</th>
+            <th>Boot Time</th>
+            <th>Frame / FPS</th>
+            <th>Commit</th>
+            <th>Freshness</th>
+          </tr>
+        </thead>
+        <tbody id="proof-rows"></tbody>
+      </table>
+    </div>
   </main>
+
   <script>
-    const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    fetch('../../benchmarks/proof-corpus.json')
-      .then((r) => r.json())
-      .then((data) => {
-        const now = Date.now();
-        const maxAgeMs = (data.freshnessPolicyDays || 30) * 86400 * 1000;
-        const freshApps = data.apps.filter((a) => now - Date.parse(a.verifiedAt) <= maxAgeMs && a.diffPct < (data.diffThresholdPct || 1));
-        document.getElementById('proof-summary').innerHTML = [
-          ['Verified Apps', `${freshApps.length} / ${data.apps.length}`],
-          ['Diff Threshold', `< ${esc(data.diffThresholdPct || 1.0)}%`],
-          ['Freshness Rule', `${esc(data.freshnessPolicyDays || 30)} days`],
-          ['Catalog Coverage', '950+ RN/Expo'],
-        ].map(([k, v]) => `<div class="card"><span>${esc(k)}</span><strong>${v}</strong></div>`).join('');
-        document.getElementById('proof-rows').innerHTML = data.apps.map((a) => {
-          const isFresh = now - Date.parse(a.verifiedAt) <= maxAgeMs;
+    const esc = (v) =>
+      String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+    const state = {
+      data: null,
+      platform: 'all',
+      query: '',
+      freshness: 'all',
+    };
+
+    function matchesPlatform(appPlatform, filter) {
+      if (filter === 'all') return true;
+      const p = String(appPlatform || '').toLowerCase();
+      if (filter === 'cross') return p === 'rn' || p === 'cross';
+      return p === filter;
+    }
+
+    function isAppFresh(app, now, maxAgeMs) {
+      const ts = Date.parse(app.verifiedAt);
+      return Number.isFinite(ts) && now - ts <= maxAgeMs;
+    }
+
+    function formatPlatformLabel(p) {
+      const lower = String(p || '').toLowerCase();
+      if (lower === 'ios') return 'iOS';
+      if (lower === 'android') return 'Android';
+      if (lower === 'rn' || lower === 'cross') return 'Cross-Platform (RN)';
+      return p || 'Unknown';
+    }
+
+    function renderSummary(data) {
+      const now = Date.now();
+      const maxAgeMs = (Number(data.freshnessPolicyDays) || 30) * 86400 * 1000;
+      const threshold = Number(data.diffThresholdPct) || 1.0;
+      const apps = Array.isArray(data.apps) ? data.apps : [];
+      const freshApps = apps.filter((a) => isAppFresh(a, now, maxAgeMs) && Number(a.diffPct) < threshold);
+
+      const rnVerified = Number.isFinite(Number(data.rnTop100Verified)) ? Number(data.rnTop100Verified) : 0;
+      const rnTotal = Number.isFinite(Number(data.rnTop100Total)) ? Number(data.rnTop100Total) : 100;
+      const essentialsPct = Number.isFinite(Number(data.essentialsScorePct)) ? Number(data.essentialsScorePct).toFixed(1) : '—';
+      const top100Pct = Number.isFinite(Number(data.top100ScorePct)) ? Number(data.top100ScorePct).toFixed(1) : '—';
+      const rnCatalog = Number.isFinite(Number(data.rnCatalogSize)) ? `${Number(data.rnCatalogSize)}+` : '950+';
+
+      const sdkModules = Number.isFinite(Number(data.sdkModules)) ? Number(data.sdkModules) : 0;
+      const sdkDecls = Number.isFinite(Number(data.sdkDeclarations)) ? Number(data.sdkDeclarations).toLocaleString() : '—';
+
+      const metaEl = document.getElementById('corpus-meta');
+      metaEl.textContent = `Commit ${data.commit || 'HEAD'} · Updated ${data.updatedAt || '—'}`;
+
+      const cards = [
+        {
+          label: 'Verified Apps',
+          value: `${freshApps.length} / ${apps.length}`,
+          sub: `< ${threshold.toFixed(1)}% diff · ${Number(data.freshnessPolicyDays) || 30}-day freshness`,
+          highlight: false,
+        },
+        {
+          label: 'Top 100 RN Execution Proof',
+          value: `${rnVerified} / ${rnTotal}`,
+          sub: `Essentials ${essentialsPct}% · Top-100 ${top100Pct}%`,
+          highlight: true,
+        },
+        {
+          label: 'iOS SDK Parity',
+          value: sdkModules > 0 ? `${sdkModules} modules` : 'Verified',
+          sub: `${sdkDecls} public declarations`,
+          highlight: false,
+        },
+        {
+          label: 'RN/Expo Catalog',
+          value: `${rnCatalog} pkgs`,
+          sub: 'Weighted runtime + registry proof',
+          highlight: false,
+        },
+      ];
+
+      document.getElementById('proof-summary').innerHTML = cards
+        .map(
+          (c) =>
+            `<div class="card${c.highlight ? ' card-highlight' : ''}"><span class="label">${esc(c.label)}</span><strong>${esc(c.value)}</strong><small>${esc(c.sub)}</small></div>`
+        )
+        .join('');
+    }
+
+    function renderTable() {
+      const data = state.data;
+      if (!data) return;
+      const now = Date.now();
+      const maxAgeMs = (Number(data.freshnessPolicyDays) || 30) * 86400 * 1000;
+      const apps = Array.isArray(data.apps) ? data.apps : [];
+      const q = state.query.trim().toLowerCase();
+
+      const filtered = apps.filter((a) => {
+        if (!matchesPlatform(a.platform, state.platform)) return false;
+        const fresh = isAppFresh(a, now, maxAgeMs);
+        if (state.freshness === 'fresh' && !fresh) return false;
+        if (state.freshness === 'stale' && fresh) return false;
+        if (q) {
+          const hay = `${a.name || ''} ${a.framework || ''} ${a.platform || ''} ${a.id || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      document.getElementById('match-count').textContent = `Showing ${filtered.length} of ${apps.length} apps`;
+
+      const tbody = document.getElementById('proof-rows');
+      if (filtered.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-row">No applications match the active filters.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = filtered
+        .map((a) => {
+          const fresh = isAppFresh(a, now, maxAgeMs);
           const diff = Number.isFinite(Number(a.diffPct)) ? Number(a.diffPct).toFixed(2) : '0.00';
-          return `<tr><td>${esc(a.name)}</td><td>${esc(a.platform)}</td><td>${esc(a.framework)}</td><td>${esc(diff)}%</td><td><code>${esc(a.commit)}</code></td><td><span class="pill ${isFresh ? 'pill-fresh' : 'pill-stale'}">${isFresh ? 'Fresh' : 'Expired'}</span></td></tr>`;
-        }).join('');
+          const bootText = Number.isFinite(Number(a.bootMs)) ? `${Number(a.bootMs).toFixed(1)} ms` : '—';
+          let frameText = '—';
+          if (Number.isFinite(Number(a.avgFrameMs)) && Number(a.avgFrameMs) > 0) {
+            const ms = Number(a.avgFrameMs);
+            const fps = Math.min(120, Math.round(1000 / ms));
+            frameText = `${ms.toFixed(1)} ms (${fps} fps)`;
+          }
+          return (
+            `<tr>` +
+            `<td>${esc(a.name)}</td>` +
+            `<td>${esc(formatPlatformLabel(a.platform))}</td>` +
+            `<td>${esc(a.framework)}</td>` +
+            `<td>${esc(diff)}%</td>` +
+            `<td>${esc(bootText)}</td>` +
+            `<td>${esc(frameText)}</td>` +
+            `<td><code>${esc(a.commit)}</code></td>` +
+            `<td><span class="pill ${fresh ? 'pill-fresh' : 'pill-stale'}">${fresh ? 'Fresh' : 'Expired'}</span></td>` +
+            `</tr>`
+          );
+        })
+        .join('');
+    }
+
+    document.getElementById('platform-filters').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-platform]');
+      if (!btn) return;
+      state.platform = btn.getAttribute('data-platform') || 'all';
+      document.querySelectorAll('#platform-filters .seg-btn').forEach((el) => {
+        el.setAttribute('aria-pressed', el === btn ? 'true' : 'false');
+      });
+      renderTable();
+    });
+
+    document.getElementById('filter-framework').addEventListener('input', (ev) => {
+      state.query = ev.target.value || '';
+      renderTable();
+    });
+
+    document.getElementById('filter-freshness').addEventListener('change', (ev) => {
+      state.freshness = ev.target.value || 'all';
+      renderTable();
+    });
+
+    fetch('../../benchmarks/proof-corpus.json')
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then((data) => {
+        state.data = data;
+        renderSummary(data);
+        renderTable();
+      })
+      .catch((err) => {
+        document.getElementById('corpus-meta').textContent = 'Failed to load corpus';
+        document.getElementById('proof-rows').innerHTML =
+          `<tr><td colspan="8" class="empty-row">Error loading proof-corpus.json: ${esc(err && err.message ? err.message : err)}</td></tr>`;
       });
   </script>
 </body>
