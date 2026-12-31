@@ -45,7 +45,7 @@ jobs:
             ~/.cargo/git
             native/shader-compiler/target
             native/arm64-wasm/target
-          key: ${{ runner.os }}-native-rust-${{ hashFiles('native/shader-compiler/Cargo.toml', 'native/arm64-wasm/Cargo.toml') }}
+          key: ${{ runner.os }}-native-rust-${{ hashFiles('native/shader-compiler/Cargo.toml', 'native/shader-compiler/src/**/*.rs', 'native/arm64-wasm/Cargo.toml', 'native/arm64-wasm/src/**/*.rs') }}
           restore-keys: |
             ${{ runner.os }}-native-rust-
 
@@ -68,9 +68,13 @@ jobs:
       - name: Stage release artifacts
         shell: bash
         run: |
+          shopt -s nullglob
           mkdir -p dist-rust-crates
-          cp native/shader-compiler/target/release/libopenpeach_shader_compiler.* dist-rust-crates/
-          cp native/arm64-wasm/target/release/libopenpeach_arm64_wasm.* dist-rust-crates/
+          for f in \
+            native/shader-compiler/target/release/libopenpeach_shader_compiler.{a,rlib,so,dylib} \
+            native/arm64-wasm/target/release/libopenpeach_arm64_wasm.{a,rlib,so,dylib}; do
+            cp "$f" dist-rust-crates/
+          done
           ls -la dist-rust-crates
 
       - name: Upload release artifacts

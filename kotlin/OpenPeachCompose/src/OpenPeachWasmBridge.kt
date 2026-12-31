@@ -142,7 +142,8 @@ object OpenPeachWasmBridge {
         opCount += 1
 
         for ((idx, node) in nodes.withIndex()) {
-            val layerId = maxOf(2, node.id + 1)
+            val clampedId = node.id.coerceIn(1, Int.MAX_VALUE - 1)
+            val layerId = maxOf(2, clampedId + 1)
             w.writeRecord(OP_CODE_CREATE) {
                 writeInt32LE(layerId)
                 writeInt32LE(if (node.text != null) OP_KIND_TEXT else OP_KIND_LAYER)

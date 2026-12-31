@@ -116,14 +116,14 @@ public struct RealityKitRenderDescriptor: Codable, Equatable, Sendable {
         if let data = try? encoder.encode(self), let json = String(data: data, encoding: .utf8) {
             return json
         }
-        return "{\"framework\":\"RealityKit\",\"width\":\(width),\"height\":\(height),\"nodes\":[]}"
+        return "{\"camera\":{\"eye\":[0,1.5,4],\"fovDeg\":55,\"target\":[0,0,0]},\"framework\":\"RealityKit\",\"height\":\(height),\"nodes\":[],\"width\":\(width)}"
     }
 }
 
 private func yawFromQuaternion(_ q: simd_quatf) -> Float {
-    let v = q.vector
+    let v = q.normalized.vector
     let sinyCosp = 2.0 * (v.w * v.y + v.x * v.z)
-    let cosyCosp = 1.0 - 2.0 * (v.y * v.y + v.z * v.z)
+    let cosyCosp = 1.0 - 2.0 * (v.x * v.x + v.y * v.y)
     return Float(atan2(Double(sinyCosp), Double(cosyCosp)))
 }
 
@@ -159,10 +159,15 @@ private func collectRealityNodes(
     parentRotY: Float,
     into out: inout [RealityKitNodeDescriptor]
 ) {
+    let sx = entity.position.x * parentScale.x
+    let sy = entity.position.y * parentScale.y
+    let sz = entity.position.z * parentScale.z
+    let c = Float(cos(Double(parentRotY)))
+    let s = Float(sin(Double(parentRotY)))
     let worldPos = simd_float3(
-        parentPos.x + entity.position.x * parentScale.x,
-        parentPos.y + entity.position.y * parentScale.y,
-        parentPos.z + entity.position.z * parentScale.z
+        parentPos.x + (sx * c + sz * s),
+        parentPos.y + sy,
+        parentPos.z + (-sx * s + sz * c)
     )
     let worldScale = simd_float3(
         parentScale.x * entity.scale.x,

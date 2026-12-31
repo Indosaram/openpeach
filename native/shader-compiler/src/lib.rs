@@ -68,3 +68,31 @@ pub unsafe extern "C" fn op_shader_free_string(ptr: *mut c_char) {
         let _ = CString::from_raw(ptr);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiles_basic_fragment_msl_to_wgsl() {
+        let msl = r#"
+            fragment float4 fs_main(float4 color [[color(0)]]) {
+                return color;
+            }
+        "#;
+        let out = compile_msl_to_wgsl(msl).expect("valid MSL should compile to WGSL");
+        assert!(out.entry_points.iter().any(|e| e == "fs_main"));
+        assert!(out.wgsl.contains("@fragment"));
+    }
+
+    #[test]
+    fn refuses_unsupported_raytracing_feature() {
+        let msl = r#"
+            kernel void rt_main(raytracing::acceleration_structure<> accel [[buffer(0)]]) {
+                return;
+            }
+        "#;
+        let err = compile_msl_to_wgsl(msl).expect_err("raytracing should be refused");
+        assert!(!err.code.is_empty());
+    }
+}

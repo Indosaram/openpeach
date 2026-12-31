@@ -10,7 +10,6 @@ COPY packages ./packages
 COPY scripts ./scripts
 COPY docs ./docs
 COPY swift ./swift
-COPY kotlin ./kotlin
 COPY examples ./examples
 
 RUN bun install --frozen-lockfile

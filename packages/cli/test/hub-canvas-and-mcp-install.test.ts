@@ -55,10 +55,33 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
       expect(canvasRes.headers.get('content-type')).toContain('text/html');
       const html = await canvasRes.text();
       expect(html).toContain('id="openpeach-canvas-root"');
-      expect(html).toContain(`data-hub-url="${hub.baseUrl}"`);
+      // Always emits empty data-hub-url so /canvas-app.js uses same-origin window.location.origin
+      expect(html).toContain('data-hub-url=""');
       expect(html).toContain('<script src="/canvas-app.js" defer></script>');
       // Zero external CDN dependencies
       expect(html).not.toMatch(/https?:\/\/(cdn\.|unpkg\.com|cdn\.jsdelivr\.net|fonts\.googleapis\.com)/i);
+
+      // Cross-origin CSRF POST & text/plain simple-request POST must be rejected
+      const csrfRes = await fetch(`${hub.baseUrl}/connect`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      expect(csrfRes.status).toBe(403);
+
+      const textPlainRes = await fetch(`${hub.baseUrl}/connect`, {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      expect(textPlainRes.status).toBe(415);
+
+      // Malformed percent-encoding in simId returns 400 (not 500 URIError)
+      const badUriRes = await fetch(`${hub.baseUrl}/api/v1/sims/%E0%A4%A/verify?token=abc`);
+      expect(badUriRes.status).toBe(400);
 
       // HTML attribute escaping prevents XSS in hub URL injection
       const xssHtml = buildHubCanvasHtml('http://127.0.0.1:4400/"><script>alert(1)</script>');
@@ -95,8 +118,8 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
 
-    // Wildcard bind (0.0.0.0) emits empty data-hub-url so browser resolves window.location.origin,
-    // and whitespace-only secret falls back to a strong generated secret.
+    // Wildcard bind (0.0.0.0) emits empty data-hub-url, rejects whitespace secret,
+    // and enforces Authorization: Bearer <secret> on mutating/admin routes.
     const wildcardDataDir = makeTempDir('openpeach-hub-wildcard-');
     const wildcardHub = startHubServer({
       host: '0.0.0.0',
@@ -110,6 +133,42 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
       const wildcardHtml = await wildcardRes.text();
       expect(wildcardHtml).toContain('data-hub-url=""');
       expect(wildcardHtml).not.toContain('http://0.0.0.0:');
+
+      const unauthMint = await fetch(
+        `http://127.0.0.1:${wildcardHub.port}/api/v1/sims/sim1/tokens`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ origin: '*', role: 'controller' }),
+        }
+      );
+      expect(unauthMint.status).toBe(401);
+
+      const badAuthMint = await fetch(
+        `http://127.0.0.1:${wildcardHub.port}/api/v1/sims/sim1/tokens`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: 'Bearer wrong-secret',
+          },
+          body: JSON.stringify({ origin: '*', role: 'controller' }),
+        }
+      );
+      expect(badAuthMint.status).toBe(403);
+
+      const validAuthMint = await fetch(
+        `http://127.0.0.1:${wildcardHub.port}/api/v1/sims/sim1/tokens`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${wildcardHub.secret}`,
+          },
+          body: JSON.stringify({ origin: 'https://docs.example.com', role: 'viewer' }),
+        }
+      );
+      expect(validAuthMint.status).toBe(200);
     } finally {
       wildcardHub.stop();
       fs.rmSync(wildcardDataDir, { recursive: true, force: true });
@@ -129,6 +188,7 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
     expect(dockerfile).toMatch(/FROM\s+oven\/bun:1-(alpine|slim)\s+AS\s+builder/i);
     expect(dockerfile).toMatch(/FROM\s+oven\/bun:1-(alpine|slim)\s+AS\s+runtime/i);
     expect(dockerfile).toContain('COPY examples ./examples');
+    expect(dockerfile).not.toContain('COPY kotlin');
     expect(dockerfile).toContain('USER openpeach');
     expect(dockerfile).toContain('HEALTHCHECK');
     expect(dockerfile).toContain('http://127.0.0.1:4400/health');
@@ -143,7 +203,7 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
     expect(compose).toContain('OPENPEACH_HUB_SECRET:?');
     expect(compose).not.toContain('change-me');
     expect(compose).toContain('restart:');
-    expect(compose).toContain('4400:4400');
+    expect(compose).toContain('127.0.0.1:4400:4400');
 
     const readme = fs.readFileSync(readmePath, 'utf8');
     expect(readme).toContain('docker compose up');
@@ -259,18 +319,24 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
       expect(codexToml).toContain('args = ["-y", "@openpeach/cli", "mcp"]');
       expect(fs.statSync(codexPath).mode & 0o777).toBe(0o600);
 
-      // Re-run with quoted Codex table header and multiline array to verify safe TOML merging
+      // Re-run with quoted Codex table header, 4-quote multiline string, empty quoted table,
+      // and extra user keys inside [mcp_servers."openpeach"] to verify zero data loss
       fs.writeFileSync(
         codexPath,
         [
           'model = "o3"',
+          'notes = ["""ends with quote""""]',
           '',
-          '[mcp_servers."openpeach"]',
+          '[mcp_servers."\\u006fpenpeach"]',
+          'startup_timeout_sec = 45',
           'command = "old"',
           'args = [',
           '  "[not-a-header]",',
           '  "mcp"',
           ']',
+          '',
+          '[other.""]',
+          'keep = true',
           '',
           '[mcp_servers.existing_tool]',
           'command = "node"',
@@ -287,15 +353,38 @@ describe('Track 4: Hub Live /canvas App, Official Docker/Compose, Tarball Diet &
       });
       const codexUpdated = fs.readFileSync(codexPath, 'utf8');
       const parsedCodex = Bun.TOML.parse(codexUpdated) as {
-        mcp_servers: Record<string, { command: string; args: string[] }>;
+        mcp_servers: Record<string, { command: string; args: string[]; startup_timeout_sec?: number }>;
+        other: Record<string, { keep: boolean }>;
       };
       expect(parsedCodex.mcp_servers.openpeach).toEqual({
+        startup_timeout_sec: 45,
         command: '/usr/local/bin/openpeach',
         args: ['mcp', '--device', 'pixel-9'],
       });
+      expect(parsedCodex.other['']).toEqual({ keep: true });
       expect(parsedCodex.mcp_servers.existing_tool).toEqual({
         command: 'node',
         args: ['tool.js'],
+      });
+
+      // Inline table under [mcp_servers] must also update cleanly without duplicate-table parse error
+      fs.writeFileSync(
+        codexPath,
+        `[mcp_servers]\nopenpeach = { command = "old", args = ["mcp"], timeout = 30 }\n`,
+        'utf8'
+      );
+      installOpenPeachMcpConfig({
+        client: 'codex',
+        configDir: tmpDir,
+        command: '"/Applications/Open Peach/openpeach" mcp --device iphone-17-pro',
+      });
+      const parsedInline = Bun.TOML.parse(fs.readFileSync(codexPath, 'utf8')) as {
+        mcp_servers: { openpeach: { command: string; args: string[]; timeout?: number } };
+      };
+      expect(parsedInline.mcp_servers.openpeach).toEqual({
+        command: '/Applications/Open Peach/openpeach',
+        args: ['mcp', '--device', 'iphone-17-pro'],
+        timeout: 30,
       });
       // Custom args must propagate into .mcpb manifest
       const customManifest = JSON.parse(

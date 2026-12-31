@@ -327,7 +327,9 @@ export function encodeComposeOpcmV21Frame(
 
   for (let idx = 0; idx < nodes.length; idx++) {
     const node = nodes[idx]!;
-    const layerId = Math.max(2, Math.trunc(node.id) + 1);
+    const rawId = Math.trunc(node.id);
+    const clampedId = Math.min(0x7ffffffe, Math.max(1, Number.isFinite(rawId) ? rawId : idx + 1));
+    const layerId = Math.max(2, clampedId + 1);
     const argb = (node.argbColor ?? 0) | 0;
 
     w.writeRecord(OP_CODE_CREATE, (r) => {
@@ -659,6 +661,11 @@ export function decodeOpcmV21Commit(bytes: Uint8Array): DecodedOpcmV21Commit {
           fpos = nextOffset;
           fields.push({ fieldId, valueType, payload });
         }
+        if (recordEnd - fpos >= 4) {
+          throw new OpcmDecodeError(
+            `Unexpected trailing bytes inside OP_CODE_SET_LAYER record at offset ${fpos} (recordEnd=${recordEnd})`
+          );
+        }
         records.push({
           opcode: OP_CODE_SET_LAYER,
           flags,
@@ -742,6 +749,8 @@ function opcmKindToNodeType(kind: number): string {
   }
 }
 
+const MAX_OPCM_TREE_DEPTH = 256;
+
 /**
  * Materializes a decoded OPCM v2.1 commit directly into an OpenPeach `SceneNode` tree.
  */
@@ -749,10 +758,31 @@ export function opcmV21ToSceneTree(decoded: DecodedOpcmV21Commit): SceneNode {
   const layers = new Map<number, MutableLayerState>();
   let rootLayerId: number | null = null;
 
+  const detachLayer = (existing: MutableLayerState) => {
+    if (existing.parentId != null) {
+      const parent = layers.get(existing.parentId);
+      if (parent) {
+        parent.children = parent.children.filter((cid) => cid !== existing.id);
+      }
+      existing.parentId = null;
+    }
+    for (const cid of existing.children) {
+      const child = layers.get(cid);
+      if (child && child.parentId === existing.id) {
+        child.parentId = null;
+      }
+    }
+    existing.children = [];
+  };
+
   for (const rec of decoded.records) {
     switch (rec.opcode) {
       case OP_CODE_CREATE: {
         const createRec = rec as Extract<DecodedOpcmRecord, { opcode: typeof OP_CODE_CREATE }>;
+        const previous = layers.get(createRec.layerId);
+        if (previous) {
+          detachLayer(previous);
+        }
         const state: MutableLayerState = {
           id: createRec.layerId,
           kind: createRec.kind,
@@ -774,13 +804,13 @@ export function opcmV21ToSceneTree(decoded: DecodedOpcmV21Commit): SceneNode {
       case OP_CODE_DESTROY: {
         const destroyRec = rec as Extract<DecodedOpcmRecord, { opcode: typeof OP_CODE_DESTROY }>;
         const existing = layers.get(destroyRec.layerId);
-        if (existing?.parentId != null) {
-          const parent = layers.get(existing.parentId);
-          if (parent) {
-            parent.children = parent.children.filter((cid) => cid !== destroyRec.layerId);
-          }
+        if (existing) {
+          detachLayer(existing);
         }
         layers.delete(destroyRec.layerId);
+        if (rootLayerId === destroyRec.layerId) {
+          rootLayerId = null;
+        }
         break;
       }
       case OP_CODE_REMOVE: {
@@ -821,6 +851,8 @@ export function opcmV21ToSceneTree(decoded: DecodedOpcmV21Commit): SceneNode {
               oldParent.children = oldParent.children.filter((cid) => cid !== child.id);
             }
           }
+          // Deduplicate in case parent already referenced child
+          parent.children = parent.children.filter((cid) => cid !== child.id);
           child.parentId = parent.id;
           const idx = Math.max(0, Math.min(parent.children.length, insertRec.index));
           parent.children.splice(idx, 0, child.id);
@@ -859,17 +891,20 @@ export function opcmV21ToSceneTree(decoded: DecodedOpcmV21Commit): SceneNode {
     }
   }
 
-  const buildNode = (
-    layer: MutableLayerState,
-    parentAbsX: number,
-    parentAbsY: number,
-    visited: Set<number>
-  ): SceneNode => {
-    if (visited.has(layer.id)) {
-      throw new OpcmDecodeError(`Cyclic OPCM layer tree detected at layer ${layer.id}`);
+  // Iterative tree materialization: enforces single-visit (blocks cycles & diamond DAG blowups)
+  // and bounded depth without risking host call-stack overflow.
+  const materialized = new Set<number>();
+  const buildTree = (root: MutableLayerState): SceneNode => {
+    interface Frame {
+      layer: MutableLayerState;
+      absX: number;
+      absY: number;
+      depth: number;
+      node: SceneNode;
+      nextChildIdx: number;
     }
-    visited.add(layer.id);
-    try {
+
+    const makeNode = (layer: MutableLayerState, parentAbsX: number, parentAbsY: number) => {
       const localX =
         layer.position != null ? layer.position.x - layer.bounds.width * 0.5 : layer.bounds.x;
       const localY =
@@ -894,16 +929,7 @@ export function opcmV21ToSceneTree(decoded: DecodedOpcmV21Commit): SceneNode {
       if (layer.cornerRadius > 0) {
         style.borderRadius = layer.cornerRadius;
       }
-
-      const childNodes: SceneNode[] = [];
-      for (const cid of layer.children) {
-        const childLayer = layers.get(cid);
-        if (childLayer) {
-          childNodes.push(buildNode(childLayer, absX, absY, visited));
-        }
-      }
-
-      return {
+      const node: SceneNode = {
         type: opcmKindToNodeType(layer.kind),
         testID: layer.kind === OP_KIND_ROOT ? 'opcm-root' : `opcm-layer-${layer.id}`,
         style,
@@ -920,15 +946,62 @@ export function opcmV21ToSceneTree(decoded: DecodedOpcmV21Commit): SceneNode {
           anchorY: 0.5,
           opacity: effectiveOpacity,
         },
-        children: childNodes,
+        children: [],
       };
-    } finally {
-      visited.delete(layer.id);
+      return { node, absX, absY };
+    };
+
+    materialized.add(root.id);
+    const rootBuilt = makeNode(root, 0, 0);
+    const stack: Frame[] = [
+      {
+        layer: root,
+        absX: rootBuilt.absX,
+        absY: rootBuilt.absY,
+        depth: 0,
+        node: rootBuilt.node,
+        nextChildIdx: 0,
+      },
+    ];
+
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      if (top.nextChildIdx >= top.layer.children.length) {
+        stack.pop();
+        continue;
+      }
+      const cid = top.layer.children[top.nextChildIdx++]!;
+      const childLayer = layers.get(cid);
+      if (!childLayer) continue;
+      if (materialized.has(childLayer.id)) {
+        throw new OpcmDecodeError(
+          `Cyclic or duplicate OPCM layer reference detected at layer ${childLayer.id}`
+        );
+      }
+      const nextDepth = top.depth + 1;
+      if (nextDepth > MAX_OPCM_TREE_DEPTH) {
+        throw new OpcmDecodeError(
+          `OPCM layer tree exceeded maximum depth (${MAX_OPCM_TREE_DEPTH})`
+        );
+      }
+      materialized.add(childLayer.id);
+      const childBuilt = makeNode(childLayer, top.absX, top.absY);
+      top.node.children.push(childBuilt.node);
+      stack.push({
+        layer: childLayer,
+        absX: childBuilt.absX,
+        absY: childBuilt.absY,
+        depth: nextDepth,
+        node: childBuilt.node,
+        nextChildIdx: 0,
+      });
     }
+
+    return rootBuilt.node;
   };
 
   if (rootLayerId != null && layers.has(rootLayerId)) {
-    return buildNode(layers.get(rootLayerId)!, 0, 0, new Set<number>());
+    return buildTree(layers.get(rootLayerId)!);
   }
 
   return {
@@ -980,7 +1053,9 @@ function rasterizeSceneFallbackRgba(scene: SceneNode, width: number, height: num
     ];
   };
 
-  const paintNode = (node: SceneNode) => {
+  const paintStack: SceneNode[] = [scene];
+  while (paintStack.length > 0) {
+    const node = paintStack.pop()!;
     const col = parseRgba(node.style?.backgroundColor);
     if (col && col[3] > 0) {
       const x0 = Math.max(0, Math.floor(node.modelRect.x));
@@ -999,12 +1074,10 @@ function rasterizeSceneFallbackRgba(scene: SceneNode, width: number, height: num
         }
       }
     }
-    for (const child of node.children) {
-      paintNode(child);
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      paintStack.push(node.children[i]!);
     }
-  };
-
-  paintNode(scene);
+  }
   return rgba;
 }
 
@@ -1019,6 +1092,9 @@ export function renderComposeOpcmNative(
   options: ComposeOpcmNativeRenderOptions = {}
 ): ComposeOpcmNativeRenderResult {
   const decoded = decodeOpcmV21Commit(bytes);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    throw new OpcmDecodeError(`Invalid render viewport dimensions: ${width}x${height}`);
+  }
   const w = Math.max(1, Math.trunc(width));
   const h = Math.max(1, Math.trunc(height));
   const scale = options.scale ?? 1.0;

@@ -171,9 +171,18 @@ pub fn emit_lifted_wasm(funcs: &[(String, Vec<AArch64Inst>)]) -> Vec<u8> {
                     body.push(0x6A);
                     emit_set(&mut body, rd);
                 }
-                AArch64Inst::SubReg { rd, rn, rm, .. } => {
+                AArch64Inst::SubReg { rd, rn, rm, shift_kind, shift_amt, .. } => {
                     emit_get(&mut body, rn);
                     emit_get(&mut body, rm);
+                    if shift_amt > 0 {
+                        body.push(0x41);
+                        push_sleb(&mut body, shift_amt as i32);
+                        body.push(match shift_kind {
+                            0 => 0x74, // i32.shl
+                            1 => 0x76, // i32.shr_u
+                            _ => 0x75, // i32.shr_s
+                        });
+                    }
                     body.push(0x6B);
                     emit_set(&mut body, rd);
                 }

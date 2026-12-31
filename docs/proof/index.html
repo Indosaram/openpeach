@@ -186,43 +186,61 @@
       return p || 'Unknown';
     }
 
+    function toFiniteNumber(v) {
+      if (v === null || v === undefined || v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    }
+
     function renderSummary(data) {
       const now = Date.now();
-      const maxAgeMs = (Number(data.freshnessPolicyDays) || 30) * 86400 * 1000;
-      const threshold = Number(data.diffThresholdPct) || 1.0;
+      const policyDays = toFiniteNumber(data.freshnessPolicyDays) ?? 30;
+      const maxAgeMs = policyDays * 86400 * 1000;
+      const threshold = toFiniteNumber(data.diffThresholdPct) ?? 1.0;
       const apps = Array.isArray(data.apps) ? data.apps : [];
-      const freshApps = apps.filter((a) => isAppFresh(a, now, maxAgeMs) && Number(a.diffPct) < threshold);
+      const freshApps = apps.filter((a) => {
+        const diffVal = toFiniteNumber(a.diffPct);
+        return a.status === 'verified' && isAppFresh(a, now, maxAgeMs) && diffVal !== null && diffVal < threshold;
+      });
 
-      const rnVerified = Number.isFinite(Number(data.rnTop100Verified)) ? Number(data.rnTop100Verified) : 0;
-      const rnSupported = Number.isFinite(Number(data.rnTop100SupportedVerified)) ? Number(data.rnTop100SupportedVerified) : null;
-      const rnDirect = Number.isFinite(Number(data.rnTop100DirectProbes)) ? Number(data.rnTop100DirectProbes) : null;
-      const rnTotal = Number.isFinite(Number(data.rnTop100Total)) ? Number(data.rnTop100Total) : 100;
-      const essentialsPct = Number.isFinite(Number(data.essentialsScorePct)) ? Number(data.essentialsScorePct).toFixed(1) : '—';
-      const top100Pct = Number.isFinite(Number(data.top100ScorePct)) ? Number(data.top100ScorePct).toFixed(1) : '—';
-      const rnCatalog = Number.isFinite(Number(data.rnCatalogSize)) ? `${Number(data.rnCatalogSize)}+` : '950+';
+      const rnVerified = toFiniteNumber(data.rnTop100Verified) ?? 0;
+      const rnSupported = toFiniteNumber(data.rnTop100SupportedVerified);
+      const rnUnsupported = toFiniteNumber(data.rnTop100UnsupportedCount);
+      const rnDirect = toFiniteNumber(data.rnTop100DirectProbes);
+      const rnTotal = toFiniteNumber(data.rnTop100Total) ?? 100;
+      const essentialsVal = toFiniteNumber(data.essentialsScorePct);
+      const top100Val = toFiniteNumber(data.top100ScorePct);
+      const essentialsPct = essentialsVal !== null ? essentialsVal.toFixed(1) : '—';
+      const top100Pct = top100Val !== null ? top100Val.toFixed(1) : '—';
+      const rnCatalogVal = toFiniteNumber(data.rnCatalogSize);
+      const rnCatalog = rnCatalogVal !== null ? `${rnCatalogVal}+` : '950+';
 
-      const sdkModules = Number.isFinite(Number(data.sdkModules)) ? Number(data.sdkModules) : 0;
-      const sdkDecls = Number.isFinite(Number(data.sdkDeclarations)) ? Number(data.sdkDeclarations).toLocaleString() : '—';
+      const sdkModules = toFiniteNumber(data.sdkModules) ?? 0;
+      const sdkDeclsVal = toFiniteNumber(data.sdkDeclarations);
+      const sdkDecls = sdkDeclsVal !== null ? sdkDeclsVal.toLocaleString() : '—';
 
       const metaEl = document.getElementById('corpus-meta');
       metaEl.textContent = `Commit ${data.commit || 'HEAD'} · Updated ${data.updatedAt || '—'}`;
 
-      const rnDetailSuffix =
-        rnSupported !== null && rnDirect !== null
-          ? ` · ${rnSupported} full / ${rnDirect} direct probes`
-          : '';
+      const rnDetails = [`Essentials ${essentialsPct}%`, `Top-100 ${top100Pct}%`];
+      if (rnSupported !== null && rnDirect !== null) {
+        rnDetails.push(`${rnSupported} full · ${rnDirect} direct probes`);
+      }
+      if (rnUnsupported !== null && rnUnsupported > 0) {
+        rnDetails.push(`${rnUnsupported} unsupported excluded`);
+      }
 
       const cards = [
         {
           label: 'Verified Apps',
           value: `${freshApps.length} / ${apps.length}`,
-          sub: `< ${threshold.toFixed(1)}% diff · ${Number(data.freshnessPolicyDays) || 30}-day freshness`,
+          sub: `< ${threshold.toFixed(1)}% diff · ${policyDays}-day freshness`,
           highlight: false,
         },
         {
           label: 'Top 100 RN Execution Proof',
           value: `${rnVerified} / ${rnTotal}`,
-          sub: `Essentials ${essentialsPct}% · Top-100 ${top100Pct}%${rnDetailSuffix}`,
+          sub: rnDetails.join(' · '),
           highlight: true,
         },
         {
@@ -278,14 +296,19 @@
       tbody.innerHTML = filtered
         .map((a) => {
           const fresh = isAppFresh(a, now, maxAgeMs);
-          const diff = Number.isFinite(Number(a.diffPct)) ? Number(a.diffPct).toFixed(2) : '0.00';
-          const bootText = Number.isFinite(Number(a.bootMs)) ? `${Number(a.bootMs).toFixed(1)} ms` : '—';
+          const verified = a.status === 'verified';
+          const diffVal = toFiniteNumber(a.diffPct);
+          const diff = diffVal !== null ? diffVal.toFixed(2) : '—';
+          const bootVal = toFiniteNumber(a.bootMs);
+          const bootText = bootVal !== null ? `${bootVal.toFixed(1)} ms` : '—';
           let frameText = '—';
-          if (Number.isFinite(Number(a.avgFrameMs)) && Number(a.avgFrameMs) > 0) {
-            const ms = Number(a.avgFrameMs);
-            const fps = Math.min(120, Math.round(1000 / ms));
-            frameText = `${ms.toFixed(1)} ms (${fps} fps)`;
+          const frameVal = toFiniteNumber(a.avgFrameMs);
+          if (frameVal !== null && frameVal > 0) {
+            const fps = Math.min(120, Math.round(1000 / frameVal));
+            frameText = `${frameVal.toFixed(1)} ms (${fps} fps)`;
           }
+          const badgeOk = verified && fresh;
+          const badgeLabel = !verified ? 'Failed' : fresh ? 'Fresh' : 'Expired';
           return (
             `<tr>` +
             `<td>${esc(a.name)}</td>` +
@@ -295,7 +318,7 @@
             `<td>${esc(bootText)}</td>` +
             `<td>${esc(frameText)}</td>` +
             `<td><code>${esc(a.commit)}</code></td>` +
-            `<td><span class="pill ${fresh ? 'pill-fresh' : 'pill-stale'}">${fresh ? 'Fresh' : 'Expired'}</span></td>` +
+            `<td><span class="pill ${badgeOk ? 'pill-fresh' : 'pill-stale'}">${esc(badgeLabel)}</span></td>` +
             `</tr>`
           );
         })
@@ -322,11 +345,22 @@
       renderTable();
     });
 
-    fetch('../../benchmarks/proof-corpus.json')
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      })
+    async function loadProofCorpus() {
+      const candidates = ['./proof-corpus.json', '../../benchmarks/proof-corpus.json'];
+      let lastErr = null;
+      for (const url of candidates) {
+        try {
+          const r = await fetch(url);
+          if (r.ok) return await r.json();
+          lastErr = new Error(`HTTP ${r.status} (${url})`);
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr || new Error('Unable to load proof-corpus.json');
+    }
+
+    loadProofCorpus()
       .then((data) => {
         state.data = data;
         renderSummary(data);

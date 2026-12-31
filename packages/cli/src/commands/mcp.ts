@@ -502,11 +502,13 @@ export function buildMcpbManifest(options: {
 } = {}): Record<string, unknown> {
   const version = options.version ?? readServerVersion();
   const command = options.command ?? (Bun.which('openpeach') ?? 'bunx');
+  const base = path.basename(command).toLowerCase();
+  const isBunx = base === 'bunx' || base === 'bunx.exe';
   const args =
-    options.args && options.args.length > 0
+    options.args !== undefined
       ? [...options.args]
-      : command === 'bunx'
-        ? ['@openpeach/cli', 'mcp']
+      : isBunx
+        ? ['-y', '@openpeach/cli', 'mcp']
         : ['mcp'];
   return {
     dxt_version: '0.1',
@@ -1116,27 +1118,120 @@ const VALID_MCP_INSTALL_CLIENTS: readonly McpInstallClient[] = [
   'all',
 ];
 
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function normalizeResolvedCommandPath(cmd: string): string {
+  // Resolve relative paths containing separators (e.g. ./dist/cli.js) so global MCP configs stay portable
+  if (!path.isAbsolute(cmd) && (cmd.includes('/') || cmd.includes('\\'))) {
+    return path.resolve(cmd);
+  }
+  return cmd;
+}
+
+function tokenizeCommandString(input: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let inToken = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < input.length) {
+        const next = input[i + 1]!;
+        if (next === '"' || next === '\\') {
+          cur += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur);
+        cur = '';
+        inToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(cur);
+  return tokens;
+}
+
+function isBunxCommand(cmd: string): boolean {
+  const base = path.basename(cmd).toLowerCase();
+  return base === 'bunx' || base === 'bunx.exe';
+}
+
 function resolveMcpServerCommand(customCommand?: string): { command: string; args: string[] } {
   const trimmed = customCommand?.trim();
   if (!trimmed) {
     return { command: 'bunx', args: ['-y', '@openpeach/cli', 'mcp'] };
   }
-  // Preserve valid executable paths containing spaces without splitting them
-  if (fs.existsSync(trimmed)) {
-    const base = path.basename(trimmed).toLowerCase();
-    if (base === 'bunx' || base === 'bunx.exe') {
-      return { command: trimmed, args: ['-y', '@openpeach/cli', 'mcp'] };
+
+  // 1. Exact existing file path (including paths containing spaces)
+  if (isExistingFile(trimmed)) {
+    const resolved = normalizeResolvedCommandPath(trimmed);
+    return {
+      command: resolved,
+      args: isBunxCommand(resolved) ? ['-y', '@openpeach/cli', 'mcp'] : ['mcp'],
+    };
+  }
+
+  // 2. Quoted command string (e.g. `"/path with spaces/openpeach" mcp --device pixel-9`)
+  if (/["']/.test(trimmed)) {
+    const parts = tokenizeCommandString(trimmed);
+    if (parts.length > 0) {
+      const cmd = normalizeResolvedCommandPath(parts[0]!);
+      if (parts.length > 1) {
+        return { command: cmd, args: parts.slice(1) };
+      }
+      return {
+        command: cmd,
+        args: isBunxCommand(cmd) ? ['-y', '@openpeach/cli', 'mcp'] : ['mcp'],
+      };
     }
-    return { command: trimmed, args: ['mcp'] };
   }
-  const parts = trimmed.split(/\s+/).filter(Boolean);
-  if (parts.length > 1) {
-    return { command: parts[0]!, args: parts.slice(1) };
+
+  // 3. Longest existing-file prefix for unquoted paths containing spaces + flags
+  const rawTokens = trimmed.split(/\s+/).filter(Boolean);
+  for (let end = rawTokens.length - 1; end >= 2; end--) {
+    const candidate = rawTokens.slice(0, end).join(' ');
+    if (isExistingFile(candidate)) {
+      const cmd = normalizeResolvedCommandPath(candidate);
+      return { command: cmd, args: rawTokens.slice(end) };
+    }
   }
-  if (parts[0] === 'bunx') {
-    return { command: 'bunx', args: ['-y', '@openpeach/cli', 'mcp'] };
+
+  const cmd = normalizeResolvedCommandPath(rawTokens[0]!);
+  if (rawTokens.length > 1) {
+    return { command: cmd, args: rawTokens.slice(1) };
   }
-  return { command: parts[0]!, args: ['mcp'] };
+  return {
+    command: cmd,
+    args: isBunxCommand(cmd) ? ['-y', '@openpeach/cli', 'mcp'] : ['mcp'],
+  };
 }
 
 function resolveClientConfigPath(client: ConcreteMcpClient, configDir?: string): string {
@@ -1226,10 +1321,109 @@ function tomlEscapeString(value: string): string {
   return out;
 }
 
-function parseTomlHeaderKeyParts(line: string): string[] | null {
+function decodeTomlBasicEscape(input: string, startIdx: number): { ch: string; nextIdx: number } {
+  const esc = input[startIdx + 1];
+  switch (esc) {
+    case 'b': return { ch: '\b', nextIdx: startIdx + 2 };
+    case 't': return { ch: '\t', nextIdx: startIdx + 2 };
+    case 'n': return { ch: '\n', nextIdx: startIdx + 2 };
+    case 'f': return { ch: '\f', nextIdx: startIdx + 2 };
+    case 'r': return { ch: '\r', nextIdx: startIdx + 2 };
+    case '"': return { ch: '"', nextIdx: startIdx + 2 };
+    case '\\': return { ch: '\\', nextIdx: startIdx + 2 };
+    case 'u': {
+      const hex = input.slice(startIdx + 2, startIdx + 6);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        return { ch: String.fromCodePoint(Number.parseInt(hex, 16)), nextIdx: startIdx + 6 };
+      }
+      break;
+    }
+    case 'U': {
+      const hex = input.slice(startIdx + 2, startIdx + 10);
+      if (/^[0-9a-fA-F]{8}$/.test(hex)) {
+        const cp = Number.parseInt(hex, 16);
+        if (cp <= 0x10ffff) {
+          return { ch: String.fromCodePoint(cp), nextIdx: startIdx + 10 };
+        }
+      }
+      break;
+    }
+  }
+  return { ch: esc ?? '', nextIdx: startIdx + 2 };
+}
+
+function parseTomlKeySegments(rawKey: string): string[] | null {
+  const inner = rawKey.trim();
+  if (!inner) return null;
+  const parts: string[] = [];
+  let i = 0;
+
+  while (i < inner.length) {
+    while (i < inner.length && (inner[i] === ' ' || inner[i] === '\t')) i += 1;
+    if (i >= inner.length) return null;
+
+    if (inner[i] === '"') {
+      i += 1;
+      let seg = '';
+      let closed = false;
+      while (i < inner.length) {
+        const ch = inner[i]!;
+        if (ch === '\\') {
+          const decoded = decodeTomlBasicEscape(inner, i);
+          seg += decoded.ch;
+          i = decoded.nextIdx;
+          continue;
+        }
+        if (ch === '"') {
+          closed = true;
+          i += 1;
+          break;
+        }
+        seg += ch;
+        i += 1;
+      }
+      if (!closed) return null;
+      parts.push(seg);
+    } else if (inner[i] === "'") {
+      i += 1;
+      let seg = '';
+      let closed = false;
+      while (i < inner.length) {
+        const ch = inner[i]!;
+        if (ch === "'") {
+          closed = true;
+          i += 1;
+          break;
+        }
+        seg += ch;
+        i += 1;
+      }
+      if (!closed) return null;
+      parts.push(seg);
+    } else {
+      let seg = '';
+      while (i < inner.length && /[A-Za-z0-9_-]/.test(inner[i]!)) {
+        seg += inner[i]!;
+        i += 1;
+      }
+      if (!seg) return null;
+      parts.push(seg);
+    }
+
+    while (i < inner.length && (inner[i] === ' ' || inner[i] === '\t')) i += 1;
+    if (i < inner.length) {
+      if (inner[i] !== '.') return null;
+      i += 1;
+    }
+  }
+  return parts.length > 0 ? parts : null;
+}
+
+function parseTomlHeaderKeyParts(
+  line: string
+): { parts: string[]; isArrayTable: boolean } | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith('[')) return null;
-  // Strip inline comment outside quotes
   let quote: '"' | "'" | null = null;
   let escaped = false;
   let closeIdx = -1;
@@ -1268,45 +1462,171 @@ function parseTomlHeaderKeyParts(line: string): string[] | null {
   const afterClose = trimmed.slice(closeIdx + (isArrayTable ? 2 : 1)).trim();
   if (afterClose.length > 0 && !afterClose.startsWith('#')) return null;
 
-  const inner = trimmed.slice(startIdx, closeIdx).trim();
-  if (!inner) return null;
-  const parts: string[] = [];
-  let cur = '';
-  quote = null;
-  escaped = false;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i]!;
+  const parts = parseTomlKeySegments(trimmed.slice(startIdx, closeIdx));
+  if (!parts) return null;
+  return { parts, isArrayTable };
+}
+
+function parseTomlAssignmentKey(line: string): { keyParts: string[]; eqIdx: number } | null {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
     if (quote) {
       if (quote === '"' && ch === '\\' && !escaped) {
         escaped = true;
         continue;
       }
-      if (ch === quote && !escaped) {
-        quote = null;
+      if (ch === quote && !escaped) quote = null;
+      escaped = false;
+      continue;
+    }
+    if (ch === '#') return null;
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '=') {
+      const keyParts = parseTomlKeySegments(line.slice(0, i));
+      return keyParts ? { keyParts, eqIdx: i } : null;
+    }
+  }
+  return null;
+}
+
+function advanceTomlScannerState(
+  line: string,
+  state: { multilineDelim: '"""' | "'''" | null; bracketDepth: number; braceDepth: number }
+): void {
+  let i = 0;
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let escaped = false;
+  while (i < line.length) {
+    if (state.multilineDelim !== null) {
+      const delim = state.multilineDelim;
+      const qChar = delim[0]!;
+      if (delim === '"""' && line[i] === '\\' && !escaped) {
+        escaped = true;
+        i += 1;
+        continue;
+      }
+      if (!escaped && line.startsWith(delim, i)) {
+        // TOML allows 1 or 2 content quotes immediately before the 3 closing quotes (4 or 5 total)
+        let runLen = 3;
+        while (runLen < 5 && line[i + runLen] === qChar) {
+          runLen += 1;
+        }
+        state.multilineDelim = null;
+        i += runLen;
         continue;
       }
       escaped = false;
-      cur += ch;
+      i += 1;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '.') {
-      parts.push(cur.trim());
-      cur = '';
-    } else {
-      cur += ch;
+    if (inDoubleQuote) {
+      if (line[i] === '\\' && !escaped) {
+        escaped = true;
+      } else if (line[i] === '"' && !escaped) {
+        inDoubleQuote = false;
+      } else {
+        escaped = false;
+      }
+      i += 1;
+      continue;
     }
+    if (inSingleQuote) {
+      if (line[i] === "'") inSingleQuote = false;
+      i += 1;
+      continue;
+    }
+    if (line[i] === '#') break;
+    if (line.startsWith('"""', i)) {
+      state.multilineDelim = '"""';
+      i += 3;
+      continue;
+    }
+    if (line.startsWith("'''", i)) {
+      state.multilineDelim = "'''";
+      i += 3;
+      continue;
+    }
+    if (line[i] === '"') {
+      inDoubleQuote = true;
+    } else if (line[i] === "'") {
+      inSingleQuote = true;
+    } else if (line[i] === '[') {
+      state.bracketDepth += 1;
+    } else if (line[i] === ']') {
+      state.bracketDepth = Math.max(0, state.bracketDepth - 1);
+    } else if (line[i] === '{') {
+      state.braceDepth += 1;
+    } else if (line[i] === '}') {
+      state.braceDepth = Math.max(0, state.braceDepth - 1);
+    }
+    i += 1;
   }
-  if (quote !== null) return null;
-  parts.push(cur.trim());
-  return parts.every((p) => p.length > 0) ? parts : null;
 }
 
-function validateTomlContent(content: string): void {
+function validateTomlContent(content: string): Record<string, unknown> | null {
   if (typeof Bun !== 'undefined' && Bun.TOML && typeof Bun.TOML.parse === 'function') {
-    Bun.TOML.parse(content);
+    return Bun.TOML.parse(content) as Record<string, unknown>;
   }
+  return null;
+}
+
+function updateSectionLinesInPlace(
+  sectionBody: string[],
+  commandLine: string,
+  argsLine: string,
+  keyPrefix: readonly string[] = []
+): { lines: string[]; sawCommand: boolean; sawArgs: boolean } {
+  const out: string[] = [];
+  const scan = { multilineDelim: null as '"""' | "'''" | null, bracketDepth: 0, braceDepth: 0 };
+  let sawCommand = false;
+  let sawArgs = false;
+  let idx = 0;
+
+  while (idx < sectionBody.length) {
+    const line = sectionBody[idx]!;
+    if (scan.multilineDelim === null && scan.bracketDepth === 0 && scan.braceDepth === 0) {
+      const assign = parseTomlAssignmentKey(line);
+      if (assign) {
+        const matchesPrefix =
+          assign.keyParts.length === keyPrefix.length + 1 &&
+          keyPrefix.every((p, k) => assign.keyParts[k] === p);
+        const leaf = assign.keyParts[assign.keyParts.length - 1];
+        if (matchesPrefix && (leaf === 'command' || leaf === 'args')) {
+          // Consume entire multiline value for this key
+          advanceTomlScannerState(line.slice(assign.eqIdx + 1), scan);
+          while (
+            idx + 1 < sectionBody.length &&
+            (scan.multilineDelim !== null || scan.bracketDepth > 0 || scan.braceDepth > 0)
+          ) {
+            idx += 1;
+            advanceTomlScannerState(sectionBody[idx]!, scan);
+          }
+          if (leaf === 'command') {
+            if (!sawCommand) {
+              out.push(commandLine);
+              sawCommand = true;
+            }
+          } else {
+            if (!sawArgs) {
+              out.push(argsLine);
+              sawArgs = true;
+            }
+          }
+          idx += 1;
+          continue;
+        }
+      }
+    }
+    advanceTomlScannerState(line, scan);
+    out.push(line);
+    idx += 1;
+  }
+
+  return { lines: out, sawCommand, sawArgs };
 }
 
 function mergeCodexTomlMcpConfig(
@@ -1314,11 +1634,10 @@ function mergeCodexTomlMcpConfig(
   server: { command: string; args: string[] }
 ): string {
   const argsList = server.args.map((a) => `"${tomlEscapeString(a)}"`).join(', ');
-  const sectionLines = [
-    '[mcp_servers.openpeach]',
-    `command = "${tomlEscapeString(server.command)}"`,
-    `args = [${argsList}]`,
-  ];
+  const commandValue = `"${tomlEscapeString(server.command)}"`;
+  const commandLine = `command = ${commandValue}`;
+  const argsLine = `args = [${argsList}]`;
+  const sectionLines = ['[mcp_servers.openpeach]', commandLine, argsLine];
 
   if (existingRaw === null || existingRaw.trim().length === 0) {
     const fresh = `${sectionLines.join('\n')}\n`;
@@ -1326,89 +1645,34 @@ function mergeCodexTomlMcpConfig(
     return fresh;
   }
 
-  validateTomlContent(existingRaw);
+  const parsedExisting = validateTomlContent(existingRaw);
 
   const normalized = existingRaw.replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
 
-  // Identify real top-level table header lines while skipping multiline strings and multiline arrays
-  const tableHeaders: Array<{ lineIdx: number; parts: string[] }> = [];
-  let multilineDelim: '"""' | "'''" | null = null;
-  let arrayBracketDepth = 0;
+  // Identify real top-level table header lines while skipping multiline strings/arrays/inline tables
+  const tableHeaders: Array<{ lineIdx: number; parts: string[]; isArrayTable: boolean }> = [];
+  const scan = { multilineDelim: null as '"""' | "'''" | null, bracketDepth: 0, braceDepth: 0 };
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx]!;
-    if (multilineDelim === null && arrayBracketDepth === 0) {
-      const parts = parseTomlHeaderKeyParts(line);
-      if (parts) {
-        tableHeaders.push({ lineIdx: idx, parts });
+    if (scan.multilineDelim === null && scan.bracketDepth === 0 && scan.braceDepth === 0) {
+      const hdr = parseTomlHeaderKeyParts(line);
+      if (hdr) {
+        tableHeaders.push({ lineIdx: idx, parts: hdr.parts, isArrayTable: hdr.isArrayTable });
         continue;
       }
     }
-
-    // Track multiline strings and bracket depth across value lines
-    let i = 0;
-    let inSingleQuote = false;
-    let inDoubleQuote = false;
-    let escaped = false;
-    while (i < line.length) {
-      if (multilineDelim !== null) {
-        if (multilineDelim === '"""' && line[i] === '\\' && !escaped) {
-          escaped = true;
-          i += 1;
-          continue;
-        }
-        if (!escaped && line.startsWith(multilineDelim, i)) {
-          multilineDelim = null;
-          i += 3;
-          continue;
-        }
-        escaped = false;
-        i += 1;
-        continue;
-      }
-      if (inDoubleQuote) {
-        if (line[i] === '\\' && !escaped) {
-          escaped = true;
-        } else if (line[i] === '"' && !escaped) {
-          inDoubleQuote = false;
-        } else {
-          escaped = false;
-        }
-        i += 1;
-        continue;
-      }
-      if (inSingleQuote) {
-        if (line[i] === "'") inSingleQuote = false;
-        i += 1;
-        continue;
-      }
-      if (line[i] === '#') break;
-      if (line.startsWith('"""', i)) {
-        multilineDelim = '"""';
-        i += 3;
-        continue;
-      }
-      if (line.startsWith("'''", i)) {
-        multilineDelim = "'''";
-        i += 3;
-        continue;
-      }
-      if (line[i] === '"') {
-        inDoubleQuote = true;
-      } else if (line[i] === "'") {
-        inSingleQuote = true;
-      } else if (line[i] === '[') {
-        arrayBracketDepth += 1;
-      } else if (line[i] === ']') {
-        arrayBracketDepth = Math.max(0, arrayBracketDepth - 1);
-      }
-      i += 1;
-    }
+    advanceTomlScannerState(line, scan);
   }
 
+  // Case 1: Existing `[mcp_servers.openpeach]` table — update ONLY `command` & `args`, preserving extra user keys
   const targetHeaderIdx = tableHeaders.findIndex(
-    (h) => h.parts.length === 2 && h.parts[0] === 'mcp_servers' && h.parts[1] === 'openpeach'
+    (h) =>
+      !h.isArrayTable &&
+      h.parts.length === 2 &&
+      h.parts[0] === 'mcp_servers' &&
+      h.parts[1] === 'openpeach'
   );
 
   let merged: string;
@@ -1416,15 +1680,117 @@ function mergeCodexTomlMcpConfig(
     const startIdx = tableHeaders[targetHeaderIdx]!.lineIdx;
     const nextHeader = tableHeaders[targetHeaderIdx + 1];
     const endIdx = nextHeader ? nextHeader.lineIdx : lines.length;
-    const before = lines.slice(0, startIdx);
-    const after = lines.slice(endIdx);
-    const replacement = after.length > 0 ? [...sectionLines, ''] : sectionLines;
-    merged = `${[...before, ...replacement, ...after].join('\n').replace(/\n+$/, '')}\n`;
-  } else {
-    const trimmedEnd = normalized.replace(/\n+$/, '');
-    merged = `${trimmedEnd}\n\n${sectionLines.join('\n')}\n`;
+    const headerLine = lines[startIdx]!;
+    const bodySlice = lines.slice(startIdx + 1, endIdx);
+    const updated = updateSectionLinesInPlace(bodySlice, commandLine, argsLine);
+    // Insert missing command/args before trailing blank lines
+    let insertAt = updated.lines.length;
+    while (insertAt > 0 && updated.lines[insertAt - 1]!.trim() === '') {
+      insertAt -= 1;
+    }
+    const missing: string[] = [];
+    if (!updated.sawCommand) missing.push(commandLine);
+    if (!updated.sawArgs) missing.push(argsLine);
+    const finalBody = [
+      ...updated.lines.slice(0, insertAt),
+      ...missing,
+      ...updated.lines.slice(insertAt),
+    ];
+    merged = `${[...lines.slice(0, startIdx), headerLine, ...finalBody, ...lines.slice(endIdx)].join('\n').replace(/\n+$/, '')}\n`;
+    validateTomlContent(merged);
+    return merged;
   }
 
+  // Case 2: Existing inline table or dotted keys under `[mcp_servers]` or root
+  const existingMcpServers = parsedExisting?.mcp_servers as Record<string, unknown> | undefined;
+  const hasExistingOpenPeach =
+    existingMcpServers !== undefined &&
+    existingMcpServers !== null &&
+    typeof existingMcpServers === 'object' &&
+    Object.prototype.hasOwnProperty.call(existingMcpServers, 'openpeach');
+
+  if (hasExistingOpenPeach) {
+    // Check `[mcp_servers]` section for `openpeach = { ... }` or dotted `openpeach.command` / `openpeach.args`
+    const parentHeaderIdx = tableHeaders.findIndex(
+      (h) => !h.isArrayTable && h.parts.length === 1 && h.parts[0] === 'mcp_servers'
+    );
+    const scopeStart = parentHeaderIdx !== -1 ? tableHeaders[parentHeaderIdx]!.lineIdx + 1 : 0;
+    const scopeEnd =
+      parentHeaderIdx !== -1
+        ? tableHeaders[parentHeaderIdx + 1]?.lineIdx ?? lines.length
+        : tableHeaders[0]?.lineIdx ?? lines.length;
+    const keyPrefix = parentHeaderIdx !== -1 ? ['openpeach'] : ['mcp_servers', 'openpeach'];
+    const inlineKey = parentHeaderIdx !== -1 ? ['openpeach'] : ['mcp_servers', 'openpeach'];
+
+    // Try replacing an inline table `openpeach = { ... }` (preserving extra inline keys via parsedExisting)
+    const existingObj = existingMcpServers.openpeach;
+    let replacedInline = false;
+    const scopeSlice = lines.slice(scopeStart, scopeEnd);
+    const outScope: string[] = [];
+    const scopeScan = { multilineDelim: null as '"""' | "'''" | null, bracketDepth: 0, braceDepth: 0 };
+    for (let i = 0; i < scopeSlice.length; i++) {
+      const line = scopeSlice[i]!;
+      if (scopeScan.multilineDelim === null && scopeScan.bracketDepth === 0 && scopeScan.braceDepth === 0) {
+        const assign = parseTomlAssignmentKey(line);
+        if (
+          assign &&
+          assign.keyParts.length === inlineKey.length &&
+          inlineKey.every((p, k) => assign.keyParts[k] === p)
+        ) {
+          advanceTomlScannerState(line.slice(assign.eqIdx + 1), scopeScan);
+          while (
+            i + 1 < scopeSlice.length &&
+            (scopeScan.multilineDelim !== null || scopeScan.bracketDepth > 0 || scopeScan.braceDepth > 0)
+          ) {
+            i += 1;
+            advanceTomlScannerState(scopeSlice[i]!, scopeScan);
+          }
+          const extraPairs: string[] = [];
+          if (existingObj && typeof existingObj === 'object' && !Array.isArray(existingObj)) {
+            for (const [k, v] of Object.entries(existingObj as Record<string, unknown>)) {
+              if (k === 'command' || k === 'args') continue;
+              if (typeof v === 'string') extraPairs.push(`${k} = "${tomlEscapeString(v)}"`);
+              else if (typeof v === 'number' || typeof v === 'boolean') extraPairs.push(`${k} = ${String(v)}`);
+            }
+          }
+          const lhs = line.slice(0, assign.eqIdx).trimEnd();
+          const inlineFields = [`command = ${commandValue}`, `args = [${argsList}]`, ...extraPairs];
+          outScope.push(`${lhs} = { ${inlineFields.join(', ')} }`);
+          replacedInline = true;
+          continue;
+        }
+      }
+      advanceTomlScannerState(line, scopeScan);
+      outScope.push(line);
+    }
+
+    if (replacedInline) {
+      merged = `${[...lines.slice(0, scopeStart), ...outScope, ...lines.slice(scopeEnd)].join('\n').replace(/\n+$/, '')}\n`;
+      validateTomlContent(merged);
+      return merged;
+    }
+
+    // Try updating dotted keys (`mcp_servers.openpeach.command` / `openpeach.command`)
+    const dottedPrefix = keyPrefix.join('.');
+    const dottedUpdated = updateSectionLinesInPlace(
+      scopeSlice,
+      `${dottedPrefix}.command = ${commandValue}`,
+      `${dottedPrefix}.args = [${argsList}]`,
+      keyPrefix
+    );
+    if (dottedUpdated.sawCommand || dottedUpdated.sawArgs) {
+      const missing: string[] = [];
+      if (!dottedUpdated.sawCommand) missing.push(`${dottedPrefix}.command = ${commandValue}`);
+      if (!dottedUpdated.sawArgs) missing.push(`${dottedPrefix}.args = [${argsList}]`);
+      merged = `${[...lines.slice(0, scopeStart), ...dottedUpdated.lines, ...missing, ...lines.slice(scopeEnd)].join('\n').replace(/\n+$/, '')}\n`;
+      validateTomlContent(merged);
+      return merged;
+    }
+  }
+
+  // Case 3: No existing openpeach entry — append a clean `[mcp_servers.openpeach]` table
+  const trimmedEnd = normalized.replace(/\n+$/, '');
+  merged = `${trimmedEnd}\n\n${sectionLines.join('\n')}\n`;
   validateTomlContent(merged);
   return merged;
 }
@@ -1559,10 +1925,9 @@ export async function runMcpCommand(args: string[]): Promise<number> {
   if (args.includes('--emit-mcpb') || args.some((a) => a.startsWith('--emit-mcpb='))) {
     const rawOut = getFlagValue(args, '--emit-mcpb') ?? process.cwd();
     const outDir = path.resolve(rawOut);
-    fs.mkdirSync(outDir, { recursive: true });
     const manifestPath = path.join(outDir, 'manifest.json');
     const manifest = buildMcpbManifest();
-    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    writeFileAtomic0600(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     console.log(`EMITTED ${manifestPath}`);
     return 0;
   }

@@ -6,6 +6,7 @@ on:
     paths:
       - 'docs/**'
       - 'docs-site/**'
+      - 'benchmarks/proof-corpus.json'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -39,8 +40,10 @@ jobs:
       - name: Stage combined GitHub Pages site
         run: |
           rm -rf _site
-          mkdir -p _site
+          mkdir -p _site _site/benchmarks _site/proof
           cp -R docs/. _site/
+          cp benchmarks/proof-corpus.json _site/benchmarks/proof-corpus.json
+          cp benchmarks/proof-corpus.json _site/proof/proof-corpus.json
           rm -rf _site/docs
           mkdir -p _site/docs
           cp -R docs-site/dist/. _site/docs/

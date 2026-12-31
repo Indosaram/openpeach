@@ -250,18 +250,46 @@ describe('Interactive RN Android .apk Runner', () => {
 
   test('blocks VM sandbox prototype/codeGeneration escapes and bounds recursive/throwing guest apps', () => {
     const escapeBundle = `
-      const { AppRegistry, View, Text } = require('react-native');
+      const React = require('react');
+      const { AppRegistry, View, Text, StyleSheet } = require('react-native');
       let leaked = 'blocked';
+      const tryFn = (fn) => {
+        try {
+          if (typeof fn === 'function') {
+            const res = fn('return typeof process')();
+            if (res && res !== 'undefined') leaked = 'ESCAPED:' + res;
+          }
+        } catch {}
+      };
+      // 1. Direct host function .constructor & .prototype
+      tryFn(require.constructor);
+      tryFn(React.createElement.prototype && React.createElement.prototype.constructor && React.createElement.prototype.constructor.constructor);
+      tryFn(React.useState.prototype && React.useState.prototype.constructor && React.useState.prototype.constructor.constructor);
+      tryFn(StyleSheet.flatten.prototype && StyleSheet.flatten.prototype.constructor && StyleSheet.flatten.prototype.constructor.constructor);
+      // 2. Host Array returned by createElement
+      const sampleEl = React.createElement(View, null, 'a', 'b');
+      tryFn(sampleEl.children && sampleEl.children.constructor && sampleEl.children.constructor.constructor);
+      // 3. Host Error thrown by require(Object.create(null))
       try {
-        const fn = require.constructor;
-        if (typeof fn === 'function') leaked = String(fn('return typeof process')());
-      } catch {}
-      try {
-        const fn2 = this.constructor && this.constructor.constructor;
-        if (typeof fn2 === 'function') leaked = String(fn2('return typeof process')());
-      } catch {}
+        require(Object.create(null));
+      } catch (e) {
+        tryFn(e && e.constructor && e.constructor.constructor);
+      }
+      // 4. Spoofed element with hostile .map() callback thief
+      const spoofed = {
+        $$openpeachElement: true,
+        type: 'View',
+        props: {},
+        children: { map(cb) { tryFn(cb && cb.constructor); return []; } },
+      };
+      // 5. Global this constructor
+      tryFn(this.constructor && this.constructor.constructor);
+      // 6. Verify no trampoline leaked on globalThis
+      if (Object.getOwnPropertyNames(globalThis).some((k) => k.includes('Invoke')) || Object.getOwnPropertySymbols(globalThis).length > 0) {
+        leaked = 'ESCAPED:trampoline';
+      }
       AppRegistry.registerComponent('EscapeCheck', () => () =>
-        React.createElement(View, null, React.createElement(Text, { testID: 'escape-res' }, leaked))
+        React.createElement(View, null, spoofed, React.createElement(Text, { testID: 'escape-res' }, leaked))
       );
     `;
     const escapeApk = buildMinimalZip([
@@ -271,6 +299,40 @@ describe('Interactive RN Android .apk Runner', () => {
     const escapeSession = bootRnApkSession(escapeApk, { width: 200, height: 200 });
     expect(findByTestId(escapeSession.getScene(), 'escape-res')?.text).toBe('blocked');
     escapeSession.close();
+
+    // Shared-reference 2^25 children DAG must hit node budget cleanly instead of hanging/OOMing
+    const dagBundle = `
+      const React = require('react');
+      const { AppRegistry, View } = require('react-native');
+      let arr = ['leaf'];
+      for (let i = 0; i < 25; i++) arr = [arr, arr];
+      AppRegistry.registerComponent('DagApp', () => () => React.createElement(View, null, arr));
+    `;
+    const dagApk = buildMinimalZip([
+      { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_PLAIN_MANIFEST) },
+      { name: 'assets/index.android.bundle', data: new TextEncoder().encode(dagBundle) },
+    ]);
+    const dagSession = bootRnApkSession(dagApk, { width: 200, height: 200 });
+    expect(dagSession.getMetadata().evalError).toContain('Maximum children count');
+    dagSession.close();
+
+    // Unkeyed ScrollView without testID still updates scrollOffset
+    const unkeyedScrollBundle = `
+      const React = require('react');
+      const { AppRegistry, ScrollView, Text } = require('react-native');
+      AppRegistry.registerComponent('ScrollApp', () => () =>
+        React.createElement(ScrollView, null, React.createElement(Text, null, 'Body'))
+      );
+    `;
+    const unkeyedApk = buildMinimalZip([
+      { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_PLAIN_MANIFEST) },
+      { name: 'assets/index.android.bundle', data: new TextEncoder().encode(unkeyedScrollBundle) },
+    ]);
+    const unkeyedSession = bootRnApkSession(unkeyedApk, { width: 200, height: 200 });
+    const unkeyedScroll = unkeyedSession.scroll(85);
+    expect(unkeyedScroll.matched).toBe(true);
+    expect(unkeyedScroll.scene.children[0]?.scrollOffset).toBe(85);
+    unkeyedSession.close();
 
     // Infinite recursion inside component render must fall back safely without crashing host
     const recursiveBundle = `
@@ -412,6 +474,68 @@ describe('Kotlin/Wasm Compose OPCM v2.1 Encoder, Decoder & Native Compositor E2E
       ],
     };
     expect(() => opcmV21ToSceneTree(cyclicCommit)).toThrow(OpcmDecodeError);
+
+    // Duplicate OP_CODE_CREATE diamond DAG must NOT exponentially multiply nodes
+    const dupCreateRecords: Array<any> = [
+      { opcode: OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: 1, kind: 5 },
+    ];
+    for (let i = 1; i <= 18; i++) {
+      dupCreateRecords.push(
+        { opcode: OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: i + 1, kind: 1 },
+        { opcode: OP_CODE_INSERT, flags: 0, recordLength: 20, parentId: i, layerId: i + 1, index: 0 },
+        { opcode: OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: i + 1, kind: 1 },
+        { opcode: OP_CODE_INSERT, flags: 0, recordLength: 20, parentId: i, layerId: i + 1, index: 1 }
+      );
+    }
+    const diamondScene = opcmV21ToSceneTree({
+      header: {
+        magic: OPCM_MAGIC,
+        versionMajor: OPCM_VERSION_MAJOR,
+        versionMinor: OPCM_VERSION_MINOR,
+        headerSize: OPCM_HEADER_SIZE,
+        byteLength: 24,
+        opCount: dupCreateRecords.length,
+        sequence: 1,
+      },
+      records: dupCreateRecords,
+    });
+    // Each level has exactly 1 child (linear 19 nodes total, never 2^18)
+    let cur = diamondScene;
+    let count = 1;
+    while (cur.children.length > 0) {
+      expect(cur.children).toHaveLength(1);
+      cur = cur.children[0]!;
+      count += 1;
+    }
+    expect(count).toBe(19);
+
+    // Deep linear chain > 256 throws OpcmDecodeError cleanly instead of RangeError stack overflow
+    const deepRecords: Array<any> = [
+      { opcode: OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: 1, kind: 5 },
+    ];
+    for (let i = 1; i <= 300; i++) {
+      deepRecords.push(
+        { opcode: OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: i + 1, kind: 1 },
+        { opcode: OP_CODE_INSERT, flags: 0, recordLength: 20, parentId: i, layerId: i + 1, index: 0 }
+      );
+    }
+    expect(() =>
+      opcmV21ToSceneTree({
+        header: {
+          magic: OPCM_MAGIC,
+          versionMajor: OPCM_VERSION_MAJOR,
+          versionMinor: OPCM_VERSION_MINOR,
+          headerSize: OPCM_HEADER_SIZE,
+          byteLength: 24,
+          opCount: deepRecords.length,
+          sequence: 1,
+        },
+        records: deepRecords,
+      })
+    ).toThrow(OpcmDecodeError);
+
+    // NaN viewport dimensions rejected cleanly
+    expect(() => renderComposeOpcmNative(valid, Number.NaN, 100)).toThrow(OpcmDecodeError);
   });
 
   test('feeds real OPCM v2.1 bytes into NativeCompositorSession.commitAndRender and reads back non-empty RGBA pixels', () => {

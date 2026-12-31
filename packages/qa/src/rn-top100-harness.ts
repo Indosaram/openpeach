@@ -381,22 +381,26 @@ function probeExpoCore(): ProbeOutcome {
 }
 
 function probeExpoExtended(): ProbeOutcome {
+  const hapticPromise = ExpoHaptics.impactAsync();
+  const clipPromise = ExpoClipboard.setStringAsync('openpeach-proof');
+  const netPromise = NetInfo.fetch();
+  Promise.resolve(hapticPromise).catch(() => {});
+  Promise.resolve(clipPromise).catch(() => {});
+  Promise.resolve(netPromise).catch(() => {});
   if (
-    typeof ExpoHaptics.impactAsync !== 'function' ||
-    typeof ExpoClipboard.setStringAsync !== 'function' ||
+    typeof hapticPromise?.then !== 'function' ||
+    typeof clipPromise?.then !== 'function' ||
+    typeof netPromise?.then !== 'function' ||
     typeof ExpoFileSystem.readAsStringAsync !== 'function' ||
     !ExpoConstants.expoConfig ||
-    !ExpoDevice.osName ||
-    typeof NetInfo.fetch !== 'function' ||
-    typeof ExpoNotifications.scheduleNotificationAsync !== 'function' ||
-    typeof ExpoCamera.requestCameraPermissionsAsync !== 'function'
+    !ExpoDevice.osName
   ) {
     throw new Error('Expo extended runtime bridge check failed');
   }
   return {
     probeId: 'expo-extended-bridges',
     probeKind: 'expo-extended',
-    detail: 'Verified ExpoHaptics, Clipboard, FileSystem, Constants, Device, NetInfo, Notifications, Camera',
+    detail: `Verified ExpoHaptics, Clipboard, FileSystem, Constants, Device (${ExpoDevice.osName}), and NetInfo runtime invocations`,
   };
 }
 
@@ -535,10 +539,14 @@ function probeMockBridgeBus(pkgName: string): ProbeOutcome {
 
 function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome & { probeMatch: Top100ProbeMatch } {
   const name = entry.name;
-  const direct = (outcome: ProbeOutcome) => ({ ...outcome, probeMatch: 'direct' as const });
+  // Unsupported packages must never be classified as direct verified probes
+  const direct = (outcome: ProbeOutcome) => ({
+    ...outcome,
+    probeMatch: (entry.status === 'unsupported' ? 'category-smoke' : 'direct') as Top100ProbeMatch,
+  });
   const smoke = (outcome: ProbeOutcome) => ({ ...outcome, probeMatch: 'category-smoke' as const });
 
-  // Direct package-matched probes
+  // Direct package-matched probes (only for supported/partial/light packages with real runtime implementations)
   if (name === 'react-native-reanimated' || name === 'react-native-worklets') {
     return direct(probeReanimated());
   }
@@ -591,9 +599,7 @@ function runPackageProbe(entry: CompatLibraryEntry): ProbeOutcome & { probeMatch
     name === 'expo-file-system' ||
     name === 'expo-constants' ||
     name === 'expo-device' ||
-    name === '@react-native-community/netinfo' ||
-    name === 'expo-notifications' ||
-    name === 'expo-camera'
+    name === '@react-native-community/netinfo'
   ) {
     return direct(probeExpoExtended());
   }
@@ -725,9 +731,12 @@ export function runTop100RnProofHarness(
 
     if (passed) {
       passedProbes += 1;
-      verifiedCount += 1;
-      if (entry.status === 'supported') supportedVerifiedCount += 1;
-      if (isEssential) essentialsVerifiedCount += 1;
+      // Exclude status='unsupported' packages from verifiedCount so coverage is never inflated
+      if (entry.status !== 'unsupported') {
+        verifiedCount += 1;
+        if (entry.status === 'supported') supportedVerifiedCount += 1;
+        if (isEssential) essentialsVerifiedCount += 1;
+      }
     } else {
       failedProbes += 1;
     }

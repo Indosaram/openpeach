@@ -153,7 +153,7 @@ public struct OpenPeachScene3DRenderDescriptor: Codable, Equatable, Sendable {
         if let data = try? encoder.encode(self), let json = String(data: data, encoding: .utf8) {
             return json
         }
-        return "{\"framework\":\"SceneKit\",\"width\":\(width),\"height\":\(height),\"nodes\":[]}"
+        return "{\"camera\":{\"eye\":[0,1.5,4],\"fovDeg\":55,\"target\":[0,0,0]},\"framework\":\"SceneKit\",\"height\":\(height),\"nodes\":[],\"width\":\(width)}"
     }
 }
 

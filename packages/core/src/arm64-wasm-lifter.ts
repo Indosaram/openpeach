@@ -28,6 +28,7 @@ export interface ParsedArm64MachO {
   readonly textVmAddr: number;
   readonly symbols: MachOSymbol[];
   readonly branchRelocs: ReadonlyMap<number, string>;
+  readonly allRelocOffsets: ReadonlySet<number>;
   readonly objcClassCount: number;
   readonly objcSelRefCount: number;
   readonly hasSwiftAbiSections: boolean;
@@ -188,8 +189,13 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
       }
     }
   }
-  // LDR / STR register offset ([Xn, Xm, lsl #shift]; PRFM reg is hint nop)
-  if (((u >>> 24) & 0x3f) === 0b111000 && ((u >>> 21) & 1) === 1 && ((u >>> 10) & 3) === 0b10) {
+  // LDR / STR register offset ([Xn, Xm, lsl #shift]; PRFM reg is hint nop; option<1> must be 1)
+  if (
+    ((u >>> 24) & 0x3f) === 0b111000 &&
+    ((u >>> 21) & 1) === 1 &&
+    ((u >>> 10) & 3) === 0b10 &&
+    ((u >>> 14) & 1) === 1
+  ) {
     const size = (u >>> 30) & 3;
     const opc = (u >>> 22) & 3;
     const sBit = (u >>> 12) & 1;
@@ -258,13 +264,15 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
       ? { op: 'sub_imm', rd, rn, imm: (imm12 << sh) | 0, setFlags }
       : { op: 'add_imm', rd, rn, imm: (imm12 << sh) | 0, setFlags };
   }
-  // ADD / SUB / SUBS shifted register
+  // ADD / SUB / SUBS shifted register (reject reserved shiftKind == 3 and shiftAmt >= 32)
   if ((u & 0x1f200000) >>> 0 === 0x0b000000) {
     const isSub = ((u >>> 30) & 1) !== 0;
     const setFlags = ((u >>> 29) & 1) !== 0;
     const shiftKind = (u >>> 22) & 3;
     const shiftAmt = (u >>> 10) & 0x3f;
-    if (!isSub && setFlags) return { op: 'unsupported', word: u };
+    if ((!isSub && setFlags) || shiftKind === 3 || shiftAmt >= 32) {
+      return { op: 'unsupported', word: u };
+    }
     return isSub
       ? { op: 'sub_reg', rd, rn, rm, shiftKind, shiftAmt, setFlags }
       : { op: 'add_reg', rd, rn, rm, shiftKind, shiftAmt };
@@ -283,8 +291,8 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
   if ((u & 0x7fe0fc00) >>> 0 === 0x1ac00800) {
     return { op: 'div', rd, rn, rm, signed: ((u >>> 10) & 1) !== 0 };
   }
-  // CSEL / CSINC (includes CSET)
-  if ((u & 0x5fe00800) >>> 0 === 0x1a800000) {
+  // CSEL / CSINC (includes CSET; bit 29 S must be 0)
+  if ((u & 0x7fe00800) >>> 0 === 0x1a800000) {
     const cond = (u >>> 12) & 0xf;
     const inc = ((u >>> 10) & 1) !== 0;
     return { op: 'csel', rd, rn, rm, cond, inc };
@@ -467,6 +475,7 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
         if (
           nSect === textSectIdx &&
           textSectIdx > 0 &&
+          (nType & 0xe0) === 0 &&
           (nType & 0x0e) === 0x0e &&
           clean &&
           !clean.startsWith('ltmp') &&
@@ -485,6 +494,7 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
   symbols.sort((a, b) => a.offsetInText - b.offsetInText);
 
   const branchRelocs = new Map<number, string>();
+  const allRelocOffsets = new Set<number>();
   if (textNreloc > 0 && textReloff + textNreloc * 8 <= bytes.byteLength) {
     for (let r = 0; r < textNreloc; r++) {
       const rOff = textReloff + r * 8;
@@ -493,6 +503,9 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
       const rSymNum = rInfo & 0x00ffffff;
       const rExtern = (rInfo >>> 27) & 1;
       const rType = (rInfo >>> 28) & 0xf;
+      if (rAddr >= 0) {
+        allRelocOffsets.add(rAddr);
+      }
       // ARM64_RELOC_BRANCH26 == 2
       if (rType === 2 && rExtern === 1 && rAddr >= 0) {
         const target = symIndexToName.get(rSymNum);
@@ -508,6 +521,7 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
     textVmAddr,
     symbols,
     branchRelocs,
+    allRelocOffsets,
     objcClassCount,
     objcSelRefCount,
     hasSwiftAbiSections,
@@ -1115,6 +1129,7 @@ export function liftArm64BinaryToWasm(
   const candidates: CandidateFunc[] = [];
   const usedExportNames = new Set<string>(['memory']);
   const nameToFuncIdx = new Map<string, number>();
+  const objNameToFuncIdx: Array<Map<string, number>> = [];
   const objOffsetToFuncIdx: Array<Map<number, number>> = [];
   let objcClassCount = 0;
   let objcSelRefCount = 0;
@@ -1123,7 +1138,9 @@ export function liftArm64BinaryToWasm(
   for (let objIdx = 0; objIdx < objects.length; objIdx++) {
     const parsed = parseArm64MachO(objects[objIdx]!);
     parsedObjects.push(parsed);
+    const localNameMap = new Map<string, number>();
     const offsetMap = new Map<number, number>();
+    objNameToFuncIdx.push(localNameMap);
     objOffsetToFuncIdx.push(offsetMap);
     objcClassCount += parsed.objcClassCount;
     objcSelRefCount += parsed.objcSelRefCount;
@@ -1156,6 +1173,9 @@ export function liftArm64BinaryToWasm(
       usedExportNames.add(exportName);
 
       const funcIdx = candidates.length;
+      if (!localNameMap.has(sym.name)) {
+        localNameMap.set(sym.name, funcIdx);
+      }
       if (!nameToFuncIdx.has(sym.name)) {
         nameToFuncIdx.set(sym.name, funcIdx);
       }
@@ -1183,26 +1203,31 @@ export function liftArm64BinaryToWasm(
     }
   }
 
-  // Pass 2: resolve BL targets (via Mach-O ARM64_RELOC_BRANCH26 or direct PC-relative offset)
+  // Pass 2: resolve BL/B targets and strictly validate branch bounds & Mach-O relocations
   const allFuncs: Array<{ name: string; insts: DecodedAArch64Inst[]; trapOnly?: boolean }> = [];
   const liftedSymbols: string[] = [];
   const fallbackSymbols: Array<{ name: string; reason: string }> = [];
 
   for (const cand of candidates) {
     const parsed = parsedObjects[cand.objIdx]!;
+    const localNameMap = objNameToFuncIdx[cand.objIdx]!;
     const offsetMap = objOffsetToFuncIdx[cand.objIdx]!;
+    const resolveSym = (symName: string): number | undefined =>
+      localNameMap.get(symName) ?? nameToFuncIdx.get(symName);
     let badReason: string | null = null;
 
     for (let k = 0; k < cand.insts.length; k++) {
       const decoded = cand.insts[k]!;
       const word = cand.words[k]!;
+      const instByteOffset = cand.startOffsetInText + k * 4;
+      const hasAnyReloc = parsed.allRelocOffsets.has(instByteOffset);
+      const relocSym = parsed.branchRelocs.get(instByteOffset);
+
       if (decoded.op === 'bl') {
-        const instByteOffset = cand.startOffsetInText + k * 4;
-        const relocSym = parsed.branchRelocs.get(instByteOffset);
         let targetIdx: number | undefined;
         if (relocSym !== undefined) {
-          targetIdx = nameToFuncIdx.get(relocSym);
-        } else {
+          targetIdx = resolveSym(relocSym);
+        } else if (!hasAnyReloc) {
           const targetByteOffset = instByteOffset + decoded.offsetInsns * 4;
           targetIdx = offsetMap.get(targetByteOffset);
         }
@@ -1211,17 +1236,21 @@ export function liftArm64BinaryToWasm(
         } else if (badReason === null) {
           badReason = relocSym
             ? `Unresolved BL target symbol ${relocSym}`
-            : `Unresolved BL target offset 0x${(instByteOffset + decoded.offsetInsns * 4).toString(16)}`;
+            : hasAnyReloc
+              ? `Unresolved BL Mach-O relocation at 0x${instByteOffset.toString(16)}`
+              : `Unresolved BL target offset 0x${(instByteOffset + decoded.offsetInsns * 4).toString(16)}`;
         }
       } else if (decoded.op === 'b') {
-        const instByteOffset = cand.startOffsetInText + k * 4;
-        const relocSym = parsed.branchRelocs.get(instByteOffset);
         if (relocSym !== undefined) {
-          const targetIdx = nameToFuncIdx.get(relocSym);
+          const targetIdx = resolveSym(relocSym);
           if (targetIdx !== undefined) {
             decoded.tailCallFuncIdx = targetIdx;
           } else if (badReason === null) {
             badReason = `Unresolved B tail-call target symbol ${relocSym}`;
+          }
+        } else if (hasAnyReloc) {
+          if (badReason === null) {
+            badReason = `Unresolved B Mach-O relocation at 0x${instByteOffset.toString(16)}`;
           }
         } else {
           const targetPc = k + decoded.offsetInsns;
@@ -1235,9 +1264,26 @@ export function liftArm64BinaryToWasm(
             }
           }
         }
+      } else if (hasAnyReloc) {
+        if (badReason === null) {
+          badReason = `Unhandled Mach-O relocation on ${decoded.op} at 0x${instByteOffset.toString(16)}`;
+        }
+      } else if (decoded.op === 'b_cond' || decoded.op === 'cbz' || decoded.op === 'tbz') {
+        if (decoded.op === 'b_cond' && !isSupportedCondCode(decoded.cond)) {
+          if (badReason === null) {
+            badReason = `Unsupported AArch64 opcode 0x${word.toString(16)}`;
+          }
+        } else {
+          const targetPc = k + decoded.offsetInsns;
+          if (targetPc < 0 || targetPc >= cand.insts.length) {
+            if (badReason === null) {
+              badReason = `Out-of-function ${decoded.op} target PC ${targetPc} at 0x${instByteOffset.toString(16)}`;
+            }
+          }
+        }
       } else if (
         (decoded.op === 'unsupported' ||
-          ((decoded.op === 'b_cond' || decoded.op === 'csel') && !isSupportedCondCode(decoded.cond))) &&
+          (decoded.op === 'csel' && !isSupportedCondCode(decoded.cond))) &&
         badReason === null
       ) {
         badReason = `Unsupported AArch64 opcode 0x${word.toString(16)}`;

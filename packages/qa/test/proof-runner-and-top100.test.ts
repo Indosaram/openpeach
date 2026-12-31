@@ -18,11 +18,17 @@ describe('Track 1: Top-100 RN Execution Harness', () => {
     const report = runTop100RnProofHarness();
 
     expect(report.totalSelected).toBeGreaterThanOrEqual(100);
-    expect(report.verifiedCount).toBe(report.totalSelected);
+    // verifiedCount honestly excludes status === 'unsupported' packages
+    expect(report.verifiedCount).toBe(report.totalSelected - report.statusBreakdown.unsupported);
+    expect(report.verifiedCount).toBeGreaterThanOrEqual(80);
     expect(report.supportedVerifiedCount).toBeGreaterThan(0);
     expect(report.supportedVerifiedCount).toBeLessThanOrEqual(report.verifiedCount);
     expect(report.directProbesCount).toBeGreaterThan(0);
     expect(report.directProbesCount + report.categorySmokeCount).toBe(report.totalSelected);
+    // No unsupported package may ever be classified as a direct verified probe
+    expect(
+      report.entries.some((e) => e.status === 'unsupported' && e.probeMatch === 'direct')
+    ).toBe(false);
     expect(
       report.statusBreakdown.supported +
         report.statusBreakdown.partial +
@@ -144,14 +150,15 @@ describe('Track 1: Live Real-App Proof Corpus Runner & Dashboard', () => {
       expect(corpus.apps.length).toBe(PROOF_APP_SPECS.length);
       expect(corpus.apps.length).toBeGreaterThanOrEqual(13);
 
-      // Embedded summary metrics
-      expect(corpus.rnTop100Verified).toBeGreaterThanOrEqual(100);
+      // Embedded summary metrics (verified excludes unsupported packages)
+      expect(corpus.rnTop100Verified).toBeGreaterThanOrEqual(80);
+      expect(corpus.rnTop100Verified).toBe(corpus.rnTop100Total - corpus.rnTop100UnsupportedCount);
       expect(corpus.essentialsScorePct).toBeGreaterThan(80);
       expect(corpus.top100ScorePct).toBeGreaterThan(70);
       expect(corpus.sdkModules).toBeGreaterThanOrEqual(45);
       expect(corpus.sdkDeclarations).toBeGreaterThan(500);
 
-      // Per-app live measurements
+      // Per-app live cross-engine measurements (zero self-diffs across all 3 platforms)
       const platforms = new Set(corpus.apps.map((a) => a.platform));
       expect(platforms.has('ios')).toBe(true);
       expect(platforms.has('rn')).toBe(true);
@@ -166,6 +173,10 @@ describe('Track 1: Live Real-App Proof Corpus Runner & Dashboard', () => {
         expect(app.rgbaSha256).toMatch(/^[0-9a-f]{64}$/);
         if (app.platform === 'rn') {
           expect(app.verificationMode).toBe('fabric-vs-canonical');
+        } else if (app.platform === 'ios') {
+          expect(app.verificationMode).toBe('ca-commit-vs-canonical');
+        } else if (app.platform === 'android') {
+          expect(app.verificationMode).toBe('compose-opcm-vs-canonical');
         }
         expect(Number.isFinite(Date.parse(app.verifiedAt))).toBe(true);
         expect(app.commit).toBe(corpus.commit);
@@ -183,7 +194,7 @@ describe('Track 1: Live Real-App Proof Corpus Runner & Dashboard', () => {
     expect(proc.exitCode).toBe(0);
     const parsed = JSON.parse(proc.stdout.toString('utf8')) as ProofCorpusDocument;
     expect(parsed.apps.length).toBeGreaterThanOrEqual(13);
-    expect(parsed.rnTop100Verified).toBeGreaterThanOrEqual(100);
+    expect(parsed.rnTop100Verified).toBeGreaterThanOrEqual(80);
     expect(parsed.sdkModules).toBeGreaterThanOrEqual(45);
   });
 
@@ -194,7 +205,7 @@ describe('Track 1: Live Real-App Proof Corpus Runner & Dashboard', () => {
 
     expect(corpus.freshnessPolicyDays).toBe(30);
     expect(corpus.diffThresholdPct).toBe(1.0);
-    expect(corpus.rnTop100Verified).toBeGreaterThanOrEqual(100);
+    expect(corpus.rnTop100Verified).toBeGreaterThanOrEqual(80);
     expect(corpus.essentialsScorePct).toBeGreaterThan(80);
     expect(corpus.top100ScorePct).toBeGreaterThan(70);
     expect(corpus.sdkModules).toBeGreaterThanOrEqual(45);

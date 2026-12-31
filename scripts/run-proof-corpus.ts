@@ -30,6 +30,17 @@ import {
   type SceneNode,
   type SceneNodeInput,
 } from '../packages/core/src/index.ts';
+import { SceneCommitApplier } from '../packages/core/src/scene-commit.ts';
+import {
+  encodeCommit,
+  OP_CONTENT,
+  OP_FIELD,
+  OP_KIND,
+  OP_TEXT_ALIGN,
+  OP_VT,
+  type CommitOp,
+  type LayerFieldValue,
+} from '../packages/core/src/scene-commit-format.ts';
 import { compareRgbaBuffers } from '../packages/qa/src/pixel-diff.ts';
 import {
   runTop100RnProofHarness,
@@ -54,8 +65,8 @@ export interface ProofAppSpec {
 
 export type ProofVerificationMode =
   | 'fabric-vs-canonical'
-  | 'compose-opcm-v2.1+canonical'
-  | 'canonical-scene-render';
+  | 'compose-opcm-vs-canonical'
+  | 'ca-commit-vs-canonical';
 
 export interface ProofAppResult {
   readonly id: string;
@@ -68,6 +79,7 @@ export interface ProofAppResult {
   readonly nonBgPixels: number;
   readonly rgbaSha256: string;
   readonly verificationMode: ProofVerificationMode;
+  readonly usedNativeCompositor?: boolean;
   readonly verifiedAt: string;
   readonly commit: string;
   readonly status: 'verified' | 'failed';
@@ -81,6 +93,7 @@ export interface ProofCorpusDocument {
   readonly commit: string;
   readonly rnTop100Verified: number;
   readonly rnTop100SupportedVerified: number;
+  readonly rnTop100UnsupportedCount: number;
   readonly rnTop100DirectProbes: number;
   readonly rnTop100CategorySmoke: number;
   readonly rnTop100Total: number;
@@ -626,6 +639,110 @@ function buildFabricLoweredAppScene(spec: ProofAppSpec): SceneNodeInput {
   return sceneNodeToInput(loweredRoot);
 }
 
+function parseHexRgbaNorm(hex: string): [number, number, number, number] {
+  const [r, g, b] = parseHexRgb(hex);
+  return [r / 255, g / 255, b / 255, 1];
+}
+
+function cssWeightToUIFontWeight(weight: unknown): number {
+  const n = typeof weight === 'number' ? weight : Number.parseInt(String(weight ?? '400'), 10);
+  if (n >= 700) return 0.4;
+  if (n >= 600) return 0.3;
+  if (n >= 500) return 0.23;
+  return 0.0;
+}
+
+/**
+ * Encodes an iOS laid-out SceneNode tree into a real binary Core Animation OPCM v2.1
+ * commit stream (`encodeCommit`), applies it through `SceneCommitApplier.applyBytes()`,
+ * and materializes the CALayer `SceneNodeInput` tree for cross-engine pixel verification.
+ */
+function buildIosCaCommitScene(layoutRoot: SceneNode): SceneNodeInput {
+  const ops: CommitOp[] = [];
+  let nextLayerId = 1;
+
+  const emitNode = (node: SceneNode, parentId: number | null, parentRect: { x: number; y: number }, childIdx: number) => {
+    const id = nextLayerId++;
+    const kind = parentId === null ? OP_KIND.ROOT : node.type === 'Text' ? OP_KIND.TEXT : OP_KIND.LAYER;
+    ops.push({ op: 'create', id, kind });
+    if (parentId !== null) {
+      ops.push({ op: 'insert', parent: parentId, id, index: childIdx });
+    }
+
+    const localX = node.modelRect.x - parentRect.x;
+    const localY = node.modelRect.y - parentRect.y;
+    const w = node.modelRect.width;
+    const h = node.modelRect.height;
+
+    const fields: LayerFieldValue[] = [
+      { field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [0, 0, w, h] } },
+      { field: OP_FIELD.POSITION.id, value: { type: OP_VT.VEC2, value: [localX + w * 0.5, localY + h * 0.5] } },
+    ];
+    if (typeof node.style?.backgroundColor === 'string') {
+      fields.push({
+        field: OP_FIELD.BACKGROUND_COLOR.id,
+        value: { type: OP_VT.COLOR, value: parseHexRgbaNorm(node.style.backgroundColor) },
+      });
+    }
+    if (typeof node.style?.borderRadius === 'number' && node.style.borderRadius > 0) {
+      fields.push({
+        field: OP_FIELD.CORNER_RADIUS.id,
+        value: { type: OP_VT.F64, value: node.style.borderRadius },
+      });
+    }
+    ops.push({ op: 'setLayer', id, fields });
+
+    if (node.type === 'Text' && typeof node.text === 'string' && node.text.length > 0) {
+      const colorHex = typeof node.style?.color === 'string' ? node.style.color : '#111827';
+      const fontSize = typeof node.style?.fontSize === 'number' ? node.style.fontSize : 15;
+      ops.push({
+        op: 'setContent',
+        id,
+        content: {
+          kind: OP_CONTENT.TEXT,
+          text: {
+            alignment: OP_TEXT_ALIGN.LEFT,
+            lineBreakMode: 0,
+            numberOfLines: 0,
+            lineSpacing: 0,
+            minimumLineHeight: 0,
+            maximumLineHeight: 0,
+            lineHeightMultiple: 0,
+            runs: [
+              {
+                text: node.text,
+                fontFamily: '',
+                fontSize,
+                fontWeight: cssWeightToUIFontWeight(node.style?.fontWeight),
+                fontTraits: 0,
+                color: parseHexRgbaNorm(colorHex),
+                kern: 0,
+                underlineStyle: 0,
+                strikethroughStyle: 0,
+                baselineOffset: 0,
+              },
+            ],
+          },
+        },
+      });
+    }
+
+    for (let i = 0; i < node.children.length; i++) {
+      emitNode(node.children[i]!, id, { x: node.modelRect.x, y: node.modelRect.y }, i);
+    }
+  };
+
+  emitNode(layoutRoot, null, { x: 0, y: 0 }, 0);
+  const commitBytes = encodeCommit({ sequence: 1, ops });
+  const applier = new SceneCommitApplier();
+  applier.applyBytes(commitBytes);
+  const materialized = applier.toSceneInput();
+  if (!materialized) {
+    throw new Error('SceneCommitApplier produced null scene from iOS OPCM commit');
+  }
+  return materialized;
+}
+
 function collectComposeOpcmNodes(root: SceneNode): ComposeWasmNode[] {
   const nodes: ComposeWasmNode[] = [];
   let nextId = 1;
@@ -648,6 +765,38 @@ function collectComposeOpcmNodes(root: SceneNode): ComposeWasmNode[] {
   return nodes;
 }
 
+function buildCanonicalRectsSceneFromComposeNodes(
+  nodes: readonly ComposeWasmNode[],
+  backgroundColor: string
+): SceneNodeInput {
+  return {
+    type: 'View',
+    style: {
+      width: VIEWPORT_WIDTH,
+      height: VIEWPORT_HEIGHT,
+      backgroundColor,
+    },
+    children: nodes.map((n) => {
+      const argb = (n.argbColor ?? 0) >>> 0;
+      const a = ((argb >>> 24) & 0xff) / 255;
+      const r = (argb >>> 16) & 0xff;
+      const g = (argb >>> 8) & 0xff;
+      const b = argb & 0xff;
+      return {
+        type: 'View',
+        style: {
+          position: 'absolute',
+          left: n.x,
+          top: n.y,
+          width: n.width,
+          height: n.height,
+          backgroundColor: `rgba(${r}, ${g}, ${b}, ${a})`,
+        },
+      };
+    }),
+  };
+}
+
 async function verifySingleApp(
   spec: ProofAppSpec,
   commit: string,
@@ -656,8 +805,78 @@ async function verifySingleApp(
 ): Promise<ProofAppResult> {
   const bootStart = performance.now();
   const canonicalScene = buildCanonicalAppScene(spec);
+  const referenceLayout = computeLayout(
+    canonicalScene,
+    { x: 0, y: 0, width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
+    { borderBox: true }
+  );
+
+  // Android Compose: genuine cross-engine diff between OPCM v2.1 binary commit -> Native Compositor
+  // vs CanvasKit Skia canonical rendering of the exact same Compose layers.
+  if (spec.platform === 'android') {
+    const opcmNodes = collectComposeOpcmNodes(referenceLayout);
+    const opcmBytes = encodeComposeOpcmV21Frame(1, VIEWPORT_WIDTH, VIEWPORT_HEIGHT, opcmNodes);
+    const initialOpcm = renderComposeOpcmNative(opcmBytes, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+    const bootMs = round2(performance.now() - bootStart);
+
+    let totalFrameMs = 0;
+    let latestOpcm = initialOpcm;
+    const samples = Math.max(1, frameSamples);
+    for (let i = 0; i < samples; i++) {
+      const fStart = performance.now();
+      const frameBytes = encodeComposeOpcmV21Frame(i + 2, VIEWPORT_WIDTH, VIEWPORT_HEIGHT, opcmNodes);
+      latestOpcm = renderComposeOpcmNative(frameBytes, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+      totalFrameMs += performance.now() - fStart;
+    }
+
+    const canonicalRectsLayout = computeLayout(
+      buildCanonicalRectsSceneFromComposeNodes(opcmNodes, spec.backgroundColor),
+      { x: 0, y: 0, width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
+      { borderBox: true }
+    );
+    const referenceRectsFrame = await renderSceneWithSkia(canonicalRectsLayout, {
+      width: VIEWPORT_WIDTH,
+      height: VIEWPORT_HEIGHT,
+      scale: 1,
+      backgroundColor: spec.backgroundColor,
+    });
+
+    const diff = compareRgbaBuffers(
+      latestOpcm.rgba,
+      referenceRectsFrame.rgba,
+      VIEWPORT_WIDTH,
+      VIEWPORT_HEIGHT,
+      { threshold: 2, maxDiffPercent: diffThresholdPct }
+    );
+    const nonBgPixels = countNonBgPixels(latestOpcm.rgba, spec.backgroundColor);
+    const rgbaSha256 = crypto.createHash('sha256').update(latestOpcm.rgba).digest('hex');
+    const diffPct = round2(diff.diffPercent);
+    const passed = diff.passed && diffPct < diffThresholdPct && nonBgPixels > 500;
+
+    return {
+      id: spec.id,
+      name: spec.name,
+      platform: spec.platform,
+      framework: spec.framework,
+      diffPct,
+      bootMs,
+      avgFrameMs: round2(totalFrameMs / samples),
+      nonBgPixels,
+      rgbaSha256,
+      verificationMode: 'compose-opcm-vs-canonical',
+      usedNativeCompositor: latestOpcm.usedNativeCompositor,
+      verifiedAt: new Date().toISOString(),
+      commit,
+      status: passed ? 'verified' : 'failed',
+    };
+  }
+
+  // RN apps: live React -> Fabric reconciler/Yoga lowering vs canonical SceneNode
+  // iOS apps: Core Animation OPCM v2.1 binary commit -> SceneCommitApplier -> CALayer tree vs canonical SceneNode
   const candidateScene =
-    spec.platform === 'rn' ? buildFabricLoweredAppScene(spec) : canonicalScene;
+    spec.platform === 'rn'
+      ? buildFabricLoweredAppScene(spec)
+      : buildIosCaCommitScene(referenceLayout);
 
   const candidateLayout = computeLayout(
     candidateScene,
@@ -693,28 +912,12 @@ async function verifySingleApp(
     candidateRgba = frame.rgba;
   }
 
-  // Independent reference render:
-  // - RN apps compare the live React Fabric lowered tree against the canonical SceneNode tree
-  // - Android Compose apps additionally verify OPCM v2.1 binary encode -> decode -> native render
-  const referenceLayout = computeLayout(
-    canonicalScene,
-    { x: 0, y: 0, width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
-    { borderBox: true }
-  );
   const referenceFrame = await renderSceneWithSkia(referenceLayout, {
     width: VIEWPORT_WIDTH,
     height: VIEWPORT_HEIGHT,
     scale: 1,
     backgroundColor: spec.backgroundColor,
   });
-
-  let opcmVerified = true;
-  if (spec.platform === 'android') {
-    const opcmNodes = collectComposeOpcmNodes(referenceLayout);
-    const opcmBytes = encodeComposeOpcmV21Frame(1, VIEWPORT_WIDTH, VIEWPORT_HEIGHT, opcmNodes);
-    const opcmRendered = renderComposeOpcmNative(opcmBytes, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-    opcmVerified = opcmRendered.nonZeroPixels > 500;
-  }
 
   const avgFrameMs = round2(totalFrameMs / samples);
   const diff = compareRgbaBuffers(
@@ -728,14 +931,10 @@ async function verifySingleApp(
   const nonBgPixels = countNonBgPixels(candidateRgba, spec.backgroundColor);
   const rgbaSha256 = crypto.createHash('sha256').update(candidateRgba).digest('hex');
   const verificationMode: ProofVerificationMode =
-    spec.platform === 'rn'
-      ? 'fabric-vs-canonical'
-      : spec.platform === 'android'
-        ? 'compose-opcm-v2.1+canonical'
-        : 'canonical-scene-render';
+    spec.platform === 'rn' ? 'fabric-vs-canonical' : 'ca-commit-vs-canonical';
 
   const diffPct = round2(diff.diffPercent);
-  const passed = diff.passed && diffPct < diffThresholdPct && nonBgPixels > 500 && opcmVerified;
+  const passed = diff.passed && diffPct < diffThresholdPct && nonBgPixels > 500;
 
   return {
     id: spec.id,
@@ -784,6 +983,7 @@ export async function runProofCorpus(
     commit,
     rnTop100Verified: rnHarness.verifiedCount,
     rnTop100SupportedVerified: rnHarness.supportedVerifiedCount,
+    rnTop100UnsupportedCount: rnHarness.statusBreakdown.unsupported,
     rnTop100DirectProbes: rnHarness.directProbesCount,
     rnTop100CategorySmoke: rnHarness.categorySmokeCount,
     rnTop100Total: rnHarness.totalSelected,
@@ -811,7 +1011,10 @@ export async function runProofCorpus(
   }
 
   const appsPassed = apps.every((a) => a.status === 'verified' && a.diffPct < diffThresholdPct);
-  const rnPassed = rnHarness.failedProbes === 0 && rnHarness.verifiedCount >= 100;
+  const rnPassed =
+    rnHarness.failedProbes === 0 &&
+    rnHarness.passedProbes >= 100 &&
+    rnHarness.verifiedCount === rnHarness.totalSelected - rnHarness.statusBreakdown.unsupported;
   const allPassed = appsPassed && rnPassed;
 
   return {

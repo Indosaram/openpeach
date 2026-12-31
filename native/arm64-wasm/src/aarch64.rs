@@ -10,7 +10,7 @@ pub enum AArch64Inst {
     AddImm { rd: u8, rn: u8, imm: u32, is64: bool, set_flags: bool },
     SubImm { rd: u8, rn: u8, imm: u32, is64: bool, set_flags: bool },
     AddReg { rd: u8, rn: u8, rm: u8, shift_kind: u8, shift_amt: u8, is64: bool },
-    SubReg { rd: u8, rn: u8, rm: u8, is64: bool, set_flags: bool },
+    SubReg { rd: u8, rn: u8, rm: u8, shift_kind: u8, shift_amt: u8, is64: bool, set_flags: bool },
     Mul { rd: u8, rn: u8, rm: u8, ra: u8, is64: bool },
     AndReg { rd: u8, rn: u8, rm: u8, is64: bool },
     OrrReg { rd: u8, rn: u8, rm: u8, is64: bool },
@@ -130,8 +130,12 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
             }
         }
     }
-    // LDR / STR register offset ([Xn, Xm, lsl #shift]; PRFM reg is hint nop)
-    if ((word >> 24) & 0x3F) == 0b111000 && ((word >> 21) & 1) == 1 && ((word >> 10) & 3) == 0b10 {
+    // LDR / STR register offset ([Xn, Xm, lsl #shift]; PRFM reg is hint nop; option<1> must be 1)
+    if ((word >> 24) & 0x3F) == 0b111000
+        && ((word >> 21) & 1) == 1
+        && ((word >> 10) & 3) == 0b10
+        && ((word >> 14) & 1) == 1
+    {
         let size = ((word >> 30) & 3) as u8;
         let opc = (word >> 22) & 3;
         let s_bit = (word >> 12) & 1;
@@ -195,22 +199,27 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
         let sh = ((word >> 22) & 1) * 12;
         return AArch64Inst::SubImm { rd, rn, imm: imm12 << sh, is64, set_flags: op_imm == 0xE2 };
     }
-    // ADD / SUB / SUBS shifted register
+    // ADD / SUB / SUBS shifted register (reject reserved shift_kind == 3 and shift_amt >= 32)
     if (word & 0x7F20_0000) == 0x0B00_0000 {
-        return AArch64Inst::AddReg {
-            rd,
-            rn,
-            rm,
-            shift_kind: ((word >> 22) & 3) as u8,
-            shift_amt: ((word >> 10) & 0x3F) as u8,
-            is64,
-        };
+        let shift_kind = ((word >> 22) & 3) as u8;
+        let shift_amt = ((word >> 10) & 0x3F) as u8;
+        if shift_kind == 3 || shift_amt >= 32 {
+            return AArch64Inst::Unsupported(word);
+        }
+        return AArch64Inst::AddReg { rd, rn, rm, shift_kind, shift_amt, is64 };
     }
     if (word & 0x7F20_0000) == 0x4B00_0000 || (word & 0x7F20_0000) == 0x6B00_0000 {
+        let shift_kind = ((word >> 22) & 3) as u8;
+        let shift_amt = ((word >> 10) & 0x3F) as u8;
+        if shift_kind == 3 || shift_amt >= 32 {
+            return AArch64Inst::Unsupported(word);
+        }
         return AArch64Inst::SubReg {
             rd,
             rn,
             rm,
+            shift_kind,
+            shift_amt,
             is64,
             set_flags: ((word >> 29) & 1) != 0,
         };
@@ -223,14 +232,23 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
         let ra = ((word >> 10) & 0x1F) as u8;
         return AArch64Inst::Mul { rd, rn, rm, ra, is64 };
     }
-    // Logical shifted register: AND (0x0A), ORR/MOV (0x2A), EOR (0x4A)
+    // Logical shifted register: AND (0x0A), ORR/MOV (0x2A), EOR (0x4A) — unshifted only
     if (word & 0x7F20_0000) == 0x0A00_0000 {
+        if ((word >> 10) & 0x3F) != 0 {
+            return AArch64Inst::Unsupported(word);
+        }
         return AArch64Inst::AndReg { rd, rn, rm, is64 };
     }
     if (word & 0x7F20_0000) == 0x2A00_0000 {
+        if ((word >> 10) & 0x3F) != 0 {
+            return AArch64Inst::Unsupported(word);
+        }
         return AArch64Inst::OrrReg { rd, rn, rm, is64 };
     }
     if (word & 0x7F20_0000) == 0x4A00_0000 {
+        if ((word >> 10) & 0x3F) != 0 {
+            return AArch64Inst::Unsupported(word);
+        }
         return AArch64Inst::EorReg { rd, rn, rm, is64 };
     }
 

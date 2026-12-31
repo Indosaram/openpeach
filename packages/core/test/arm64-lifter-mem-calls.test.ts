@@ -54,8 +54,15 @@ describe('ARM64 → Wasm Lifter: Stack Frames, Linear Memory, and Direct Calls (
     expect(decodeAArch64Instruction(0xf9800000)).toEqual({ op: 'nop' });
     // PRFUM pldl1keep, [x0, #0] -> 0xf8800000 (unscaled prefetch hint must decode as nop)
     expect(decodeAArch64Instruction(0xf8800000)).toEqual({ op: 'nop' });
-    // PRFM register -> 0xf8a16800 (size=3, opc=2 register offset must decode as nop)
+    // PRFM register -> 0xf8a16800 (size=3, opc=2, option=011 register offset must decode as nop)
     expect(decodeAArch64Instruction(0xf8a16800)).toEqual({ op: 'nop' });
+    // Unallocated LDR (register) with option<1> == 0 (0xb8610800) must decode as unsupported
+    expect(decodeAArch64Instruction(0xb8610800).op).toBe('unsupported');
+    // Reserved ADD shifted register with shiftKind == 3 (0x0bc20020) or shiftAmt >= 32 (0x0b028020) must be unsupported
+    expect(decodeAArch64Instruction(0x0bc20020).op).toBe('unsupported');
+    expect(decodeAArch64Instruction(0x0b028020).op).toBe('unsupported');
+    // Unallocated CSEL with S == 1 (0x3a820020) must be unsupported
+    expect(decodeAArch64Instruction(0x3a820020).op).toBe('unsupported');
   });
 
   test('lifts REAL clang -O0 ARM64 Mach-O with stack frames (STP/LDP/STR/LDR), linear memory arrays, and BL calls', async () => {

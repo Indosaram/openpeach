@@ -123,6 +123,9 @@ describe('SceneKit / RealityKit Real 3D Pixel Bridge + macOS Metal Host', () => 
     expect(hostSrc).toContain('_uploadTextures[kUploadRingCount]');
     expect(hostSrc).toContain('MTLPixelFormatBGRA8Unorm');
     expect(hostSrc).toContain('dispatch_semaphore_t _inFlightSemaphore');
+    expect(hostSrc).toContain('CFBridgingRetain');
+    expect(hostSrc).toContain('op_comp_resize');
+    expect(hostSrc).toContain('op_frame_loop_set_scroll_bounds');
     expect(hostSrc).toContain('addCompletedHandler:');
     expect(hostSrc).toContain('viewDidChangeBackingProperties');
     expect(hostSrc).toContain('op_comp_read_pixels');
@@ -178,5 +181,8 @@ describe('SceneKit / RealityKit Real 3D Pixel Bridge + macOS Metal Host', () => 
     expect(yml).toContain('cargo test');
     expect(yml).toContain('cargo build --release');
     expect(yml).toContain('actions/upload-artifact@v4');
+    // Ensure release staging excludes compiler .d dep-info files
+    expect(yml).toContain('{a,rlib,so,dylib}');
+    expect(yml).not.toContain('libopenpeach_shader_compiler.*');
   });
 });

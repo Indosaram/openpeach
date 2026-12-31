@@ -19,6 +19,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isLoopbackHost, verifyHttpBearerToken } from '../daemon/security.ts';
+import { refuseForeignRequest } from '../request-guard.ts';
 import { SimBridgeManager } from '../sim-bridge.ts';
 
 export interface HubPreviewRecord {
@@ -78,6 +80,8 @@ export interface StartHubServerOptions {
   host?: string;
   dataDir?: string;
   secret?: string;
+  /** Require `Authorization: Bearer <secret>` on mutating/admin routes even on loopback (always enabled on non-loopback). */
+  requireAuth?: boolean;
   simManager?: SimBridgeManager;
 }
 
@@ -400,6 +404,7 @@ export function buildHubCanvasAppJs(): string {
     builds: [],
     testRuns: [],
     mintedTokens: {},
+    adminToken: '',
     statusMessage: 'Ready',
     simCounter: 0,
   };
@@ -523,9 +528,13 @@ export function buildHubCanvasAppJs(): string {
     }
     const simId = selected.simId || selected.id;
     try {
+      const headers = { 'content-type': 'application/json' };
+      if (state.adminToken && state.adminToken.trim()) {
+        headers['authorization'] = 'Bearer ' + state.adminToken.trim();
+      }
       const res = await fetch(hubUrl + '/api/v1/sims/' + encodeURIComponent(simId) + '/tokens', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify({
           origin: origin && origin.trim() ? origin.trim() : window.location.origin || '*',
           role: role === 'controller' ? 'controller' : 'viewer',
@@ -755,6 +764,18 @@ export function buildHubCanvasAppJs(): string {
     }
     roleField.appendChild(roleSelect);
     tokenSection.appendChild(roleField);
+
+    const adminField = el('label', { className: 'op-field' }, 'Hub Admin Secret (required for remote hubs)');
+    const adminInput = el('input', {
+      type: 'password',
+      className: 'op-input',
+      'data-admin-token': 'true',
+      value: state.adminToken,
+      placeholder: 'Optional on localhost; Bearer secret on remote',
+    });
+    adminInput.addEventListener('input', () => { state.adminToken = adminInput.value; });
+    adminField.appendChild(adminInput);
+    tokenSection.appendChild(adminField);
 
     const tokenActions = el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;' });
     const mintBtn = el('button', { type: 'button', className: 'op-btn primary', 'data-action': 'mint-token' }, 'Mint Viewer Token');
@@ -1080,6 +1101,45 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
     }
   };
 
+  const formatUrlHost = (h: string): string => {
+    const trimmed = h.trim();
+    if (trimmed.includes(':') && !trimmed.startsWith('[')) {
+      return `[${trimmed}]`;
+    }
+    return trimmed;
+  };
+  const urlHost = formatUrlHost(host);
+  const enforceAuth = Boolean(options.requireAuth) || !isLoopbackHost(host);
+
+  const safeDecodeParam = (raw: string): string | null => {
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+  };
+
+  const guardMutationRequest = (req: Request): Response | null => {
+    const foreign = refuseForeignRequest(req, { port: boundPort, bindHost: host });
+    if (foreign) return foreign;
+
+    const ct = (req.headers.get('content-type') ?? '').trim().toLowerCase();
+    if (!ct.startsWith('application/json')) {
+      return Response.json(
+        { ok: false, error: 'Unsupported Media Type: expected Content-Type: application/json' },
+        { status: 415 }
+      );
+    }
+
+    if (enforceAuth) {
+      const auth = verifyHttpBearerToken(req, secret);
+      if (!auth.ok) {
+        return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      }
+    }
+    return null;
+  };
+
   let boundPort = port;
   const server = Bun.serve({
     hostname: host,
@@ -1105,6 +1165,8 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
           return Response.json({ ok: true, previews: state.previews });
         }
         if (req.method === 'POST') {
+          const denied = guardMutationRequest(req);
+          if (denied) return denied;
           let body: Partial<HubPreviewRecord>;
           try {
             body = (await req.json()) as Partial<HubPreviewRecord>;
@@ -1118,7 +1180,7 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
             author: body.author ?? 'ci',
             branch: body.branch,
             commitSha: body.commitSha,
-            url: body.url ?? `http://${host}:${boundPort}/?preview=${Date.now()}`,
+            url: body.url ?? `http://${urlHost}:${boundPort}/?preview=${Date.now()}`,
             device: body.device ?? 'iphone-17-pro',
             createdAt: Date.now(),
           };
@@ -1133,6 +1195,8 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
           return Response.json({ ok: true, builds: state.builds });
         }
         if (req.method === 'POST') {
+          const denied = guardMutationRequest(req);
+          if (denied) return denied;
           let body: Partial<HubBuildRecord>;
           try {
             body = (await req.json()) as Partial<HubBuildRecord>;
@@ -1161,6 +1225,8 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
           return Response.json({ ok: true, testRuns: state.testRuns });
         }
         if (req.method === 'POST') {
+          const denied = guardMutationRequest(req);
+          if (denied) return denied;
           let body: Partial<HubTestRunRecord>;
           try {
             body = (await req.json()) as Partial<HubTestRunRecord>;
@@ -1186,7 +1252,12 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
 
       const tokenMintMatch = /^\/api\/v1\/sims\/([^/]+)\/tokens$/.exec(url.pathname);
       if (tokenMintMatch && req.method === 'POST') {
-        const simId = decodeURIComponent(tokenMintMatch[1]!);
+        const denied = guardMutationRequest(req);
+        if (denied) return denied;
+        const simId = safeDecodeParam(tokenMintMatch[1]!);
+        if (!simId) {
+          return Response.json({ ok: false, error: 'Invalid percent-encoded simId' }, { status: 400 });
+        }
         const body = (await req.json().catch(() => ({}))) as {
           origin?: string;
           role?: 'viewer' | 'controller';
@@ -1209,9 +1280,13 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
 
       const tokenVerifyMatch = /^\/api\/v1\/sims\/([^/]+)\/verify$/.exec(url.pathname);
       if (tokenVerifyMatch && req.method === 'GET') {
-        const simId = decodeURIComponent(tokenVerifyMatch[1]!);
+        const simId = safeDecodeParam(tokenVerifyMatch[1]!);
+        if (!simId) {
+          return Response.json({ ok: false, error: 'Invalid percent-encoded simId' }, { status: 400 });
+        }
         const token = url.searchParams.get('token') ?? '';
-        const origin = req.headers.get('origin') ?? url.searchParams.get('origin') ?? undefined;
+        // Only trust the HTTP Origin header (never spoofable query params)
+        const origin = req.headers.get('origin') ?? undefined;
         const result = verifyHubViewerToken(token, secret, { simId, origin });
         if (!result.valid) {
           return Response.json({ ok: false, error: result.reason }, { status: 403 });
@@ -1221,6 +1296,8 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
 
       // ---- HTTP Streamable MCP endpoint (/connect) ----
       if (url.pathname === '/connect' && req.method === 'POST') {
+        const denied = guardMutationRequest(req);
+        if (denied) return denied;
         let rpc: {
           jsonrpc?: string;
           id?: string | number | null;
@@ -1275,10 +1352,10 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
       }
 
       // ---- Multi-Sim Canvas UI route ----
+      // Always emit empty data-hub-url so /canvas-app.js uses same-origin window.location.origin
+      // across localhost, 127.0.0.1, [::1], 0.0.0.0, and TLS reverse proxies.
       if (req.method === 'GET' && url.pathname === '/canvas') {
-        const isWildcardHost = host === '0.0.0.0' || host === '::' || host === '[::]';
-        const canvasHubUrl = isWildcardHost ? '' : `http://${host}:${boundPort}`;
-        return new Response(buildHubCanvasHtml(canvasHubUrl), {
+        return new Response(buildHubCanvasHtml(''), {
           headers: {
             'content-type': 'text/html; charset=utf-8',
             'x-content-type-options': 'nosniff',
@@ -1307,7 +1384,8 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
       const buildId = this.getAttribute('build-id') || '';
       const token = this.getAttribute('token') || '';
       const hub = (this.getAttribute('hub-url') || '').trim().replace(/\\/+$/, '');
-      if (hub && !(/^https?:\\/\\//i.test(hub) || (hub.startsWith('/') && !hub.startsWith('//')))) {
+      const validRelative = hub.startsWith('/') && !hub.startsWith('//') && !hub.startsWith('/\\\\') && !hub.includes('\\\\');
+      if (hub && !(/^https?:\\/\\//i.test(hub) || validRelative)) {
         this.dispatchEvent(new CustomEvent('error', { bubbles: true, composed: true, detail: { message: 'Invalid hub-url scheme' } }));
         return;
       }
@@ -1336,7 +1414,7 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
   });
 
   boundPort = server.port ?? port;
-  const baseUrl = `http://${host}:${boundPort}`;
+  const baseUrl = `http://${urlHost}:${boundPort}`;
 
   return {
     port: boundPort,
@@ -1367,8 +1445,8 @@ Self-hosted OpenPeach Control Plane:
     return 0;
   }
 
-  let port = 4890;
-  let host = '127.0.0.1';
+  let port = process.env.OPENPEACH_HUB_PORT ? Number(process.env.OPENPEACH_HUB_PORT) : 4890;
+  let host = process.env.OPENPEACH_HUB_HOST?.trim() || '127.0.0.1';
   let dataDir: string | undefined;
   let secret: string | undefined;
   for (let i = 0; i < args.length; i++) {

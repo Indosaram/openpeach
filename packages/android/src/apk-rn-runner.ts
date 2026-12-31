@@ -14,6 +14,7 @@
  *      frames via `createApkCanvasStreamer` + OPCM v2.1 native Skia compositor.
  */
 
+import crypto from 'node:crypto';
 import vm from 'node:vm';
 import {
   resolveDevicePreset,
@@ -170,15 +171,48 @@ interface SandboxRuntime {
 const MAX_TREE_DEPTH = 64;
 const MAX_NODE_COUNT = 4096;
 const MAX_FLATTEN_DEPTH = 32;
+const MAX_CONSOLE_LOGS = 1000;
+const MAX_LOG_ENTRY_LENGTH = 4096;
 const DISALLOWED_STYLE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function nullProto<T extends Record<string, unknown>>(entries: T): T {
   return Object.assign(Object.create(null), entries) as T;
 }
 
-function hardenHostFn<T extends Function>(fn: T): T {
-  Object.setPrototypeOf(fn, null);
-  return fn;
+function safeErrorText(err: unknown): string {
+  try {
+    if (typeof err === 'string') return err;
+    if (err && typeof err === 'object') {
+      const msg = (err as { message?: unknown }).message;
+      if (typeof msg === 'string') return msg;
+    }
+  } catch {
+    // ignore hostile getter
+  }
+  return 'Sandbox runtime error';
+}
+
+function safeFormatValue(val: unknown): string {
+  if (typeof val === 'string') return val;
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === 'number' ||
+    typeof val === 'boolean' ||
+    typeof val === 'bigint'
+  ) {
+    return `${val}`;
+  }
+  if (typeof val === 'symbol') {
+    return val.description ? `Symbol(${val.description})` : 'Symbol()';
+  }
+  try {
+    const json = JSON.stringify(val);
+    if (typeof json === 'string') return json;
+  } catch {
+    // fall through for circular or hostile objects
+  }
+  return '[Object]';
 }
 
 function createSandboxRuntime(
@@ -193,20 +227,51 @@ function createSandboxRuntime(
   let activeHookPath = 'root';
   let activeHookIndex = 0;
 
+  // Track authentic host-constructed elements so spoofed guest objects cannot masquerade as SandboxElements
+  const validElements = new WeakSet<object>();
+  const elementHostChildren = new WeakMap<object, unknown[]>();
+
   let makeGuestPair: (a: unknown, b: unknown) => [unknown, unknown] = (a, b) => [a, b];
-  let makeGuestArray: (items: readonly unknown[]) => unknown[] = (items) => [...items];
+  let makeGuestArray: (items: readonly unknown[], len: number) => unknown[] = (items) => [...items];
   let makeGuestError: (message: string) => unknown = (message) =>
     Object.freeze(nullProto({ name: 'Error', message }));
 
-  function flattenChildren(items: unknown[], depth = 0): unknown[] {
+  // Wrap every host function exposed to the VM as an arrow function (no `.prototype`),
+  // with null [[Prototype]] (no `.constructor`), converting ANY host exception to a guest Error.
+  const guardHostFn = <T extends (...args: any[]) => any>(fn: T): T => {
+    const wrapped = ((...args: unknown[]) => {
+      try {
+        return fn(...args);
+      } catch (err) {
+        throw makeGuestError(safeErrorText(err));
+      }
+    }) as unknown as T;
+    Object.setPrototypeOf(wrapped, null);
+    return wrapped;
+  };
+
+  function flattenChildren(
+    items: readonly unknown[],
+    depth = 0,
+    budget: { count: number } = { count: 0 }
+  ): unknown[] {
     if (depth > MAX_FLATTEN_DEPTH) {
       throw new Error(`Maximum children nesting depth (${MAX_FLATTEN_DEPTH}) exceeded`);
     }
     const out: unknown[] = [];
-    for (const item of items) {
+    const len = items.length;
+    for (let i = 0; i < len; i++) {
+      const item = items[i];
       if (item === null || item === undefined || typeof item === 'boolean') continue;
+      budget.count += 1;
+      if (budget.count > MAX_NODE_COUNT) {
+        throw new Error(`Maximum children count (${MAX_NODE_COUNT}) exceeded`);
+      }
       if (Array.isArray(item)) {
-        out.push(...flattenChildren(item, depth + 1));
+        const nested = flattenChildren(item, depth + 1, budget);
+        for (let j = 0; j < nested.length; j++) {
+          out.push(nested[j]);
+        }
       } else {
         out.push(item);
       }
@@ -217,41 +282,56 @@ function createSandboxRuntime(
   function sanitizePlainRecord(raw: unknown): Record<string, unknown> {
     const out: Record<string, unknown> = Object.create(null);
     if (!raw || typeof raw !== 'object') return out;
-    for (const key of Object.keys(raw as Record<string, unknown>)) {
+    const keys = Object.keys(raw as Record<string, unknown>);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
       if (DISALLOWED_STYLE_KEYS.has(key)) continue;
       out[key] = (raw as Record<string, unknown>)[key];
     }
     return out;
   }
 
-  const createElement = hardenHostFn(function createElement(
-    type: string | ((props: Record<string, unknown>) => unknown),
-    rawProps: Record<string, unknown> | null | undefined,
-    ...rawChildren: unknown[]
-  ): SandboxElement {
-    const props = sanitizePlainRecord(rawProps);
-    const children =
-      rawChildren.length > 0
-        ? flattenChildren(rawChildren)
-        : props.children !== undefined
-          ? flattenChildren(Array.isArray(props.children) ? props.children : [props.children])
-          : [];
-    if (children.length > 0) {
-      props.children = children.length === 1 ? children[0] : children;
+  const createElement = guardHostFn(
+    (
+      type: string | ((props: Record<string, unknown>) => unknown),
+      rawProps: Record<string, unknown> | null | undefined,
+      ...rawChildren: unknown[]
+    ): SandboxElement => {
+      const props = sanitizePlainRecord(rawProps);
+      const budget = { count: 0 };
+      const hostChildren =
+        rawChildren.length > 0
+          ? flattenChildren(rawChildren, 0, budget)
+          : props.children !== undefined
+            ? flattenChildren(
+                Array.isArray(props.children) ? props.children : [props.children],
+                0,
+                budget
+              )
+            : [];
+      const guestChildren = makeGuestArray(hostChildren, hostChildren.length);
+      if (hostChildren.length > 0) {
+        props.children = hostChildren.length === 1 ? hostChildren[0] : guestChildren;
+      }
+      const el = Object.freeze(
+        nullProto({
+          $$openpeachElement: true as const,
+          type,
+          props,
+          children: guestChildren,
+        })
+      );
+      validElements.add(el);
+      elementHostChildren.set(el, hostChildren);
+      return el;
     }
-    return nullProto({
-      $$openpeachElement: true as const,
-      type,
-      props,
-      children,
-    });
-  });
+  );
 
-  const Fragment = hardenHostFn((props: Record<string, unknown>) => props?.children ?? null);
+  const Fragment = guardHostFn((props: Record<string, unknown>) => props?.children ?? null);
 
-  const useState = hardenHostFn(function useState<T>(
+  function useStateInternal<T>(
     initial: T | (() => T)
-  ): [T, (next: T | ((prev: T) => T)) => void] {
+  ): { value: T; setState: (next: T | ((prev: T) => T)) => void } {
     const pathKey = activeHookPath;
     const idx = activeHookIndex++;
     let slots = hookStore.get(pathKey);
@@ -262,43 +342,50 @@ function createSandboxRuntime(
     if (idx >= slots.length) {
       slots[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
     }
-    const setState = hardenHostFn((next: T | ((prev: T) => T)) => {
+    const setState = guardHostFn((next: T | ((prev: T) => T)) => {
       const currentSlots = hookStore.get(pathKey) ?? [];
       const prev = currentSlots[idx] as T;
       currentSlots[idx] = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
       hookStore.set(pathKey, currentSlots);
     });
-    return makeGuestPair(slots[idx], setState) as [T, (next: T | ((prev: T) => T)) => void];
+    return { value: slots[idx] as T, setState };
+  }
+
+  const useState = guardHostFn(
+    <T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] => {
+      const { value, setState } = useStateInternal(initial);
+      return makeGuestPair(value, setState) as [T, (next: T | ((prev: T) => T)) => void];
+    }
+  );
+
+  const useReducer = guardHostFn(
+    <S, A>(
+      reducer: (state: S, action: A) => S,
+      initialArg: S,
+      init?: (arg: S) => S
+    ): [S, (action: A) => void] => {
+      const { value, setState } = useStateInternal<S>(() =>
+        init ? init(initialArg) : initialArg
+      );
+      const dispatch = guardHostFn((action: A) => {
+        setState((prev) => reducer(prev, action));
+      });
+      return makeGuestPair(value, dispatch) as [S, (action: A) => void];
+    }
+  );
+
+  const useRef = guardHostFn(<T>(initialValue: T): { current: T } => {
+    const { value } = useStateInternal<{ current: T }>(() => nullProto({ current: initialValue }));
+    return value;
   });
 
-  const useReducer = hardenHostFn(function useReducer<S, A>(
-    reducer: (state: S, action: A) => S,
-    initialArg: S,
-    init?: (arg: S) => S
-  ): [S, (action: A) => void] {
-    const [state, setState] = useState<S>(() => (init ? init(initialArg) : initialArg));
-    const dispatch = hardenHostFn((action: A) => {
-      setState((prev) => reducer(prev, action));
-    });
-    return makeGuestPair(state, dispatch) as [S, (action: A) => void];
-  });
+  const useMemo = guardHostFn(<T>(factory: () => T): T => factory());
 
-  const useRef = hardenHostFn(function useRef<T>(initialValue: T): { current: T } {
-    const [ref] = useState<{ current: T }>(() => nullProto({ current: initialValue }));
-    return ref;
-  });
+  const useCallback = guardHostFn(
+    <T extends (...args: never[]) => unknown>(fn: T): T => fn
+  );
 
-  const useMemo = hardenHostFn(function useMemo<T>(factory: () => T): T {
-    return factory();
-  });
-
-  const useCallback = hardenHostFn(function useCallback<T extends (...args: never[]) => unknown>(
-    fn: T
-  ): T {
-    return fn;
-  });
-
-  const useEffect = hardenHostFn(function useEffect(): void {
+  const useEffect = guardHostFn((): void => {
     // No-op in deterministic synchronous evaluation
   });
 
@@ -326,25 +413,35 @@ function createSandboxRuntime(
   const ScrollView = 'ScrollView';
   const Image = 'Image';
 
-  const flattenStyle = hardenHostFn(function flattenStyle(
+  function flattenStyleInternal(
     style: unknown,
-    depth = 0
+    depth = 0,
+    budget: { count: number } = { count: 0 }
   ): Record<string, unknown> {
     if (!style || depth > MAX_FLATTEN_DEPTH) return Object.create(null);
+    budget.count += 1;
+    if (budget.count > MAX_NODE_COUNT) {
+      throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+    }
     if (Array.isArray(style)) {
       const acc: Record<string, unknown> = Object.create(null);
-      for (const item of style) {
-        Object.assign(acc, flattenStyle(item, depth + 1));
+      const len = style.length;
+      for (let i = 0; i < len; i++) {
+        Object.assign(acc, flattenStyleInternal(style[i], depth + 1, budget));
       }
       return acc;
     }
     if (typeof style === 'object') return sanitizePlainRecord(style);
     return Object.create(null);
-  });
+  }
+
+  const flattenStyle = guardHostFn((style: unknown): Record<string, unknown> =>
+    flattenStyleInternal(style, 0, { count: 0 })
+  );
 
   const StyleSheet = Object.freeze(
     nullProto({
-      create: hardenHostFn(<T extends Record<string, unknown>>(styles: T): T => styles),
+      create: guardHostFn(<T extends Record<string, unknown>>(styles: T): T => styles),
       flatten: flattenStyle,
       hairlineWidth: 1,
       absoluteFillObject: Object.freeze(
@@ -357,7 +454,7 @@ function createSandboxRuntime(
     nullProto({
       OS: 'android' as const,
       Version: 35,
-      select: hardenHostFn(
+      select: guardHostFn(
         <T>(spec: { android?: T; native?: T; default?: T }): T | undefined =>
           spec?.android ?? spec?.native ?? spec?.default
       ),
@@ -366,7 +463,7 @@ function createSandboxRuntime(
 
   const Dimensions = Object.freeze(
     nullProto({
-      get: hardenHostFn((_dim: 'window' | 'screen') =>
+      get: guardHostFn((_dim: 'window' | 'screen') =>
         nullProto({
           width: viewport.width,
           height: viewport.height,
@@ -379,15 +476,16 @@ function createSandboxRuntime(
 
   const AppRegistry = Object.freeze(
     nullProto({
-      registerComponent: hardenHostFn((appKey: string, componentProvider: () => unknown): string => {
+      registerComponent: guardHostFn((appKey: string, componentProvider: () => unknown): string => {
         if (typeof appKey === 'string' && typeof componentProvider === 'function') {
           registeredComponents.set(appKey, componentProvider);
         }
         return appKey;
       }),
-      getAppKeys: hardenHostFn((): string[] =>
-        makeGuestArray(Array.from(registeredComponents.keys())) as string[]
-      ),
+      getAppKeys: guardHostFn((): string[] => {
+        const keys = Array.from(registeredComponents.keys());
+        return makeGuestArray(keys, keys.length) as string[];
+      }),
     })
   );
 
@@ -409,24 +507,24 @@ function createSandboxRuntime(
     })
   );
 
-  const sandboxRequire = hardenHostFn((modName: string): unknown => {
+  const sandboxRequire = guardHostFn((modName: string): unknown => {
     if (modName === 'react') return ReactApi;
     if (modName === 'react-native') return ReactNativeApi;
-    throw makeGuestError(`Module "${String(modName)}" is not available in the OpenPeach APK sandbox.`);
+    throw makeGuestError(
+      `Module "${safeFormatValue(modName)}" is not available in the OpenPeach APK sandbox.`
+    );
   });
 
   const logWithLevel = (level: string, args: unknown[]) => {
-    const formatted = args
-      .map((a) => {
-        if (typeof a === 'string') return a;
-        try {
-          return JSON.stringify(a);
-        } catch {
-          return String(a);
-        }
-      })
-      .join(' ');
-    consoleLogs.push(`[${level}] ${formatted}`);
+    if (consoleLogs.length >= MAX_CONSOLE_LOGS) return;
+    const parts: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      parts.push(safeFormatValue(args[i]));
+    }
+    const line = `[${level}] ${parts.join(' ')}`;
+    consoleLogs.push(
+      line.length > MAX_LOG_ENTRY_LENGTH ? `${line.slice(0, MAX_LOG_ENTRY_LENGTH)}…` : line
+    );
   };
 
   const sandboxModule: { exports: Record<string, unknown> } = nullProto({
@@ -435,10 +533,10 @@ function createSandboxRuntime(
 
   const sandboxConsole = Object.freeze(
     nullProto({
-      log: hardenHostFn((...args: unknown[]) => logWithLevel('log', args)),
-      info: hardenHostFn((...args: unknown[]) => logWithLevel('info', args)),
-      warn: hardenHostFn((...args: unknown[]) => logWithLevel('warn', args)),
-      error: hardenHostFn((...args: unknown[]) => logWithLevel('error', args)),
+      log: guardHostFn((...args: unknown[]) => logWithLevel('log', args)),
+      info: guardHostFn((...args: unknown[]) => logWithLevel('info', args)),
+      warn: guardHostFn((...args: unknown[]) => logWithLevel('warn', args)),
+      error: guardHostFn((...args: unknown[]) => logWithLevel('error', args)),
     })
   );
 
@@ -462,42 +560,70 @@ function createSandboxRuntime(
     exports: sandboxModule.exports,
     __DEV__: true,
     console: sandboxConsole,
-    setTimeout: hardenHostFn(() => 0),
-    clearTimeout: hardenHostFn(() => {}),
+    setTimeout: guardHostFn(() => 0),
+    clearTimeout: guardHostFn(() => {}),
   });
   sandboxGlobal.global = sandboxGlobal;
   sandboxGlobal.globalThis = sandboxGlobal;
 
-  // Bounded execution context (disables guest eval/new Function/WebAssembly code generation)
+  // One-shot non-reentrant trampoline: consumes pendingCall BEFORE invoking and stores result
+  // strictly in host closure memory (never returning host objects into guest realm).
   let pendingCall: { fn: (...args: unknown[]) => unknown; args: unknown[] } | null = null;
-  const invokeTrampolineName = '__openpeachInvokeGuarded__';
-  Object.defineProperty(sandboxGlobal, invokeTrampolineName, {
-    value: hardenHostFn(() => {
-      const current = pendingCall;
-      if (!current) return undefined;
-      return current.fn(...current.args);
-    }),
-    writable: false,
-    configurable: false,
-    enumerable: false,
-  });
+  let pendingResult: unknown = undefined;
+  let pendingHostError: unknown = null;
+  let hasPendingHostError = false;
 
   const sandboxContext = vm.createContext(sandboxGlobal, {
     codeGeneration: { strings: false, wasm: false },
   });
 
-  // Construct tuple/array/error factories inside the guest realm so returned objects never leak host prototypes
-  makeGuestPair = new vm.Script('((a, b) => [a, b])', {
-    filename: 'openpeach-sandbox-helpers.js',
-  }).runInContext(sandboxContext) as (a: unknown, b: unknown) => [unknown, unknown];
-  makeGuestArray = new vm.Script('((items) => { const out = []; for (let i = 0; i < items.length; i++) out.push(items[i]); return out; })', {
-    filename: 'openpeach-sandbox-helpers.js',
-  }).runInContext(sandboxContext) as (items: readonly unknown[]) => unknown[];
-  makeGuestError = new vm.Script('((msg) => new Error(String(msg)))', {
-    filename: 'openpeach-sandbox-helpers.js',
-  }).runInContext(sandboxContext) as (message: string) => unknown;
+  // Bind an unguessable lexical const inside the VM context (NOT on globalThis / not enumerable)
+  // so vm.Script.runInContext enforces { timeout } while keeping pendingCall non-reentrant and
+  // never returning host-realm objects into guest code.
+  const invokeIdent = `__op_inv_${crypto.randomBytes(12).toString('hex')}__`;
+  const bootstrapHelpers = new vm.Script(
+    `const ${invokeIdent} = (() => {
+      let slot = null;
+      return {
+        bind(fn) { slot = fn; },
+        run() { if (slot) slot(); },
+      };
+    })();
+    ((runPendingHost) => {
+      const GArray = Array;
+      const GError = Error;
+      ${invokeIdent}.bind(runPendingHost);
+      return {
+        makePair: (a, b) => { const r = new GArray(2); r[0] = a; r[1] = b; return r; },
+        makeArray: (items, len) => { const r = new GArray(len); for (let i = 0; i < len; i++) r[i] = items[i]; return r; },
+        makeError: (msg) => new GError(typeof msg === 'string' ? msg : 'Sandbox error'),
+      };
+    })`,
+    { filename: 'openpeach-sandbox-bootstrap.js' }
+  ).runInContext(sandboxContext) as (runPendingHost: () => void) => {
+    makePair: (a: unknown, b: unknown) => [unknown, unknown];
+    makeArray: (items: readonly unknown[], len: number) => unknown[];
+    makeError: (msg: string) => unknown;
+  };
 
-  const guardedInvokeScript = new vm.Script(`${invokeTrampolineName}()`, {
+  const runPendingHost = guardHostFn(() => {
+    const current = pendingCall;
+    pendingCall = null; // Consume immediately before invocation to block re-entrancy
+    if (!current) return;
+    try {
+      pendingResult = current.fn(...current.args);
+    } catch (err) {
+      pendingHostError = err;
+      hasPendingHostError = true;
+    }
+  });
+
+  const guestHelpers = bootstrapHelpers(runPendingHost);
+  makeGuestPair = guestHelpers.makePair;
+  makeGuestArray = guestHelpers.makeArray;
+  makeGuestError = guestHelpers.makeError;
+
+  const guardedInvokeScript = new vm.Script(`${invokeIdent}.run();`, {
     filename: 'openpeach-sandbox-invoke.js',
   });
 
@@ -506,12 +632,25 @@ function createSandboxRuntime(
     args: unknown[],
     timeoutMs: number
   ): unknown {
-    const prev = pendingCall;
+    const prevCall = pendingCall;
+    const prevResult = pendingResult;
+    const prevErr = pendingHostError;
+    const prevHasErr = hasPendingHostError;
     pendingCall = { fn, args };
+    pendingResult = undefined;
+    pendingHostError = null;
+    hasPendingHostError = false;
     try {
-      return guardedInvokeScript.runInContext(sandboxContext, { timeout: timeoutMs });
+      guardedInvokeScript.runInContext(sandboxContext, { timeout: timeoutMs });
+      if (hasPendingHostError) {
+        throw pendingHostError;
+      }
+      return pendingResult;
     } finally {
-      pendingCall = prev;
+      pendingCall = prevCall;
+      pendingResult = prevResult;
+      pendingHostError = prevErr;
+      hasPendingHostError = prevHasErr;
     }
   }
 
@@ -541,11 +680,19 @@ function createSandboxRuntime(
     }
 
     if (Array.isArray(node)) {
-      const children = node
-        .map((c, idx) =>
-          toSceneNodeInput(c, `${pathKey}.${idx}`, scrollOffsets, textOverrides, depth + 1, counter)
-        )
-        .filter((c): c is SceneNodeInput => c !== null);
+      const children: SceneNodeInput[] = [];
+      const len = node.length;
+      for (let idx = 0; idx < len; idx++) {
+        const mapped = toSceneNodeInput(
+          node[idx],
+          `${pathKey}.${idx}`,
+          scrollOffsets,
+          textOverrides,
+          depth + 1,
+          counter
+        );
+        if (mapped !== null) children.push(mapped);
+      }
       return {
         type: 'View',
         style: { flexDirection: 'column' },
@@ -555,16 +702,19 @@ function createSandboxRuntime(
 
     if (typeof node !== 'object') return null;
 
+    const isAuthenticElement = validElements.has(node);
     const candidate = node as Partial<SandboxElement> & Record<string, unknown>;
 
-    // Function component element
-    if (candidate.$$openpeachElement && typeof candidate.type === 'function') {
+    // Function component element (only authentic host-constructed elements)
+    if (isAuthenticElement && typeof candidate.type === 'function') {
       const prevPath = activeHookPath;
       const prevIdx = activeHookIndex;
       activeHookPath = pathKey;
       activeHookIndex = 0;
       try {
-        const rendered = candidate.type(candidate.props ?? {});
+        const safeProps =
+          candidate.props && typeof candidate.props === 'object' ? candidate.props : nullProto({});
+        const rendered = candidate.type(safeProps);
         return toSceneNodeInput(
           rendered,
           `${pathKey}.r`,
@@ -579,18 +729,20 @@ function createSandboxRuntime(
       }
     }
 
-    // Host element (either SandboxElement or plain SceneNodeInput-shaped object)
+    // Host element (authentic SandboxElement or plain SceneNodeInput-shaped object)
     const rawType = typeof candidate.type === 'string' ? candidate.type : 'View';
     const props = (
-      candidate.$$openpeachElement ? candidate.props ?? {} : candidate
+      isAuthenticElement
+        ? candidate.props ?? nullProto({})
+        : sanitizePlainRecord(candidate)
     ) as Record<string, unknown>;
-    const rawChildren = candidate.$$openpeachElement
-      ? candidate.children ?? []
+    const rawChildren: unknown[] = isAuthenticElement
+      ? elementHostChildren.get(node) ?? []
       : Array.isArray(candidate.children)
         ? candidate.children
         : [];
 
-    const flatStyle = StyleSheet.flatten(props.style);
+    const flatStyle = flattenStyleInternal(props.style, 0, { count: 0 });
     const testID = typeof props.testID === 'string' ? props.testID : undefined;
     const accessibilityLabel =
       typeof props.accessibilityLabel === 'string' ? props.accessibilityLabel : undefined;
@@ -635,7 +787,7 @@ function createSandboxRuntime(
     if (rawType === 'TextInput') {
       const controlled =
         props.value !== undefined && props.value !== null
-          ? String(props.value)
+          ? safeFormatValue(props.value)
           : testID && textOverrides.has(testID)
             ? textOverrides.get(testID)!
             : typeof props.defaultValue === 'string'
@@ -669,7 +821,8 @@ function createSandboxRuntime(
       if (typeof props.text === 'string') {
         textParts.push(props.text);
       }
-      for (const ch of rawChildren) {
+      for (let i = 0; i < rawChildren.length; i++) {
+        const ch = rawChildren[i];
         if (typeof ch === 'string' || typeof ch === 'number') {
           textParts.push(String(ch));
         }
@@ -690,11 +843,18 @@ function createSandboxRuntime(
       };
     }
 
-    const mappedChildren = rawChildren
-      .map((c, idx) =>
-        toSceneNodeInput(c, `${pathKey}.${idx}`, scrollOffsets, textOverrides, depth + 1, counter)
-      )
-      .filter((c): c is SceneNodeInput => c !== null);
+    const mappedChildren: SceneNodeInput[] = [];
+    for (let idx = 0; idx < rawChildren.length; idx++) {
+      const mapped = toSceneNodeInput(
+        rawChildren[idx],
+        `${pathKey}.${idx}`,
+        scrollOffsets,
+        textOverrides,
+        depth + 1,
+        counter
+      );
+      if (mapped !== null) mappedChildren.push(mapped);
+    }
 
     if (rawType === 'ScrollView') {
       const scrollKey = testID ?? pathKey;
@@ -702,6 +862,7 @@ function createSandboxRuntime(
       return {
         type: 'ScrollView',
         testID,
+        props: { __scrollKey: scrollKey },
         accessibilityLabel,
         scrollOffset: offset,
         onScroll,
@@ -743,7 +904,13 @@ function createSandboxRuntime(
     consoleLogs,
     invokeGuarded,
     evalBundle(source: string, timeoutMs: number): void {
-      const script = new vm.Script(source, { filename: 'assets/index.android.bundle' });
+      const scriptOptions = {
+        filename: 'assets/index.android.bundle',
+        importModuleDynamically: () => {
+          throw makeGuestError('Dynamic import is disabled in the OpenPeach APK sandbox.');
+        },
+      } as vm.ScriptOptions;
+      const script = new vm.Script(source, scriptOptions);
       script.runInContext(sandboxContext, { timeout: timeoutMs });
     },
     renderRegisteredRoot(
@@ -759,15 +926,19 @@ function createSandboxRuntime(
         if (typeof compOrEl === 'function') {
           rootElement = createElement(
             compOrEl as (props: Record<string, unknown>) => unknown,
-            {}
+            nullProto({})
           );
         } else {
           rootElement = compOrEl;
         }
-      } else if (typeof sandboxModule.exports.default === 'function') {
+      } else if (
+        sandboxModule.exports &&
+        typeof sandboxModule.exports === 'object' &&
+        typeof sandboxModule.exports.default === 'function'
+      ) {
         rootElement = createElement(
           sandboxModule.exports.default as (props: Record<string, unknown>) => unknown,
-          {}
+          nullProto({})
         );
       }
 
@@ -827,7 +998,7 @@ function parseCssColorToArgb(color: unknown): number {
   const s = color.trim().toLowerCase();
   if (!s || s === 'transparent') return 0;
 
-  const named: Record<string, number> = {
+  const named: Record<string, number> = Object.assign(Object.create(null), {
     white: 0xffffffff,
     black: 0xff000000,
     red: 0xffff0000,
@@ -835,8 +1006,8 @@ function parseCssColorToArgb(color: unknown): number {
     blue: 0xff0000ff,
     gray: 0xff808080,
     grey: 0xff808080,
-  };
-  if (named[s] !== undefined) return named[s]!;
+  });
+  if (Object.hasOwn(named, s)) return named[s]!;
 
   if (s.startsWith('#')) {
     const hex = s.slice(1);
@@ -1180,7 +1351,11 @@ export function bootRnApkSession(
         };
       }
 
-      const key = match.node.testID ?? 'app-root';
+      const key =
+        match.node.testID ??
+        (typeof match.node.props?.__scrollKey === 'string'
+          ? (match.node.props.__scrollKey as string)
+          : 'app-root');
       const nextOffset = Math.max(0, (scrollOffsets.get(key) ?? 0) + dy);
       scrollOffsets.set(key, nextOffset);
       if (typeof match.node.onScroll === 'function') {

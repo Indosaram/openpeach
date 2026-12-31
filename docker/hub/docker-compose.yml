@@ -6,7 +6,7 @@ services:
     image: openpeach/hub:latest
     container_name: openpeach-hub
     ports:
-      - "4400:4400"
+      - "127.0.0.1:4400:4400"
     environment:
       OPENPEACH_HUB_SECRET: "${OPENPEACH_HUB_SECRET:?Set OPENPEACH_HUB_SECRET before starting}"
     volumes:

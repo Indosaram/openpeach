@@ -109,7 +109,13 @@ static CVReturn DisplayLinkCallback(
     CVOptionFlags*,
     void* ctx) {
   @autoreleasepool {
-    __weak OpenPeachMetalView* weakView = (__bridge OpenPeachMetalView*)ctx;
+    // ctx is a retained OpenPeachDisplayLinkProxy owned until after CVDisplayLinkStop/Release
+    OpenPeachDisplayLinkProxy* proxy = (__bridge OpenPeachDisplayLinkProxy*)ctx;
+    OpenPeachMetalView* targetView = proxy ? proxy.target : nil;
+    if (!targetView) {
+      return kCVReturnSuccess;
+    }
+    __weak OpenPeachMetalView* weakView = targetView;
     const double ts_ms = (now && now->videoTimeScale > 0)
         ? (static_cast<double>(now->videoTime) / static_cast<double>(now->videoTimeScale)) * 1000.0
         : 0.0;
@@ -131,6 +137,7 @@ static CVReturn DisplayLinkCallback(
   id<MTLTexture> _uploadTextures[kUploadRingCount];
   NSUInteger _ringIndex;
   dispatch_semaphore_t _inFlightSemaphore;
+  void* _cvDisplayLinkProxy;
 }
 
 - (void)configureSurfaceForLogicalSize:(NSSize)logicalSize scale:(CGFloat)scale {
@@ -141,12 +148,38 @@ static CVReturn DisplayLinkCallback(
     return;
   }
 
+  // Validate/apply compositor resize FIRST before mutating local pixel buffer & textures
+  if (_compositor) {
+    if (op_comp_resize(_compositor, newW, newH, static_cast<float>(safeScale)) != OP_COMP_OK) {
+      return;
+    }
+  } else {
+    int32_t status = OP_COMP_OK;
+    _compositor = op_comp_create(newW, newH, static_cast<float>(safeScale), OP_COMP_BACKEND_METAL, &status);
+    if (!_compositor || status != OP_COMP_OK) {
+      if (_compositor) op_comp_destroy(_compositor);
+      _compositor = op_comp_create(newW, newH, static_cast<float>(safeScale), OP_COMP_BACKEND_CPU, &status);
+    }
+    if (!_compositor || status != OP_COMP_OK) {
+      return;
+    }
+    _frameLoop = op_frame_loop_create(
+        _compositor,
+        static_cast<float>(std::max(1.0, logicalSize.width)),
+        static_cast<float>(std::max(1.0, logicalSize.height)));
+  }
+
   _physWidth = newW;
   _physHeight = newH;
   _backingScale = safeScale;
   _metalLayer.contentsScale = safeScale;
   _metalLayer.drawableSize = CGSizeMake(_physWidth, _physHeight);
   _pixelBuffer.assign(static_cast<size_t>(_physWidth) * static_cast<size_t>(_physHeight) * 4u, 0);
+
+  if (_frameLoop) {
+    const double viewH = std::max<double>(1.0, logicalSize.height);
+    op_frame_loop_set_scroll_bounds(_frameLoop, std::max<double>(2200.0, viewH), viewH);
+  }
 
   id<MTLDevice> device = _metalLayer.device;
   if (device) {
@@ -163,21 +196,6 @@ static CVReturn DisplayLinkCallback(
       _uploadTextures[i] = [device newTextureWithDescriptor:desc];
     }
     _ringIndex = 0;
-  }
-
-  if (_compositor) {
-    op_comp_resize(_compositor, _physWidth, _physHeight, static_cast<float>(safeScale));
-  } else {
-    int32_t status = OP_COMP_OK;
-    _compositor = op_comp_create(_physWidth, _physHeight, static_cast<float>(safeScale), OP_COMP_BACKEND_METAL, &status);
-    if (!_compositor || status != OP_COMP_OK) {
-      if (_compositor) op_comp_destroy(_compositor);
-      _compositor = op_comp_create(_physWidth, _physHeight, static_cast<float>(safeScale), OP_COMP_BACKEND_CPU, &status);
-    }
-    _frameLoop = op_frame_loop_create(
-        _compositor,
-        static_cast<float>(std::max(1.0, logicalSize.width)),
-        static_cast<float>(std::max(1.0, logicalSize.height)));
   }
 }
 
@@ -208,7 +226,9 @@ static CVReturn DisplayLinkCallback(
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
       CVDisplayLinkCreateWithActiveCGDisplays(&_cvDisplayLink);
       if (_cvDisplayLink) {
-        CVDisplayLinkSetOutputCallback(_cvDisplayLink, &DisplayLinkCallback, (__bridge void*)self);
+        OpenPeachDisplayLinkProxy* proxy = [[OpenPeachDisplayLinkProxy alloc] initWithTarget:self];
+        _cvDisplayLinkProxy = (void*)CFBridgingRetain(proxy);
+        CVDisplayLinkSetOutputCallback(_cvDisplayLink, &DisplayLinkCallback, _cvDisplayLinkProxy);
         CVDisplayLinkStart(_cvDisplayLink);
       }
 #pragma clang diagnostic pop
@@ -259,6 +279,11 @@ static CVReturn DisplayLinkCallback(
 
 - (void)keyDown:(NSEvent*)event {
   if (!_frameLoop) return;
+  // Do not swallow macOS Command/Control shortcuts as typed characters
+  if (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) {
+    [super keyDown:event];
+    return;
+  }
   if (event.keyCode == 51) {
     op_frame_loop_push_key(_frameLoop, 0x7Fu, 1u);
     return;
@@ -273,8 +298,13 @@ static CVReturn DisplayLinkCallback(
   const size_t count = utf32Data.length / sizeof(uint32_t);
   for (size_t i = 0; i < count; ++i) {
     const uint32_t cp = codepoints[i];
+    if (cp >= 0xF700u && cp <= 0xF8FFu) {
+      continue;  // Ignore AppKit PUA function keys
+    }
     if (cp == 0x7Fu || cp == 0x08u) {
       op_frame_loop_push_key(_frameLoop, 0x7Fu, 1u);
+    } else if (cp == '\r') {
+      op_frame_loop_push_key(_frameLoop, '\n', 0u);
     } else if (cp >= 0x20u || cp == '\n' || cp == '\t') {
       op_frame_loop_push_key(_frameLoop, cp, 0u);
     }
@@ -296,7 +326,6 @@ static CVReturn DisplayLinkCallback(
   }
 
   id<MTLTexture> uploadTexture = _uploadTextures[_ringIndex];
-  _ringIndex = (_ringIndex + 1) % kUploadRingCount;
   if (!uploadTexture || op_comp_read_pixels(_compositor, _pixelBuffer.data(), _pixelBuffer.size()) != OP_COMP_OK) {
     dispatch_semaphore_signal(_inFlightSemaphore);
     return;
@@ -344,6 +373,8 @@ static CVReturn DisplayLinkCallback(
     [blitEncoder endEncoding];
   }
 
+  // Advance ring index ONLY after all fallible checks pass, immediately prior to GPU submission
+  _ringIndex = (_ringIndex + 1) % kUploadRingCount;
   dispatch_semaphore_t sem = _inFlightSemaphore;
   [commandBuffer addCompletedHandler:^(__unused id<MTLCommandBuffer> buf) {
     dispatch_semaphore_signal(sem);
@@ -359,6 +390,10 @@ static CVReturn DisplayLinkCallback(
       _caDisplayLink = nil;
     }
   }
+  if (_cvDisplayLinkProxy) {
+    OpenPeachDisplayLinkProxy* proxy = (__bridge OpenPeachDisplayLinkProxy*)_cvDisplayLinkProxy;
+    proxy.target = nil;
+  }
   if (_cvDisplayLink) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -366,6 +401,10 @@ static CVReturn DisplayLinkCallback(
     CVDisplayLinkRelease(_cvDisplayLink);
 #pragma clang diagnostic pop
     _cvDisplayLink = nullptr;
+  }
+  if (_cvDisplayLinkProxy) {
+    CFRelease(_cvDisplayLinkProxy);
+    _cvDisplayLinkProxy = nullptr;
   }
 }
 
