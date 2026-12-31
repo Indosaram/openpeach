@@ -1,5 +1,15 @@
 import Foundation
 import OpenPeachFoundation
+#if os(WASI)
+import WASILibc
+#endif
+
+public enum NSDeleteRule: UInt, Sendable, Codable {
+    case noActionDeleteRule = 0
+    case nullifyDeleteRule = 1
+    case cascadeDeleteRule = 2
+    case denyDeleteRule = 3
+}
 
 public enum NSAttributeType: UInt, Sendable, Codable {
     case undefinedAttributeType = 0
@@ -40,6 +50,10 @@ public final class NSAttributeDescription: @unchecked Sendable {
 public final class NSRelationshipDescription: @unchecked Sendable {
     public var name: String
     public var destinationEntityName: String?
+    public var inverseName: String?
+    public var deleteRule: NSDeleteRule
+    public var minCount: Int
+    public var maxCount: Int
     public var isToMany: Bool
     public var isOptional: Bool
 
@@ -47,12 +61,20 @@ public final class NSRelationshipDescription: @unchecked Sendable {
         name: String,
         destinationEntityName: String? = nil,
         isToMany: Bool = false,
-        isOptional: Bool = true
+        isOptional: Bool = true,
+        inverseName: String? = nil,
+        deleteRule: NSDeleteRule = .nullifyDeleteRule,
+        minCount: Int = 0,
+        maxCount: Int = 0
     ) {
         self.name = name
         self.destinationEntityName = destinationEntityName
         self.isToMany = isToMany
         self.isOptional = isOptional
+        self.inverseName = inverseName
+        self.deleteRule = deleteRule
+        self.minCount = minCount
+        self.maxCount = maxCount
     }
 }
 
@@ -91,40 +113,74 @@ public final class NSManagedObjectModel: @unchecked Sendable {
         self.entities = entities
     }
 
-    /// Parses an Apple `.xcdatamodeld` / `.xcdatamodel/contents` XML string into entities & attributes.
+    /// Parses an Apple `.xcdatamodeld` / `.xcdatamodel/contents` XML string into entities,
+    /// attributes (including default values), and relationships (including inverse/deleteRule).
     public static func parseXCDataModelXML(_ xml: String) -> NSManagedObjectModel {
         var parsedEntities: [NSEntityDescription] = []
-        let lines = xml.components(separatedBy: .newlines)
         var currentEntity: NSEntityDescription?
 
-        func extractAttr(_ key: String, from line: String) -> String? {
-            let needle = "\(key)=\""
-            guard let start = line.range(of: needle) else { return nil }
-            let rest = line[start.upperBound...]
-            guard let end = rest.firstIndex(of: "\"") else { return nil }
-            return String(rest[..<end])
+        func unescapeXml(_ s: String) -> String {
+            s.replacingOccurrences(of: "&amp;", with: "&")
+             .replacingOccurrences(of: "&lt;", with: "<")
+             .replacingOccurrences(of: "&gt;", with: ">")
+             .replacingOccurrences(of: "&quot;", with: "\"")
+             .replacingOccurrences(of: "&apos;", with: "'")
         }
 
-        for rawLine in lines {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("<entity ") {
-                let name = extractAttr("name", from: line) ?? "Entity"
-                let className = extractAttr("representedClassName", from: line) ?? name
-                currentEntity = NSEntityDescription(name: name, managedObjectClassName: className)
-            } else if line.hasPrefix("</entity>") {
+        func extractAttr(_ key: String, from tag: String) -> String? {
+            let needle = "\(key)=\""
+            guard let start = tag.range(of: needle) else { return nil }
+            let rest = tag[start.upperBound...]
+            guard let end = rest.firstIndex(of: "\"") else { return nil }
+            return unescapeXml(String(rest[..<end]))
+        }
+
+        func parseDefaultValue(_ raw: String?, type: NSAttributeType) -> Any? {
+            guard let raw else { return nil }
+            switch type {
+            case .integer16AttributeType, .integer32AttributeType, .integer64AttributeType:
+                return Int(raw)
+            case .doubleAttributeType, .floatAttributeType, .decimalAttributeType:
+                return Double(raw)
+            case .booleanAttributeType:
+                let lower = raw.lowercased()
+                return lower == "yes" || lower == "true" || lower == "1"
+            default:
+                return raw
+            }
+        }
+
+        // Scan angle-bracket tags so both single-line and multi-line XML work accurately.
+        var cursor = xml.startIndex
+        while let openIdx = xml[cursor...].firstIndex(of: "<") {
+            guard let closeIdx = xml[openIdx...].firstIndex(of: ">") else { break }
+            let tag = String(xml[openIdx...closeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            cursor = xml.index(after: closeIdx)
+
+            if tag.hasPrefix("<entity ") || tag == "<entity>" {
+                let name = extractAttr("name", from: tag) ?? "Entity"
+                let className = extractAttr("representedClassName", from: tag) ?? name
+                let entity = NSEntityDescription(name: name, managedObjectClassName: className)
+                if tag.hasSuffix("/>") {
+                    parsedEntities.append(entity)
+                } else {
+                    currentEntity = entity
+                }
+            } else if tag.hasPrefix("</entity>") {
                 if let entity = currentEntity {
                     parsedEntities.append(entity)
                     currentEntity = nil
                 }
-            } else if line.hasPrefix("<attribute "), let entity = currentEntity {
-                let name = extractAttr("name", from: line) ?? ""
-                let typeStr = extractAttr("attributeType", from: line) ?? "String"
-                let optional = (extractAttr("optional", from: line) ?? "YES").uppercased() != "NO"
+            } else if tag.hasPrefix("<attribute "), let entity = currentEntity {
+                let name = extractAttr("name", from: tag) ?? ""
+                let typeStr = extractAttr("attributeType", from: tag) ?? "String"
+                let optional = (extractAttr("optional", from: tag) ?? "YES").uppercased() != "NO"
                 let attrType: NSAttributeType
                 switch typeStr {
                 case "Integer 16": attrType = .integer16AttributeType
                 case "Integer 32": attrType = .integer32AttributeType
                 case "Integer 64": attrType = .integer64AttributeType
+                case "Decimal": attrType = .decimalAttributeType
                 case "Double": attrType = .doubleAttributeType
                 case "Float": attrType = .floatAttributeType
                 case "Boolean": attrType = .booleanAttributeType
@@ -132,33 +188,88 @@ public final class NSManagedObjectModel: @unchecked Sendable {
                 case "Binary": attrType = .binaryDataAttributeType
                 case "UUID": attrType = .UUIDAttributeType
                 case "URI": attrType = .URIAttributeType
+                case "Transformable": attrType = .transformableAttributeType
                 default: attrType = .stringAttributeType
                 }
+                let defVal = parseDefaultValue(extractAttr("defaultValueString", from: tag), type: attrType)
                 if !name.isEmpty {
                     entity.attributesByName[name] = NSAttributeDescription(
                         name: name,
                         attributeType: attrType,
-                        isOptional: optional
+                        isOptional: optional,
+                        defaultValue: defVal
                     )
                 }
-            } else if line.hasPrefix("<relationship "), let entity = currentEntity {
-                let name = extractAttr("name", from: line) ?? ""
-                let dest = extractAttr("destinationEntity", from: line)
-                let toMany = (extractAttr("toMany", from: line) ?? "NO").uppercased() == "YES"
+            } else if tag.hasPrefix("<relationship "), let entity = currentEntity {
+                let name = extractAttr("name", from: tag) ?? ""
+                let dest = extractAttr("destinationEntity", from: tag)
+                let inverse = extractAttr("inverseName", from: tag)
+                let toMany = (extractAttr("toMany", from: tag) ?? "NO").uppercased() == "YES"
+                let optional = (extractAttr("optional", from: tag) ?? "YES").uppercased() != "NO"
+                let minCount = Int(extractAttr("minCount", from: tag) ?? "0") ?? 0
+                let maxCount = Int(extractAttr("maxCount", from: tag) ?? (toMany ? "0" : "1")) ?? (toMany ? 0 : 1)
+                let delRule: NSDeleteRule
+                switch (extractAttr("deletionRule", from: tag) ?? "Nullify").lowercased() {
+                case "no action", "noaction": delRule = .noActionDeleteRule
+                case "cascade": delRule = .cascadeDeleteRule
+                case "deny": delRule = .denyDeleteRule
+                default: delRule = .nullifyDeleteRule
+                }
                 if !name.isEmpty {
                     entity.relationshipsByName[name] = NSRelationshipDescription(
                         name: name,
                         destinationEntityName: dest,
-                        isToMany: toMany
+                        isToMany: toMany,
+                        isOptional: optional,
+                        inverseName: inverse,
+                        deleteRule: delRule,
+                        minCount: minCount,
+                        maxCount: maxCount
                     )
                 }
             }
         }
+        if let dangling = currentEntity {
+            parsedEntities.append(dangling)
+        }
         return NSManagedObjectModel(entities: parsedEntities)
     }
 
+    /// Loads either a direct `contents` XML file, a `.xcdatamodel` directory, or a `.xcdatamodeld` versioned bundle.
     public convenience init?(contentsOf url: URL) {
-        guard let data = try? Data(contentsOf: url), let xml = String(data: data, encoding: .utf8) else {
+        let fm = FileManager.default
+        var targetURL = url
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            let directContents = url.appendingPathComponent("contents")
+            if fm.fileExists(atPath: directContents.path) {
+                targetURL = directContents
+            } else {
+                // Check `.xccurrentversion` plist inside `.xcdatamodeld`
+                let curVerURL = url.appendingPathComponent(".xccurrentversion")
+                var resolvedSubmodel: String? = nil
+                if let plistData = try? Data(contentsOf: curVerURL),
+                   let plistStr = String(data: plistData, encoding: .utf8),
+                   let keyRange = plistStr.range(of: "_XCCurrentVersionName"),
+                   let strStart = plistStr.range(of: "<string>", range: keyRange.upperBound..<plistStr.endIndex),
+                   let strEnd = plistStr.range(of: "</string>", range: strStart.upperBound..<plistStr.endIndex)
+                {
+                    resolvedSubmodel = String(plistStr[strStart.upperBound..<strEnd.lowerBound])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if let sub = resolvedSubmodel {
+                    let candidate = url.appendingPathComponent(sub).appendingPathComponent("contents")
+                    if fm.fileExists(atPath: candidate.path) {
+                        targetURL = candidate
+                    }
+                } else if let entries = try? fm.contentsOfDirectory(atPath: url.path) {
+                    if let firstModel = entries.sorted().first(where: { $0.hasSuffix(".xcdatamodel") }) {
+                        targetURL = url.appendingPathComponent(firstModel).appendingPathComponent("contents")
+                    }
+                }
+            }
+        }
+        guard let data = try? Data(contentsOf: targetURL), let xml = String(data: data, encoding: .utf8) else {
             return nil
         }
         let parsed = NSManagedObjectModel.parseXCDataModelXML(xml)
@@ -334,9 +445,63 @@ private struct CoreDataPersistedRow: Codable {
     let boolValues: [String: Bool]
 }
 
+// MARK: - SQLite Host Bridge (`/.openpeach_host/db_exec` & `/.openpeach_host/db_query`)
+
+public enum CoreDataHostBridge {
+    /// Optional host transport override (used by tests or custom host adapters).
+    /// Parameters: `(isQuery, payload)` -> `(response, handledByHost)`.
+    nonisolated(unsafe) public static var customTransport: ((Bool, [String: Any]) -> ([String: Any], Bool))? = nil
+
+    internal static func callHost(isQuery: Bool, payload: [String: Any]) -> (response: [String: Any], handledByHost: Bool) {
+        if let customTransport {
+            return customTransport(isQuery, payload)
+        }
+        #if os(WASI)
+        guard let reqData = try? Foundation.JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return (["ok": false, "code": "ENCODE_ERROR"], false)
+        }
+        let hostPath = isQuery ? "/.openpeach_host/db_query" : "/.openpeach_host/db_exec"
+        let fd = hostPath.withCString { cPath in
+            WASILibc.open(cPath, WASILibc.O_RDWR)
+        }
+        guard fd >= 0 else {
+            return (["ok": false], false)
+        }
+        defer { _ = WASILibc.close(fd) }
+
+        let reqBytes = Array(reqData)
+        let written: Int = reqBytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return WASILibc.write(fd, base, reqBytes.count)
+        }
+        guard written >= 0 else { return (["ok": false], false) }
+
+        var responseData = Data()
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let nRead: Int = chunk.withUnsafeMutableBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return WASILibc.read(fd, base, 8192)
+            }
+            if nRead <= 0 { break }
+            responseData.append(contentsOf: chunk.prefix(nRead))
+        }
+        guard !responseData.isEmpty,
+              let decoded = (try? Foundation.JSONSerialization.jsonObject(with: responseData)) as? [String: Any]
+        else {
+            return (["ok": false], false)
+        }
+        return (decoded, true)
+        #else
+        return (["ok": false], false)
+        #endif
+    }
+}
+
 public final class NSPersistentStoreCoordinator: @unchecked Sendable {
-    public let managedObjectModel: NSManagedObjectModel
+    public private(set) var managedObjectModel: NSManagedObjectModel
     public private(set) var storeDescriptions: [NSPersistentStoreDescription] = []
+    public private(set) var isUsingHostSQLiteBridge: Bool = false
     private let lock = NSLock()
     private var rowsByEntity: [String: [String: [String: Any]]] = [:]
 
@@ -344,10 +509,70 @@ public final class NSPersistentStoreCoordinator: @unchecked Sendable {
         self.managedObjectModel = managedObjectModel
     }
 
+    private func encodePropertiesForBridge(_ storage: [String: Any]) -> [String: Any] {
+        var props: [String: Any] = [:]
+        for (k, v) in storage {
+            if v is String || v is Int || v is Double || v is Bool {
+                props[k] = v
+            } else if let d = v as? Date {
+                props[k] = d.timeIntervalSince1970
+            }
+        }
+        return props
+    }
+
     public func addPersistentStore(description: NSPersistentStoreDescription) throws {
         lock.lock()
         defer { lock.unlock() }
         storeDescriptions.append(description)
+
+        if description.type == NSSQLiteStoreType && description.url?.path != "/dev/null" {
+            // Try syncing schema and hydrating existing rows from `/.openpeach_host/db_exec` + `db_query`.
+            let entitiesPayload: [[String: Any]] = managedObjectModel.entities.map { entity in
+                [
+                    "name": entity.name,
+                    "attributes": entity.attributesByName.values.map { attr in
+                        [
+                            "name": attr.name,
+                            "type": attr.attributeType.rawValue,
+                            "optional": attr.isOptional
+                        ] as [String: Any]
+                    }
+                ]
+            }
+            let initRes = CoreDataHostBridge.callHost(
+                isQuery: false,
+                payload: [
+                    "op": "schema",
+                    "store": description.url?.path ?? "coredata.sqlite",
+                    "entities": entitiesPayload
+                ]
+            )
+            if initRes.handledByHost && (initRes.response["ok"] as? Bool) == true {
+                isUsingHostSQLiteBridge = true
+                for entity in managedObjectModel.entities {
+                    let qRes = CoreDataHostBridge.callHost(
+                        isQuery: true,
+                        payload: [
+                            "op": "query",
+                            "entity": entity.name,
+                            "store": description.url?.path ?? "coredata.sqlite"
+                        ]
+                    )
+                    if qRes.handledByHost,
+                       let rows = qRes.response["rows"] as? [[String: Any]]
+                    {
+                        for row in rows {
+                            guard let id = row["id"] as? String else { continue }
+                            let props = (row["properties"] as? [String: Any]) ?? [:]
+                            rowsByEntity[entity.name, default: [:]][id] = props
+                        }
+                    }
+                }
+                return
+            }
+        }
+
         if description.type != NSInMemoryStoreType, let url = description.url,
            FileManager.default.fileExists(atPath: url.path),
            let data = try? Data(contentsOf: url),
@@ -371,8 +596,20 @@ public final class NSPersistentStoreCoordinator: @unchecked Sendable {
     ) throws {
         lock.lock()
         defer { lock.unlock() }
+        let storePath = storeDescriptions.first?.url?.path ?? "coredata.sqlite"
         for obj in deleted {
             rowsByEntity[obj.entity.name]?.removeValue(forKey: obj.objectID.identifier)
+            if isUsingHostSQLiteBridge {
+                _ = CoreDataHostBridge.callHost(
+                    isQuery: false,
+                    payload: [
+                        "op": "delete",
+                        "store": storePath,
+                        "entity": obj.entity.name,
+                        "id": obj.objectID.identifier
+                    ]
+                )
+            }
         }
         for obj in inserted + updated {
             let permID = NSManagedObjectID(
@@ -381,15 +618,54 @@ public final class NSPersistentStoreCoordinator: @unchecked Sendable {
                 isTemporaryID: false
             )
             rowsByEntity[obj.entity.name, default: [:]][permID.identifier] = obj.storage
+            if isUsingHostSQLiteBridge {
+                _ = CoreDataHostBridge.callHost(
+                    isQuery: false,
+                    payload: [
+                        "op": "upsert",
+                        "store": storePath,
+                        "entity": obj.entity.name,
+                        "id": permID.identifier,
+                        "properties": encodePropertiesForBridge(obj.storage)
+                    ]
+                )
+            }
             obj.markSaved(permanentID: permID)
         }
-        try persistToDiskLocked()
+        if !isUsingHostSQLiteBridge {
+            try persistToDiskLocked()
+        }
     }
 
     internal func snapshotRows(entityName: String) -> [(String, [String: Any])] {
         lock.lock()
         defer { lock.unlock() }
         return Array((rowsByEntity[entityName] ?? [:]).map { ($0.key, $0.value) })
+    }
+
+    internal func replaceAllRowsLocked(
+        newModel: NSManagedObjectModel,
+        transform: (String, [String: [String: Any]]) -> [String: [String: Any]]?
+    ) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        var migrated: [String: [String: [String: Any]]] = [:]
+        var rowCount = 0
+        for (entityName, byId) in rowsByEntity {
+            if let nextRows = transform(entityName, byId) {
+                migrated[entityName] = nextRows
+                rowCount += nextRows.count
+            }
+        }
+        for entity in newModel.entities where migrated[entity.name] == nil {
+            migrated[entity.name] = [:]
+        }
+        rowsByEntity = migrated
+        managedObjectModel = newModel
+        if !isUsingHostSQLiteBridge {
+            try persistToDiskLocked()
+        }
+        return rowCount
     }
 
     private func persistToDiskLocked() throws {
@@ -441,9 +717,20 @@ public final class NSManagedObjectContext: @unchecked Sendable {
     private var insertedSet: [NSManagedObject] = []
     private var updatedSet: [NSManagedObject] = []
     private var deletedSet: [NSManagedObject] = []
+    private var saveObservers: [UUID: () -> Void] = [:]
 
     public init(concurrencyType: NSManagedObjectContextConcurrencyType = .mainQueueConcurrencyType) {
         self.concurrencyType = concurrencyType
+    }
+
+    internal func addSaveObserver(_ block: @escaping () -> Void) -> UUID {
+        let token = UUID()
+        saveObservers[token] = block
+        return token
+    }
+
+    internal func removeSaveObserver(_ token: UUID) {
+        saveObservers.removeValue(forKey: token)
     }
 
     public var hasChanges: Bool {
@@ -483,6 +770,9 @@ public final class NSManagedObjectContext: @unchecked Sendable {
         insertedSet.removeAll()
         updatedSet.removeAll()
         deletedSet.removeAll()
+        for observer in saveObservers.values {
+            observer()
+        }
     }
 
     public func rollback() {
@@ -505,6 +795,9 @@ public final class NSManagedObjectContext: @unchecked Sendable {
         insertedSet.removeAll()
         updatedSet.removeAll()
         deletedSet.removeAll()
+        for observer in saveObservers.values {
+            observer()
+        }
     }
 
     public func fetch<T: NSManagedObject>(_ request: NSFetchRequest<T>) throws -> [T] {
@@ -606,5 +899,316 @@ public final class NSPersistentContainer: @unchecked Sendable {
         let ctx = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
         ctx.persistentStoreCoordinator = persistentStoreCoordinator
         return ctx
+    }
+}
+
+// MARK: - NSFetchedResultsController
+
+public enum NSFetchedResultsChangeType: UInt, Sendable {
+    case insert = 1
+    case delete = 2
+    case move = 3
+    case update = 4
+}
+
+public protocol NSFetchedResultsSectionInfo: AnyObject {
+    var name: String { get }
+    var indexTitle: String? { get }
+    var numberOfObjects: Int { get }
+    var objects: [Any]? { get }
+}
+
+private final class _OpenPeachFetchedResultsSectionInfo: NSFetchedResultsSectionInfo {
+    let name: String
+    let indexTitle: String?
+    let typedObjects: [NSManagedObject]
+
+    init(name: String, objects: [NSManagedObject]) {
+        self.name = name
+        self.indexTitle = name.first.map { String($0).uppercased() }
+        self.typedObjects = objects
+    }
+
+    var numberOfObjects: Int { typedObjects.count }
+    var objects: [Any]? { typedObjects }
+}
+
+public protocol NSFetchedResultsControllerDelegate: AnyObject {
+    func controllerWillChangeContent(_ controller: AnyObject)
+    func controller(
+        _ controller: AnyObject,
+        didChange anObject: Any,
+        at indexPath: IndexPath?,
+        for type: NSFetchedResultsChangeType,
+        newIndexPath: IndexPath?
+    )
+    func controller(
+        _ controller: AnyObject,
+        didChange sectionInfo: any NSFetchedResultsSectionInfo,
+        atSectionIndex sectionIndex: Int,
+        for type: NSFetchedResultsChangeType
+    )
+    func controllerDidChangeContent(_ controller: AnyObject)
+}
+
+public extension NSFetchedResultsControllerDelegate {
+    func controllerWillChangeContent(_ controller: AnyObject) {}
+    func controller(
+        _ controller: AnyObject,
+        didChange anObject: Any,
+        at indexPath: IndexPath?,
+        for type: NSFetchedResultsChangeType,
+        newIndexPath: IndexPath?
+    ) {}
+    func controller(
+        _ controller: AnyObject,
+        didChange sectionInfo: any NSFetchedResultsSectionInfo,
+        atSectionIndex sectionIndex: Int,
+        for type: NSFetchedResultsChangeType
+    ) {}
+    func controllerDidChangeContent(_ controller: AnyObject) {}
+}
+
+public final class NSFetchedResultsController<ResultType: NSManagedObject>: @unchecked Sendable {
+    public let fetchRequest: NSFetchRequest<ResultType>
+    public let managedObjectContext: NSManagedObjectContext
+    public let sectionNameKeyPath: String?
+    public let cacheName: String?
+    public weak var delegate: (any NSFetchedResultsControllerDelegate)?
+
+    public private(set) var fetchedObjects: [ResultType]?
+    public private(set) var sections: [any NSFetchedResultsSectionInfo]?
+
+    private var _sectionBuckets: [(name: String, items: [ResultType])] = []
+    private var _observerToken: UUID?
+
+    public init(
+        fetchRequest: NSFetchRequest<ResultType>,
+        managedObjectContext context: NSManagedObjectContext,
+        sectionNameKeyPath: String? = nil,
+        cacheName: String? = nil
+    ) {
+        self.fetchRequest = fetchRequest
+        self.managedObjectContext = context
+        self.sectionNameKeyPath = sectionNameKeyPath
+        self.cacheName = cacheName
+        self._observerToken = context.addSaveObserver { [weak self] in
+            self?._handleContextDidSave()
+        }
+    }
+
+    deinit {
+        if let token = _observerToken {
+            managedObjectContext.removeSaveObserver(token)
+        }
+    }
+
+    public func performFetch() throws {
+        let items = try managedObjectContext.fetch(fetchRequest)
+        let buckets = _buildSectionBuckets(from: items)
+        self.fetchedObjects = items
+        self._sectionBuckets = buckets
+        self.sections = buckets.map { _OpenPeachFetchedResultsSectionInfo(name: $0.name, objects: $0.items) }
+    }
+
+    public func object(at indexPath: IndexPath) -> ResultType {
+        let sec = indexPath.count > 0 ? indexPath[0] : 0
+        let row = indexPath.count > 1 ? indexPath[1] : 0
+        return _sectionBuckets[sec].items[row]
+    }
+
+    public func indexPath(forObject object: ResultType) -> IndexPath? {
+        for (secIdx, bucket) in _sectionBuckets.enumerated() {
+            if let rowIdx = bucket.items.firstIndex(where: { $0.objectID == object.objectID }) {
+                return IndexPath(indexes: [secIdx, rowIdx])
+            }
+        }
+        return nil
+    }
+
+    private func _buildSectionBuckets(from items: [ResultType]) -> [(name: String, items: [ResultType])] {
+        guard let keyPath = sectionNameKeyPath, !keyPath.isEmpty else {
+            return items.isEmpty ? [] : [(name: "", items: items)]
+        }
+        var order: [String] = []
+        var grouped: [String: [ResultType]] = [:]
+        for item in items {
+            let raw = item.value(forKey: keyPath)
+            let name = raw.map { String(describing: $0) } ?? ""
+            if grouped[name] == nil {
+                order.append(name)
+            }
+            grouped[name, default: []].append(item)
+        }
+        return order.map { (name: $0, items: grouped[$0] ?? []) }
+    }
+
+    private func _handleContextDidSave() {
+        let oldBuckets = _sectionBuckets
+        var oldIndexByID: [NSManagedObjectID: IndexPath] = [:]
+        var oldObjectByID: [NSManagedObjectID: ResultType] = [:]
+        for (sIdx, bucket) in oldBuckets.enumerated() {
+            for (rIdx, obj) in bucket.items.enumerated() {
+                oldIndexByID[obj.objectID] = IndexPath(indexes: [sIdx, rIdx])
+                oldObjectByID[obj.objectID] = obj
+            }
+        }
+
+        guard let newItems = try? managedObjectContext.fetch(fetchRequest) else { return }
+        let newBuckets = _buildSectionBuckets(from: newItems)
+        var newIndexByID: [NSManagedObjectID: IndexPath] = [:]
+        var newObjectByID: [NSManagedObjectID: ResultType] = [:]
+        for (sIdx, bucket) in newBuckets.enumerated() {
+            for (rIdx, obj) in bucket.items.enumerated() {
+                newIndexByID[obj.objectID] = IndexPath(indexes: [sIdx, rIdx])
+                newObjectByID[obj.objectID] = obj
+            }
+        }
+
+        self.fetchedObjects = newItems
+        self._sectionBuckets = newBuckets
+        let newSectionInfos: [any NSFetchedResultsSectionInfo] = newBuckets.map {
+            _OpenPeachFetchedResultsSectionInfo(name: $0.name, objects: $0.items)
+        }
+        self.sections = newSectionInfos
+
+        guard let delegate else { return }
+        delegate.controllerWillChangeContent(self)
+
+        let oldSectionNames = Set(oldBuckets.map(\.name))
+        let newSectionNames = Set(newBuckets.map(\.name))
+        for (idx, bucket) in oldBuckets.enumerated() where !newSectionNames.contains(bucket.name) {
+            delegate.controller(
+                self,
+                didChange: _OpenPeachFetchedResultsSectionInfo(name: bucket.name, objects: bucket.items),
+                atSectionIndex: idx,
+                for: .delete
+            )
+        }
+        for (idx, bucket) in newBuckets.enumerated() where !oldSectionNames.contains(bucket.name) {
+            delegate.controller(self, didChange: newSectionInfos[idx], atSectionIndex: idx, for: .insert)
+        }
+
+        for (oid, oldIP) in oldIndexByID where newIndexByID[oid] == nil {
+            if let obj = oldObjectByID[oid] {
+                delegate.controller(self, didChange: obj, at: oldIP, for: .delete, newIndexPath: nil)
+            }
+        }
+        for (oid, newIP) in newIndexByID {
+            guard let obj = newObjectByID[oid] else { continue }
+            if let oldIP = oldIndexByID[oid] {
+                if oldIP != newIP {
+                    delegate.controller(self, didChange: obj, at: oldIP, for: .move, newIndexPath: newIP)
+                } else {
+                    delegate.controller(self, didChange: obj, at: oldIP, for: .update, newIndexPath: newIP)
+                }
+            } else {
+                delegate.controller(self, didChange: obj, at: nil, for: .insert, newIndexPath: newIP)
+            }
+        }
+
+        delegate.controllerDidChangeContent(self)
+    }
+}
+
+// MARK: - Lightweight Schema Migration
+
+public struct CoreDataMigrationReport: Equatable, Sendable {
+    public let addedEntities: [String]
+    public let removedEntities: [String]
+    public let addedAttributes: [String: [String]]
+    public let removedAttributes: [String: [String]]
+    public let migratedRowCount: Int
+}
+
+public final class NSMappingModel: @unchecked Sendable {
+    public let sourceModel: NSManagedObjectModel
+    public let destinationModel: NSManagedObjectModel
+
+    public init(sourceModel: NSManagedObjectModel, destinationModel: NSManagedObjectModel) {
+        self.sourceModel = sourceModel
+        self.destinationModel = destinationModel
+    }
+
+    public static func inferredMappingModel(
+        forSourceModel sourceModel: NSManagedObjectModel,
+        destinationModel: NSManagedObjectModel
+    ) throws -> NSMappingModel {
+        NSMappingModel(sourceModel: sourceModel, destinationModel: destinationModel)
+    }
+}
+
+public final class NSMigrationManager: @unchecked Sendable {
+    public let sourceModel: NSManagedObjectModel
+    public let destinationModel: NSManagedObjectModel
+
+    public init(sourceModel: NSManagedObjectModel, destinationModel: NSManagedObjectModel) {
+        self.sourceModel = sourceModel
+        self.destinationModel = destinationModel
+    }
+
+    @discardableResult
+    public func migrateCoordinator(_ coordinator: NSPersistentStoreCoordinator) throws -> CoreDataMigrationReport {
+        try CoreDataLightweightMigrator.migrate(
+            coordinator: coordinator,
+            from: sourceModel,
+            to: destinationModel
+        )
+    }
+}
+
+public enum CoreDataLightweightMigrator {
+    @discardableResult
+    public static func migrate(
+        coordinator: NSPersistentStoreCoordinator,
+        from sourceModel: NSManagedObjectModel,
+        to destinationModel: NSManagedObjectModel
+    ) throws -> CoreDataMigrationReport {
+        let srcMap = sourceModel.entitiesByName
+        let dstMap = destinationModel.entitiesByName
+
+        let addedEntities = dstMap.keys.filter { srcMap[$0] == nil }.sorted()
+        let removedEntities = srcMap.keys.filter { dstMap[$0] == nil }.sorted()
+
+        var addedAttributes: [String: [String]] = [:]
+        var removedAttributes: [String: [String]] = [:]
+
+        for (name, dstEntity) in dstMap {
+            guard let srcEntity = srcMap[name] else { continue }
+            let added = dstEntity.attributesByName.keys.filter { srcEntity.attributesByName[$0] == nil }.sorted()
+            let removed = srcEntity.attributesByName.keys.filter { dstEntity.attributesByName[$0] == nil }.sorted()
+            if !added.isEmpty { addedAttributes[name] = added }
+            if !removed.isEmpty { removedAttributes[name] = removed }
+        }
+
+        let migratedRows = try coordinator.replaceAllRowsLocked(newModel: destinationModel) { entityName, rows in
+            guard let dstEntity = dstMap[entityName] else {
+                return nil
+            }
+            let allowedKeys = Set(dstEntity.attributesByName.keys)
+                .union(dstEntity.relationshipsByName.keys)
+            var nextRows: [String: [String: Any]] = [:]
+            for (rowId, oldStorage) in rows {
+                var migratedStorage: [String: Any] = [:]
+                for (k, v) in oldStorage where allowedKeys.contains(k) {
+                    migratedStorage[k] = v
+                }
+                for (attrName, attrDesc) in dstEntity.attributesByName {
+                    if migratedStorage[attrName] == nil, let defVal = attrDesc.defaultValue {
+                        migratedStorage[attrName] = defVal
+                    }
+                }
+                nextRows[rowId] = migratedStorage
+            }
+            return nextRows
+        }
+
+        return CoreDataMigrationReport(
+            addedEntities: addedEntities,
+            removedEntities: removedEntities,
+            addedAttributes: addedAttributes,
+            removedAttributes: removedAttributes,
+            migratedRowCount: migratedRows
+        )
     }
 }

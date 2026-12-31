@@ -256,6 +256,9 @@ struct LayerNode {
     std::string image_name;
     std::string system_image;
     std::string action_target;
+    bool has_layout_direction = false;
+    bool is_rtl = false;
+    std::string locale;
   } semantics;
 
   uint32_t content_kind = OP_CONTENT_NONE;
@@ -1888,7 +1891,11 @@ struct op_compositor {
 
   static void configureParagraphStyle(
       skia::textlayout::ParagraphStyle& para_style,
-      const openpeach::TextData& td) {
+      const openpeach::TextData& td,
+      bool is_rtl = false) {
+    para_style.setTextDirection(
+        is_rtl ? skia::textlayout::TextDirection::kRtl
+               : skia::textlayout::TextDirection::kLtr);
     switch (td.alignment) {
       case OP_TEXT_ALIGN_CENTER:
         para_style.setTextAlign(skia::textlayout::TextAlign::kCenter);
@@ -1899,8 +1906,13 @@ struct op_compositor {
       case OP_TEXT_ALIGN_JUSTIFIED:
         para_style.setTextAlign(skia::textlayout::TextAlign::kJustify);
         break;
+      case OP_TEXT_ALIGN_NATURAL:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kStart);
+        break;
       default:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kLeft);
+        para_style.setTextAlign(
+            is_rtl ? skia::textlayout::TextAlign::kStart
+                   : skia::textlayout::TextAlign::kLeft);
         break;
     }
     if (td.number_of_lines > 0) {
@@ -1919,11 +1931,15 @@ struct op_compositor {
       skia::textlayout::TextStyle& ts,
       const openpeach::TextRunData& run,
       double opacity,
-      const openpeach::TextData* text_data = nullptr) {
+      const openpeach::TextData* text_data = nullptr,
+      const std::string& locale = std::string()) {
     const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
     const bool uses_system_sf = isSystemSfFamily(run.font_family);
     ts.setFontSize(static_cast<SkScalar>(fsize));
     ts.setColor(run.foreground.toSkColor(opacity));
+    if (!locale.empty()) {
+      ts.setLocale(SkString(locale.c_str(), locale.size()));
+    }
     if (!run.font_family.empty() && run.font_family != "System") {
       ts.setFontFamilies({
           SkString(run.font_family.c_str()),
@@ -2774,12 +2790,42 @@ struct op_compositor {
                   }
                   if (flags & OP_SEM_FLAG_HAS_ACTION_TARGET) {
                     if (!sr.readString(sem.action_target)) return OP_COMP_ERR_INVALID_COMMIT;
+                    const size_t meta_pos = sem.action_target.find('\x1f');
+                    if (meta_pos != std::string::npos) {
+                      const std::string meta = sem.action_target.substr(meta_pos + 1);
+                      sem.action_target.resize(meta_pos);
+                      size_t start = 0;
+                      while (start <= meta.size()) {
+                        size_t end = meta.find(';', start);
+                        if (end == std::string::npos) end = meta.size();
+                        const std::string tok = meta.substr(start, end - start);
+                        if (tok == "dir=rtl") {
+                          sem.has_layout_direction = true;
+                          sem.is_rtl = true;
+                        } else if (tok == "dir=ltr") {
+                          sem.has_layout_direction = true;
+                          sem.is_rtl = false;
+                        } else if (tok.size() > 4 && tok.compare(0, 4, "loc=") == 0) {
+                          sem.locale = tok.substr(4);
+                        }
+                        if (end >= meta.size()) break;
+                        start = end + 1;
+                      }
+                    }
                   }
                   if (sr.remaining() != 0) {
                     return OP_COMP_ERR_INVALID_COMMIT;
                   }
                 }
+                const bool text_env_changed =
+                    node->semantics.is_rtl != sem.is_rtl ||
+                    node->semantics.has_layout_direction != sem.has_layout_direction ||
+                    node->semantics.locale != sem.locale;
                 node->semantics = std::move(sem);
+                if (text_env_changed) {
+                  local_changed = true;
+                  visual_changed = true;
+                }
                 break;
               }
               default:
@@ -3349,13 +3395,55 @@ struct op_compositor {
     return static_cast<SkScalar>((explicit_lh - nat_descent) - line_metrics[0].fBaseline);
   }
 
+  void resolveTextBiDiAndLocale(
+      const openpeach::LayerNode& node,
+      bool& out_is_rtl,
+      std::string& out_locale) const {
+    out_is_rtl = false;
+    out_locale.clear();
+    bool found_dir = false;
+    bool found_loc = false;
+    const openpeach::LayerNode* cur = &node;
+    int depth = 0;
+    while (cur && depth < 64 && (!found_dir || !found_loc)) {
+      if (!found_dir && cur->semantics.has_layout_direction) {
+        out_is_rtl = cur->semantics.is_rtl;
+        found_dir = true;
+      }
+      if (!found_loc && !cur->semantics.locale.empty()) {
+        out_locale = cur->semantics.locale;
+        found_loc = true;
+      }
+      if (cur->parent_id == 0) break;
+      auto it = layers.find(cur->parent_id);
+      if (it == layers.end()) break;
+      cur = &it->second;
+      depth += 1;
+    }
+  }
+
+  static uint64_t hashBiDiLocale(bool is_rtl, const std::string& locale) {
+    uint64_t h = is_rtl ? 0x9E3779B97F4A7C15ULL : 0x517CC1B727220A95ULL;
+    for (unsigned char c : locale) {
+      h ^= static_cast<uint64_t>(c);
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+
   void drawTextContent(SkCanvas* canvas, const openpeach::LayerNode& node) {
     if (!font_collection || !unicode || node.text_content.runs.empty()) return;
+
+    bool is_rtl = false;
+    std::string locale;
+    resolveTextBiDiAndLocale(node, is_rtl, locale);
 
     const SkScalar max_width =
         node.bounds_w > 0.0 ? static_cast<SkScalar>(node.bounds_w) : static_cast<SkScalar>(width);
     const uint64_t glyph_key =
-        openpeach::hashTextData(node.text_content, max_width) ^ (font_generation * 0x9E3779B97F4A7C15ULL);
+        openpeach::hashTextData(node.text_content, max_width) ^
+        (font_generation * 0x9E3779B97F4A7C15ULL) ^
+        hashBiDiLocale(is_rtl, locale);
     SkScalar cached_y_shift = 0.0f;
     auto cached_para = lru_cache.getParagraph(glyph_key, &cached_y_shift);
     if (cached_para) {
@@ -3364,7 +3452,7 @@ struct op_compositor {
     }
 
     skia::textlayout::ParagraphStyle para_style;
-    configureParagraphStyle(para_style, node.text_content);
+    configureParagraphStyle(para_style, node.text_content, is_rtl);
 
     auto builder = skia::textlayout::ParagraphBuilder::make(para_style, font_collection, unicode);
     if (!builder) return;
@@ -3375,7 +3463,7 @@ struct op_compositor {
       skia::textlayout::TextStyle ts;
       const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
       max_font_size = std::max(max_font_size, fsize);
-      configureCalibratedTextStyle(ts, run, 1.0, &node.text_content);
+      configureCalibratedTextStyle(ts, run, 1.0, &node.text_content, locale);
       builder->pushStyle(ts);
       builder->addText(run.text.c_str(), run.text.size());
       builder->pop();
@@ -3700,10 +3788,14 @@ struct op_compositor {
                                         : static_cast<SkScalar>(std::max(1.0, node.bounds_w));
           uint64_t op_bits = 0;
           std::memcpy(&op_bits, &cur.opacity, sizeof(op_bits));
+          bool is_rtl = false;
+          std::string locale;
+          resolveTextBiDiAndLocale(node, is_rtl, locale);
           const uint64_t glyph_key =
               (openpeach::hashTextData(cmd.text, layout_w) ^
                (font_generation * 0x9E3779B97F4A7C15ULL) ^
-               (op_bits * 0xBF58476D1CE4E5B9ULL)) |
+               (op_bits * 0xBF58476D1CE4E5B9ULL) ^
+               hashBiDiLocale(is_rtl, locale)) |
               openpeach::kGlyphCacheNamespaceBit;
           auto cached_para = lru_cache.getParagraph(glyph_key);
           if (cached_para) {
@@ -3711,13 +3803,13 @@ struct op_compositor {
             break;
           }
           skia::textlayout::ParagraphStyle para_style;
-          configureParagraphStyle(para_style, cmd.text);
+          configureParagraphStyle(para_style, cmd.text, is_rtl);
           auto builder = skia::textlayout::ParagraphBuilder::make(para_style, font_collection, unicode);
           if (!builder) break;
           size_t text_bytes = 0;
           for (const auto& run : cmd.text.runs) {
             skia::textlayout::TextStyle ts;
-            configureCalibratedTextStyle(ts, run, cur.opacity, &cmd.text);
+            configureCalibratedTextStyle(ts, run, cur.opacity, &cmd.text, locale);
             builder->pushStyle(ts);
             builder->addText(run.text.c_str(), run.text.size());
             builder->pop();

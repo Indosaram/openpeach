@@ -83,6 +83,10 @@ import {
 } from './swiftwasm-shrink.ts';
 import { generateAssetSymbolsSwift } from './xcassets-codegen.ts';
 import {
+  liftXcframeworkArm64ToWasm,
+  type Arm64LiftResult,
+} from './arm64-wasm-lifter.ts';
+import {
   analyzeEmbeddedSwiftEligibility,
   canUseEmbeddedSwift,
   detectEmbeddedSwiftIncompatibilities,
@@ -469,6 +473,8 @@ export interface BuildSwiftWasmOptions {
   configuration?: string;
   /** Prefer `wasm64-unknown-wasip1` when a wasm64 Swift SDK is installed (Epic 3.2). */
   preferWasm64?: boolean;
+  /** Attempt ARM64 -> Wasm lifting fallback for binary `.xcframework` targets without Swift source (default: true). */
+  liftBinaryTargets?: boolean;
   /** Optional extra compiler flags included in both `swift build` and the content hash. */
   compilerFlags?: string[];
   /** Post-link `wasm-opt -Oz` optimization policy (`'auto'` runs on cold/full builds, skips on warm 1-file incremental rebuilds; `'oz'`/true always runs; `'off'`/false disables). */
@@ -1406,6 +1412,27 @@ export function resolveExternalSwiftDependencies(
         code: 'UNSUPPORTED_BINARY_TARGET',
         severity: 'warning',
         message: `Skipping unsupported binary target "${dep.name ?? dep.identity}" (${dep.url}) for SwiftWasm/WASI.`,
+        packageIdentity: dep.identity,
+        packageUrl: dep.url,
+        productName: dep.products[0],
+      });
+      continue;
+    }
+
+    // 1b. Skip build-tool / linter-only SwiftPM plugin packages (never imported by Wasm app code)
+    const lowerIdentity = (dep.identity || '').toLowerCase();
+    const isBuildToolPluginOnly =
+      lowerIdentity === 'swiftlint' ||
+      lowerIdentity === 'swiftformat' ||
+      lowerIdentity === 'periphery' ||
+      lowerIdentity === 'swift-docc-plugin' ||
+      (dep.products.length > 0 && dep.products.every((p) => /(?:BuildTool)?Plugin$/i.test(p)));
+    if (isBuildToolPluginOnly) {
+      skippedDependencies.push(dep);
+      pushUniqueDiagnostic({
+        code: 'APPLE_ONLY_PACKAGE_SKIPPED',
+        severity: 'info',
+        message: `Skipping build-tool/linter plugin package "${dep.identity}" for SwiftWasm build.`,
         packageIdentity: dep.identity,
         packageUrl: dep.url,
         productName: dep.products[0],
@@ -3527,7 +3554,8 @@ function collectFilesRecursive(dir: string, out: string[] = []): string[] {
 function sanitizeSwiftSourceForWasm(
   raw: string,
   _pipeline: SwiftPipeline = 'framework',
-  isPrimaryEntryFile = true
+  isPrimaryEntryFile = true,
+  sceneDelegateClass: string | null = null
 ): string {
   let transformed = raw;
   if (!isPrimaryEntryFile) {
@@ -3543,7 +3571,8 @@ function sanitizeSwiftSourceForWasm(
     );
     if (classMatch) {
       const delegateClass = classMatch[1];
-      transformed += `\n@main\n@MainActor\nenum _OpenPeachUIApplicationMainEntry {\n    static func main() {\n        _ = UIApplicationMain(${delegateClass}())\n    }\n}\n`;
+      const sceneArg = sceneDelegateClass ? `, sceneDelegate: ${sceneDelegateClass}()` : '';
+      transformed += `\n@main\n@MainActor\nenum _OpenPeachUIApplicationMainEntry {\n    static func main() {\n        _ = UIApplicationMain(${delegateClass}()${sceneArg})\n    }\n}\n`;
     }
   }
   // WASI FoundationEssentials marks Data.WritingOptions.atomic as unavailable; strip it in ephemeral copies only.
@@ -3840,7 +3869,25 @@ function syncAppSources(
     }
     const isPrimaryEntryFile =
       primaryEntryResolved === null || path.resolve(entry.absSrc) === primaryEntryResolved;
-    const transformed = sanitizeSwiftSourceForWasm(raw, pipeline, isPrimaryEntryFile);
+    const detectedSceneDelegate =
+      isPrimaryEntryFile && raw.includes('@UIApplicationMain')
+        ? (() => {
+            for (const other of stagedEntries) {
+              const otherSrc = fs.readFileSync(other.absSrc, 'utf8');
+              const m = otherSrc.match(
+                /\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\b(?:UIWindowSceneDelegate|UISceneDelegate)\b/
+              );
+              if (m?.[1]) return m[1];
+            }
+            return null;
+          })()
+        : null;
+    const transformed = sanitizeSwiftSourceForWasm(
+      raw,
+      pipeline,
+      isPrimaryEntryFile,
+      detectedSceneDelegate
+    );
     writeFileIfChanged(destPath, transformed);
     staged.push({ stagedPath: destPath, sourcePath: entry.absSrc, raw, transformed });
   }
@@ -3857,6 +3904,46 @@ function syncAppSources(
     const generatedAssetsPath = path.join(appSourcesRoot, 'GeneratedAssetSymbols.swift');
     expectedFiles.add(generatedAssetsPath);
     writeFileIfChanged(generatedAssetsPath, generatedAssetsSwift);
+  }
+
+  // Stage scanned CocoaPods Swift sources under AppSources/CocoaPods/<pod>/
+  const stagedSet = new Set(appSwiftSources.map((s) => path.resolve(s)));
+  for (const pod of scan.cocoapods?.pods ?? []) {
+    for (const podSwift of pod.swiftSources) {
+      const absPodSwift = path.resolve(podSwift);
+      if (stagedSet.has(absPodSwift) || !fs.existsSync(absPodSwift)) continue;
+      stagedSet.add(absPodSwift);
+      const rel = path.relative(pod.rootDir, absPodSwift).split(path.sep).join('/');
+      const destPath = path.join(appSourcesRoot, 'CocoaPods', pod.name, rel);
+      expectedFiles.add(destPath);
+      const raw = fs.readFileSync(absPodSwift, 'utf8');
+      const transformed = sanitizeSwiftSourceForWasm(raw, pipeline, false);
+      writeFileIfChanged(destPath, transformed);
+      staged.push({ stagedPath: destPath, sourcePath: absPodSwift, raw, transformed });
+    }
+  }
+
+  // Stage compiled Interface Builder (.storyboard / .xib) Swift builder sources under AppSources/InterfaceBuilder/
+  for (const ib of scan.compiledInterfaceBuilder ?? []) {
+    const base = path.basename(ib.filePath, path.extname(ib.filePath)).replace(/[^A-Za-z0-9_]/g, '_');
+    const destPath = path.join(appSourcesRoot, 'InterfaceBuilder', `IB_${base}.swift`);
+    expectedFiles.add(destPath);
+    writeFileIfChanged(destPath, ib.swiftSource);
+    staged.push({ stagedPath: destPath, sourcePath: ib.filePath, raw: ib.swiftSource, transformed: ib.swiftSource });
+  }
+
+  // Stage ARM64->Wasm lifted stand-in Swift interfaces for binary XCFrameworks when generated
+  const liftedDir = path.join(cacheDir, 'lifted-xcframeworks');
+  if (fs.existsSync(liftedDir)) {
+    for (const ent of fs.readdirSync(liftedDir)) {
+      if (!ent.endsWith('.swift')) continue;
+      const srcPath = path.join(liftedDir, ent);
+      const destPath = path.join(appSourcesRoot, 'LiftedFrameworks', ent);
+      expectedFiles.add(destPath);
+      const raw = fs.readFileSync(srcPath, 'utf8');
+      writeFileIfChanged(destPath, raw);
+      staged.push({ stagedPath: destPath, sourcePath: srcPath, raw, transformed: raw });
+    }
   }
 
   // Remove any stale Swift files that no longer exist in the scanned project
@@ -4093,13 +4180,18 @@ function computeRequiredFrameworkSdkProducts(
 ): string[] {
   const allSwiftFiles = [
     ...scan.swiftSources,
+    ...(scan.cocoapods?.swiftSources ?? []),
     ...localPackageTargets.flatMap((t) => t.swiftFiles),
   ];
   const fwBridge = generateFrameworkWasmBridgeSwift(scan);
   const hasCTargets = localPackageTargets.some(({ publicHeadersPath }) => publicHeadersPath !== undefined);
+  const ibSources = (scan.compiledInterfaceBuilder ?? []).map((ib) => ib.swiftSource);
+  const podFrameworkImports = (scan.cocoapods?.frameworks ?? []).map((fw) => `import ${fw}`);
   return resolveRequiredOpenPeachSdkProducts(allSwiftFiles, [
     ...(fwBridge ? [fwBridge] : []),
     ...(hasCTargets ? ['import OpenPeachMach'] : []),
+    ...ibSources,
+    ...podFrameworkImports,
   ]);
 }
 
@@ -4147,7 +4239,17 @@ interface PreparedProject {
 
 type PrepareProjectOptions = Pick<
   BuildSwiftWasmOptions,
-  'workspaceRoot' | 'cacheRoot' | 'swiftSdk' | 'cLibraries' | 'env' | 'pipeline' | 'scheme' | 'target' | 'configuration'
+  | 'workspaceRoot'
+  | 'cacheRoot'
+  | 'swiftSdk'
+  | 'preferWasm64'
+  | 'liftBinaryTargets'
+  | 'cLibraries'
+  | 'env'
+  | 'pipeline'
+  | 'scheme'
+  | 'target'
+  | 'configuration'
 >;
 
 export interface ResolvedSwiftWasmTarget {
@@ -4379,10 +4481,153 @@ function scanOptionsFrom(options: Pick<BuildSwiftWasmOptions, 'env' | 'scheme' |
   };
 }
 
+export interface UnifiedObjCCompileOutcome {
+  plan: UnifiedNativeObjCPlan;
+  compiledObjects: string[];
+  linkerArguments: string[];
+  fallbackReason?: string;
+}
+
 /**
- * Merges Swift bridging headers (`SWIFT_OBJC_BRIDGING_HEADER`) and Rust FFI staticlib crates
- * discovered via `xcode-workspace.ts` into the prepared C-module linker/swiftc inputs when they
- * are not already supplied by a Clang module map.
+ * Compiles discovered `.m`/`.mm` sources alongside `ObjCRuntime/objc_runtime.c` via Clang
+ * GNUstep 1.9 for WASI when a compatible clang + WASI sysroot is available, falling back cleanly
+ * with a structured diagnostic reason when the host toolchain cannot emit WASI ObjC objects.
+ */
+export function executeUnifiedNativeObjCPlan(
+  scan: ScannedSwiftUIProject,
+  options: {
+    workspaceRoot: string;
+    cacheDir: string;
+    targetTriple: 'wasm32-unknown-wasip1' | 'wasm64-unknown-wasip1';
+    swiftSdk: string;
+    env?: Record<string, string | undefined>;
+  }
+): UnifiedObjCCompileOutcome | null {
+  const plan = buildUnifiedNativeObjCPlan(scan.rootDir, {
+    workspaceRoot: options.workspaceRoot,
+    targetTriple: options.targetTriple,
+    headerSearchPaths: [
+      ...(scan.headerSearchPaths ?? []),
+      ...(scan.cocoapods?.headerSearchPaths ?? []),
+    ],
+    extraSources: [
+      ...(scan.cocoapods?.objcSources ?? []),
+      ...(scan.cocoapods?.cCppSources ?? []),
+    ],
+  });
+  if (plan.objcFiles.length === 0) return null;
+
+  const sdkPaths = resolveSwiftWasmSdkPaths(options.swiftSdk);
+  const objOutDir = path.join(options.cacheDir, 'objc-objs');
+  fs.mkdirSync(objOutDir, { recursive: true });
+  const compiledObjects: string[] = [];
+
+  for (const inv of plan.compileInvocations) {
+    const outIdx = inv.args.indexOf('-o');
+    const objName = outIdx >= 0 && inv.args[outIdx + 1] ? inv.args[outIdx + 1]! : 'objc_unit.o';
+    const absObj = path.join(objOutDir, objName);
+    const args = [...inv.args];
+    if (outIdx >= 0 && outIdx + 1 < args.length) {
+      args[outIdx + 1] = absObj;
+    }
+    if (sdkPaths?.sdkRootPath) {
+      const sysrootFlag = `--sysroot=${sdkPaths.sdkRootPath}`;
+      args.splice(2, 0, sysrootFlag);
+    }
+    const proc = Bun.spawnSync(args, {
+      cwd: scan.rootDir,
+      env: options.env ?? process.env,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    if (proc.exitCode !== 0 || !fs.existsSync(absObj)) {
+      const stderr = new TextDecoder().decode(proc.stderr).trim();
+      return {
+        plan,
+        compiledObjects: [],
+        linkerArguments: [],
+        fallbackReason: `Clang WASI Objective-C compilation fell back for ${path.basename(inv.source)} (exit ${proc.exitCode}): ${stderr.split('\n')[0] || 'unsupported target/sysroot'}`,
+      };
+    }
+    compiledObjects.push(absObj);
+  }
+
+  return {
+    plan,
+    compiledObjects,
+    linkerArguments: [...compiledObjects, ...plan.linkerPreserveFlags],
+  };
+}
+
+export interface LiftedBinaryTargetArtifact {
+  name: string;
+  xcframeworkPath: string;
+  wasmPath: string;
+  standInSwiftPath?: string;
+  liftResult: Arm64LiftResult & { sliceBinaryPath: string };
+}
+
+/**
+ * Attempts ARM64 -> Wasm lifting for binary `.xcframework` dependencies that lack Swift source.
+ */
+export function liftBinaryXcframeworkTargets(
+  scan: ScannedSwiftUIProject,
+  cacheDir: string
+): { lifted: LiftedBinaryTargetArtifact[]; diagnostics: SwiftPackageDiagnostic[] } {
+  const lifted: LiftedBinaryTargetArtifact[] = [];
+  const diagnostics: SwiftPackageDiagnostic[] = [];
+  const binaryDeps = (scan.swiftPackageDependencies ?? []).filter((d) => d.isBinaryTarget);
+  if (binaryDeps.length === 0) return { lifted, diagnostics };
+
+  const outDir = path.join(cacheDir, 'lifted-xcframeworks');
+  for (const dep of binaryDeps) {
+    const rawLoc = dep.requirement.path ?? dep.url;
+    if (!rawLoc) continue;
+    const candidate = path.isAbsolute(rawLoc) ? rawLoc : path.resolve(scan.rootDir, rawLoc);
+    if (!candidate.toLowerCase().endsWith('.xcframework') || !fs.existsSync(candidate)) continue;
+    const frameworkName = dep.name ?? path.basename(candidate, '.xcframework');
+    try {
+      const result = liftXcframeworkArm64ToWasm(candidate, { frameworkName });
+      fs.mkdirSync(outDir, { recursive: true });
+      const wasmPath = path.join(outDir, `${frameworkName}.wasm`);
+      writeFileIfChanged(wasmPath, Buffer.from(result.wasmBytes));
+      let standInSwiftPath: string | undefined;
+      if (result.standInSwiftSource) {
+        standInSwiftPath = path.join(outDir, `${frameworkName}StandIn.swift`);
+        writeFileIfChanged(standInSwiftPath, result.standInSwiftSource);
+      }
+      lifted.push({
+        name: frameworkName,
+        xcframeworkPath: candidate,
+        wasmPath,
+        ...(standInSwiftPath ? { standInSwiftPath } : {}),
+        liftResult: result,
+      });
+      diagnostics.push({
+        code: 'PACKAGE_INTERFACE_ONLY',
+        severity: 'info',
+        message: `Lifted ARM64 binary XCFramework "${frameworkName}" (${result.liftedSymbols.length} symbols) to ${wasmPath}.`,
+        packageIdentity: dep.identity,
+        packageUrl: candidate,
+        productName: frameworkName,
+      });
+    } catch (err) {
+      diagnostics.push({
+        code: 'UNSUPPORTED_BINARY_TARGET',
+        severity: 'warning',
+        message: `ARM64->Wasm lift fallback failed for "${frameworkName}": ${err instanceof Error ? err.message : String(err)}`,
+        packageIdentity: dep.identity,
+        packageUrl: candidate,
+        productName: frameworkName,
+      });
+    }
+  }
+  return { lifted, diagnostics };
+}
+
+/**
+ * Merges Swift bridging headers (`SWIFT_OBJC_BRIDGING_HEADER`), Rust FFI staticlib crates,
+ * unified Objective-C GNUstep 1.9 objects, and lifted binary XCFrameworks into prepared C-module inputs.
  */
 function mergeBridgingAndRustFfi(
   scan: ScannedSwiftUIProject,
@@ -4391,7 +4636,39 @@ function mergeBridgingAndRustFfi(
 ): PreparedCModules | undefined {
   const bridgingHeader = scan.bridgingHeaderPath ?? null;
   const rustCrates = scan.rustFfiCrates ?? [];
-  if (!bridgingHeader && rustCrates.length === 0) return existing;
+  const { workspaceRoot, cacheDir } = resolveProjectCacheDir(scan, options);
+  const resolvedTarget = resolveSwiftWasmTarget({
+    preferWasm64: options.preferWasm64,
+    swiftSdk: options.swiftSdk,
+    env: options.env,
+  });
+
+  // Attempt ARM64 -> Wasm lifting for local binary .xcframework dependencies when enabled (default true)
+  if (options.liftBinaryTargets !== false) {
+    const liftedOut = liftBinaryXcframeworkTargets(scan, cacheDir);
+    if (liftedOut.diagnostics.length > 0) {
+      scan.packageDiagnostics.push(...liftedOut.diagnostics);
+    }
+  }
+
+  // Attempt unified ObjC (`.m`/`.mm` + `ObjCRuntime/objc_runtime.c`) compilation when ObjC files exist
+  const objcOutcome = executeUnifiedNativeObjCPlan(scan, {
+    workspaceRoot,
+    cacheDir,
+    targetTriple: resolvedTarget.targetTriple,
+    swiftSdk: resolvedTarget.swiftSdk,
+    env: options.env,
+  });
+  if (objcOutcome?.fallbackReason) {
+    scan.packageDiagnostics.push({
+      code: 'PACKAGE_INTERFACE_ONLY',
+      severity: 'warning',
+      message: objcOutcome.fallbackReason,
+    });
+  }
+
+  const hasObjcLinks = Boolean(objcOutcome && objcOutcome.linkerArguments.length > 0);
+  if (!bridgingHeader && rustCrates.length === 0 && !hasObjcLinks) return existing;
 
   const alreadyBuilt = new Set((existing?.libraries ?? []).map((l) => l.name));
   const extraSwiftcFlags: string[] = [];
@@ -4412,10 +4689,16 @@ function mergeBridgingAndRustFfi(
     }
   }
 
+  if (hasObjcLinks && objcOutcome) {
+    extraLinkerArgs.push(...objcOutcome.linkerArguments);
+    extraKeyParts.push(`objc:${objcOutcome.plan.targetTriple}:${objcOutcome.compiledObjects.join(',')}`);
+  }
+
+  const rustTarget = resolvedTarget.targetTriple === 'wasm64-unknown-wasip1' ? 'wasm64-wasip1' : 'wasm32-wasip1';
   for (const crate of rustCrates) {
     if (alreadyBuilt.has(crate.libraryName)) continue;
     const built = buildRustFfiCrateToWasm(crate, {
-      target: 'wasm32-wasip1',
+      target: rustTarget,
       profile: 'release',
       preferPrebuilt: true,
     });
@@ -4714,7 +4997,12 @@ export function computeProjectSwiftWasmContentHash(
 } {
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, options.sharedCacheDir);
-  const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
+  const resolvedTarget = resolveSwiftWasmTarget({
+    preferWasm64: (options as BuildSwiftWasmOptions).preferWasm64,
+    swiftSdk: options.swiftSdk,
+    env: options.env,
+  });
+  const swiftSdk = resolvedTarget.swiftSdk;
   const { scan, cModules, sdkInfo: preparedSdkInfo } = runStepsSync(prepareProject(projectDir, options));
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const wasmOptMode = normalizeWasmOptMode(options.wasmOpt, options.env);
@@ -4804,7 +5092,13 @@ function planSwiftWasmBuild(
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, {
     sharedCacheDir: options.sharedCacheDir,
   });
-  const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
+  const resolvedTarget = resolveSwiftWasmTarget({
+    preferWasm64: options.preferWasm64,
+    swiftSdk: options.swiftSdk,
+    env: options.env,
+  });
+  const swiftSdk = resolvedTarget.swiftSdk;
+  const targetTriple = resolvedTarget.targetTriple;
 
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const wasmOptMode = normalizeWasmOptMode(options.wasmOpt, options.env);
@@ -5104,10 +5398,14 @@ function planSwiftWasmBuild(
   const locateBuiltWasm = (): string | null => {
     let newestPath: string | null = null;
     let newestMtime = -1;
-    for (const releaseDir of [
-      path.join(cacheDir, '.build', 'release'),
-      path.join(cacheDir, '.build', 'wasm32-unknown-wasip1', 'release'),
-    ]) {
+    const candidateDirs = Array.from(
+      new Set([
+        path.join(cacheDir, '.build', 'release'),
+        path.join(cacheDir, '.build', targetTriple, 'release'),
+        path.join(cacheDir, '.build', 'wasm32-unknown-wasip1', 'release'),
+      ])
+    );
+    for (const releaseDir of candidateDirs) {
       if (!fs.existsSync(releaseDir)) continue;
       const wasmFileName = fs
         .readdirSync(releaseDir)
@@ -5702,13 +6000,20 @@ function finalizeEmbeddedBuildResult(
   };
 }
 
-function locateEmbeddedBuiltWasm(embeddedCacheDir: string): string | null {
+function locateEmbeddedBuiltWasm(
+  embeddedCacheDir: string,
+  targetTriple: 'wasm32-unknown-wasip1' | 'wasm64-unknown-wasip1' = 'wasm32-unknown-wasip1'
+): string | null {
   let newestPath: string | null = null;
   let newestMtime = -1;
-  for (const releaseDir of [
-    path.join(embeddedCacheDir, '.build', 'release'),
-    path.join(embeddedCacheDir, '.build', 'wasm32-unknown-wasip1', 'release'),
-  ]) {
+  const candidateDirs = Array.from(
+    new Set([
+      path.join(embeddedCacheDir, '.build', 'release'),
+      path.join(embeddedCacheDir, '.build', targetTriple, 'release'),
+      path.join(embeddedCacheDir, '.build', 'wasm32-unknown-wasip1', 'release'),
+    ])
+  );
+  for (const releaseDir of candidateDirs) {
     if (!fs.existsSync(releaseDir)) continue;
     const wasmFile = fs
       .readdirSync(releaseDir)

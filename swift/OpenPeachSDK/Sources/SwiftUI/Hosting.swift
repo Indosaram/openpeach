@@ -716,6 +716,11 @@ internal final class _TransitionRenderSink {
 }
 
 @MainActor
+internal final class _SplitSidebarSelectionSink {
+    var selectionAdapter: _ListSelectionAdapter? = nil
+}
+
+@MainActor
 internal struct _OpenPeachRenderContext {
     let stateStore: _OpenPeachStateStore
     var environment: EnvironmentValues
@@ -763,6 +768,9 @@ internal struct _OpenPeachRenderContext {
     weak var hostingController: UIViewController? = nil
     weak var navigationSink: _NavigationMetadataSink?
     var navigationPathAdapter: _NavigationPathAdapter? = nil
+    weak var splitSidebarSelectionSink: _SplitSidebarSelectionSink? = nil
+    var listSelectionAdapter: _ListSelectionAdapter? = nil
+    var isCompactSplitDetail: Bool = false
     weak var sheetPresentationSink: _SheetPresentationSink? = nil
     var activeAnimation: Animation? = nil
     var isInitialRender: Bool = false
@@ -927,8 +935,10 @@ private func _shareRoom(
 internal func _bindDynamicProperties(
     of value: Any,
     context: _OpenPeachRenderContext,
-    keyPrefix: String? = nil
+    keyPrefix: String? = nil,
+    depth: Int = 0
 ) {
+    guard depth < 4 else { return }
     let mirror = Mirror(reflecting: value)
     let basePath = keyPrefix ?? context.structuralID.pathKey
     for (idx, child) in mirror.children.enumerated() {
@@ -942,7 +952,11 @@ internal func _bindDynamicProperties(
                 onInvalidate: context.onInvalidate
             )
         } else if child.value is any DynamicProperty {
-            _bindDynamicProperties(of: child.value, context: context, keyPrefix: childKey)
+            _bindDynamicProperties(of: child.value, context: context, keyPrefix: childKey, depth: depth + 1)
+        } else if label.hasPrefix("_"), Mirror(reflecting: child.value).displayStyle == .struct {
+            // Custom `@propertyWrapper` structs (such as `@DataStore`) may wrap `@State`/`@Environment`
+            // without explicitly declaring `DynamicProperty` conformance.
+            _bindDynamicProperties(of: child.value, context: context, keyPrefix: childKey, depth: depth + 1)
         }
     }
 }
@@ -3076,7 +3090,14 @@ private func _renderTableContainer<Content: View>(
 
 extension List: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        _renderTableContainer(content: content, isForm: false, pathKey: "List", context: context)
+        if let adapter = _selectionAdapter {
+            context.splitSidebarSelectionSink?.selectionAdapter = adapter
+        }
+        var listCtx = context
+        if let adapter = _selectionAdapter {
+            listCtx.listSelectionAdapter = adapter
+        }
+        return _renderTableContainer(content: content, isForm: false, pathKey: "List", context: listCtx)
     }
 }
 
@@ -3094,6 +3115,8 @@ internal final class _NavigationPathSyncState: UINavigationControllerDelegate {
     var isSyncingFromModel: Bool = false
     var presentedController: UIViewController? = nil
     var presentedItemID: AnyHashable? = nil
+    var splitDetailController: UIViewController? = nil
+    var onSplitDetailPopped: (@MainActor () -> Void)? = nil
     var onInteractivePop: (@MainActor (Int) -> Void)? = nil
 
     func navigationController(
@@ -3102,6 +3125,12 @@ internal final class _NavigationPathSyncState: UINavigationControllerDelegate {
         animated: Bool
     ) {
         guard !isSyncingFromModel else { return }
+        if let detailVC = splitDetailController,
+           !navigationController.viewControllers.contains(where: { $0 === detailVC }) {
+            splitDetailController = nil
+            onSplitDetailPopped?()
+            return
+        }
         let pushedCount = max(0, navigationController.viewControllers.count - 1)
         if pushedCount < syncedEntries.count {
             let removed = syncedEntries.count - pushedCount
@@ -3182,7 +3211,15 @@ private func _firstLabelText(in view: UIView) -> String? {
 
 extension NavigationStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        _renderNavigationContainer(
+        if context.isCompactSplitDetail {
+            // Collapse detail NavigationStack directly into the enclosing compact NavigationSplitView
+            // navigation controller so the back button to the sidebar and detail title share one bar.
+            var collapsed = context.child("NavigationStack")
+            collapsed.isCompactSplitDetail = false
+            collapsed.navigationPathAdapter = _pathAdapter
+            return _renderAnyView(root, context: collapsed)
+        }
+        return _renderNavigationContainer(
             rootView: root,
             pathKey: "NavigationStack",
             pathAdapter: _pathAdapter,
@@ -3206,12 +3243,22 @@ extension NavigationView: _OpenPeachPrimitiveRenderable {
 
 extension _OpenPeachNavigationSplitView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        if UIScreen.main.bounds.width < 600 {
+        let effectiveWidth = context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width
+        let isCompact: Bool
+        if let hsc = context.environment.horizontalSizeClass {
+            isCompact = (hsc == .compact)
+        } else {
+            isCompact = effectiveWidth < 600
+        }
+        if isCompact {
+            let detailBuilder: () -> AnyView = { [detail] in AnyView(detail) }
             return _renderNavigationContainer(
                 rootView: sidebar,
                 pathKey: "NavigationSplitView",
                 pathAdapter: nil,
                 semanticRole: OPCommitRole.navigationSplitView,
+                splitDetailBuilder: detailBuilder,
+                preferredCompactColumn: preferredCompactColumn,
                 context: context
             )
         } else {
@@ -3251,6 +3298,8 @@ private func _renderNavigationContainer<Root: View>(
     pathKey: String,
     pathAdapter: _NavigationPathAdapter?,
     semanticRole: UInt32 = OPCommitRole.navigationStack,
+    splitDetailBuilder: (() -> AnyView)? = nil,
+    preferredCompactColumn: Binding<NavigationSplitViewColumn>? = nil,
     context: _OpenPeachRenderContext
 ) -> _RenderedNode {
     let viewport = CGSize(
@@ -3273,12 +3322,14 @@ private func _renderNavigationContainer<Root: View>(
     nav.navigationBar.backgroundColor = .clear
     nav.navigationBar.separatorView.isHidden = true
 
-    if pathAdapter != nil {
+    if pathAdapter != nil || splitDetailBuilder != nil {
         nav.delegate = syncState
         let onInvalidate = context.onInvalidate
-        syncState.onInteractivePop = { removedCount in
-            pathAdapter?.removeLast(removedCount)
-            onInvalidate()
+        if pathAdapter != nil {
+            syncState.onInteractivePop = { removedCount in
+                pathAdapter?.removeLast(removedCount)
+                onInvalidate()
+            }
         }
     }
 
@@ -3291,6 +3342,7 @@ private func _renderNavigationContainer<Root: View>(
     }
 
     let sink = _NavigationMetadataSink()
+    let splitSelectionSink = splitDetailBuilder != nil ? _SplitSidebarSelectionSink() : nil
     let topSafe = context.isInPresentedSheet ? 0 : UIScreen.main.safeAreaInsets.top
     let estimatedBarH = UINavigationBar.largeTitleTotalHeight
     var innerCtx = context.child(pathKey, proposedSize: CGSize(width: viewport.width, height: max(0, viewport.height - topSafe - estimatedBarH)))
@@ -3299,6 +3351,7 @@ private func _renderNavigationContainer<Root: View>(
     innerCtx.navigationController = nav
     innerCtx.navigationSink = sink
     innerCtx.navigationPathAdapter = pathAdapter
+    innerCtx.splitSidebarSelectionSink = splitSelectionSink
 
     // The bar decides how high the page is, and the page says which bar it has; start from the last answer.
     if let height = context.stateStore.pageHeights[context.structuralPath] { innerCtx.proposedSize.height = height }
@@ -3452,6 +3505,50 @@ private func _renderNavigationContainer<Root: View>(
         }
     }
 
+    // Compact NavigationSplitView detail push:
+    // Push detail when preferredCompactColumn == .detail OR the sidebar's List(selection:)
+    // holds an active non-nil selection (e.g. Food Truck's `selection = Panel.truck`).
+    // Sidebars without a List(selection:) binding (e.g. Landmarks) keep showing the sidebar list.
+    if let splitDetailBuilder {
+        let wantsDetail: Bool
+        if let preferred = preferredCompactColumn?.wrappedValue {
+            wantsDetail = (preferred == .detail)
+        } else if let adapter = splitSelectionSink?.selectionAdapter {
+            wantsDetail = adapter.hasActiveSelection()
+        } else {
+            wantsDetail = false
+        }
+        let onInvalidate = context.onInvalidate
+        let selectionAdapter = splitSelectionSink?.selectionAdapter
+        syncState.onSplitDetailPopped = {
+            preferredCompactColumn?.wrappedValue = .sidebar
+            selectionAdapter?.setSelection(nil)
+            onInvalidate()
+        }
+        if wantsDetail {
+            if syncState.splitDetailController == nil {
+                let hostVC = UIHostingController(rootView: destination(0, splitDetailBuilder))
+                hostVC.hostingView._inheritedEnvironment = context.environment
+                hostVC.hostingView._isCompactSplitDetail = true
+                syncState.splitDetailController = hostVC
+                syncState.isSyncingFromModel = true
+                nav.pushViewController(hostVC, animated: false)
+                syncState.isSyncingFromModel = false
+                hostVC.hostingView.renderNow(flush: false)
+            } else if let shown = syncState.splitDetailController as? UIHostingController<AnyView> {
+                shown.hostingView._isCompactSplitDetail = true
+                refresh(shown, 0, splitDetailBuilder)
+            }
+        } else if let existingDetail = syncState.splitDetailController {
+            syncState.splitDetailController = nil
+            if nav.viewControllers.contains(where: { $0 === existingDetail }) {
+                syncState.isSyncingFromModel = true
+                nav.setViewControllers([rootVC], animated: false)
+                syncState.isSyncingFromModel = false
+            }
+        }
+    }
+
     let (container, reused) = context.reuseOrCreateView(as: _HostedNavContainerView.self) {
         _HostedNavContainerView(navController: nav, frame: CGRect(origin: .zero, size: viewport))
     }
@@ -3564,6 +3661,7 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
         let nav = context.navigationController
         let navSink = context.navigationSink
         let pathAdapter = context.navigationPathAdapter
+        let listSelectionAdapter = context.listSelectionAdapter
         let onInvalidate = context.onInvalidate
         let destBuilder = destination
         let linkValue = _value
@@ -3572,7 +3670,10 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
             MainActor.assumeIsolated {
                 if Destination.self == Never.self {
                     guard let linkValue else { return }
-                    if let pathAdapter {
+                    if let listSelectionAdapter {
+                        listSelectionAdapter.setSelection(linkValue)
+                        onInvalidate()
+                    } else if let pathAdapter {
                         pathAdapter.append(linkValue)
                         onInvalidate()
                     } else if let nav,
@@ -5086,6 +5187,98 @@ extension _OverlayModifierView: _OpenPeachPrimitiveRenderable {
     }
 }
 
+@MainActor
+internal func _attachBiDiLocaleSemantics(
+    to layer: CALayer,
+    layoutDirection: LayoutDirection?,
+    localeIdentifier: String?
+) {
+    guard layoutDirection != nil || (localeIdentifier != nil && !localeIdentifier!.isEmpty) else { return }
+    var sem = layer.semantics ?? OPCommitSemantics(role: OPCommitRole.none)
+    var baseTarget = ""
+    var existingDir: String? = nil
+    var existingLoc: String? = nil
+    if let existing = sem.actionTarget {
+        if let idx = existing.firstIndex(of: "\u{001F}") {
+            baseTarget = String(existing[..<idx])
+            let metaPart = String(existing[existing.index(after: idx)...])
+            for token in metaPart.split(separator: ";") {
+                if token.hasPrefix("dir=") {
+                    existingDir = String(token.dropFirst(4))
+                } else if token.hasPrefix("loc=") {
+                    existingLoc = String(token.dropFirst(4))
+                }
+            }
+        } else {
+            baseTarget = existing
+        }
+    }
+    let resolvedDir = layoutDirection.map { $0 == .rightToLeft ? "rtl" : "ltr" } ?? existingDir
+    let resolvedLoc = (localeIdentifier != nil && !localeIdentifier!.isEmpty) ? localeIdentifier : existingLoc
+    var parts: [String] = []
+    if let d = resolvedDir { parts.append("dir=\(d)") }
+    if let l = resolvedLoc { parts.append("loc=\(l)") }
+    guard !parts.isEmpty else { return }
+    sem.actionTarget = baseTarget + "\u{001F}\(parts.joined(separator: ";"))"
+    layer.semantics = sem
+}
+
+public struct _OpenPeachLayerSemanticsModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let role: UInt32
+    public let textValue: String?
+    public let title: String?
+    public let actionTarget: String?
+
+    public init(
+        content: Content,
+        role: UInt32 = OPCommitRole.none,
+        textValue: String? = nil,
+        title: String? = nil,
+        actionTarget: String? = nil
+    ) {
+        self.content = content
+        self.role = role
+        self.textValue = textValue
+        self.title = title
+        self.actionTarget = actionTarget
+    }
+
+    public var body: Never { fatalError("_OpenPeachLayerSemanticsModifierView is a primitive view") }
+}
+
+public extension View {
+    /// Attaches OpenPeach commit semantics directly to the view's backing `CALayer`.
+    func _openpeachLayerSemantics(
+        role: UInt32 = 0,
+        textValue: String? = nil,
+        title: String? = nil,
+        actionTarget: String? = nil
+    ) -> _OpenPeachLayerSemanticsModifierView<Self> {
+        _OpenPeachLayerSemanticsModifierView(
+            content: self,
+            role: role,
+            textValue: textValue,
+            title: title,
+            actionTarget: actionTarget
+        )
+    }
+}
+
+extension _OpenPeachLayerSemanticsModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let node = _renderAnyView(content, context: context.child("layerSemantics"))
+        node.view.layer.semantics = OPCommitSemantics(
+            role: role,
+            textValue: textValue,
+            title: title,
+            actionTarget: actionTarget
+        )
+        return node
+    }
+}
+
 extension _ContextModifierView: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
     /// A modifier on a group applies to each child, which the container still lays out itself.
     @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
@@ -5093,6 +5286,17 @@ extension _ContextModifierView: _OpenPeachMultiChildRenderable, _OpenPeachPrimit
         mutateContext(&next)
         let children = _flattenNodes(content, context: next)
         if let first = children.first { recordScrollTarget(first, context: context) }
+        let dirChanged = next.environment.layoutDirection != context.environment.layoutDirection
+        let locChanged = next.environment.locale.identifier != context.environment.locale.identifier
+        if dirChanged || locChanged {
+            for child in children {
+                _attachBiDiLocaleSemantics(
+                    to: child.view.layer,
+                    layoutDirection: dirChanged ? next.environment.layoutDirection : nil,
+                    localeIdentifier: locChanged ? next.environment.locale.identifier : nil
+                )
+            }
+        }
         return children
     }
 
@@ -5105,6 +5309,15 @@ extension _ContextModifierView: _OpenPeachMultiChildRenderable, _OpenPeachPrimit
         mutateContext(&next)
         let node = _renderAnyView(content, context: next)
         recordScrollTarget(node, context: context)
+        let dirChanged = next.environment.layoutDirection != context.environment.layoutDirection
+        let locChanged = next.environment.locale.identifier != context.environment.locale.identifier
+        if dirChanged || locChanged {
+            _attachBiDiLocaleSemantics(
+                to: node.view.layer,
+                layoutDirection: dirChanged ? next.environment.layoutDirection : nil,
+                localeIdentifier: locChanged ? next.environment.locale.identifier : nil
+            )
+        }
         return node
     }
 }
@@ -6572,6 +6785,7 @@ open class _UIHostingView<Content: View>: UIView {
     internal let _reconciler = _ViewReconciler()
     internal weak var _hostingController: UIViewController?
     internal var _inheritedEnvironment: EnvironmentValues? = nil
+    internal var _isCompactSplitDetail: Bool = false
     private var _needsRender: Bool = true
     private var _needsFullRender: Bool = true
     private var _dirtyObservationIDs: Set<StructuralID> = []
@@ -6579,6 +6793,11 @@ open class _UIHostingView<Content: View>: UIView {
     private var _pendingAnimation: Animation?
     private var _hasPendingAnimation: Bool = false
     private var _preferredColorScheme: ColorScheme?
+    private var _isRendering: Bool = false
+    private var _wasSelfInvalidatedDuringRender: Bool = false
+    private var _consecutiveSelfInvalidations: Int = 0
+    public var maxConsecutiveRenderPassesPerTick: Int = 64
+    public private(set) var didTripRenderBudgetGuard: Bool = false
     nonisolated(unsafe) private var _keyboardObservers: [NSObjectProtocol] = []
     public private(set) var renderCount: Int = 0
     public private(set) var lastReconciliationMetrics = _ReconciliationMetrics()
@@ -6633,6 +6852,12 @@ open class _UIHostingView<Content: View>: UIView {
             _pendingAnimation = _OpenPeachAnimationTransactionStack.shared.currentAnimation
             _hasPendingAnimation = true
         }
+        if _isRendering {
+            _wasSelfInvalidatedDuringRender = true
+        } else {
+            _consecutiveSelfInvalidations = 0
+            didTripRenderBudgetGuard = false
+        }
         _needsFullRender = true
         _needsRender = true
         setNeedsLayout()
@@ -6642,6 +6867,12 @@ open class _UIHostingView<Content: View>: UIView {
         if _OpenPeachAnimationTransactionStack.shared.isActive {
             _pendingAnimation = _OpenPeachAnimationTransactionStack.shared.currentAnimation
             _hasPendingAnimation = true
+        }
+        if _isRendering {
+            _wasSelfInvalidatedDuringRender = true
+        } else {
+            _consecutiveSelfInvalidations = 0
+            didTripRenderBudgetGuard = false
         }
         _dirtyObservationIDs.insert(id)
         _needsRender = true
@@ -6668,8 +6899,12 @@ open class _UIHostingView<Content: View>: UIView {
 
     open override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        // `colorScheme` in the environment comes from these traits.
-        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+        // `colorScheme`, size classes, and `UITraitBridgedEnvironmentKey` values come from these traits.
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle
+            || previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass
+            || previousTraitCollection?.verticalSizeClass != traitCollection.verticalSizeClass
+            || previousTraitCollection?.userInterfaceIdiom != traitCollection.userInterfaceIdiom
+        {
             _invalidateTree()
         }
     }
@@ -6722,7 +6957,27 @@ open class _UIHostingView<Content: View>: UIView {
     ) -> _OpenPeachRenderContext {
         var env = _inheritedEnvironment ?? EnvironmentValues()
         if _inheritedEnvironment == nil {
-            env.colorScheme = traitCollection.userInterfaceStyle == .dark ? .dark : .light
+            let effectiveWidth = proposedSize.width > 0 ? proposedSize.width : UIScreen.main.bounds.width
+            let derivedHorizontal: UserInterfaceSizeClass = effectiveWidth < 600 ? .compact : .regular
+            let derivedVertical: UserInterfaceSizeClass = traitCollection.verticalSizeClass == .compact ? .compact : .regular
+            let resolvedTraits = UITraitCollection(traitsFrom: [
+                UIScreen.main.traitCollection,
+                traitCollection,
+                UITraitCollection(horizontalSizeClass: derivedHorizontal == .compact ? .compact : .regular),
+                UITraitCollection(verticalSizeClass: derivedVertical == .compact ? .compact : .regular),
+            ])
+            env._traitCollection = resolvedTraits
+            env.colorScheme = resolvedTraits.userInterfaceStyle == .dark ? .dark : .light
+            env.horizontalSizeClass = derivedHorizontal
+            env.verticalSizeClass = derivedVertical
+            env.displayScale = UIScreen.main.scale
+            let procEnv = ProcessInfo.processInfo.environment
+            if procEnv["OPENPEACH_LAYOUT_DIRECTION"]?.lowercased() == "rtl" {
+                env.layoutDirection = .rightToLeft
+            }
+            if let loc = procEnv["OPENPEACH_LOCALE"], !loc.isEmpty {
+                env.locale = Locale(identifier: loc)
+            }
         }
         return _OpenPeachRenderContext(
             stateStore: _stateStore,
@@ -6744,6 +6999,7 @@ open class _UIHostingView<Content: View>: UIView {
             dirtyObservationIDs: dirtyObservationIDs,
             navigationController: _hostingController?.navigationController,
             navigationSink: sink,
+            isCompactSplitDetail: _isCompactSplitDetail,
             activeAnimation: activeAnimation,
             isInitialRender: isInitialRender,
             transitionSink: transitionSink,
@@ -6754,6 +7010,30 @@ open class _UIHostingView<Content: View>: UIView {
     }
 
     private func _renderTree() {
+        // Re-entrancy guard: never synchronously recurse into _renderTree().
+        if _isRendering {
+            _wasSelfInvalidatedDuringRender = true
+            _needsRender = true
+            return
+        }
+        // Bounded self-invalidation guard so runaway @Observable/lifecycle loops cannot hang a tick.
+        if _wasSelfInvalidatedDuringRender {
+            _consecutiveSelfInvalidations += 1
+            if _consecutiveSelfInvalidations >= max(1, maxConsecutiveRenderPassesPerTick) {
+                didTripRenderBudgetGuard = true
+                _needsRender = false
+                _needsFullRender = false
+                _dirtyObservationIDs.removeAll(keepingCapacity: true)
+                return
+            }
+        } else {
+            _consecutiveSelfInvalidations = 0
+        }
+
+        _isRendering = true
+        _wasSelfInvalidatedDuringRender = false
+        defer { _isRendering = false }
+
         _needsRender = false
         let pendingDirtyIDs = _dirtyObservationIDs
         let isFull = _needsFullRender || pendingDirtyIDs.isEmpty || renderCount == 0
@@ -6889,6 +7169,15 @@ open class _UIHostingView<Content: View>: UIView {
         _setFrameIfChanged(node.view, to: CGRect(origin: origin, size: node.size))
         _reconcileSubviews(of: self, desired: [node.view] + sheetViews, preserve: exitingViewIDs)
         node.view.layoutIfNeeded()
+        if context.environment.layoutDirection == .rightToLeft
+            || !(ProcessInfo.processInfo.environment["OPENPEACH_LOCALE"] ?? "").isEmpty
+        {
+            _attachBiDiLocaleSemantics(
+                to: self.layer,
+                layoutDirection: context.environment.layoutDirection == .rightToLeft ? .rightToLeft : nil,
+                localeIdentifier: ProcessInfo.processInfo.environment["OPENPEACH_LOCALE"]
+            )
+        }
         _reconcileMatchedGeometry(
             sink: matchedGeometrySink,
             store: _stateStore,
@@ -6952,7 +7241,7 @@ open class UIHostingController<Content: View>: UIViewController {
         self.hostingView._hostingController = self
     }
 
-    public override init() {
+    public required init() {
         fatalError("UIHostingController requires init(rootView:)")
     }
 

@@ -30,6 +30,11 @@ export interface CModuleTransport {
    * worker returns after the worker's callbacks, as it does in one process.
    */
   exchange(frame: Uint8Array<ArrayBuffer>): Uint8Array;
+  /**
+   * Non-blocking async exchange path (preferred on browser main thread or async hosts so the
+   * UI thread is never stalled by synchronous XHR).
+   */
+  exchangeAsync?(frame: Uint8Array<ArrayBuffer>): Promise<Uint8Array>;
   /** Delivers the frames of the library's other threads in order. */
   listen(onFrame: (frame: Uint8Array) => void, onEnd: (reason: string) => void): void;
 }
@@ -41,6 +46,32 @@ export interface CModuleBridgeOptions {
   exports: () => WebAssembly.Exports;
   /** Runs after a callback from one of the library's threads reached the app. */
   onPosted: () => void;
+  /** Maximum number of live 1-byte opaque handle slots before LRU eviction frees stale handles (default 4096). */
+  maxHandles?: number;
+}
+
+export interface CModuleHandleController {
+  releaseAppHandle(handle: number): boolean;
+  releaseLibraryPointer(pointer: bigint): boolean;
+  releaseAllHandles(): number;
+  readonly activeHandleCount: number;
+}
+
+const handleControllers = new WeakMap<object, CModuleHandleController>();
+
+/** Releases a previously allocated Wasm opaque handle back to the app's `free()` allocator. */
+export function releaseCModuleAppHandle(imports: object, handle: number): boolean {
+  return handleControllers.get(imports)?.releaseAppHandle(handle) ?? false;
+}
+
+/** Releases all Wasm opaque handles and cached strings owned by a C module bridge instance. */
+export function releaseAllCModuleHandles(imports: object): number {
+  return handleControllers.get(imports)?.releaseAllHandles() ?? 0;
+}
+
+/** Returns the current live count of Wasm opaque handles held by a C module bridge instance. */
+export function getCModuleAppHandleCount(imports: object): number {
+  return handleControllers.get(imports)?.activeHandleCount ?? 0;
 }
 
 type WasmScalar = number | bigint;
@@ -48,6 +79,7 @@ type WasmScalar = number | bigint;
 export function createCModuleImports(options: CModuleBridgeOptions): Record<string, (...args: WasmScalar[]) => WasmScalar | undefined> {
   const { transport } = options;
   const module = options.interface;
+  const maxHandles = Math.max(1, Math.floor(options.maxHandles ?? 4096));
   const memory = (): ArrayBuffer => (options.exports().memory as WebAssembly.Memory).buffer;
   const bytesAt = (pointer: number, count: number): Uint8Array => new Uint8Array(memory(), pointer, count);
   const allocate = (count: number): number => {
@@ -56,20 +88,63 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
     if (pointer === 0) throw new Error(`The app has no memory left for ${count} bytes from its C library`);
     return pointer;
   };
-  const release = (pointer: number): void => (options.exports().free as (pointer: number) => void)(pointer);
+  const release = (pointer: number): void => {
+    if (pointer !== 0) (options.exports().free as (count: number) => void)(pointer);
+  };
 
   // The numbers the host gives out for pointers have 64 bits, so the app gets an address of its own
   // for each: never null, and never the address of anything else.
+  // Maintain LRU order + explicit release / bounded cleanup so 1-byte malloc handles never leak unboundedly.
   const appHandles = new Map<bigint, number>();
   const libraryHandles = new Map<number, bigint>();
+  const releaseAppHandle = (handle: number): boolean => {
+    if (handle === 0) return false;
+    const pointer = libraryHandles.get(handle);
+    if (pointer === undefined) return false;
+    libraryHandles.delete(handle);
+    if (appHandles.get(pointer) === handle) {
+      appHandles.delete(pointer);
+    }
+    release(handle);
+    return true;
+  };
+  const releaseLibraryPointer = (pointer: bigint): boolean => {
+    const handle = appHandles.get(pointer);
+    if (handle === undefined) return false;
+    return releaseAppHandle(handle);
+  };
+  const releaseAllHandles = (): number => {
+    let freed = 0;
+    for (const handle of Array.from(libraryHandles.keys())) {
+      if (releaseAppHandle(handle)) freed += 1;
+    }
+    for (const copy of Array.from(returnedTexts.keys())) {
+      returnedTexts.delete(copy);
+      release(copy);
+    }
+    appTexts.clear();
+    return freed;
+  };
   const toAppHandle = (pointer: bigint): number => {
     if (pointer === 0n) return 0;
     let handle = appHandles.get(pointer);
-    if (handle === undefined) {
-      handle = allocate(1);
+    if (handle !== undefined) {
+      // Refresh LRU recency
+      appHandles.delete(pointer);
       appHandles.set(pointer, handle);
-      libraryHandles.set(handle, pointer);
+      return handle;
     }
+    if (appHandles.size >= maxHandles) {
+      const oldest = appHandles.entries().next().value as [bigint, number] | undefined;
+      if (oldest) {
+        appHandles.delete(oldest[0]);
+        libraryHandles.delete(oldest[1]);
+        release(oldest[1]);
+      }
+    }
+    handle = allocate(1);
+    appHandles.set(pointer, handle);
+    libraryHandles.set(handle, pointer);
     return handle;
   };
 
@@ -234,10 +309,20 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
       // It may have arrived with an answer, in the middle of a call that the app has to finish first.
       queueMicrotask(options.onPosted);
     },
-    (reason) => console.error(`[openpeach] The app's C library stopped: ${reason}`)
+    (reason) => {
+      try {
+        releaseAllHandles();
+      } catch {
+        // Ignore cleanup failures if Wasm instance is already torn down.
+      }
+      console.error(`[openpeach] The app's C library stopped: ${reason}`);
+    }
   );
 
-  return Object.fromEntries(
+  const isDestructorFn = (name: string): boolean =>
+    /(?:^|_)(?:free|destroy|close|release|dispose|delete|shutdown|unref)$/i.test(name);
+
+  const importsObj: Record<string, (...args: WasmScalar[]) => WasmScalar | undefined> = Object.fromEntries(
     module.functions.map((fn, index) => [
       fn.name,
       (...args: WasmScalar[]): WasmScalar | undefined => {
@@ -261,12 +346,25 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
           } else if (value.kind === 'array' && value.writable) {
             const written = answer.data();
             if (written) bytesAt(pointer, written.length).set(written);
+          } else if (value.kind === 'handle' && pointer !== 0 && isDestructorFn(fn.name)) {
+            releaseAppHandle(pointer);
           }
         });
         return result;
       },
     ])
   );
+
+  handleControllers.set(importsObj, {
+    releaseAppHandle,
+    releaseLibraryPointer,
+    releaseAllHandles,
+    get activeHandleCount() {
+      return libraryHandles.size;
+    },
+  });
+
+  return importsObj;
 }
 
 /** First frame of the `open` answer, as JSON. */
@@ -283,15 +381,46 @@ export interface CModuleLaunch {
 /** The launch this page is running. */
 let pageLaunch: AbortController | null = null;
 
+export interface OpenCModuleTransportOptions {
+  /**
+   * Controls how `exchange()` operates:
+   * - `'auto'` (default): uses worker-safe `workerBridge` if supplied; otherwise allows sync XHR
+   *   inside Workers or fallback main-thread while always exposing non-blocking `exchangeAsync()`.
+   * - `'async'`: forbids synchronous XHR in `exchange()` and directs callers to `exchangeAsync()`
+   *   (or a Worker `workerBridge`), avoiding main-thread blocking.
+   * - `'sync'`: legacy synchronous XHR exchange.
+   */
+  mode?: 'auto' | 'sync' | 'async';
+  /** Optional Worker/SharedArrayBuffer synchronous bridge so sync calls never block the UI thread. */
+  workerBridge?: {
+    exchange(frame: Uint8Array<ArrayBuffer>, heardCount: number): Uint8Array;
+  };
+  /** Custom `fetch` implementation (for tests or Node/Worker shims). */
+  fetchFn?: typeof fetch;
+}
+
+function isRunningInWebWorker(): boolean {
+  return (
+    typeof globalThis !== 'undefined' &&
+    typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope === 'function' &&
+    globalThis instanceof ((globalThis as unknown as { WorkerGlobalScope: new () => unknown }).WorkerGlobalScope)
+  );
+}
+
 /**
  * Launches the library through the dev server that served the page. The launch lasts as long as the
  * page's connection to it. A page runs one app, so starting it again, as a hot reload does, ends the
  * launch before.
  */
-export async function openCModuleTransport(endpoint: string = C_MODULE_ENDPOINT): Promise<CModuleTransport> {
+export async function openCModuleTransport(
+  endpoint: string = C_MODULE_ENDPOINT,
+  options: OpenCModuleTransportOptions = {}
+): Promise<CModuleTransport> {
+  const fetchImpl = options.fetchFn ?? fetch;
+  const mode = options.mode ?? 'auto';
   pageLaunch?.abort();
   const { signal } = (pageLaunch = new AbortController());
-  const response = await fetch(`${endpoint}/open`, { method: 'POST', signal });
+  const response = await fetchImpl(`${endpoint}/open`, { method: 'POST', signal });
   if (!response.ok || !response.body) {
     throw new Error(
       `This app calls a C library that runs next to OpenPeach's dev server, which answered ${response.status}: ${await response.text()}`
@@ -313,13 +442,55 @@ export async function openCModuleTransport(endpoint: string = C_MODULE_ENDPOINT)
     ? await openEventSocket(`${endpoint}/events?${query}`, signal, heard)
     : { ended: streamEnd.then(() => ITS_PROCESS_ENDED) };
 
+  const parseExchangePayload = (bytes: Uint8Array): Uint8Array => {
+    const frames: Uint8Array[] = [];
+    createFrameSplitter((each) => frames.push(each))(bytes);
+    const answer = frames.pop()!;
+    heard.add(heard.count, frames);
+    return answer;
+  };
+
+  let warnedMainThreadSyncXhr = false;
+
   return {
     homeDirectory,
-    exchange(frame) {
+    async exchangeAsync(frame) {
       let sent: Uint8Array<ArrayBuffer> | null = frame;
       for (;;) {
-        // A C function returns to its caller, so this has to block. Only XMLHttpRequest can, and a
-        // blocking one hands bytes over as text only: this charset keeps each in its low 8 bits.
+        const res = await fetchImpl(`${endpoint}/exchange?${query}&heard=${heard.count}`, {
+          method: 'POST',
+          body: sent,
+          signal,
+        });
+        if (res.status === STILL_RUNNING) {
+          sent = null;
+          continue;
+        }
+        if (res.status !== 200) {
+          throw new Error(`The app's C library stopped: ${await res.text()}`);
+        }
+        return parseExchangePayload(new Uint8Array(await res.arrayBuffer()));
+      }
+    },
+    exchange(frame) {
+      if (options.workerBridge) {
+        return parseExchangePayload(options.workerBridge.exchange(frame, heard.count));
+      }
+      if (mode === 'async') {
+        throw new Error(
+          'Synchronous C module exchange is disabled in async mode to avoid blocking the main thread; use exchangeAsync() or run inside a Web Worker with workerBridge.'
+        );
+      }
+      if (!isRunningInWebWorker() && typeof XMLHttpRequest !== 'undefined' && !warnedMainThreadSyncXhr) {
+        warnedMainThreadSyncXhr = true;
+        console.warn(
+          '[openpeach] C module bridge fell back to synchronous XMLHttpRequest on the main thread; run the Wasm app in a Web Worker or use exchangeAsync() for non-blocking I/O.'
+        );
+      }
+      let sent: Uint8Array<ArrayBuffer> | null = frame;
+      for (;;) {
+        // Inside a Web Worker, synchronous XHR does not block the UI thread; on main thread it
+        // serves only as a compatibility fallback when no Worker/SAB bridge is attached.
         const request = new XMLHttpRequest();
         request.open('POST', `${endpoint}/exchange?${query}&heard=${heard.count}`, false);
         request.overrideMimeType('text/plain; charset=x-user-defined');
@@ -329,13 +500,9 @@ export async function openCModuleTransport(endpoint: string = C_MODULE_ENDPOINT)
           continue;
         }
         if (request.status !== 200) throw new Error(`The app's C library stopped: ${request.responseText}`);
-        const frames: Uint8Array[] = [];
-        createFrameSplitter((each) => frames.push(each))(
+        return parseExchangePayload(
           Uint8Array.from(request.responseText, (char) => char.charCodeAt(0) & 0xff)
         );
-        const answer = frames.pop()!;
-        heard.add(heard.count, frames);
-        return answer;
       }
     },
     listen(onFrame, onEnd) {

@@ -124,6 +124,10 @@ import {
   type NativeCompositorStats,
 } from './compositor-ffi.ts';
 import { SceneCommitApplier } from './scene-commit.ts';
+import {
+  render3DSceneDescriptorToRgba,
+  type Scene3DRenderDescriptor,
+} from './scene3d-bridge.ts';
 
 export { parseColorRGBA };
 
@@ -142,6 +146,10 @@ export interface SkiaRenderOptions {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
   theme?: Partial<ThemeEnvironment>;
+  /** BiDi layout direction override (`'ltr'` default, or `'rtl'`). */
+  layoutDirection?: 'ltr' | 'rtl';
+  /** BCP-47 locale override passed into SkParagraph shaping (e.g. `'ar-SA'`, `'ja-JP'`). */
+  locale?: string;
   showHitboxes?: boolean;
   showDamage?: boolean;
   damageRects?: DamageRect[];
@@ -374,7 +382,11 @@ function mapFontWeight(ck: CanvasKit, weight: string | number | undefined): Embi
   return ck.FontWeight.Normal;
 }
 
-function mapTextAlign(ck: CanvasKit, align: NodeStyle['textAlign']): EmbindEnumEntity {
+function mapTextAlign(
+  ck: CanvasKit,
+  align: NodeStyle['textAlign'],
+  isRtl = false
+): EmbindEnumEntity {
   switch (align) {
     case 'center':
       return ck.TextAlign.Center;
@@ -387,8 +399,9 @@ function mapTextAlign(ck: CanvasKit, align: NodeStyle['textAlign']): EmbindEnumE
     case 'end':
       return ck.TextAlign.End;
     case 'left':
-    default:
       return ck.TextAlign.Left;
+    default:
+      return isRtl ? ck.TextAlign.Start : ck.TextAlign.Left;
   }
 }
 
@@ -517,6 +530,14 @@ function buildSkiaParagraph(
       ? [{ name: 'tnum', value: 1 }]
       : undefined;
 
+  const rawLayoutDir = (style as Record<string, unknown>).layoutDirection;
+  const isRtl = rawLayoutDir === 'rtl';
+  const locale =
+    typeof (style as Record<string, unknown>).locale === 'string' &&
+    ((style as Record<string, unknown>).locale as string).trim().length > 0
+      ? ((style as Record<string, unknown>).locale as string).trim()
+      : undefined;
+
   const textStyle = {
     color: toSkiaColor(ck, colorOverride ?? style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]),
     fontFamilies: families,
@@ -530,12 +551,19 @@ function buildSkiaParagraph(
       { axis: 'opsz', value: fontSize },
     ],
     fontFeatures: baseFontFeatures,
+    ...(locale ? { locale } : {}),
     heightMultiplier,
     halfLeading: heightMultiplier !== undefined,
   };
+  const textDirection = ck.TextDirection
+    ? isRtl
+      ? ck.TextDirection.RTL
+      : ck.TextDirection.LTR
+    : undefined;
   const paraStyle = new ck.ParagraphStyle({
     applyRoundingHack: false,
-    textAlign: mapTextAlign(ck, style.textAlign),
+    textAlign: mapTextAlign(ck, style.textAlign, isRtl),
+    ...(textDirection !== undefined ? { textDirection } : {}),
     maxLines: typeof style.maxLines === 'number' && style.maxLines > 0 ? style.maxLines : undefined,
     ellipsis: typeof style.ellipsis === 'string' ? style.ellipsis : style.maxLines ? '…' : undefined,
     textStyle: textStyle as Record<string, unknown>,
@@ -593,6 +621,7 @@ function buildSkiaParagraph(
           { axis: 'opsz', value: runSize },
         ],
         fontFeatures: runFontFeatures,
+        ...(locale ? { locale } : {}),
         heightMultiplier,
         halfLeading: heightMultiplier !== undefined,
       };
@@ -2231,6 +2260,125 @@ function drawFillOrGradient(
   }
 }
 
+function drawScene3DDescriptor(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  node: LayoutNode,
+  style: NodeStyle,
+  renderScale: number
+): boolean {
+  const rawDesc =
+    (node as Record<string, unknown>).scene3dDescriptor ??
+    (node.props as Record<string, unknown> | undefined)?.scene3dDescriptor ??
+    node.semantics?.scene3dDescriptor;
+  if (!rawDesc || typeof rawDesc !== 'object' || w <= 0 || h <= 0) return false;
+  const desc = rawDesc as Partial<Scene3DRenderDescriptor>;
+  const targetW = Math.max(1, Math.min(2048, Math.round(w * Math.max(1, renderScale))));
+  const targetH = Math.max(1, Math.min(2048, Math.round(h * Math.max(1, renderScale))));
+  let img: SkImage | null = null;
+  let paint: Paint | null = null;
+  try {
+    const rendered = render3DSceneDescriptorToRgba({
+      ...desc,
+      width: targetW,
+      height: targetH,
+    } as Scene3DRenderDescriptor);
+    img = ck.MakeImage(
+      {
+        width: rendered.width,
+        height: rendered.height,
+        colorType: ck.ColorType.RGBA_8888,
+        alphaType: ck.AlphaType.Unpremul,
+        colorSpace: ck.ColorSpace.SRGB,
+      },
+      rendered.rgba,
+      rendered.width * 4
+    );
+    if (!img) return false;
+    paint = new ck.Paint();
+    paint.setAntiAlias(true);
+    canvas.save();
+    clipRoundedOrRect(ck, canvas, 0, 0, w, h, radius, style.cornerCurve, style.maskedCorners);
+    const srcRect = ck.LTRBRect(0, 0, rendered.width, rendered.height);
+    const dstRect = ck.LTRBRect(0, 0, w, h);
+    if (typeof (canvas as unknown as Record<string, unknown>).drawImageRectOptions === 'function') {
+      (canvas as unknown as {
+        drawImageRectOptions: (
+          i: SkImage,
+          s: Float32Array,
+          d: Float32Array,
+          f: EmbindEnumEntity,
+          m: EmbindEnumEntity,
+          p: Paint
+        ) => void;
+      }).drawImageRectOptions(img, srcRect, dstRect, ck.FilterMode.Linear, ck.MipmapMode.None, paint);
+    } else {
+      canvas.drawImageRect(img, srcRect, dstRect, paint);
+    }
+    canvas.restore();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    paint?.delete();
+    img?.delete();
+  }
+}
+
+function drawMapAnnotationsOverlay(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  node: LayoutNode
+): void {
+  const region = (node as Record<string, unknown>).mapRegion ?? node.semantics?.mapRegion;
+  const annotations = (node as Record<string, unknown>).mapAnnotations ?? node.semantics?.mapAnnotations;
+  if (!region || typeof region !== 'object' || !Array.isArray(annotations) || annotations.length === 0) {
+    return;
+  }
+  const r = region as { latitude?: number; longitude?: number; latitudeDelta?: number; longitudeDelta?: number };
+  if (
+    typeof r.latitude !== 'number' ||
+    typeof r.longitude !== 'number' ||
+    typeof r.latitudeDelta !== 'number' ||
+    typeof r.longitudeDelta !== 'number' ||
+    r.latitudeDelta <= 0 ||
+    r.longitudeDelta <= 0
+  ) {
+    return;
+  }
+  const pinFill = new ck.Paint();
+  const pinStroke = new ck.Paint();
+  try {
+    pinFill.setAntiAlias(true);
+    pinFill.setStyle(ck.PaintStyle.Fill);
+    pinFill.setColor(ck.Color4f(0.92, 0.22, 0.2, 1));
+    pinStroke.setAntiAlias(true);
+    pinStroke.setStyle(ck.PaintStyle.Stroke);
+    pinStroke.setStrokeWidth(2);
+    pinStroke.setColor(ck.Color4f(1, 1, 1, 1));
+    for (const item of annotations) {
+      if (!item || typeof item !== 'object') continue;
+      const a = item as { latitude?: number; longitude?: number };
+      if (typeof a.latitude !== 'number' || typeof a.longitude !== 'number') continue;
+      const nx = 0.5 + (a.longitude - r.longitude) / r.longitudeDelta;
+      const ny = 0.5 - (a.latitude - r.latitude) / r.latitudeDelta;
+      if (nx < -0.05 || nx > 1.05 || ny < -0.05 || ny > 1.05) continue;
+      const px = nx * w;
+      const py = ny * h;
+      canvas.drawCircle(px, py, 7, pinFill);
+      canvas.drawCircle(px, py, 7, pinStroke);
+    }
+  } finally {
+    pinStroke.delete();
+    pinFill.delete();
+  }
+}
+
 function drawRasterImage(
   ck: CanvasKit,
   canvas: Canvas,
@@ -3057,8 +3205,11 @@ function drawSvgPath(
   style: NodeStyle,
   provider: TypefaceFontProvider | null = null
 ): void {
-  const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
-  const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const rawPadLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const rawPadRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const isRtlText = (style as Record<string, unknown>).layoutDirection === 'rtl';
+  const padLeft = isRtlText ? rawPadRight : rawPadLeft;
+  const padRight = isRtlText ? rawPadLeft : rawPadRight;
   const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
   const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
   const innerW = Math.max(1, w - padLeft - padRight);
@@ -3414,8 +3565,11 @@ function drawNodeText(
   const isFocusedInput = node.type === 'TextInput' && Boolean(node.focused);
   if (!display && !isFocusedInput) return;
 
-  const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
-  const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const rawPadLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const rawPadRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const isRtlText = (style as Record<string, unknown>).layoutDirection === 'rtl';
+  const padLeft = isRtlText ? rawPadRight : rawPadLeft;
+  const padRight = isRtlText ? rawPadLeft : rawPadRight;
   const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
   const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
   const innerW = Math.max(1, w - padLeft - padRight);
@@ -4276,7 +4430,9 @@ function paintNode(
   telemetry: SkiaPaintTelemetry,
   activeTheme?: ThemeEnvironment,
   parentMatrix: AffineMatrix2D | null = null,
-  vibrancyMode: Vibrancy | null = null
+  vibrancyMode: Vibrancy | null = null,
+  inheritedLayoutDirection: 'ltr' | 'rtl' = 'ltr',
+  inheritedLocale?: string
 ): void {
   if (!node) return;
   const r = node.presentationRect ?? node.modelRect;
@@ -4302,7 +4458,21 @@ function paintNode(
   if (opacity <= 0.001) return;
 
   const nodeTheme = node.theme ?? activeTheme;
-  const style = resolveNodeStyleForTheme(node, node.style ?? {}, nodeTheme);
+  const baseStyle = resolveNodeStyleForTheme(node, node.style ?? {}, nodeTheme);
+  const rawDir = (baseStyle as Record<string, unknown>).layoutDirection ?? node.semantics?.layoutDirection;
+  const effectiveLayoutDirection: 'ltr' | 'rtl' =
+    rawDir === 'rtl' ? 'rtl' : rawDir === 'ltr' ? 'ltr' : inheritedLayoutDirection;
+  const rawLoc = (baseStyle as Record<string, unknown>).locale ?? node.semantics?.locale;
+  const effectiveLocale: string | undefined =
+    typeof rawLoc === 'string' && rawLoc.trim().length > 0 ? rawLoc.trim() : inheritedLocale;
+  const style: NodeStyle =
+    effectiveLayoutDirection === 'rtl' || effectiveLocale !== undefined
+      ? {
+          ...baseStyle,
+          layoutDirection: effectiveLayoutDirection,
+          ...(effectiveLocale !== undefined ? { locale: effectiveLocale } : {}),
+        }
+      : baseStyle;
   if (style.hidden === true) return;
   const hasTransform3d = Array.isArray(style.transform3d) && style.transform3d.length === 16;
   const hasSublayerTransform =
@@ -4446,8 +4616,12 @@ function paintNode(
         drawFocusRing(ck, canvas, r.width, r.height, radius, style);
       }
 
-      // 3. Raster image content (if any)
-      drawRasterImage(ck, canvas, r.width, r.height, radius, node, style, options.imageCache);
+      // 3. Raster image content or 3D scene descriptor rasterization (if any)
+      const drew3D = drawScene3DDescriptor(ck, canvas, r.width, r.height, radius, node, style, options.scale ?? 3);
+      if (!drew3D) {
+        drawRasterImage(ck, canvas, r.width, r.height, radius, node, style, options.imageCache);
+        drawMapAnnotationsOverlay(ck, canvas, r.width, r.height, node);
+      }
 
       // 4. VectorDrawList or legacy SVG vector / SF Symbol path (if any)
       const clipSelfContent = style.overflow === 'hidden' || style.overflow === 'scroll';
@@ -4510,10 +4684,49 @@ function paintNode(
         childVibrancy = null;
       }
 
+      const mirrorRtlRow =
+        effectiveLayoutDirection === 'rtl' &&
+        (style.flexDirection === 'row' || node.semantics?.role === 12 /* OP_ROLE.HSTACK */);
+
       const paintChildrenWithSiblingVibrancy = (clipRect: ClipBounds) => {
         let activeVibrancy = childVibrancy;
         for (const child of paintOrder) {
-          paintNode(ck, canvas, provider, child, options, clipRect, telemetry, nodeTheme, childMatrix, activeVibrancy);
+          if (mirrorRtlRow && child.modelRect) {
+            const cr = child.presentationRect ?? child.modelRect;
+            const mirroredDx = r.x + r.width - (cr.x - r.x) - cr.width - cr.x;
+            canvas.save();
+            canvas.translate(mirroredDx, 0);
+            paintNode(
+              ck,
+              canvas,
+              provider,
+              child,
+              options,
+              clipRect,
+              telemetry,
+              nodeTheme,
+              childMatrix,
+              activeVibrancy,
+              effectiveLayoutDirection,
+              effectiveLocale
+            );
+            canvas.restore();
+          } else {
+            paintNode(
+              ck,
+              canvas,
+              provider,
+              child,
+              options,
+              clipRect,
+              telemetry,
+              nodeTheme,
+              childMatrix,
+              activeVibrancy,
+              effectiveLayoutDirection,
+              effectiveLocale
+            );
+          }
           let bgCandidate: LayoutNode | null = child;
           let childGlass = normalizeGlassConfig(child);
           while (!childGlass && bgCandidate?.children && bgCandidate.children.length === 1) {
@@ -4713,9 +4926,34 @@ export async function renderSceneWithSkia(
     const rootClip: ClipBounds = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
     surfaceSize = { width: pixelWidth, height: pixelHeight };
 
+    const rootDir: 'ltr' | 'rtl' =
+      options.layoutDirection === 'rtl' ||
+      (root.style as Record<string, unknown> | undefined)?.layoutDirection === 'rtl' ||
+      root.semantics?.layoutDirection === 'rtl'
+        ? 'rtl'
+        : 'ltr';
+    const rootLocale =
+      options.locale ??
+      (typeof (root.style as Record<string, unknown> | undefined)?.locale === 'string'
+        ? ((root.style as Record<string, unknown>).locale as string)
+        : root.semantics?.locale);
+
     canvas.save();
     canvas.scale(scale, scale);
-    paintNode(ck, canvas, fontProvider, root, options, rootClip, telemetry, activeTheme);
+    paintNode(
+      ck,
+      canvas,
+      fontProvider,
+      root,
+      options,
+      rootClip,
+      telemetry,
+      activeTheme,
+      null,
+      null,
+      rootDir,
+      rootLocale
+    );
     if (options.showDamage && options.damageRects) {
       drawDamageOverlay(ck, canvas, options.damageRects);
     }

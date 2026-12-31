@@ -825,12 +825,174 @@ function normalizeHostViewName(type: string, props?: Record<string, unknown>): s
   }
 }
 
+const TAILWIND_COLORS: Readonly<Record<string, string>> = {
+  white: '#FFFFFF',
+  black: '#000000',
+  transparent: 'transparent',
+  'gray-50': '#F9FAFB', 'gray-100': '#F3F4F6', 'gray-200': '#E5E7EB', 'gray-300': '#D1D5DB',
+  'gray-400': '#9CA3AF', 'gray-500': '#6B7280', 'gray-600': '#4B5563', 'gray-700': '#374151',
+  'gray-800': '#1F2937', 'gray-900': '#111827',
+  'neutral-50': '#FAFAFA', 'neutral-100': '#F5F5F5', 'neutral-200': '#E5E5E5', 'neutral-300': '#D4D4D4',
+  'neutral-400': '#A3A3A3', 'neutral-500': '#737373', 'neutral-600': '#525252', 'neutral-700': '#404040',
+  'neutral-800': '#262626', 'neutral-900': '#171717',
+  'slate-100': '#F1F5F9', 'slate-200': '#E2E8F0', 'slate-500': '#64748B', 'slate-600': '#475569',
+  'slate-700': '#334155', 'slate-800': '#1E293B', 'slate-900': '#0F172A',
+  'red-500': '#EF4444', 'red-600': '#DC2626', 'blue-500': '#3B82F6', 'blue-600': '#2563EB',
+  'green-500': '#22C55E', 'green-600': '#16A34A', 'orange-500': '#F97316', 'purple-600': '#9333EA',
+  'primary-500': '#000000', 'primary-600': '#000000', 'charcoal-900': '#121212', 'charcoal-950': '#0D0D0D',
+};
+
+const TAILWIND_FONT_SIZES: Readonly<Record<string, { fontSize: number; lineHeight: number }>> = {
+  xs: { fontSize: 12, lineHeight: 16 },
+  sm: { fontSize: 14, lineHeight: 20 },
+  base: { fontSize: 16, lineHeight: 24 },
+  lg: { fontSize: 18, lineHeight: 28 },
+  xl: { fontSize: 20, lineHeight: 28 },
+  '2xl': { fontSize: 24, lineHeight: 32 },
+  '3xl': { fontSize: 30, lineHeight: 36 },
+  '4xl': { fontSize: 36, lineHeight: 40 },
+  '5xl': { fontSize: 48, lineHeight: 52 },
+  '6xl': { fontSize: 60, lineHeight: 64 },
+};
+
+function parseTailwindSpacing(token: string): number | string | undefined {
+  if (token === 'full') return '100%';
+  if (token === 'auto') return 'auto';
+  if (token === 'px') return 1;
+  if (token === '0.5') return 2;
+  if (token === '1.5') return 6;
+  if (token === '2.5') return 10;
+  if (token === '3.5') return 14;
+  const arb = /^\[(-?\d+(?:\.\d+)?)(px|%)?\]$/.exec(token);
+  if (arb) return arb[2] === '%' ? `${arb[1]}%` : Number(arb[1]);
+  const n = Number(token);
+  if (Number.isFinite(n)) return n * 4;
+  return undefined;
+}
+
+function resolveTailwindClassName(className: string): Record<string, unknown> {
+  const s: Record<string, unknown> = {};
+  for (const rawTok of className.trim().split(/\s+/)) {
+    if (!rawTok) continue;
+    // Skip dark:/hover:/active:/focus:/sm:/md:/lg:/android:/web: variant prefixes (keep ios:)
+    if (rawTok.includes(':')) {
+      if (rawTok.startsWith('ios:')) {
+        Object.assign(s, resolveTailwindClassName(rawTok.slice(4)));
+      }
+      continue;
+    }
+    const tok = rawTok;
+    if (tok === 'flex') { s.display = 'flex'; continue; }
+    if (tok === 'hidden') { s.display = 'none'; continue; }
+    if (tok === 'flex-1') { s.flex = 1; continue; }
+    if (tok === 'flex-row') { s.flexDirection = 'row'; continue; }
+    if (tok === 'flex-col') { s.flexDirection = 'column'; continue; }
+    if (tok === 'flex-wrap') { s.flexWrap = 'wrap'; continue; }
+    if (tok === 'grow') { s.flexGrow = 1; continue; }
+    if (tok === 'shrink-0') { s.flexShrink = 0; continue; }
+    if (tok === 'items-start') { s.alignItems = 'flex-start'; continue; }
+    if (tok === 'items-center') { s.alignItems = 'center'; continue; }
+    if (tok === 'items-end') { s.alignItems = 'flex-end'; continue; }
+    if (tok === 'items-stretch') { s.alignItems = 'stretch'; continue; }
+    if (tok === 'self-center') { s.alignSelf = 'center'; continue; }
+    if (tok === 'self-start') { s.alignSelf = 'flex-start'; continue; }
+    if (tok === 'self-end') { s.alignSelf = 'flex-end'; continue; }
+    if (tok === 'justify-start') { s.justifyContent = 'flex-start'; continue; }
+    if (tok === 'justify-center') { s.justifyContent = 'center'; continue; }
+    if (tok === 'justify-end') { s.justifyContent = 'flex-end'; continue; }
+    if (tok === 'justify-between') { s.justifyContent = 'space-between'; continue; }
+    if (tok === 'justify-around') { s.justifyContent = 'space-around'; continue; }
+    if (tok === 'absolute') { s.position = 'absolute'; continue; }
+    if (tok === 'relative') { s.position = 'relative'; continue; }
+    if (tok === 'inset-0') { s.position = 'absolute'; s.top = 0; s.right = 0; s.bottom = 0; s.left = 0; continue; }
+    if (tok === 'overflow-hidden') { s.overflow = 'hidden'; continue; }
+    if (tok === 'text-center') { s.textAlign = 'center'; continue; }
+    if (tok === 'text-left') { s.textAlign = 'left'; continue; }
+    if (tok === 'text-right') { s.textAlign = 'right'; continue; }
+    if (tok === 'font-thin') { s.fontWeight = '100'; continue; }
+    if (tok === 'font-light') { s.fontWeight = '300'; continue; }
+    if (tok === 'font-normal') { s.fontWeight = '400'; continue; }
+    if (tok === 'font-medium') { s.fontWeight = '500'; continue; }
+    if (tok === 'font-semibold') { s.fontWeight = '600'; continue; }
+    if (tok === 'font-bold') { s.fontWeight = '700'; continue; }
+    if (tok === 'font-extrabold') { s.fontWeight = '800'; continue; }
+    if (tok === 'rounded') { s.borderRadius = 4; continue; }
+    if (tok === 'rounded-sm') { s.borderRadius = 2; continue; }
+    if (tok === 'rounded-md') { s.borderRadius = 6; continue; }
+    if (tok === 'rounded-lg') { s.borderRadius = 8; continue; }
+    if (tok === 'rounded-xl') { s.borderRadius = 12; continue; }
+    if (tok === 'rounded-2xl') { s.borderRadius = 16; continue; }
+    if (tok === 'rounded-3xl') { s.borderRadius = 24; continue; }
+    if (tok === 'rounded-full') { s.borderRadius = 9999; continue; }
+    if (tok === 'border') { s.borderWidth = 1; continue; }
+    const mSp = /^(p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|w|h|min-w|min-h|max-w|max-h|gap|gap-x|gap-y|top|bottom|left|right)-(.+)$/.exec(tok);
+    if (mSp) {
+      const val = parseTailwindSpacing(mSp[2]!);
+      if (val !== undefined) {
+        const propMap: Record<string, string> = {
+          p: 'padding', px: 'paddingHorizontal', py: 'paddingVertical',
+          pt: 'paddingTop', pb: 'paddingBottom', pl: 'paddingLeft', pr: 'paddingRight',
+          m: 'margin', mx: 'marginHorizontal', my: 'marginVertical',
+          mt: 'marginTop', mb: 'marginBottom', ml: 'marginLeft', mr: 'marginRight',
+          w: 'width', h: 'height', 'min-w': 'minWidth', 'min-h': 'minHeight',
+          'max-w': 'maxWidth', 'max-h': 'maxHeight', gap: 'gap', 'gap-x': 'columnGap', 'gap-y': 'rowGap',
+          top: 'top', bottom: 'bottom', left: 'left', right: 'right',
+        };
+        const mapped = propMap[mSp[1]!];
+        if (mapped) s[mapped] = val;
+      }
+      continue;
+    }
+    if (tok.startsWith('text-')) {
+      const rest = tok.slice(5);
+      if (TAILWIND_FONT_SIZES[rest]) {
+        s.fontSize = TAILWIND_FONT_SIZES[rest]!.fontSize;
+        s.lineHeight = TAILWIND_FONT_SIZES[rest]!.lineHeight;
+      } else if (TAILWIND_COLORS[rest]) {
+        s.color = TAILWIND_COLORS[rest];
+      } else {
+        const hex = /^\[(#[0-9a-fA-F]{3,8})\]$/.exec(rest);
+        if (hex) s.color = hex[1];
+      }
+      continue;
+    }
+    if (tok.startsWith('bg-')) {
+      const rest = tok.slice(3);
+      if (TAILWIND_COLORS[rest]) {
+        s.backgroundColor = TAILWIND_COLORS[rest];
+      } else {
+        const hex = /^\[(#[0-9a-fA-F]{3,8})\]$/.exec(rest);
+        if (hex) s.backgroundColor = hex[1];
+      }
+      continue;
+    }
+    if (tok.startsWith('border-')) {
+      const rest = tok.slice(7);
+      if (TAILWIND_COLORS[rest]) {
+        s.borderColor = TAILWIND_COLORS[rest];
+      } else if (/^\d+$/.test(rest)) {
+        s.borderWidth = Number(rest);
+      }
+      continue;
+    }
+    if (tok.startsWith('opacity-')) {
+      const n = Number(tok.slice(8));
+      if (Number.isFinite(n)) s.opacity = n / 100;
+    }
+  }
+  return s;
+}
+
 function normalizeHostProps(
   type: string,
   rawProps: Record<string, unknown> | null | undefined,
 ): Record<string, unknown> {
   if (!rawProps) return {};
   const out: Record<string, unknown> = {};
+  const twStyle =
+    typeof rawProps.className === 'string' && rawProps.className.trim().length > 0
+      ? resolveTailwindClassName(rawProps.className)
+      : null;
   for (const [key, value] of Object.entries(rawProps)) {
     if (key === 'children') {
       // Preserve primitive string/number children only if needed; React text instances handle them too
@@ -852,7 +1014,7 @@ function normalizeHostProps(
       const flattened = StyleSheet.flatten(
         resolvedValue as Parameters<typeof StyleSheet.flatten>[0],
       );
-      const s = (flattened ? { ...flattened } : {}) as Record<string, unknown>;
+      const s = { ...(twStyle ?? {}), ...(flattened ? { ...flattened } : {}) } as Record<string, unknown>;
       if (s.position === 'absolute') {
         if (s.left === 0 && s.right === 0 && s.width === undefined) {
           s.width = '100%';
@@ -870,6 +1032,9 @@ function normalizeHostProps(
       continue;
     }
     out[key] = value;
+  }
+  if (twStyle && !out.style) {
+    out.style = { ...twStyle };
   }
 
   // Apply TouchableOpacity disabled/active opacity semantics

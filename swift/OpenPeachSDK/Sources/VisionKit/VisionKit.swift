@@ -124,6 +124,17 @@ open class DataScannerViewController: UIViewController {
         super.init()
     }
 
+    public required init() {
+        self.recognizedDataTypes = []
+        self.qualityLevel = .balanced
+        self.recognizesMultipleItems = false
+        self.isHighFrameRateTrackingEnabled = true
+        self.isPinchToZoomEnabled = true
+        self.isGuidanceEnabled = true
+        self.isHighlightingEnabled = false
+        super.init()
+    }
+
     open override func loadView() {
         super.loadView()
         view.backgroundColor = .clear

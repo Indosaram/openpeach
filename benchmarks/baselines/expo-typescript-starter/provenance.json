@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "appId": "expo-typescript-starter",
+  "baselinePng": "benchmarks/baselines/expo-typescript-starter/initial.png",
+  "sha256": "a21f3bd274b7d43c68d0f5d44fc7b1d57d81292c05d818d233a1b1e2461f5820",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-16T09:34:00.000Z",
+  "verifiedAt": "2026-12-31T09:55:21.279Z",
+  "source": {
+    "repoUrl": "https://github.com/expo/typescript-starter-example",
+    "commitSha": "9a5a998050464d97af7f5159452233753e3f9406",
+    "appDir": "external-apps/expo-typescript-starter",
+    "modified": false
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2"
+    },
+    "appearance": "light",
+    "statusBarOverride": "9:41 wifi=3 cellular=4 battery=100%",
+    "command": "xcrun simctl io <udid> screenshot --type=png (visually audited genuine iOS 27.2 Simulator capture)"
+  }
+}

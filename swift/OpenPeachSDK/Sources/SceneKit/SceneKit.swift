@@ -273,9 +273,38 @@ public final class SCNScene: @unchecked Sendable {
 }
 
 public final class SCNView: UIView {
-    public var scene: SCNScene?
+    public var scene: SCNScene? {
+        didSet { _syncScene3DSemantics() }
+    }
     public var allowsCameraControl: Bool = false
     public var autoenablesDefaultLighting: Bool = true
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        _syncScene3DSemantics()
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        _syncScene3DSemantics()
+    }
+
+    public func openpeachRenderDescriptor() -> String? {
+        guard let scene else { return nil }
+        let w = bounds.width > 1 ? Int(bounds.width.rounded()) : 320
+        let h = bounds.height > 1 ? Int(bounds.height.rounded()) : 240
+        return scene.openpeachRenderDescriptor(width: w, height: h)
+    }
+
+    private func _syncScene3DSemantics() {
+        guard let desc = openpeachRenderDescriptor() else { return }
+        _openpeachSetLayerSemantics(
+            role: 0,
+            textValue: desc,
+            title: "SceneKit",
+            actionTarget: "openpeach:scene3d"
+        )
+    }
 }
 
 public struct SceneView: View {
@@ -285,7 +314,12 @@ public struct SceneView: View {
         let count = scene?.rootNode.childNodes.count ?? 0
         ZStack {
             Color(red: 0.08, green: 0.09, blue: 0.12)
-            Text("SceneKit (\(count) nodes)").font(.caption).foregroundColor(.secondary)
         }
+        ._openpeachLayerSemantics(
+            role: 0,
+            textValue: scene?.openpeachRenderDescriptor(),
+            title: "SceneKit (\(count) nodes)",
+            actionTarget: "openpeach:scene3d"
+        )
     }
 }

@@ -797,4 +797,22 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         animations()
         CATransaction.commit()
     }
+
+    // MARK: - OpenPeach Semantics Bridge
+
+    /// Attaches OpenPeach commit semantics metadata to this view's backing `CALayer`
+    /// so higher-level frameworks (e.g. `MapKit`, `SceneKit`) do not need to import `QuartzCore` directly.
+    public func _openpeachSetLayerSemantics(
+        role: UInt32 = OPCommitRole.none,
+        textValue: String? = nil,
+        title: String? = nil,
+        actionTarget: String? = nil
+    ) {
+        layer.semantics = OPCommitSemantics(
+            role: role,
+            textValue: textValue,
+            title: title,
+            actionTarget: actionTarget
+        )
+    }
 }

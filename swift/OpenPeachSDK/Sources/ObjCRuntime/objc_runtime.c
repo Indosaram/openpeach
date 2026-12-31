@@ -632,11 +632,83 @@ static struct objc_slot *op_alloc_slot(Class owner, Class cachedFor, const char 
     return slot;
 }
 
-IMP objc_msg_lookup(id receiver, SEL op) {
-    if (!receiver || !receiver->isa || !op) return (IMP)op_nil_imp;
+static int g_resolve_depth = 0;
+static int g_forward_depth = 0;
+
+static bool op_is_forwarding_meta_sel(SEL op) {
+    const char *name = sel_getName(op);
+    if (!name) return false;
+    return strcmp(name, "resolveInstanceMethod:") == 0 ||
+           strcmp(name, "resolveClassMethod:") == 0 ||
+           strcmp(name, "forwardingTargetForSelector:") == 0;
+}
+
+static struct objc_method *op_resolve_and_forward(id *io_receiver, SEL op, Class *out_owner) {
+    if (!io_receiver || !(*io_receiver) || !(*io_receiver)->isa || !op) {
+        return NULL;
+    }
+    id receiver = *io_receiver;
     Class cls = receiver->isa;
     op_ensure_initialized(cls);
-    struct objc_method *m = op_lookup_method_chain(cls, op, NULL);
+
+    struct objc_method *m = op_lookup_method_chain(cls, op, out_owner);
+    if (m && m->imp) return m;
+
+    if (op_is_forwarding_meta_sel(op)) {
+        return NULL;
+    }
+
+    /* Step 1: Dynamic Method Resolution (`resolveInstanceMethod:` / `resolveClassMethod:`) */
+    if (g_resolve_depth < 4) {
+        g_resolve_depth++;
+        bool resolved = false;
+        if (cls->info & OP_CLS_META) {
+            SEL sel_resolve_cls = sel_registerName("resolveClassMethod:");
+            struct objc_method *rm = op_lookup_method_chain(cls, sel_resolve_cls, NULL);
+            if (rm && rm->imp) {
+                typedef BOOL (*resolve_fn_t)(id, SEL, SEL);
+                resolved = ((resolve_fn_t)(void *)rm->imp)(receiver, sel_resolve_cls, op) != NO;
+            }
+        } else if (cls->isa) {
+            SEL sel_resolve_inst = sel_registerName("resolveInstanceMethod:");
+            struct objc_method *rm = op_lookup_method_chain(cls->isa, sel_resolve_inst, NULL);
+            if (rm && rm->imp) {
+                typedef BOOL (*resolve_fn_t)(id, SEL, SEL);
+                resolved = ((resolve_fn_t)(void *)rm->imp)((id)cls, sel_resolve_inst, op) != NO;
+            }
+        }
+        g_resolve_depth--;
+        if (resolved) {
+            m = op_lookup_method_chain(cls, op, out_owner);
+            if (m && m->imp) return m;
+        }
+    }
+
+    /* Step 2: Fast Forwarding (`forwardingTargetForSelector:`) */
+    if (g_forward_depth < 4) {
+        SEL sel_fwd = sel_registerName("forwardingTargetForSelector:");
+        struct objc_method *fm = op_lookup_method_chain(cls, sel_fwd, NULL);
+        if (fm && fm->imp) {
+            g_forward_depth++;
+            typedef id (*fwd_fn_t)(id, SEL, SEL);
+            id target = ((fwd_fn_t)(void *)fm->imp)(receiver, sel_fwd, op);
+            if (target && target != receiver && target->isa) {
+                *io_receiver = target;
+                struct objc_method *tm = op_resolve_and_forward(io_receiver, op, out_owner);
+                g_forward_depth--;
+                return tm;
+            }
+            g_forward_depth--;
+        }
+    }
+
+    return NULL;
+}
+
+IMP objc_msg_lookup(id receiver, SEL op) {
+    if (!receiver || !receiver->isa || !op) return (IMP)op_nil_imp;
+    id resolved_receiver = receiver;
+    struct objc_method *m = op_resolve_and_forward(&resolved_receiver, op, NULL);
     return (m && m->imp) ? m->imp : (IMP)op_nil_imp;
 }
 
@@ -654,14 +726,12 @@ struct objc_slot *objc_msg_lookup_sender(id *receiver, SEL op, id sender) {
     if (!receiver || !(*receiver) || !(*receiver)->isa || !op) {
         return &g_nil_slot;
     }
-    Class cls = (*receiver)->isa;
-    op_ensure_initialized(cls);
     Class owner = Nil;
-    struct objc_method *m = op_lookup_method_chain(cls, op, &owner);
+    struct objc_method *m = op_resolve_and_forward(receiver, op, &owner);
     if (!m || !m->imp) {
         return &g_nil_slot;
     }
-    return op_alloc_slot(owner, cls, m->types, m->imp);
+    return op_alloc_slot(owner, (*receiver)->isa, m->types, m->imp);
 }
 
 struct objc_slot *objc_slot_lookup_super(struct objc_super *super_ctx, SEL op) {
@@ -678,61 +748,61 @@ struct objc_slot *objc_slot_lookup_super(struct objc_super *super_ctx, SEL op) {
     return op_alloc_slot(owner, start_cls, m->types, m->imp);
 }
 
-/* Nil-safe typed dispatch helpers */
+/* Nil-safe typed dispatch helpers (support resolveInstanceMethod: & forwardingTargetForSelector:) */
 void op_objc_send_void(id receiver, SEL op) {
     if (!receiver) return;
-    IMP imp = objc_msg_lookup(receiver, op);
-    if (imp == (IMP)op_nil_imp) return;
+    struct objc_method *m = op_resolve_and_forward(&receiver, op, NULL);
+    if (!m || !m->imp || m->imp == (IMP)op_nil_imp) return;
     typedef void (*fn_t)(id, SEL);
-    ((fn_t)(void *)imp)(receiver, op);
+    ((fn_t)(void *)m->imp)(receiver, op);
 }
 
 id op_objc_send_id(id receiver, SEL op) {
     if (!receiver) return nil;
-    IMP imp = objc_msg_lookup(receiver, op);
-    if (imp == (IMP)op_nil_imp) return nil;
+    struct objc_method *m = op_resolve_and_forward(&receiver, op, NULL);
+    if (!m || !m->imp || m->imp == (IMP)op_nil_imp) return nil;
     typedef id (*fn_t)(id, SEL);
-    return ((fn_t)(void *)imp)(receiver, op);
+    return ((fn_t)(void *)m->imp)(receiver, op);
 }
 
 id op_objc_send_id_id(id receiver, SEL op, id arg0) {
     if (!receiver) return nil;
-    IMP imp = objc_msg_lookup(receiver, op);
-    if (imp == (IMP)op_nil_imp) return nil;
+    struct objc_method *m = op_resolve_and_forward(&receiver, op, NULL);
+    if (!m || !m->imp || m->imp == (IMP)op_nil_imp) return nil;
     typedef id (*fn_t)(id, SEL, id);
-    return ((fn_t)(void *)imp)(receiver, op, arg0);
+    return ((fn_t)(void *)m->imp)(receiver, op, arg0);
 }
 
 void op_objc_send_void_id(id receiver, SEL op, id arg0) {
     if (!receiver) return;
-    IMP imp = objc_msg_lookup(receiver, op);
-    if (imp == (IMP)op_nil_imp) return;
+    struct objc_method *m = op_resolve_and_forward(&receiver, op, NULL);
+    if (!m || !m->imp || m->imp == (IMP)op_nil_imp) return;
     typedef void (*fn_t)(id, SEL, id);
-    ((fn_t)(void *)imp)(receiver, op, arg0);
+    ((fn_t)(void *)m->imp)(receiver, op, arg0);
 }
 
 int32_t op_objc_send_i32(id receiver, SEL op) {
     if (!receiver) return 0;
-    IMP imp = objc_msg_lookup(receiver, op);
-    if (imp == (IMP)op_nil_imp) return 0;
+    struct objc_method *m = op_resolve_and_forward(&receiver, op, NULL);
+    if (!m || !m->imp || m->imp == (IMP)op_nil_imp) return 0;
     typedef int32_t (*fn_t)(id, SEL);
-    return ((fn_t)(void *)imp)(receiver, op);
+    return ((fn_t)(void *)m->imp)(receiver, op);
 }
 
 double op_objc_send_f64(id receiver, SEL op) {
     if (!receiver) return 0.0;
-    IMP imp = objc_msg_lookup(receiver, op);
-    if (imp == (IMP)op_nil_imp) return 0.0;
+    struct objc_method *m = op_resolve_and_forward(&receiver, op, NULL);
+    if (!m || !m->imp || m->imp == (IMP)op_nil_imp) return 0.0;
     typedef double (*fn_t)(id, SEL);
-    return ((fn_t)(void *)imp)(receiver, op);
+    return ((fn_t)(void *)m->imp)(receiver, op);
 }
 
 void op_objc_send_void_4f64(id receiver, SEL op, double a, double b, double c, double d) {
     if (!receiver) return;
-    IMP imp = objc_msg_lookup(receiver, op);
-    if (imp == (IMP)op_nil_imp) return;
+    struct objc_method *m = op_resolve_and_forward(&receiver, op, NULL);
+    if (!m || !m->imp || m->imp == (IMP)op_nil_imp) return;
     typedef void (*fn_t)(id, SEL, double, double, double, double);
-    ((fn_t)(void *)imp)(receiver, op, a, b, c, d);
+    ((fn_t)(void *)m->imp)(receiver, op, a, b, c, d);
 }
 
 /* ============================================================================
@@ -1194,26 +1264,111 @@ void _Block_release(const void *arg) {
 enum {
     OP_BLOCK_FIELD_IS_OBJECT = 3,
     OP_BLOCK_FIELD_IS_BLOCK  = 7,
-    OP_BLOCK_FIELD_IS_BYREF  = 8
+    OP_BLOCK_FIELD_IS_BYREF  = 8,
+    OP_BLOCK_FIELD_IS_WEAK   = 16,
+    OP_BLOCK_BYREF_CALLER    = 128,
+    OP_BLOCK_BYREF_HAS_COPY_DISPOSE = (1 << 25),
+    OP_BLOCK_BYREF_NEEDS_FREE       = (1 << 24),
+    OP_BLOCK_BYREF_REFCOUNT_MASK    = 0x0000ffff
 };
 
+struct op_block_byref {
+    void *isa;
+    struct op_block_byref *forwarding;
+    int flags;
+    unsigned int size;
+};
+
+struct op_block_byref_2 {
+    void (*byref_keep)(struct op_block_byref *dst, struct op_block_byref *src);
+    void (*byref_dispose)(struct op_block_byref *src);
+};
+
+static void *op_block_byref_copy(const void *arg) {
+    if (!arg) return NULL;
+    struct op_block_byref *src = (struct op_block_byref *)arg;
+    /* Already migrated to the heap (either directly or via forwarding pointer). */
+    if (src->forwarding && (src->forwarding->flags & OP_BLOCK_BYREF_NEEDS_FREE)) {
+        struct op_block_byref *existing = src->forwarding;
+        existing->flags += 2;
+        return existing;
+    }
+    if (src->flags & OP_BLOCK_BYREF_NEEDS_FREE) {
+        src->flags += 2;
+        return src;
+    }
+    size_t sz = (src->size >= sizeof(struct op_block_byref))
+        ? (size_t)src->size
+        : sizeof(struct op_block_byref);
+    struct op_block_byref *copy = (struct op_block_byref *)malloc(sz);
+    if (!copy) return src;
+    memcpy(copy, src, sz);
+    copy->isa = NULL;
+    copy->forwarding = copy;
+    /* Initial refcount = 4: 2 for the stack frame's scope-exit dispose + 2 for this heap copy. */
+    copy->flags = (src->flags & ~OP_BLOCK_BYREF_REFCOUNT_MASK) | OP_BLOCK_BYREF_NEEDS_FREE | 4;
+    src->forwarding = copy;
+    if (src->flags & OP_BLOCK_BYREF_HAS_COPY_DISPOSE) {
+        struct op_block_byref_2 *byref2 = (struct op_block_byref_2 *)(copy + 1);
+        if (byref2->byref_keep) {
+            byref2->byref_keep(copy, src);
+        }
+    }
+    return copy;
+}
+
+static void op_block_byref_release(const void *arg) {
+    if (!arg) return;
+    struct op_block_byref *byref = (struct op_block_byref *)arg;
+    if (byref->forwarding) {
+        byref = byref->forwarding;
+    }
+    if (!(byref->flags & OP_BLOCK_BYREF_NEEDS_FREE)) {
+        /* Still stack-resident, never promoted to heap. */
+        return;
+    }
+    int rc = byref->flags & OP_BLOCK_BYREF_REFCOUNT_MASK;
+    if (rc > 2) {
+        byref->flags -= 2;
+        return;
+    }
+    if (byref->flags & OP_BLOCK_BYREF_HAS_COPY_DISPOSE) {
+        struct op_block_byref_2 *byref2 = (struct op_block_byref_2 *)(byref + 1);
+        if (byref2->byref_dispose) {
+            byref2->byref_dispose(byref);
+        }
+    }
+    free(byref);
+}
+
 void _Block_object_assign(void *destArg, const void *object, const int flags) {
-    int kind = flags & 0x1f;
+    if (!destArg) return;
+    int kind = flags & 0x0f;
     if (kind == OP_BLOCK_FIELD_IS_OBJECT) {
-        *(id *)destArg = objc_retain((id)object);
+        if (flags & OP_BLOCK_FIELD_IS_WEAK) {
+            objc_initWeak((id *)destArg, (id)object);
+        } else {
+            *(id *)destArg = objc_retain((id)object);
+        }
     } else if (kind == OP_BLOCK_FIELD_IS_BLOCK) {
         *(void **)destArg = _Block_copy(object);
+    } else if (kind == OP_BLOCK_FIELD_IS_BYREF) {
+        *(void **)destArg = op_block_byref_copy(object);
     } else {
         *(const void **)destArg = object;
     }
 }
 
 void _Block_object_dispose(const void *object, const int flags) {
-    int kind = flags & 0x1f;
+    int kind = flags & 0x0f;
     if (kind == OP_BLOCK_FIELD_IS_OBJECT) {
-        objc_release((id)object);
+        if (!(flags & OP_BLOCK_FIELD_IS_WEAK)) {
+            objc_release((id)object);
+        }
     } else if (kind == OP_BLOCK_FIELD_IS_BLOCK) {
         _Block_release(object);
+    } else if (kind == OP_BLOCK_FIELD_IS_BYREF) {
+        op_block_byref_release(object);
     }
 }
 
@@ -1246,8 +1401,11 @@ id objc_constructInstance(Class cls, void *bytes) {
     return obj;
 }
 
+static void op_kvo_cleanup_for_object(id obj);
+
 void *objc_destructInstance(id obj) {
     if (!obj) return NULL;
+    op_kvo_cleanup_for_object(obj);
     op_weak_zero_all_for_target(obj);
     objc_removeAssociatedObjects(obj);
     op_rc_remove(obj);
@@ -1815,4 +1973,122 @@ void *op_objc_get_swift_peer(id obj) {
     Ivar iv = class_getInstanceVariable(obj->isa, "_swift");
     if (!iv) return NULL;
     return *(void **)((uint8_t *)obj + iv->offset);
+}
+
+/* ============================================================================
+ * 11. Key-Value Observing (KVO)
+ * ============================================================================ */
+
+typedef struct op_kvo_entry {
+    id object;
+    id observer;
+    char *keypath;
+    op_objc_kvo_callback_t callback;
+    void *context;
+    struct op_kvo_entry *next;
+} op_kvo_entry_t;
+
+static op_kvo_entry_t *g_kvo_entries = NULL;
+
+static void op_kvo_cleanup_for_object(id obj) {
+    if (!obj) return;
+    op_kvo_entry_t **pp = &g_kvo_entries;
+    while (*pp) {
+        op_kvo_entry_t *e = *pp;
+        if (e->object == obj || e->observer == obj) {
+            *pp = e->next;
+            free(e->keypath);
+            free(e);
+        } else {
+            pp = &e->next;
+        }
+    }
+}
+
+bool op_objc_add_observer(
+    id object,
+    id observer,
+    const char *keypath,
+    op_objc_kvo_callback_t callback,
+    void *context
+) {
+    if (!object || !observer || !keypath || keypath[0] == '\0') {
+        return false;
+    }
+    op_kvo_entry_t *entry = (op_kvo_entry_t *)calloc(1, sizeof(op_kvo_entry_t));
+    if (!entry) return false;
+    entry->object = object;
+    entry->observer = observer;
+    entry->keypath = op_strdup(keypath);
+    if (!entry->keypath) {
+        free(entry);
+        return false;
+    }
+    entry->callback = callback;
+    entry->context = context;
+    entry->next = g_kvo_entries;
+    g_kvo_entries = entry;
+    return true;
+}
+
+bool op_objc_remove_observer(id object, id observer, const char *keypath) {
+    if (!object || !observer) return false;
+    bool removed = false;
+    op_kvo_entry_t **pp = &g_kvo_entries;
+    while (*pp) {
+        op_kvo_entry_t *e = *pp;
+        bool matches_key = (!keypath) || (e->keypath && strcmp(e->keypath, keypath) == 0);
+        if (e->object == object && e->observer == observer && matches_key) {
+            *pp = e->next;
+            free(e->keypath);
+            free(e);
+            removed = true;
+            if (keypath) break;
+        } else {
+            pp = &e->next;
+        }
+    }
+    return removed;
+}
+
+void op_objc_notify_keypath(id object, const char *keypath, id old_value, id new_value) {
+    if (!object || !keypath || keypath[0] == '\0') return;
+    /* Snapshot matching entries before firing so callbacks may safely add/remove observers. */
+    size_t count = 0;
+    for (op_kvo_entry_t *e = g_kvo_entries; e != NULL; e = e->next) {
+        if (e->object == object && e->keypath && strcmp(e->keypath, keypath) == 0) {
+            count++;
+        }
+    }
+    if (count == 0) return;
+    typedef struct {
+        id observer;
+        op_objc_kvo_callback_t callback;
+        void *context;
+    } op_kvo_snap_t;
+    op_kvo_snap_t *snaps = (op_kvo_snap_t *)calloc(count, sizeof(op_kvo_snap_t));
+    if (!snaps) return;
+    size_t idx = 0;
+    for (op_kvo_entry_t *e = g_kvo_entries; e != NULL && idx < count; e = e->next) {
+        if (e->object == object && e->keypath && strcmp(e->keypath, keypath) == 0) {
+            snaps[idx].observer = e->observer;
+            snaps[idx].callback = e->callback;
+            snaps[idx].context = e->context;
+            idx++;
+        }
+    }
+    for (size_t i = 0; i < idx; i++) {
+        if (snaps[i].callback) {
+            snaps[i].callback(snaps[i].observer, object, keypath, old_value, new_value, snaps[i].context);
+        } else if (snaps[i].observer && snaps[i].observer->isa) {
+            SEL sel_obs = sel_registerName("observeValueForKeyPath:ofObject:change:context:");
+            id obs = snaps[i].observer;
+            struct objc_method *m = op_resolve_and_forward(&obs, sel_obs, NULL);
+            if (m && m->imp && m->imp != (IMP)op_nil_imp) {
+                typedef void (*kvo_imp_t)(id, SEL, id, id, id, void *);
+                ((kvo_imp_t)(void *)m->imp)(obs, sel_obs, (id)keypath, object, new_value, snaps[i].context);
+            }
+        }
+    }
+    free(snaps);
 }

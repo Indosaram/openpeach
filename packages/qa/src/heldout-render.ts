@@ -24,6 +24,7 @@ import { installDepsWithoutDirtyTree, overlayMatchesSource } from '../../../benc
 import { HELDOUT_DEPS_OVERLAY_DIRNAME } from '../../../benchmarks/setup-heldout-apps.ts';
 import { resolveExternalAppsRoot } from './manifest.ts';
 import { loadHeldoutManifest, type HeldoutApp, type HeldoutManifest } from './heldout-manifest.ts';
+import { NetworkReplayTape } from './network-replay.ts';
 
 export interface HeldoutRenderResult {
   appId: string;
@@ -142,6 +143,15 @@ export async function renderHeldoutApp(repoRoot: string, appId: string, outPng: 
   process.on('uncaughtException', onAsyncError);
   fs.mkdirSync(path.dirname(outPng), { recursive: true });
   fs.rmSync(outPng, { force: true });
+  let restoreFetch: (() => void) | null = null;
+  const replayFixture = (app as HeldoutApp & { networkReplayFixture?: string }).networkReplayFixture;
+  if (replayFixture) {
+    const tapePath = path.join(repoRoot, replayFixture);
+    if (fs.existsSync(tapePath)) {
+      const tape = NetworkReplayTape.loadFromFile(tapePath);
+      restoreFetch = tape.installGlobalFetch({ strict: false });
+    }
+  }
   const startedAt = performance.now();
   try {
     const rendered =
@@ -151,6 +161,8 @@ export async function renderHeldoutApp(repoRoot: string, appId: string, outPng: 
     return { appId, ok: true, firstError: null, asyncAppErrors, width: rendered.width, height: rendered.height, renderTimeMs: Math.round(performance.now() - startedAt) };
   } catch (err) {
     return { appId, ok: false, firstError: firstErrorLine(err), asyncAppErrors, width: null, height: null, renderTimeMs: Math.round(performance.now() - startedAt) };
+  } finally {
+    restoreFetch?.();
   }
 }
 

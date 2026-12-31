@@ -44,6 +44,49 @@ void *op_objc_get_swift_peer(id obj);
  */
 const char *op_objc_constant_string_utf8(id obj, size_t *out_len);
 
+/**
+ * Key-Value Observing (KVO) callback signature.
+ */
+typedef void (*op_objc_kvo_callback_t)(
+    id observer,
+    id object,
+    const char *keypath,
+    id old_value,
+    id new_value,
+    void *context
+);
+
+/**
+ * Registers `observer` to receive notifications when `keypath` changes on `object`.
+ */
+bool op_objc_add_observer(
+    id object,
+    id observer,
+    const char *keypath,
+    op_objc_kvo_callback_t callback,
+    void *context
+);
+
+/**
+ * Removes KVO observer registrations matching `(object, observer, keypath)`.
+ * When `keypath` is NULL, removes all registrations for `(object, observer)`.
+ */
+bool op_objc_remove_observer(
+    id object,
+    id observer,
+    const char *keypath
+);
+
+/**
+ * Dispatches KVO change notifications for `(object, keypath)` to all registered observers.
+ */
+void op_objc_notify_keypath(
+    id object,
+    const char *keypath,
+    id old_value,
+    id new_value
+);
+
 #ifdef __cplusplus
 }
 #endif

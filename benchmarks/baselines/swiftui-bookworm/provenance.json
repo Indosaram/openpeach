@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "appId": "swiftui-bookworm",
+  "baselinePng": "benchmarks/baselines/swiftui-bookworm/initial.png",
+  "sha256": "eab7d0a1bf865c9ebfbb7593db247a84660a730c05609376481a7b9fac110649",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-16T09:34:00.000Z",
+  "verifiedAt": "2026-12-31T09:55:21.302Z",
+  "source": {
+    "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+    "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+    "appDir": "external-apps/HackingWithSwift/SwiftUI/project11",
+    "modified": false
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2"
+    },
+    "appearance": "light",
+    "statusBarOverride": "9:41 wifi=3 cellular=4 battery=100%",
+    "command": "xcrun simctl io <udid> screenshot --type=png (visually audited genuine iOS 27.2 Simulator capture)"
+  }
+}

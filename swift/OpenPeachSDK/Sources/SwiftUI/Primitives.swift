@@ -639,13 +639,26 @@ extension View {
     }
 }
 
+internal struct _ListSelectionAdapter {
+    let hasActiveSelection: () -> Bool
+    let currentSelection: () -> AnyHashable?
+    let setSelection: (AnyHashable?) -> Void
+}
+
 public struct List<Content: View>: View {
     public typealias Body = Never
     public let content: Content
+    internal let _selectionAdapter: _ListSelectionAdapter?
 
     public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
         _ = _op
         self.content = content()
+        self._selectionAdapter = nil
+    }
+
+    internal init(content: Content, selectionAdapter: _ListSelectionAdapter?) {
+        self.content = content
+        self._selectionAdapter = selectionAdapter
     }
 
     public var body: Never { fatalError("List is a primitive view") }
@@ -656,23 +669,47 @@ extension List {
         selection: Binding<SelectionValue?>?,
         @ViewBuilder content: () -> Content
     ) {
-        _ = selection
-        self.content = content()
+        let adapter: _ListSelectionAdapter? = selection.map { binding in
+            _ListSelectionAdapter(
+                hasActiveSelection: { binding.wrappedValue != nil },
+                currentSelection: { binding.wrappedValue.map { AnyHashable($0) } },
+                setSelection: { newVal in
+                    if let newVal, let typed = newVal.base as? SelectionValue {
+                        binding.wrappedValue = typed
+                    } else if newVal == nil {
+                        binding.wrappedValue = nil
+                    }
+                }
+            )
+        }
+        self.init(content: content(), selectionAdapter: adapter)
     }
 
     public init<RowContent: View>(
         _ data: Range<Int>,
         @ViewBuilder rowContent: @escaping (Int) -> RowContent
     ) where Content == ForEach<Range<Int>, Int, RowContent> {
-        self.content = ForEach(data, id: \.self, content: rowContent)
+        self.init(content: ForEach(data, id: \.self, content: rowContent), selectionAdapter: nil)
     }
 
     public init<SelectionValue: Hashable>(
         selection: Binding<Set<SelectionValue>>?,
         @ViewBuilder content: () -> Content
     ) {
-        _ = selection
-        self.content = content()
+        let adapter: _ListSelectionAdapter? = selection.map { binding in
+            _ListSelectionAdapter(
+                hasActiveSelection: { !binding.wrappedValue.isEmpty },
+                currentSelection: { binding.wrappedValue.first.map { AnyHashable($0) } },
+                setSelection: { newVal in
+                    if let newVal, let typed = newVal.base as? SelectionValue {
+                        binding.wrappedValue = [typed]
+                    } else if newVal == nil {
+                        binding.wrappedValue = []
+                    }
+                }
+            )
+        }
+        self.init(content: content(), selectionAdapter: adapter)
     }
 
     public init<Data: RandomAccessCollection, ID: Hashable, RowContent: View>(
@@ -680,7 +717,7 @@ extension List {
         id: KeyPath<Data.Element, ID>,
         @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
     ) where Content == ForEach<Data, ID, RowContent> {
-        self.content = ForEach(data, id: id, content: rowContent)
+        self.init(content: ForEach(data, id: id, content: rowContent), selectionAdapter: nil)
     }
 
     public init<Data: RandomAccessCollection, ID: Hashable, SelectionValue: Hashable, RowContent: View>(
@@ -689,15 +726,27 @@ extension List {
         selection: Binding<SelectionValue?>?,
         @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
     ) where Content == ForEach<Data, ID, RowContent> {
-        _ = selection
-        self.content = ForEach(data, id: id, content: rowContent)
+        let adapter: _ListSelectionAdapter? = selection.map { binding in
+            _ListSelectionAdapter(
+                hasActiveSelection: { binding.wrappedValue != nil },
+                currentSelection: { binding.wrappedValue.map { AnyHashable($0) } },
+                setSelection: { newVal in
+                    if let newVal, let typed = newVal.base as? SelectionValue {
+                        binding.wrappedValue = typed
+                    } else if newVal == nil {
+                        binding.wrappedValue = nil
+                    }
+                }
+            )
+        }
+        self.init(content: ForEach(data, id: id, content: rowContent), selectionAdapter: adapter)
     }
 
     public init<Data: RandomAccessCollection, RowContent: View>(
         _ data: Data,
         @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
     ) where Data.Element: Identifiable, Content == ForEach<Data, Data.Element.ID, RowContent> {
-        self.content = ForEach(data, content: rowContent)
+        self.init(content: ForEach(data, content: rowContent), selectionAdapter: nil)
     }
 
     public init<Data: RandomAccessCollection, SelectionValue: Hashable, RowContent: View>(
@@ -705,8 +754,20 @@ extension List {
         selection: Binding<SelectionValue?>?,
         @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
     ) where Data.Element: Identifiable, Content == ForEach<Data, Data.Element.ID, RowContent> {
-        _ = selection
-        self.content = ForEach(data, content: rowContent)
+        let adapter: _ListSelectionAdapter? = selection.map { binding in
+            _ListSelectionAdapter(
+                hasActiveSelection: { binding.wrappedValue != nil },
+                currentSelection: { binding.wrappedValue.map { AnyHashable($0) } },
+                setSelection: { newVal in
+                    if let newVal, let typed = newVal.base as? SelectionValue {
+                        binding.wrappedValue = typed
+                    } else if newVal == nil {
+                        binding.wrappedValue = nil
+                    }
+                }
+            )
+        }
+        self.init(content: ForEach(data, content: rowContent), selectionAdapter: adapter)
     }
 }
 

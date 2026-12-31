@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "appId": "swiftui-wesplit",
+  "baselinePng": "benchmarks/baselines/swiftui-wesplit/initial.png",
+  "sha256": "614ec93166964ec10c7777c7b5ee4af1ea1d01fe8d0dfd244d0445dba6c96ae4",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-16T09:34:00.000Z",
+  "verifiedAt": "2026-12-31T09:55:21.293Z",
+  "source": {
+    "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+    "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+    "appDir": "external-apps/HackingWithSwift/SwiftUI/project1",
+    "modified": false
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2"
+    },
+    "appearance": "light",
+    "statusBarOverride": "9:41 wifi=3 cellular=4 battery=100%",
+    "command": "xcrun simctl io <udid> screenshot --type=png (visually audited genuine iOS 27.2 Simulator capture)"
+  }
+}

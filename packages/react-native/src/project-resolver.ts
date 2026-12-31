@@ -162,6 +162,11 @@ const SQLITE_RUNTIME_PATH = path.resolve(
   './runtime/sqlite.ts'
 );
 
+const EXPO_ROUTER_RUNTIME_PATH = path.resolve(
+  path.dirname(OPENPEACH_RN_RUNTIME_PATH),
+  './runtime/expo-router.ts'
+);
+
 export interface ResolvedProjectAsset {
   /** Absolute read-only path on disk. */
   absolutePath: string;
@@ -2707,13 +2712,19 @@ export function createProjectResolverPlugin(
               contents: `
                 import React from 'react';
                 import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import {
+                  ThemeProvider as ExpoRouterThemeProvider,
+                  useTheme as useExpoRouterTheme,
+                  DefaultTheme as ExpoRouterDefaultTheme,
+                  DarkTheme as ExpoRouterDarkTheme,
+                } from ${JSON.stringify(EXPO_ROUTER_RUNTIME_PATH)};
                 const IOS_FONTS = {
                   regular: { fontFamily: 'System', fontWeight: '400' },
                   medium: { fontFamily: 'System', fontWeight: '500' },
                   bold: { fontFamily: 'System', fontWeight: '600' },
                   heavy: { fontFamily: 'System', fontWeight: '700' },
                 };
-                export const DefaultTheme = {
+                export const DefaultTheme = ExpoRouterDefaultTheme ?? {
                   dark: false,
                   colors: {
                     primary: 'rgb(0, 122, 255)',
@@ -2725,7 +2736,7 @@ export function createProjectResolverPlugin(
                   },
                   fonts: IOS_FONTS,
                 };
-                export const DarkTheme = {
+                export const DarkTheme = ExpoRouterDarkTheme ?? {
                   dark: true,
                   colors: {
                     primary: 'rgb(10, 132, 255)',
@@ -2739,13 +2750,23 @@ export function createProjectResolverPlugin(
                 };
                 export const ThemeContext = React.createContext(DefaultTheme);
                 export function ThemeProvider(props = {}) {
-                  return React.createElement(ThemeContext.Provider, { value: props.value ?? DefaultTheme }, props.children);
+                  const val = props.value ?? DefaultTheme;
+                  return React.createElement(
+                    ExpoRouterThemeProvider,
+                    { value: val },
+                    React.createElement(ThemeContext.Provider, { value: val }, props.children)
+                  );
                 }
                 export function NavigationContainer(props = {}) {
+                  const val = props.theme ?? DefaultTheme;
                   return React.createElement(
-                    ThemeContext.Provider,
-                    { value: props.theme ?? DefaultTheme },
-                    React.createElement(View, { style: { flex: 1 } }, props.children)
+                    ExpoRouterThemeProvider,
+                    { value: val },
+                    React.createElement(
+                      ThemeContext.Provider,
+                      { value: val },
+                      React.createElement(View, { style: { flex: 1 } }, props.children)
+                    )
                   );
                 }
                 export function createStaticNavigation(rootNav) {
@@ -3454,13 +3475,45 @@ export function createProjectResolverPlugin(
               contents: `
                 import React from 'react';
                 const QueryClientContext = React.createContext(null);
+                export class QueryCache {
+                  constructor(config) { this.config = config || {}; this._queries = new Map(); this._listeners = new Set(); }
+                  getAll() { return Array.from(this._queries.values()); }
+                  find(filters) { return this.getAll()[0]; }
+                  findAll() { return this.getAll(); }
+                  subscribe(listener) { this._listeners.add(listener); return () => this._listeners.delete(listener); }
+                  clear() { this._queries.clear(); }
+                }
+                export class MutationCache {
+                  constructor(config) { this.config = config || {}; this._mutations = []; this._listeners = new Set(); }
+                  getAll() { return this._mutations; }
+                  subscribe(listener) { this._listeners.add(listener); return () => this._listeners.delete(listener); }
+                  clear() { this._mutations = []; }
+                }
                 export class QueryClient {
-                  constructor(opts) { this._opts = opts || {}; this._cache = new Map(); }
+                  constructor(opts) {
+                    this._opts = opts || {};
+                    this._cache = new Map();
+                    this._queryCache = (opts && opts.queryCache) || new QueryCache();
+                    this._mutationCache = (opts && opts.mutationCache) || new MutationCache();
+                  }
+                  getQueryCache() { return this._queryCache; }
+                  getMutationCache() { return this._mutationCache; }
+                  getDefaultOptions() { return this._opts.defaultOptions || {}; }
+                  setDefaultOptions(o) { this._opts.defaultOptions = o || {}; }
+                  mount() {}
+                  unmount() {}
+                  isFetching() { return 0; }
+                  isMutating() { return 0; }
                   invalidateQueries() { return Promise.resolve(); }
                   refetchQueries() { return Promise.resolve(); }
-                  setQueryData(k, v) { this._cache.set(JSON.stringify(k), v); }
+                  cancelQueries() { return Promise.resolve(); }
+                  removeQueries() {}
+                  resetQueries() { return Promise.resolve(); }
+                  fetchQuery(opts) { return opts && typeof opts.queryFn === 'function' ? Promise.resolve(opts.queryFn({ queryKey: opts.queryKey || [] })) : Promise.resolve(undefined); }
+                  prefetchQuery(opts) { return this.fetchQuery(opts).then(() => undefined); }
+                  setQueryData(k, v) { this._cache.set(JSON.stringify(k), typeof v === 'function' ? v(this.getQueryData(k)) : v); }
                   getQueryData(k) { return this._cache.get(JSON.stringify(k)); }
-                  clear() { this._cache.clear(); }
+                  clear() { this._cache.clear(); this._queryCache.clear(); this._mutationCache.clear(); }
                 }
                 export function QueryClientProvider({ client, children }) {
                   const c = React.useMemo(() => client || new QueryClient(), [client]);
@@ -3515,7 +3568,7 @@ export function createProjectResolverPlugin(
                   setOnline() {},
                   isOnline() { return true; },
                 };
-                export default { QueryClient, QueryClientProvider, useQueryClient, useQuery, useMutation, notifyManager, focusManager, onlineManager };
+                export default { QueryCache, MutationCache, QueryClient, QueryClientProvider, useQueryClient, useQuery, useMutation, notifyManager, focusManager, onlineManager };
               `,
               loader: 'js',
             };
@@ -3523,25 +3576,109 @@ export function createProjectResolverPlugin(
           case 'i18next':
             return {
               contents: `
+                const __resolveNested = (obj, pathStr) => {
+                  if (!obj || typeof obj !== 'object') return undefined;
+                  if (Object.prototype.hasOwnProperty.call(obj, pathStr)) return obj[pathStr];
+                  const parts = String(pathStr).split('.');
+                  let cur = obj;
+                  for (const part of parts) {
+                    if (cur && typeof cur === 'object' && Object.prototype.hasOwnProperty.call(cur, part)) {
+                      cur = cur[part];
+                    } else {
+                      return undefined;
+                    }
+                  }
+                  return cur;
+                };
+                const __interpolate = (str, opts) => {
+                  if (typeof str !== 'string' || !opts || typeof opts !== 'object') return str;
+                  return str.replace(/\\{\\{\\s*([^}]+?)\\s*\\}\\}/g, (_, k) =>
+                    opts[k] !== undefined && opts[k] !== null ? String(opts[k]) : ''
+                  );
+                };
+                const __lookupKey = (data, lng, fallbackLng, key, defaultNS) => {
+                  if (!data || typeof data !== 'object') return undefined;
+                  const langs = [];
+                  for (const candidate of [lng, typeof lng === 'string' ? lng.split('-')[0] : null, fallbackLng, typeof fallbackLng === 'string' ? fallbackLng.split('-')[0] : null, 'en']) {
+                    if (candidate && !langs.includes(candidate)) langs.push(candidate);
+                  }
+                  const raw = String(key ?? '');
+                  const colonIdx = raw.indexOf(':');
+                  const ns = colonIdx >= 0 ? raw.slice(0, colonIdx) : null;
+                  const pathKey = colonIdx >= 0 ? raw.slice(colonIdx + 1) : raw;
+                  for (const l of langs) {
+                    const bundle = data[l];
+                    if (!bundle || typeof bundle !== 'object') continue;
+                    if (ns && bundle[ns]) {
+                      const hit = __resolveNested(bundle[ns], pathKey);
+                      if (typeof hit === 'string') return hit;
+                    }
+                    if (defaultNS && bundle[defaultNS]) {
+                      const hit = __resolveNested(bundle[defaultNS], pathKey);
+                      if (typeof hit === 'string') return hit;
+                    }
+                    const direct = __resolveNested(bundle, ns ? ns + '.' + pathKey : pathKey);
+                    if (typeof direct === 'string') return direct;
+                    if (bundle.translation) {
+                      const tr = __resolveNested(bundle.translation, ns ? ns + '.' + pathKey : pathKey);
+                      if (typeof tr === 'string') return tr;
+                    }
+                  }
+                  return undefined;
+                };
                 const i18n = {
                   language: 'en',
                   resolvedLanguage: 'en',
                   languages: ['en'],
                   isInitialized: true,
-                  options: { fallbackLng: 'en' },
+                  options: { fallbackLng: 'en', defaultNS: 'translation' },
                   services: { resourceStore: { data: {} } },
                   use() { return i18n; },
-                  init() { return Promise.resolve(i18n.t); },
-                  changeLanguage(lng) { i18n.language = lng || 'en'; i18n.resolvedLanguage = i18n.language; return Promise.resolve(i18n.t); },
+                  init(opts) {
+                    if (opts && typeof opts === 'object') {
+                      i18n.options = { ...i18n.options, ...opts };
+                      if (opts.resources && typeof opts.resources === 'object') {
+                        i18n.services.resourceStore.data = { ...i18n.services.resourceStore.data, ...opts.resources };
+                      }
+                      if (typeof opts.lng === 'string' && opts.lng) {
+                        i18n.language = opts.lng;
+                        i18n.resolvedLanguage = opts.lng.split('-')[0] || opts.lng;
+                        i18n.languages = [opts.lng, i18n.resolvedLanguage];
+                      }
+                    }
+                    i18n.isInitialized = true;
+                    globalThis.__openpeachI18n = i18n;
+                    return Promise.resolve(i18n.t);
+                  },
+                  changeLanguage(lng) {
+                    i18n.language = lng || 'en';
+                    i18n.resolvedLanguage = String(i18n.language).split('-')[0] || i18n.language;
+                    return Promise.resolve(i18n.t);
+                  },
                   dir(lng) { return /^(ar|he|fa|ur)/.test(String(lng || i18n.language)) ? 'rtl' : 'ltr'; },
-                  exists() { return false; },
+                  exists(key) {
+                    const fb = Array.isArray(i18n.options.fallbackLng) ? i18n.options.fallbackLng[0] : i18n.options.fallbackLng;
+                    return __lookupKey(i18n.services.resourceStore.data, i18n.language, fb, key, i18n.options.defaultNS) !== undefined;
+                  },
                   getFixedT() { return i18n.t; },
-                  hasResourceBundle() { return false; },
-                  addResourceBundle() { return i18n; },
-                  t(key, opts) { return (opts && typeof opts.defaultValue === 'string') ? opts.defaultValue : String(key ?? ''); },
+                  hasResourceBundle(lng, ns) {
+                    return Boolean(i18n.services.resourceStore.data?.[lng]?.[ns]);
+                  },
+                  addResourceBundle(lng, ns, res) {
+                    if (!i18n.services.resourceStore.data[lng]) i18n.services.resourceStore.data[lng] = {};
+                    i18n.services.resourceStore.data[lng][ns] = res;
+                    return i18n;
+                  },
+                  t(key, opts) {
+                    const fb = Array.isArray(i18n.options.fallbackLng) ? i18n.options.fallbackLng[0] : i18n.options.fallbackLng;
+                    const hit = __lookupKey(i18n.services.resourceStore.data, i18n.language, fb, key, i18n.options.defaultNS);
+                    if (typeof hit === 'string') return __interpolate(hit, opts);
+                    return (opts && typeof opts.defaultValue === 'string') ? __interpolate(opts.defaultValue, opts) : String(key ?? '');
+                  },
                   on() {},
                   off() {},
                 };
+                globalThis.__openpeachI18n = i18n;
                 export const dir = i18n.dir;
                 export const t = i18n.t;
                 export const changeLanguage = i18n.changeLanguage;
@@ -3554,22 +3691,30 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React from 'react';
-                const i18n = {
+                const getI18n = () => globalThis.__openpeachI18n || {
                   language: 'en',
                   resolvedLanguage: 'en',
-                  dir(lng) { return /^(ar|he|fa|ur)/.test(String(lng || i18n.language)) ? 'rtl' : 'ltr'; },
-                  changeLanguage: async (lng) => { i18n.language = lng || 'en'; },
+                  dir(lng) { return /^(ar|he|fa|ur)/.test(String(lng || 'en')) ? 'rtl' : 'ltr'; },
+                  changeLanguage: async () => {},
+                  t: (key, opts) => (opts && typeof opts.defaultValue === 'string') ? opts.defaultValue : String(key ?? ''),
                 };
                 export const initReactI18next = { type: '3rdParty', init() {} };
-                export function useTranslation() {
+                export function useTranslation(ns) {
+                  const inst = getI18n();
                   return {
-                    t: (key, opts) => (opts && typeof opts.defaultValue === 'string') ? opts.defaultValue : String(key ?? ''),
-                    i18n,
+                    t: (key, opts) => {
+                      const fullKey = (typeof ns === 'string' && typeof key === 'string' && !key.includes(':')) ? ns + ':' + key : key;
+                      return inst.t(fullKey, opts);
+                    },
+                    i18n: inst,
                     ready: true,
                   };
                 }
                 export function I18nextProvider({ children }) { return children ?? null; }
-                export function Trans({ children, i18nKey }) { return children ?? i18nKey ?? null; }
+                export function Trans({ children, i18nKey }) {
+                  const inst = getI18n();
+                  return children ?? (i18nKey ? inst.t(i18nKey) : null);
+                }
                 export default { initReactI18next, useTranslation, I18nextProvider, Trans };
               `,
               loader: 'js',

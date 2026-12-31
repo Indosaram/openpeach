@@ -2064,7 +2064,7 @@ function skiaFontWeight(ck, weight) {
   return ck.FontWeight.Normal;
 }
 
-function skiaTextAlign(ck, align) {
+function skiaTextAlign(ck, align, isRtl = false) {
   switch (align) {
     case 'center':
       return ck.TextAlign.Center;
@@ -2072,9 +2072,86 @@ function skiaTextAlign(ck, align) {
       return ck.TextAlign.Right;
     case 'justify':
       return ck.TextAlign.Justify;
-    default:
+    case 'start':
+      return ck.TextAlign.Start;
+    case 'end':
+      return ck.TextAlign.End;
+    case 'left':
       return ck.TextAlign.Left;
+    default:
+      return isRtl ? ck.TextAlign.Start : ck.TextAlign.Left;
   }
+}
+
+/**
+ * Software 3D descriptor rasterizer for the browser Web Worker (`SceneKit`/`RealityKit`/`Metal`).
+ * Projects cubes/spheres/planes with perspective + Blinn-Phong shading into RGBA8 pixels.
+ */
+function rasterize3DDescriptorWorker(desc, width, height) {
+  const w = Math.max(1, Math.min(1024, Math.round(width)));
+  const h = Math.max(1, Math.min(1024, Math.round(height)));
+  const rgba = new Uint8Array(w * h * 4);
+  const depth = new Float32Array(w * h);
+  depth.fill(Infinity);
+  const bg = Array.isArray(desc.backgroundColor) ? desc.backgroundColor : [0.07, 0.08, 0.12, 1];
+  const br = Math.round(Math.max(0, Math.min(1, bg[0] ?? 0.07)) * 255);
+  const bgc = Math.round(Math.max(0, Math.min(1, bg[1] ?? 0.08)) * 255);
+  const bb = Math.round(Math.max(0, Math.min(1, bg[2] ?? 0.12)) * 255);
+  const ba = Math.round(Math.max(0, Math.min(1, bg[3] ?? 1)) * 255);
+  for (let i = 0; i < w * h * 4; i += 4) {
+    rgba[i] = br;
+    rgba[i + 1] = bgc;
+    rgba[i + 2] = bb;
+    rgba[i + 3] = ba;
+  }
+  const nodes = Array.isArray(desc.nodes) ? desc.nodes : Array.isArray(desc.entities) ? desc.entities : [];
+  const cam = desc.camera || {};
+  const eye = Array.isArray(cam.eye) && cam.eye.length >= 3 ? cam.eye : [0, 1.5, 4.0];
+  const fovDeg = typeof cam.fovDeg === 'number' && Number.isFinite(cam.fovDeg) ? cam.fovDeg : 55;
+  const focal = (0.5 * h) / Math.tan(((fovDeg * Math.PI) / 180) * 0.5);
+  const lx = 0.5, ly = 0.75, lz = 0.43;
+
+  for (const n of nodes) {
+    if (!n || typeof n !== 'object') continue;
+    const pos = Array.isArray(n.position) && n.position.length >= 3 ? n.position : [0, 0, 0];
+    const sz = typeof n.size === 'number' && n.size > 0 ? n.size : 1.0;
+    const mat = n.material || {};
+    const mr = typeof mat.r === 'number' ? mat.r : 0.85;
+    const mg = typeof mat.g === 'number' ? mat.g : 0.45;
+    const mb = typeof mat.b === 'number' ? mat.b : 0.25;
+    const dz = Math.max(0.25, eye[2] - pos[2]);
+    const sx = w * 0.5 + ((pos[0] - eye[0]) / dz) * focal;
+    const sy = h * 0.5 - ((pos[1] - eye[1]) / dz) * focal;
+    const rad = Math.max(4, (sz * 0.5 / dz) * focal);
+    const x0 = Math.max(0, Math.floor(sx - rad));
+    const x1 = Math.min(w - 1, Math.ceil(sx + rad));
+    const y0 = Math.max(0, Math.floor(sy - rad));
+    const y1 = Math.min(h - 1, Math.ceil(sy + rad));
+    const isSphere = n.kind === 'sphere';
+    for (let py = y0; py <= y1; py++) {
+      for (let px = x0; px <= x1; px++) {
+        const u = (px - sx) / rad;
+        const v = (sy - py) / rad;
+        if (isSphere && u * u + v * v > 1) continue;
+        const nz = isSphere ? Math.sqrt(Math.max(0, 1 - u * u - v * v)) : 0.85;
+        const nx = isSphere ? u : u * 0.35;
+        const ny = isSphere ? v : v * 0.35;
+        const nl = Math.max(0, nx * lx + ny * ly + nz * lz);
+        const shade = 0.25 + 0.75 * nl;
+        const z = dz - nz * sz * 0.5;
+        const idx = py * w + px;
+        if (z < depth[idx]) {
+          depth[idx] = z;
+          const p = idx * 4;
+          rgba[p] = Math.min(255, Math.round(mr * shade * 255));
+          rgba[p + 1] = Math.min(255, Math.round(mg * shade * 255));
+          rgba[p + 2] = Math.min(255, Math.round(mb * shade * 255));
+          rgba[p + 3] = 255;
+        }
+      }
+    }
+  }
+  return { width: w, height: h, rgba };
 }
 
 // iOS continuous corners as they reach the screen, mirrored from packages/core/src/skia-renderer.ts
@@ -4521,10 +4598,27 @@ function getNaturalLineMetricsSkia(ck, provider, families, fontSize, fontWeight)
   }
 }
 
-function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip = false) {
+function paintNodeLocalContentSkia(
+  ck,
+  skCanvas,
+  node,
+  r,
+  isRoot,
+  skipCornerClip = false,
+  layoutDirection = 'ltr',
+  locale = undefined
+) {
   const st = node.style || {};
   const radius = skipCornerClip ? 0 : (st.borderRadius || 0);
   const glassCfg = getGlassConfig(node);
+  const effectiveDir =
+    st.layoutDirection === 'rtl' || (node.semantics && node.semantics.layoutDirection === 'rtl')
+      ? 'rtl'
+      : st.layoutDirection === 'ltr' || (node.semantics && node.semantics.layoutDirection === 'ltr')
+        ? 'ltr'
+        : layoutDirection;
+  const effectiveLocale =
+    st.locale || (node.semantics && node.semantics.locale) || locale;
 
     // Drop shadow (matches skia-renderer.ts drawDropShadow including __caLayerShadow & BlurStyle.Outer)
     if (st.shadowColor) {
@@ -4755,6 +4849,50 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip
       }
     }
 
+    // 3D scene descriptor rendering (SceneKit / RealityKit / Metal)
+    const scene3dDesc =
+      node.scene3dDescriptor ||
+      (node.props && node.props.scene3dDescriptor) ||
+      (node.semantics && node.semantics.scene3dDescriptor);
+    if (scene3dDesc && typeof scene3dDesc === 'object' && r.width > 0 && r.height > 0 && typeof ck.MakeImage === 'function') {
+      let sk3dImg = null;
+      let p3d = null;
+      try {
+        const rendered3d = rasterize3DDescriptorWorker(scene3dDesc, r.width, r.height);
+        sk3dImg = ck.MakeImage(
+          {
+            width: rendered3d.width,
+            height: rendered3d.height,
+            colorType: ck.ColorType.RGBA_8888,
+            alphaType: ck.AlphaType.Unpremul,
+            colorSpace: ck.ColorSpace.SRGB,
+          },
+          rendered3d.rgba,
+          rendered3d.width * 4
+        );
+        if (sk3dImg) {
+          p3d = new ck.Paint();
+          p3d.setAntiAlias(true);
+          skCanvas.save();
+          if (radius > 0) {
+            skiaClipRRectOrRect(ck, skCanvas, 0, 0, r.width, r.height, radius, st.cornerCurve, st.maskedCorners ?? 15);
+          }
+          skCanvas.drawImageRect(
+            sk3dImg,
+            ck.LTRBRect(0, 0, rendered3d.width, rendered3d.height),
+            ck.LTRBRect(0, 0, r.width, r.height),
+            p3d
+          );
+          skCanvas.restore();
+        }
+      } catch {
+        // ignore invalid 3D descriptor
+      } finally {
+        if (p3d) p3d.delete();
+        if (sk3dImg) sk3dImg.delete();
+      }
+    }
+
     // VectorDrawList or legacy SVG vector path
     const vectorDrawList = node.vectorDrawList || (node.props && node.props.vectorDrawList);
     if (vectorDrawList && Array.isArray(vectorDrawList.ops) && vectorDrawList.ops.length > 0) {
@@ -4932,8 +5070,11 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip
 
       if (display || isFocusedInput) {
         const fontSize = st.fontSize || 16;
-        const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
-        const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
+        const isRtlText = effectiveDir === 'rtl';
+        const rawPadL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
+        const rawPadR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
+        const padL = isRtlText ? rawPadR : rawPadL;
+        const padR = isRtlText ? rawPadL : rawPadR;
         const padT = st.paddingTop ?? st.paddingVertical ?? st.padding ?? 0;
         const padB = st.paddingBottom ?? st.paddingVertical ?? st.padding ?? 0;
         const innerW = Math.max(1, r.width - padL - padR);
@@ -5002,13 +5143,20 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, skipCornerClip
                 fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
                 ...styleExtras,
                 ...(textFeatures ? { fontFeatures: textFeatures } : {}),
+                ...(effectiveLocale ? { locale: effectiveLocale } : {}),
                 heightMultiplier,
                 halfLeading,
               };
+              const textDir = ck.TextDirection
+                ? isRtlText
+                  ? ck.TextDirection.RTL
+                  : ck.TextDirection.LTR
+                : undefined;
               const pStyle = new ck.ParagraphStyle({
                 // The rounding hack floors the layout width to a whole point (skia-text-measurer.ts).
                 applyRoundingHack: false,
-                textAlign: skiaTextAlign(ck, st.textAlign),
+                textAlign: skiaTextAlign(ck, st.textAlign, isRtlText),
+                ...(textDir !== undefined ? { textDirection: textDir } : {}),
                 maxLines: st.maxLines || undefined,
                 ellipsis: st.ellipsis || (st.maxLines ? '…' : undefined),
                 textStyle,
@@ -5241,7 +5389,18 @@ function textSurfaceBehindSiblings(child, parentRect, under) {
   return covers && getGlassConfig(view) ? textSurfaceAfter(view, under) : under;
 }
 
-function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt, plainMatrix = true, textSurface = null) {
+function paintNodeSkia(
+  ck,
+  skCanvas,
+  node,
+  isRoot,
+  path,
+  dt,
+  plainMatrix = true,
+  textSurface = null,
+  inheritedDir = 'ltr',
+  inheritedLocale = undefined
+) {
   if (!node || (node.style && node.style.hidden === true)) return;
   if (isOutsideFramePaint(node)) return;
   const r = node.presentationRect || node.modelRect;
@@ -5252,8 +5411,18 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt, plainMatrix = true,
   if (opacity <= 0.001) return;
 
   const st = node.style || {};
+  const effectiveDir =
+    st.layoutDirection === 'rtl' || (node.semantics && node.semantics.layoutDirection === 'rtl')
+      ? 'rtl'
+      : st.layoutDirection === 'ltr' || (node.semantics && node.semantics.layoutDirection === 'ltr')
+        ? 'ltr'
+        : inheritedDir;
+  const effectiveLocale = st.locale || (node.semantics && node.semantics.locale) || inheritedLocale;
   const radius = st.borderRadius || 0;
   const children = paintedChildren(node, ensureMovedChildren(node));
+  const mirrorRtlRow =
+    effectiveDir === 'rtl' &&
+    (st.flexDirection === 'row' || (node.semantics && node.semantics.role === 12));
   const isolateRoundedClip =
     (st.overflow === 'hidden' || st.overflow === 'scroll') &&
     radius > 0 &&
@@ -5301,11 +5470,12 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt, plainMatrix = true,
     ) {
       const hasOffset = r.x !== 0 || r.y !== 0;
       if (hasOffset) skCanvas.translate(r.x, r.y);
-      const cachedPicture = getOrRecordLocalSkPicture(ck, node, r, isRoot);
+      const useLocalCache = effectiveDir === 'ltr' && !effectiveLocale && !node.scene3dDescriptor && !(node.semantics && node.semantics.scene3dDescriptor);
+      const cachedPicture = useLocalCache ? getOrRecordLocalSkPicture(ck, node, r, isRoot) : null;
       if (cachedPicture && typeof skCanvas.drawPicture === 'function') {
         skCanvas.drawPicture(cachedPicture);
       } else {
-        paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot);
+        paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, false, effectiveDir, effectiveLocale);
       }
       if (hasOffset) skCanvas.translate(-r.x, -r.y);
     } else {
@@ -5317,7 +5487,13 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt, plainMatrix = true,
       }
 
       // Invariant 6: Replay cached local-space SkPicture when available (transform/opacity independent)
-      const cachedPicture = isolateRoundedClip ? null : getOrRecordLocalSkPicture(ck, node, r, isRoot);
+      const useLocalCache =
+        !isolateRoundedClip &&
+        effectiveDir === 'ltr' &&
+        !effectiveLocale &&
+        !node.scene3dDescriptor &&
+        !(node.semantics && node.semantics.scene3dDescriptor);
+      const cachedPicture = useLocalCache ? getOrRecordLocalSkPicture(ck, node, r, isRoot) : null;
       const isVibrantText =
         textSurface !== null &&
         Boolean(node.text) &&
@@ -5328,7 +5504,7 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt, plainMatrix = true,
       if (cachedPicture && typeof skCanvas.drawPicture === 'function') {
         skCanvas.drawPicture(cachedPicture);
       } else {
-        paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, isolateRoundedClip);
+        paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot, isolateRoundedClip, effectiveDir, effectiveLocale);
       }
       if (isVibrantText) skCanvas.restore();
 
@@ -5338,14 +5514,25 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt, plainMatrix = true,
 
       if (children.length > 0) {
         let surface = textSurfaceAfter(node, textSurface);
+        const paintChild = (ch, idx) => {
+          if (!ch || isOutsideFramePaint(ch)) return;
+          if (mirrorRtlRow && (ch.presentationRect || ch.modelRect)) {
+            const cr = ch.presentationRect || ch.modelRect;
+            const mirroredDx = r.x + r.width - (cr.x - r.x) - cr.width - cr.x;
+            skCanvas.save();
+            skCanvas.translate(mirroredDx, 0);
+            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale);
+            skCanvas.restore();
+          } else {
+            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale);
+          }
+        };
         if (isolateRoundedClip) {
           skCanvas.save();
           skCanvas.clipRect(ck.LTRBRect(r.x, r.y, r.x + r.width, r.y + r.height), ck.ClipOp.Intersect, false);
           for (let i = 0; i < children.length; i++) {
             const ch = children[i];
-            if (ch && !isOutsideFramePaint(ch)) {
-              paintNodeSkia(ck, skCanvas, ch, false, `${path}.${i}`, dt, nextPlain, surface);
-            }
+            paintChild(ch, i);
             if (ch) surface = textSurfaceBehindSiblings(ch, r, surface);
           }
           skCanvas.restore();
@@ -5364,18 +5551,14 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt, plainMatrix = true,
           );
           for (let i = 0; i < children.length; i++) {
             const ch = children[i];
-            if (ch && !isOutsideFramePaint(ch)) {
-              paintNodeSkia(ck, skCanvas, ch, false, `${path}.${i}`, dt, nextPlain, surface);
-            }
+            paintChild(ch, i);
             if (ch) surface = textSurfaceBehindSiblings(ch, r, surface);
           }
           skCanvas.restore();
         } else {
           for (let i = 0; i < children.length; i++) {
             const ch = children[i];
-            if (ch && !isOutsideFramePaint(ch)) {
-              paintNodeSkia(ck, skCanvas, ch, false, `${path}.${i}`, dt, nextPlain, surface);
-            }
+            paintChild(ch, i);
             if (ch) surface = textSurfaceBehindSiblings(ch, r, surface);
           }
         }

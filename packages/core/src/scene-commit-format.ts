@@ -172,6 +172,20 @@ export const OP_ROLE_NAME: Readonly<Record<number, string>> = {
   [OP_ROLE.FORM]: 'Form',
 };
 
+export interface CommitMapAnnotation {
+  title?: string;
+  subtitle?: string;
+  latitude: number;
+  longitude: number;
+}
+
+export interface CommitMapRegion {
+  latitude: number;
+  longitude: number;
+  latitudeDelta: number;
+  longitudeDelta: number;
+}
+
 export interface CommitSemantics {
   role: number;
   roleName: string;
@@ -183,6 +197,16 @@ export interface CommitSemantics {
   systemImage?: string;
   actionTarget?: string;
   disabled?: boolean;
+  /** Optional BiDi layout direction (`'ltr'` or `'rtl'`), backwards-compatible on wire. */
+  layoutDirection?: 'ltr' | 'rtl';
+  /** Optional BCP-47 locale tag (e.g. `'ar-SA'`, `'he-IL'`, `'ja-JP'`), backwards-compatible on wire. */
+  locale?: string;
+  /** Optional MapKit region payload emitted by `Map` / `MKMapView`. */
+  mapRegion?: CommitMapRegion;
+  /** Optional MapKit annotations emitted by `Map` / `MKMapView`. */
+  mapAnnotations?: CommitMapAnnotation[];
+  /** Optional 3D scene descriptor emitted by `SceneKit` / `RealityKit` / `Metal`. */
+  scene3dDescriptor?: Record<string, unknown>;
 }
 
 export const OP_CORNER_CURVE = { CIRCULAR: 0, CONTINUOUS: 1 } as const;
@@ -1378,31 +1402,94 @@ export function decodeLinearGradient(bytes: Uint8Array): CommitLinearGradient {
   return { start: [x0, y0], end: [x1, y1], colors, stops };
 }
 
+const SEMANTICS_META_SEP = '\x1f';
+
+function encodeSemanticsActionTarget(
+  actionTarget: string | undefined,
+  layoutDirection: 'ltr' | 'rtl' | undefined,
+  locale: string | undefined
+): string | undefined {
+  if (layoutDirection === undefined && locale === undefined) {
+    return actionTarget;
+  }
+  const metaParts: string[] = [];
+  if (layoutDirection !== undefined) metaParts.push(`dir=${layoutDirection}`);
+  if (locale !== undefined && locale.length > 0) metaParts.push(`loc=${locale}`);
+  if (metaParts.length === 0) return actionTarget;
+  return `${actionTarget ?? ''}${SEMANTICS_META_SEP}${metaParts.join(';')}`;
+}
+
+function decodeSemanticsActionTarget(raw: string): {
+  actionTarget?: string;
+  layoutDirection?: 'ltr' | 'rtl';
+  locale?: string;
+} {
+  const sepIdx = raw.indexOf(SEMANTICS_META_SEP);
+  if (sepIdx === -1) {
+    return { actionTarget: raw };
+  }
+  const base = raw.slice(0, sepIdx);
+  const meta = raw.slice(sepIdx + 1);
+  let layoutDirection: 'ltr' | 'rtl' | undefined;
+  let locale: string | undefined;
+  for (const part of meta.split(';')) {
+    if (part === 'dir=rtl') layoutDirection = 'rtl';
+    else if (part === 'dir=ltr') layoutDirection = 'ltr';
+    else if (part.startsWith('loc=') && part.length > 4) locale = part.slice(4);
+  }
+  return {
+    ...(base.length > 0 ? { actionTarget: base } : {}),
+    ...(layoutDirection !== undefined ? { layoutDirection } : {}),
+    ...(locale !== undefined ? { locale } : {}),
+  };
+}
+
 /** Encodes a versioned OP_FIELD.SEMANTICS bytes payload. */
 export function encodeSemantics(sem: Omit<CommitSemantics, 'roleName'> & { roleName?: string }): Uint8Array {
   if (!Number.isInteger(sem.role) || sem.role < 0 || sem.role > OP_ROLE.MAX) {
     throw new CommitFormatError(`unknown semantics role ${sem.role}`, 0);
   }
+  let textValue = sem.textValue;
+  let baseActionTarget = sem.actionTarget;
+  if (sem.mapRegion !== undefined && baseActionTarget === undefined) {
+    baseActionTarget = 'openpeach:map';
+    if (textValue === undefined) {
+      textValue = JSON.stringify({
+        latitude: sem.mapRegion.latitude,
+        longitude: sem.mapRegion.longitude,
+        latitudeDelta: sem.mapRegion.latitudeDelta,
+        longitudeDelta: sem.mapRegion.longitudeDelta,
+        ...(sem.mapAnnotations && sem.mapAnnotations.length > 0 ? { annotations: sem.mapAnnotations } : {}),
+      });
+    }
+  } else if (sem.scene3dDescriptor !== undefined && baseActionTarget === undefined) {
+    baseActionTarget = 'openpeach:scene3d';
+    if (textValue === undefined) {
+      textValue = JSON.stringify(sem.scene3dDescriptor);
+    }
+  }
+  const wireActionTarget = encodeSemanticsActionTarget(baseActionTarget, sem.layoutDirection, sem.locale);
+
   const w = new ByteWriter();
   w.u32(OP_SEMANTICS.VERSION);
   w.u32(sem.role);
   let flags = 0;
   if (sem.boolValue !== undefined) flags |= OP_SEM_FLAG.HAS_BOOL_VALUE;
   if (sem.numberValue !== undefined) flags |= OP_SEM_FLAG.HAS_NUMBER_VALUE;
-  if (sem.textValue !== undefined) flags |= OP_SEM_FLAG.HAS_TEXT_VALUE;
+  if (textValue !== undefined) flags |= OP_SEM_FLAG.HAS_TEXT_VALUE;
   if (sem.title !== undefined) flags |= OP_SEM_FLAG.HAS_TITLE;
   if (sem.imageName !== undefined) flags |= OP_SEM_FLAG.HAS_IMAGE_NAME;
   if (sem.systemImage !== undefined) flags |= OP_SEM_FLAG.HAS_SYSTEM_IMAGE;
-  if (sem.actionTarget !== undefined) flags |= OP_SEM_FLAG.HAS_ACTION_TARGET;
+  if (wireActionTarget !== undefined) flags |= OP_SEM_FLAG.HAS_ACTION_TARGET;
   if (sem.disabled === true) flags |= OP_SEM_FLAG.DISABLED;
   w.u32(flags);
   if (sem.boolValue !== undefined) w.u32(sem.boolValue ? 1 : 0);
   if (sem.numberValue !== undefined) w.f64(sem.numberValue);
-  if (sem.textValue !== undefined) writeString(w, sem.textValue);
+  if (textValue !== undefined) writeString(w, textValue);
   if (sem.title !== undefined) writeString(w, sem.title);
   if (sem.imageName !== undefined) writeString(w, sem.imageName);
   if (sem.systemImage !== undefined) writeString(w, sem.systemImage);
-  if (sem.actionTarget !== undefined) writeString(w, sem.actionTarget);
+  if (wireActionTarget !== undefined) writeString(w, wireActionTarget);
   return w.finish();
 }
 
@@ -1451,13 +1538,65 @@ export function decodeSemantics(bytes: Uint8Array): CommitSemantics {
     result.systemImage = readString(r);
   }
   if (flags & OP_SEM_FLAG.HAS_ACTION_TARGET) {
-    result.actionTarget = readString(r);
+    const parsedTarget = decodeSemanticsActionTarget(readString(r));
+    if (parsedTarget.actionTarget !== undefined) result.actionTarget = parsedTarget.actionTarget;
+    if (parsedTarget.layoutDirection !== undefined) result.layoutDirection = parsedTarget.layoutDirection;
+    if (parsedTarget.locale !== undefined) result.locale = parsedTarget.locale;
   }
   if (flags & OP_SEM_FLAG.DISABLED) {
     result.disabled = true;
   }
   if (r.offset !== bytes.length) {
     throw new CommitFormatError('trailing bytes after semantics payload', r.offset);
+  }
+  if (result.actionTarget === 'openpeach:map' && typeof result.textValue === 'string') {
+    try {
+      const parsed = JSON.parse(result.textValue) as Record<string, unknown>;
+      if (
+        typeof parsed.latitude === 'number' &&
+        typeof parsed.longitude === 'number' &&
+        typeof parsed.latitudeDelta === 'number' &&
+        typeof parsed.longitudeDelta === 'number'
+      ) {
+        result.mapRegion = {
+          latitude: parsed.latitude,
+          longitude: parsed.longitude,
+          latitudeDelta: parsed.latitudeDelta,
+          longitudeDelta: parsed.longitudeDelta,
+        };
+      }
+      if (Array.isArray(parsed.annotations)) {
+        const annots: CommitMapAnnotation[] = [];
+        for (const item of parsed.annotations) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).latitude === 'number' &&
+            typeof (item as Record<string, unknown>).longitude === 'number'
+          ) {
+            const a = item as Record<string, unknown>;
+            annots.push({
+              ...(typeof a.title === 'string' ? { title: a.title } : {}),
+              ...(typeof a.subtitle === 'string' ? { subtitle: a.subtitle } : {}),
+              latitude: a.latitude as number,
+              longitude: a.longitude as number,
+            });
+          }
+        }
+        if (annots.length > 0) result.mapAnnotations = annots;
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  } else if (result.actionTarget === 'openpeach:scene3d' && typeof result.textValue === 'string') {
+    try {
+      const parsed = JSON.parse(result.textValue);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        result.scene3dDescriptor = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore malformed JSON
+    }
   }
   return result;
 }

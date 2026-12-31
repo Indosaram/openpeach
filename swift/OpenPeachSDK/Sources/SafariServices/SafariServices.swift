@@ -48,6 +48,13 @@ open class SFSafariViewController: UIViewController, WKNavigationDelegate {
         modalPresentationStyle = .pageSheet
     }
 
+    public required init() {
+        self.address = URL(string: "https://example.com")!
+        self.configuration = Configuration()
+        super.init()
+        modalPresentationStyle = .pageSheet
+    }
+
     open override func viewDidLoad() {
         super.viewDidLoad()
         page.navigationDelegate = self

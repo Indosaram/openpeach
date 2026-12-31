@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "method": "GET",
+      "url": "https://heldout-placeholder.supabase.co/auth/v1/.well-known/jwks.json",
+      "response": {
+        "status": 200,
+        "statusText": "OK",
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": "{\"keys\":[]}"
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://heldout-placeholder.supabase.co/auth/v1/user",
+      "response": {
+        "status": 200,
+        "statusText": "OK",
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": "{\"id\":null,\"email\":null}"
+      }
+    }
+  ]
+}

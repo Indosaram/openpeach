@@ -52,6 +52,7 @@ export interface IbConstraint {
   secondAttribute?: string;
   constant: number;
   multiplier: number;
+  priority?: number;
 }
 
 export interface IbOutlet {
@@ -69,38 +70,67 @@ export interface IbSegue {
   id: string;
   identifier?: string;
   kind: string;
+  relationship?: string;
   destination: string;
+  customClass?: string;
+}
+
+export interface IbTraitVariation {
+  key: string;
+  includedIds: string[];
+  excludedIds: string[];
+}
+
+export interface IbStoryboardReference {
+  id: string;
+  storyboardName: string;
+  referencedIdentifier?: string;
+  bundleIdentifier?: string;
 }
 
 export interface IbViewNode {
   id: string;
   tag: string;
   customClass?: string;
+  reuseIdentifier?: string;
   text?: string;
   title?: string;
   placeholder?: string;
   image?: string;
   axis?: 'horizontal' | 'vertical';
   spacing?: number;
+  numberOfPages?: number;
+  currentPage?: number;
+  datePickerMode?: string;
   rect?: IbRect;
   colors: IbColor[];
   fontSize?: number;
   fontWeight?: string;
+  safeAreaLayoutGuideId?: string;
   constraints: IbConstraint[];
   outlets: IbOutlet[];
   actions: IbAction[];
+  traitVariations?: IbTraitVariation[];
   subviews: IbViewNode[];
 }
 
 export interface IbViewController {
   id: string;
-  tag: 'viewController' | 'navigationController' | 'tabBarController' | 'tableViewController';
+  tag:
+    | 'viewController'
+    | 'navigationController'
+    | 'tabBarController'
+    | 'tableViewController'
+    | 'collectionViewController'
+    | 'splitViewController'
+    | 'pageViewController';
   customClass?: string;
   storyboardIdentifier?: string;
   title?: string;
   rootView: IbViewNode | null;
   outlets: IbOutlet[];
   segues: IbSegue[];
+  traitVariations?: IbTraitVariation[];
 }
 
 export interface ParsedInterfaceBuilderDoc {
@@ -109,6 +139,7 @@ export interface ParsedInterfaceBuilderDoc {
   initialViewControllerId: string | null;
   launchScreen: boolean;
   controllers: IbViewController[];
+  storyboardReferences?: IbStoryboardReference[];
   topLevelViews: IbViewNode[];
 }
 
@@ -124,6 +155,8 @@ const SUPPORTED_VIEW_TAGS = new Set([
   'tableView',
   'tableViewCell',
   'collectionView',
+  'collectionViewCell',
+  'collectionReusableView',
   'switch',
   'slider',
   'segmentedControl',
@@ -134,6 +167,17 @@ const SUPPORTED_VIEW_TAGS = new Set([
   'toolbar',
   'searchBar',
   'visualEffectView',
+  'mapView',
+  'MKMapView',
+  'wkWebView',
+  'WKWebView',
+  'datePicker',
+  'pickerView',
+  'pageControl',
+  'containerView',
+  'glkView',
+  'scnView',
+  'mtkView',
 ]);
 
 const SUPPORTED_CONTROLLER_TAGS = new Set([
@@ -141,6 +185,9 @@ const SUPPORTED_CONTROLLER_TAGS = new Set([
   'navigationController',
   'tabBarController',
   'tableViewController',
+  'collectionViewController',
+  'splitViewController',
+  'pageViewController',
 ]);
 
 const SUPPORTED_META_TAGS = new Set([
@@ -159,11 +206,14 @@ const SUPPORTED_META_TAGS = new Set([
   'fontDescription',
   'autoresizingMask',
   'viewLayoutGuide',
+  'layoutGuides',
+  'viewControllerLayoutGuide',
   'constraints',
   'constraint',
   'subviews',
   'connections',
   'outlet',
+  'outletCollection',
   'action',
   'segue',
   'state',
@@ -183,8 +233,54 @@ const SUPPORTED_META_TAGS = new Set([
   'accessibility',
   'prototypes',
   'tableViewCellContentView',
+  'collectionViewCellContentView',
+  'collectionViewFlowLayout',
+  'cells',
   'variation',
   'mask',
+  'include',
+  'exclude',
+  'storyboardReference',
+  'viewControllerPlaceholder',
+  'segments',
+  'segment',
+  'nil',
+  'string',
+  'integer',
+  'real',
+  'boolean',
+  'attributedString',
+  'fragment',
+  'attributes',
+  'font',
+  'paragraphStyle',
+  'wkWebViewConfiguration',
+  'audiovisualMediaTypes',
+  'wkPreferences',
+  'date',
+  'locale',
+  'calendar',
+  'dataDetectorType',
+  'textInputTraits',
+  'navigationBarAppearance',
+  'tabBarAppearance',
+  'inferredMetricsTieBreakers',
+  'exit',
+  'firstResponder',
+  'gestureRecognizers',
+  'tapGestureRecognizer',
+  'panGestureRecognizer',
+  'pinchGestureRecognizer',
+  'swipeGestureRecognizer',
+  'longPressGestureRecognizer',
+  'rotationGestureRecognizer',
+  'screenEdgePanGestureRecognizer',
+  'keyCommands',
+  'keyCommand',
+  'barMetrics',
+  'freeformSimulatedSizeMetrics',
+  'simulatedMetricsContainer',
+  'colorSpace',
 ]);
 
 interface XmlElement {
@@ -194,61 +290,277 @@ interface XmlElement {
   text: string;
 }
 
-function parseXmlAttrs(raw: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  const re = /([A-Za-z_][\w:-]*)\s*=\s*"([^"]*)"/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) {
-    attrs[m[1]!] = m[2]!
-      .replace(/&quot;/g, '"')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&amp;/g, '&');
-  }
-  return attrs;
-}
-
-function parseSimpleXml(xml: string): XmlElement | null {
-  const cleaned = xml
-    .replace(/<\?[\s\S]*?\?>/g, '')
-    .replace(/<!--[\s\S]*?-->/g, '');
-  const tokenRe = /<(\/?)([A-Za-z_][\w:-]*)([^>]*?)(\/?)>/g;
-  const stack: XmlElement[] = [];
-  let root: XmlElement | null = null;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = tokenRe.exec(cleaned)) !== null) {
-    const [, isClose, tag, attrStr, selfClose] = match;
-    if (stack.length > 0 && match.index > lastIndex) {
-      const textChunk = cleaned.slice(lastIndex, match.index).trim();
-      if (textChunk) {
-        stack[stack.length - 1]!.text += textChunk;
+function unescapeXmlEntities(input: string): string {
+  if (!input.includes('&')) return input;
+  return input.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (_m, entity: string) => {
+    switch (entity) {
+      case 'amp':
+        return '&';
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'quot':
+        return '"';
+      case 'apos':
+        return "'";
+      default: {
+        const codePoint =
+          entity.startsWith('#x') || entity.startsWith('#X')
+            ? parseInt(entity.slice(2), 16)
+            : parseInt(entity.slice(1), 10);
+        if (Number.isFinite(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff) {
+          return String.fromCodePoint(codePoint);
+        }
+        return `&${entity};`;
       }
     }
-    lastIndex = tokenRe.lastIndex;
+  });
+}
 
-    if (isClose) {
-      stack.pop();
+function isXmlWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function isXmlNameChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    ch === '_' ||
+    ch === '-' ||
+    ch === ':' ||
+    ch === '.'
+  );
+}
+
+/**
+ * Streaming character-by-character XML DOM parser with proper tag stack validation,
+ * CDATA/comments/PI/DOCTYPE skipping, single/double-quoted attributes (including `>` in values),
+ * and full XML entity unescaping.
+ */
+export function parseXmlDom(xml: string, filePath = 'Main.storyboard'): XmlElement | null {
+  const n = xml.length;
+  let i = 0;
+  // Skip UTF-8 BOM if present
+  if (n > 0 && xml.charCodeAt(0) === 0xfeff) i = 1;
+
+  const stack: XmlElement[] = [];
+  let root: XmlElement | null = null;
+
+  const appendText = (raw: string): void => {
+    if (stack.length === 0 || raw.length === 0) return;
+    const unescaped = unescapeXmlEntities(raw);
+    if (unescaped.trim().length > 0) {
+      const top = stack[stack.length - 1]!;
+      top.text += top.text.length > 0 ? unescaped : unescaped.trim();
+    }
+  };
+
+  while (i < n) {
+    const lt = xml.indexOf('<', i);
+    if (lt === -1) {
+      appendText(xml.slice(i));
+      break;
+    }
+    if (lt > i) {
+      appendText(xml.slice(i, lt));
+    }
+    i = lt;
+
+    // Processing instruction: <? ... ?>
+    if (xml.startsWith('<?', i)) {
+      const end = xml.indexOf('?>', i + 2);
+      if (end === -1) {
+        throw new InterfaceBuilderCompileError(filePath, 'XML', 'Unterminated processing instruction');
+      }
+      i = end + 2;
       continue;
     }
 
-    const elem: XmlElement = {
-      tag: tag!,
-      attrs: parseXmlAttrs(attrStr ?? ''),
-      children: [],
-      text: '',
-    };
+    // Comment: <!-- ... -->
+    if (xml.startsWith('<!--', i)) {
+      const end = xml.indexOf('-->', i + 4);
+      if (end === -1) {
+        throw new InterfaceBuilderCompileError(filePath, 'XML', 'Unterminated XML comment');
+      }
+      i = end + 3;
+      continue;
+    }
+
+    // CDATA: <![CDATA[ ... ]]>
+    if (xml.startsWith('<![CDATA[', i)) {
+      const end = xml.indexOf(']]>', i + 9);
+      if (end === -1) {
+        throw new InterfaceBuilderCompileError(filePath, 'XML', 'Unterminated CDATA section');
+      }
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.text += xml.slice(i + 9, end);
+      }
+      i = end + 3;
+      continue;
+    }
+
+    // DOCTYPE / declaration: <! ... >
+    if (xml.startsWith('<!', i)) {
+      let depth = 0;
+      let j = i + 2;
+      let quote = '';
+      while (j < n) {
+        const ch = xml[j]!;
+        if (quote) {
+          if (ch === quote) quote = '';
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === '[') {
+          depth += 1;
+        } else if (ch === ']' && depth > 0) {
+          depth -= 1;
+        } else if (ch === '>' && depth === 0) {
+          break;
+        }
+        j += 1;
+      }
+      if (j >= n) {
+        throw new InterfaceBuilderCompileError(filePath, 'XML', 'Unterminated XML declaration');
+      }
+      i = j + 1;
+      continue;
+    }
+
+    // Closing tag: </tagName>
+    if (xml.startsWith('</', i)) {
+      i += 2;
+      while (i < n && isXmlWhitespace(xml[i]!)) i += 1;
+      const nameStart = i;
+      while (i < n && isXmlNameChar(xml[i]!)) i += 1;
+      const closeTag = xml.slice(nameStart, i);
+      while (i < n && isXmlWhitespace(xml[i]!)) i += 1;
+      if (i >= n || xml[i] !== '>') {
+        throw new InterfaceBuilderCompileError(filePath, closeTag || 'XML', 'Malformed closing tag');
+      }
+      i += 1;
+      const top = stack.pop();
+      if (!top || top.tag !== closeTag) {
+        throw new InterfaceBuilderCompileError(
+          filePath,
+          closeTag || 'EOF',
+          `Mismatched closing tag </${closeTag}> (expected </${top?.tag ?? 'EOF'}>)`
+        );
+      }
+      continue;
+    }
+
+    // Opening or self-closing tag: <tagName attr="val" ... /?>
+    i += 1;
+    const tagStart = i;
+    while (i < n && isXmlNameChar(xml[i]!)) i += 1;
+    const tag = xml.slice(tagStart, i);
+    if (!tag) {
+      throw new InterfaceBuilderCompileError(filePath, 'XML', `Invalid tag start at offset ${lt}`);
+    }
+
+    const attrs: Record<string, string> = {};
+    let selfClose = false;
+    while (i < n) {
+      while (i < n && isXmlWhitespace(xml[i]!)) i += 1;
+      if (i >= n) {
+        throw new InterfaceBuilderCompileError(filePath, tag, `Unterminated opening tag <${tag}>`);
+      }
+      if (xml[i] === '>') {
+        i += 1;
+        break;
+      }
+      if (xml[i] === '/' && xml[i + 1] === '>') {
+        selfClose = true;
+        i += 2;
+        break;
+      }
+      const attrStart = i;
+      while (i < n && isXmlNameChar(xml[i]!)) i += 1;
+      const attrName = xml.slice(attrStart, i);
+      if (!attrName) {
+        throw new InterfaceBuilderCompileError(filePath, tag, `Unexpected character '${xml[i]}' in <${tag}>`);
+      }
+      while (i < n && isXmlWhitespace(xml[i]!)) i += 1;
+      if (xml[i] === '=') {
+        i += 1;
+        while (i < n && isXmlWhitespace(xml[i]!)) i += 1;
+        const q = xml[i];
+        if (q !== '"' && q !== "'") {
+          throw new InterfaceBuilderCompileError(filePath, tag, `Unquoted attribute value for ${attrName}`);
+        }
+        i += 1;
+        const valStart = i;
+        const valEnd = xml.indexOf(q, i);
+        if (valEnd === -1) {
+          throw new InterfaceBuilderCompileError(filePath, tag, `Unterminated attribute value for ${attrName}`);
+        }
+        attrs[attrName] = unescapeXmlEntities(xml.slice(valStart, valEnd));
+        i = valEnd + 1;
+      } else {
+        attrs[attrName] = '';
+      }
+    }
+
+    const elem: XmlElement = { tag, attrs, children: [], text: '' };
     if (stack.length > 0) {
       stack[stack.length - 1]!.children.push(elem);
-    } else {
+    } else if (!root) {
       root = elem;
     }
     if (!selfClose) {
       stack.push(elem);
     }
   }
+
+  if (stack.length > 0) {
+    throw new InterfaceBuilderCompileError(
+      filePath,
+      stack[stack.length - 1]!.tag,
+      `Unclosed XML element <${stack[stack.length - 1]!.tag}>`
+    );
+  }
+
   return root;
+}
+
+function parseNumericExpr(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === '') return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.includes('/')) {
+    const parts = trimmed.split('/');
+    if (parts.length === 2) {
+      const num = Number(parts[0]);
+      const den = Number(parts[1]);
+      if (Number.isFinite(num) && Number.isFinite(den) && den !== 0) return num / den;
+    }
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseTraitVariations(elem: XmlElement): IbTraitVariation[] {
+  return elem.children
+    .filter((c) => c.tag === 'variation')
+    .map((v) => {
+      const includedIds: string[] = [];
+      const excludedIds: string[] = [];
+      for (const child of v.children) {
+        if (child.tag === 'mask') {
+          for (const item of child.children) {
+            if (item.tag === 'include' && item.attrs.reference) includedIds.push(item.attrs.reference);
+            if (item.tag === 'exclude' && item.attrs.reference) excludedIds.push(item.attrs.reference);
+          }
+        }
+      }
+      return {
+        key: v.attrs.key ?? 'default',
+        includedIds,
+        excludedIds,
+      };
+    });
 }
 
 function validateSupportedTags(elem: XmlElement, filePath: string): void {
@@ -288,6 +600,8 @@ function parseViewNode(elem: XmlElement): IbViewNode {
 
   const fontEl = elem.children.find((c) => c.tag === 'fontDescription');
   const stateNormal = elem.children.find((c) => c.tag === 'state' && c.attrs.key === 'normal');
+  const btnConfig = elem.children.find((c) => c.tag === 'buttonConfiguration');
+  const safeAreaGuide = elem.children.find((c) => c.tag === 'viewLayoutGuide' && c.attrs.key === 'safeArea');
   const constraintsWrap = elem.children.find((c) => c.tag === 'constraints');
   const constraints: IbConstraint[] = (constraintsWrap?.children ?? [])
     .filter((c) => c.tag === 'constraint')
@@ -298,8 +612,9 @@ function parseViewNode(elem: XmlElement): IbViewNode {
       relation: c.attrs.relation ?? 'equal',
       secondItem: c.attrs.secondItem,
       secondAttribute: c.attrs.secondAttribute,
-      constant: Number(c.attrs.constant ?? 0),
-      multiplier: Number(c.attrs.multiplier ?? 1),
+      constant: parseNumericExpr(c.attrs.constant, 0),
+      multiplier: parseNumericExpr(c.attrs.multiplier, 1),
+      ...(c.attrs.priority !== undefined ? { priority: Number(c.attrs.priority) } : {}),
     }));
 
   const connWrap = elem.children.find((c) => c.tag === 'connections');
@@ -315,27 +630,53 @@ function parseViewNode(elem: XmlElement): IbViewNode {
     }));
 
   const subviewsWrap = elem.children.find((c) => c.tag === 'subviews');
-  const subviews = (subviewsWrap?.children ?? [])
+  const directSubviews = (subviewsWrap?.children ?? [])
     .filter((c) => SUPPORTED_VIEW_TAGS.has(c.tag))
     .map(parseViewNode);
+  // Also collect cell content views (`tableViewCellContentView` / `collectionViewCellContentView`)
+  // and `prototypes`/`cells` definitions.
+  const nestedCellViews: IbViewNode[] = [];
+  for (const child of elem.children) {
+    if (
+      child.tag === 'tableViewCellContentView' ||
+      child.tag === 'collectionViewCellContentView'
+    ) {
+      const innerSubs = child.children.find((c) => c.tag === 'subviews');
+      for (const s of innerSubs?.children ?? []) {
+        if (SUPPORTED_VIEW_TAGS.has(s.tag)) nestedCellViews.push(parseViewNode(s));
+      }
+    } else if (child.tag === 'prototypes' || child.tag === 'cells') {
+      for (const cell of child.children) {
+        if (SUPPORTED_VIEW_TAGS.has(cell.tag)) nestedCellViews.push(parseViewNode(cell));
+      }
+    }
+  }
+  const subviews = [...directSubviews, ...nestedCellViews];
+  const traitVariations = parseTraitVariations(elem);
 
   return {
     id: elem.attrs.id ?? `ib-${elem.tag}`,
     tag: elem.tag,
     customClass: elem.attrs.customClass,
+    ...(elem.attrs.reuseIdentifier ? { reuseIdentifier: elem.attrs.reuseIdentifier } : {}),
     text: elem.attrs.text,
-    title: stateNormal?.attrs.title ?? elem.attrs.title,
+    title: stateNormal?.attrs.title ?? btnConfig?.attrs.title ?? elem.attrs.title,
     placeholder: elem.attrs.placeholder,
     image: elem.attrs.image,
     axis: elem.attrs.axis === 'horizontal' ? 'horizontal' : elem.attrs.axis === 'vertical' ? 'vertical' : undefined,
     spacing: elem.attrs.spacing !== undefined ? Number(elem.attrs.spacing) : undefined,
+    ...(elem.attrs.numberOfPages !== undefined ? { numberOfPages: Number(elem.attrs.numberOfPages) } : {}),
+    ...(elem.attrs.currentPage !== undefined ? { currentPage: Number(elem.attrs.currentPage) } : {}),
+    ...(elem.attrs.datePickerMode ? { datePickerMode: elem.attrs.datePickerMode } : {}),
     rect,
     colors,
     fontSize: fontEl?.attrs.pointSize !== undefined ? Number(fontEl.attrs.pointSize) : undefined,
-    fontWeight: fontEl?.attrs.weight,
+    fontWeight: fontEl?.attrs.weight ?? (fontEl?.attrs.type === 'boldSystem' ? 'bold' : undefined),
+    ...(safeAreaGuide?.attrs.id ? { safeAreaLayoutGuideId: safeAreaGuide.attrs.id } : {}),
     constraints,
     outlets,
     actions,
+    ...(traitVariations.length > 0 ? { traitVariations } : {}),
     subviews,
   };
 }
@@ -344,7 +685,7 @@ export function parseInterfaceBuilderXml(
   xmlText: string,
   filePath = 'Main.storyboard'
 ): ParsedInterfaceBuilderDoc {
-  const docEl = parseSimpleXml(xmlText);
+  const docEl = parseXmlDom(xmlText, filePath);
   if (!docEl || docEl.tag !== 'document') {
     throw new InterfaceBuilderCompileError(filePath, docEl?.tag ?? 'EOF', 'Missing root <document> element');
   }
@@ -360,6 +701,7 @@ export function parseInterfaceBuilderXml(
   const initialViewControllerId = docEl.attrs.initialViewController ?? null;
 
   const controllers: IbViewController[] = [];
+  const storyboardReferences: IbStoryboardReference[] = [];
   const topLevelViews: IbViewNode[] = [];
 
   if (isStoryboard) {
@@ -367,20 +709,34 @@ export function parseInterfaceBuilderXml(
     for (const scene of scenesEl?.children ?? []) {
       const objectsEl = scene.children.find((c) => c.tag === 'objects');
       for (const obj of objectsEl?.children ?? []) {
+        if (obj.tag === 'storyboardReference' || obj.tag === 'viewControllerPlaceholder') {
+          storyboardReferences.push({
+            id: obj.attrs.id ?? `ref-${storyboardReferences.length}`,
+            storyboardName: obj.attrs.storyboardName ?? '',
+            ...(obj.attrs.referencedIdentifier
+              ? { referencedIdentifier: obj.attrs.referencedIdentifier }
+              : {}),
+            ...(obj.attrs.bundleIdentifier ? { bundleIdentifier: obj.attrs.bundleIdentifier } : {}),
+          });
+          continue;
+        }
         if (SUPPORTED_CONTROLLER_TAGS.has(obj.tag)) {
           const viewEl = obj.children.find((c) => SUPPORTED_VIEW_TAGS.has(c.tag));
           const connWrap = obj.children.find((c) => c.tag === 'connections');
           const outlets = (connWrap?.children ?? [])
             .filter((c) => c.tag === 'outlet')
             .map((c) => ({ property: c.attrs.property ?? '', destination: c.attrs.destination ?? '' }));
-          const segues = (connWrap?.children ?? [])
+          const segues: IbSegue[] = (connWrap?.children ?? [])
             .filter((c) => c.tag === 'segue')
             .map((c) => ({
               id: c.attrs.id ?? '',
               identifier: c.attrs.identifier,
               kind: c.attrs.kind ?? 'show',
+              ...(c.attrs.relationship ? { relationship: c.attrs.relationship } : {}),
               destination: c.attrs.destination ?? '',
+              ...(c.attrs.customClass ? { customClass: c.attrs.customClass } : {}),
             }));
+          const traitVariations = parseTraitVariations(obj);
           controllers.push({
             id: obj.attrs.id ?? `vc-${controllers.length}`,
             tag: obj.tag as IbViewController['tag'],
@@ -390,6 +746,7 @@ export function parseInterfaceBuilderXml(
             rootView: viewEl ? parseViewNode(viewEl) : null,
             outlets,
             segues,
+            ...(traitVariations.length > 0 ? { traitVariations } : {}),
           });
         }
       }
@@ -409,6 +766,7 @@ export function parseInterfaceBuilderXml(
     initialViewControllerId,
     launchScreen,
     controllers,
+    ...(storyboardReferences.length > 0 ? { storyboardReferences } : {}),
     topLevelViews,
   };
 }
@@ -424,9 +782,11 @@ function swiftColorExpr(color: IbColor): string {
       systemBackgroundColor: 'UIColor.systemBackground',
       secondarySystemBackgroundColor: 'UIColor.secondarySystemBackground',
       labelColor: 'UIColor.label',
+      secondaryLabelColor: 'UIColor.secondaryLabel',
       systemBlueColor: 'UIColor.systemBlue',
       systemRedColor: 'UIColor.systemRed',
       systemGreenColor: 'UIColor.systemGreen',
+      systemGrayColor: 'UIColor.systemGray',
     };
     return map[color.systemColor] ?? 'UIColor.systemBackground';
   }
@@ -449,12 +809,31 @@ function uikitClassForTag(node: IbViewNode): string {
     stackView: 'UIStackView',
     scrollView: 'UIScrollView',
     tableView: 'UITableView',
+    tableViewCell: 'UITableViewCell',
+    collectionView: 'UICollectionView',
+    collectionViewCell: 'UICollectionViewCell',
+    collectionReusableView: 'UICollectionReusableView',
     switch: 'UISwitch',
     slider: 'UISlider',
     progressView: 'UIProgressView',
     activityIndicatorView: 'UIActivityIndicatorView',
+    mapView: 'MKMapView',
+    MKMapView: 'MKMapView',
+    wkWebView: 'WKWebView',
+    WKWebView: 'WKWebView',
+    datePicker: 'UIView',
+    pickerView: 'UIView',
+    pageControl: 'UIView',
+    containerView: 'UIView',
   };
   return map[node.tag] ?? 'UIView';
+}
+
+function collectRequiredImports(node: IbViewNode | null, imports: Set<string>): void {
+  if (!node) return;
+  if (node.tag === 'mapView' || node.tag === 'MKMapView') imports.add('MapKit');
+  if (node.tag === 'wkWebView' || node.tag === 'WKWebView') imports.add('WebKit');
+  for (const sub of node.subviews) collectRequiredImports(sub, imports);
 }
 
 function emitSwiftViewTree(
@@ -462,18 +841,26 @@ function emitSwiftViewTree(
   varById: Map<string, string>,
   lines: string[],
   parentVar: string | null,
+  parentTag: string | null = null,
   indent = '    '
 ): string {
   const varName = `ib_${swiftIdent(node.id)}`;
   varById.set(node.id, varName);
+  if (node.safeAreaLayoutGuideId) {
+    varById.set(node.safeAreaLayoutGuideId, varName);
+  }
   const cls = uikitClassForTag(node);
   const frameExpr = node.rect
     ? `CGRect(x: ${node.rect.x}, y: ${node.rect.y}, width: ${node.rect.width}, height: ${node.rect.height})`
     : '.zero';
-  lines.push(`${indent}let ${varName} = ${cls}(frame: ${frameExpr})`);
+  if (cls === 'UICollectionView' && !node.customClass) {
+    lines.push(`${indent}let ${varName} = UICollectionView(frame: ${frameExpr}, collectionViewLayout: UICollectionViewFlowLayout())`);
+  } else {
+    lines.push(`${indent}let ${varName} = ${cls}(frame: ${frameExpr})`);
+  }
   lines.push(`${indent}${varName}.translatesAutoresizingMaskIntoConstraints = ${node.constraints.length > 0 ? 'false' : 'true'}`);
 
-  if (node.text !== undefined) {
+  if (node.text !== undefined && (node.tag === 'label' || node.tag === 'textField' || node.tag === 'textView')) {
     lines.push(`${indent}${varName}.text = ${JSON.stringify(node.text)}`);
   }
   if (node.title !== undefined && node.tag === 'button') {
@@ -483,7 +870,8 @@ function emitSwiftViewTree(
     lines.push(`${indent}${varName}.placeholder = ${JSON.stringify(node.placeholder)}`);
   }
   if (node.fontSize !== undefined && (node.tag === 'label' || node.tag === 'textField')) {
-    lines.push(`${indent}${varName}.font = UIFont.systemFont(ofSize: ${node.fontSize})`);
+    const weightExpr = node.fontWeight === 'bold' ? ', weight: .bold' : '';
+    lines.push(`${indent}${varName}.font = UIFont.systemFont(ofSize: ${node.fontSize}${weightExpr})`);
   }
   for (const col of node.colors) {
     if (col.key === 'backgroundColor') {
@@ -492,17 +880,41 @@ function emitSwiftViewTree(
       lines.push(`${indent}${varName}.textColor = ${swiftColorExpr(col)}`);
     }
   }
+  if (node.tag === 'datePicker' && node.datePickerMode) {
+    lines.push(`${indent}// IBDatePicker mode: ${node.datePickerMode}`);
+  }
+  if (node.tag === 'pageControl' && node.numberOfPages !== undefined) {
+    lines.push(`${indent}// IBPageControl pages: ${node.numberOfPages}, current: ${node.currentPage ?? 0}`);
+  }
+  if (node.reuseIdentifier) {
+    lines.push(`${indent}// IBReuseIdentifier: ${node.reuseIdentifier}`);
+  }
+  for (const v of node.traitVariations ?? []) {
+    lines.push(`${indent}// IBTraitVariation(${v.key}): include=[${v.includedIds.join(',')}] exclude=[${v.excludedIds.join(',')}]`);
+  }
   if (parentVar) {
     lines.push(`${indent}${parentVar}.addSubview(${varName})`);
   }
 
   for (const sub of node.subviews) {
-    emitSwiftViewTree(sub, varById, lines, varName, indent);
+    emitSwiftViewTree(sub, varById, lines, varName, node.tag, indent);
   }
 
+  const validAnchorAttrs = new Set([
+    'top',
+    'bottom',
+    'leading',
+    'trailing',
+    'left',
+    'right',
+    'width',
+    'height',
+    'centerX',
+    'centerY',
+  ]);
   for (const c of node.constraints) {
     const lhs = c.firstItem ? varById.get(c.firstItem) : varName;
-    if (!lhs) continue;
+    if (!lhs || !validAnchorAttrs.has(c.firstAttribute)) continue;
     const relMethod =
       c.relation === 'greaterThanOrEqual'
         ? 'greaterThanOrEqualTo'
@@ -519,7 +931,7 @@ function emitSwiftViewTree(
       lines.push(
         `${indent}${lhs}.${c.firstAttribute}Anchor.constraint(${constMethod}: ${c.constant}).isActive = true`
       );
-    } else if (c.secondItem && c.secondAttribute) {
+    } else if (c.secondItem && c.secondAttribute && validAnchorAttrs.has(c.secondAttribute)) {
       const rhs = varById.get(c.secondItem);
       if (!rhs) continue;
       if ((c.firstAttribute === 'width' || c.firstAttribute === 'height') && c.multiplier !== 1) {
@@ -542,23 +954,34 @@ function emitSwiftViewTree(
  */
 export function compileInterfaceBuilderToSwift(doc: ParsedInterfaceBuilderDoc): string {
   const baseName = swiftIdent(path.basename(doc.filePath, path.extname(doc.filePath)));
+  const extraImports = new Set<string>();
+  for (const vc of doc.controllers) collectRequiredImports(vc.rootView, extraImports);
+  for (const v of doc.topLevelViews) collectRequiredImports(v, extraImports);
+
   const lines: string[] = [
     `// Generated by OpenPeach Interface Builder Compiler from ${path.basename(doc.filePath)}`,
     'import UIKit',
+    ...Array.from(extraImports).sort().map((mod) => `import ${mod}`),
     '',
     `public enum OpenPeachIB_${baseName} {`,
   ];
 
   if (doc.kind === 'storyboard') {
+    for (const ref of doc.storyboardReferences ?? []) {
+      lines.push(
+        `  // IBStoryboardReference: ${ref.id} -> ${ref.storyboardName}${ref.referencedIdentifier ? `#${ref.referencedIdentifier}` : ''}`
+      );
+    }
     for (const vc of doc.controllers) {
       const fnName = `instantiate_${swiftIdent(vc.storyboardIdentifier ?? vc.customClass ?? vc.id)}`;
-      const vcClass = vc.customClass ?? (vc.tag === 'navigationController' ? 'UINavigationController' : 'UIViewController');
-      lines.push(`  public static func ${fnName}() -> ${vcClass} {`);
+      const vcClass =
+        vc.customClass ?? (vc.tag === 'navigationController' ? 'UINavigationController' : 'UIViewController');
+      lines.push(`  @MainActor public static func ${fnName}() -> ${vcClass} {`);
       lines.push(`    let controller = ${vcClass}()`);
       if (vc.title) lines.push(`    controller.title = ${JSON.stringify(vc.title)}`);
       const varById = new Map<string, string>();
       if (vc.rootView) {
-        const rootVar = emitSwiftViewTree(vc.rootView, varById, lines, null, '    ');
+        const rootVar = emitSwiftViewTree(vc.rootView, varById, lines, null, null, '    ');
         lines.push(`    controller.view = ${rootVar}`);
       }
       for (const outlet of vc.outlets) {
@@ -568,7 +991,12 @@ export function compileInterfaceBuilderToSwift(doc: ParsedInterfaceBuilderDoc): 
         }
       }
       for (const segue of vc.segues) {
-        lines.push(`    // IBSegue: ${segue.identifier ?? segue.id} (${segue.kind} -> ${segue.destination})`);
+        lines.push(
+          `    // IBSegue: ${segue.identifier ?? segue.id} (${segue.kind}${segue.relationship ? `/${segue.relationship}` : ''} -> ${segue.destination})`
+        );
+      }
+      for (const variation of vc.traitVariations ?? []) {
+        lines.push(`    // IBTraitVariation(${variation.key})`);
       }
       lines.push('    return controller');
       lines.push('  }');
@@ -578,15 +1006,15 @@ export function compileInterfaceBuilderToSwift(doc: ParsedInterfaceBuilderDoc): 
       doc.controllers.find((c) => c.id === doc.initialViewControllerId) ?? doc.controllers[0];
     if (initial) {
       const fnName = `instantiate_${swiftIdent(initial.storyboardIdentifier ?? initial.customClass ?? initial.id)}`;
-      lines.push('  public static func instantiateInitialViewController() -> UIViewController {');
+      lines.push('  @MainActor public static func instantiateInitialViewController() -> UIViewController {');
       lines.push(`    return ${fnName}()`);
       lines.push('  }');
     }
   } else {
     doc.topLevelViews.forEach((view, idx) => {
       const varById = new Map<string, string>();
-      lines.push(`  public static func instantiateView_${idx}() -> UIView {`);
-      const rootVar = emitSwiftViewTree(view, varById, lines, null, '    ');
+      lines.push(`  @MainActor public static func instantiateView_${idx}() -> UIView {`);
+      const rootVar = emitSwiftViewTree(view, varById, lines, null, null, '    ');
       lines.push(`    return ${rootVar}`);
       lines.push('  }');
     });

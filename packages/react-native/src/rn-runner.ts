@@ -1253,7 +1253,28 @@ export async function runReactNativeApp(
       : undefined,
   });
 
-  // 2b. Ensure `globalThis.__NitroModulesProxy` is installed before executing the RN app bundle
+  // 2b. Ensure `globalThis.__NitroModulesProxy` and `requestAnimationFrame` are installed before executing the RN app bundle
+  if (typeof (globalThis as Record<string, unknown>).requestAnimationFrame !== 'function') {
+    const rafTimers = new Map<number, ReturnType<typeof setTimeout>>();
+    let nextRafId = 1;
+    (globalThis as Record<string, unknown>).requestAnimationFrame = (cb: (ts: number) => void) => {
+      const id = nextRafId++;
+      const handle = setTimeout(() => {
+        rafTimers.delete(id);
+        cb(performance.now());
+      }, 16);
+      if (typeof handle.unref === 'function') handle.unref();
+      rafTimers.set(id, handle);
+      return id;
+    };
+    (globalThis as Record<string, unknown>).cancelAnimationFrame = (id: number) => {
+      const handle = rafTimers.get(id);
+      if (handle) {
+        clearTimeout(handle);
+        rafTimers.delete(id);
+      }
+    };
+  }
   const existingNitro = (globalThis as Record<string, unknown>).__NitroModulesProxy as
     | GlobalNitroRuntime
     | undefined;

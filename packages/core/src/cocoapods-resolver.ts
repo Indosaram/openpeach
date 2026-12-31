@@ -51,13 +51,36 @@ export interface ParsedPodspec {
   version?: string;
   sourceFiles: string[];
   publicHeaderFiles: string[];
+  privateHeaderFiles?: string[];
+  headerMappingsDir?: string;
+  headerDir?: string;
   excludeFiles: string[];
   frameworks: string[];
   libraries: string[];
   headerSearchPaths: string[];
   preprocessorDefinitions: string[];
   swiftVersion?: string;
-  subspecs: Record<string, { sourceFiles: string[]; publicHeaderFiles: string[]; frameworks: string[] }>;
+  defaultSubspecs?: string[];
+  subspecs: Record<
+    string,
+    {
+      sourceFiles: string[];
+      publicHeaderFiles: string[];
+      privateHeaderFiles?: string[];
+      excludeFiles?: string[];
+      frameworks: string[];
+      libraries?: string[];
+      headerSearchPaths?: string[];
+      preprocessorDefinitions?: string[];
+    }
+  >;
+}
+
+export interface ResolveCocoaPodsOptions {
+  /** Additional local directories to search for cached pod sources and `.podspec.json` files. */
+  cacheDirs?: readonly string[];
+  /** Environment variables (defaults to `process.env`) for `COCOAPODS_CACHE_DIR` / `HOME`. */
+  env?: Record<string, string | undefined>;
 }
 
 export interface ResolvedCocoaPod {
@@ -262,37 +285,106 @@ function asStringArray(val: unknown): string[] {
   return [];
 }
 
+function splitXcconfigList(val: unknown): string[] {
+  const items = asStringArray(val);
+  const out: string[] = [];
+  for (const item of items) {
+    // Preserve quoted paths containing spaces (e.g. `"$(PODS_ROOT)/Headers/Public/My Pod"`).
+    const tokenRe = /"([^"]+)"|'([^']+)'|(\S+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(item)) !== null) {
+      const tok = m[1] ?? m[2] ?? m[3];
+      if (tok && tok !== '$(inherited)') out.push(tok);
+    }
+  }
+  return out;
+}
+
+function collectJsonPodspecSubspecs(
+  rawSubspecs: unknown,
+  prefix: string,
+  out: ParsedPodspec['subspecs']
+): void {
+  if (!Array.isArray(rawSubspecs)) return;
+  for (const sub of rawSubspecs) {
+    if (!sub || typeof sub !== 'object' || typeof sub.name !== 'string') continue;
+    const fullName = prefix ? `${prefix}/${sub.name}` : sub.name;
+    const ios = (sub.ios && typeof sub.ios === 'object' ? sub.ios : {}) as Record<string, any>;
+    const xcc = {
+      ...((sub.pod_target_xcconfig ?? {}) as Record<string, unknown>),
+      ...((sub.user_target_xcconfig ?? {}) as Record<string, unknown>),
+      ...((ios.pod_target_xcconfig ?? {}) as Record<string, unknown>),
+    };
+    out[fullName] = {
+      sourceFiles: [...asStringArray(sub.source_files), ...asStringArray(ios.source_files)],
+      publicHeaderFiles: [
+        ...asStringArray(sub.public_header_files),
+        ...asStringArray(ios.public_header_files),
+      ],
+      privateHeaderFiles: [
+        ...asStringArray(sub.private_header_files),
+        ...asStringArray(ios.private_header_files),
+      ],
+      excludeFiles: [...asStringArray(sub.exclude_files), ...asStringArray(ios.exclude_files)],
+      frameworks: [...asStringArray(sub.frameworks), ...asStringArray(ios.frameworks)],
+      libraries: [...asStringArray(sub.libraries), ...asStringArray(ios.libraries)],
+      headerSearchPaths: splitXcconfigList(xcc.HEADER_SEARCH_PATHS),
+      preprocessorDefinitions: splitXcconfigList(xcc.GCC_PREPROCESSOR_DEFINITIONS),
+    };
+    if (Array.isArray(sub.subspecs)) {
+      collectJsonPodspecSubspecs(sub.subspecs, fullName, out);
+    }
+  }
+}
+
 export function parsePodspec(text: string, filePath = 'Spec.podspec'): ParsedPodspec {
   if (filePath.endsWith('.json') || text.trim().startsWith('{')) {
     const obj = JSON.parse(text) as Record<string, any>;
-    const xcconfig = (obj.pod_target_xcconfig ?? {}) as Record<string, string>;
+    const ios = (obj.ios && typeof obj.ios === 'object' ? obj.ios : {}) as Record<string, any>;
+    const xcconfig: Record<string, unknown> = {
+      ...((obj.pod_target_xcconfig ?? {}) as Record<string, unknown>),
+      ...((obj.user_target_xcconfig ?? {}) as Record<string, unknown>),
+      ...((ios.pod_target_xcconfig ?? {}) as Record<string, unknown>),
+      ...((ios.user_target_xcconfig ?? {}) as Record<string, unknown>),
+    };
     const subspecs: ParsedPodspec['subspecs'] = {};
-    if (Array.isArray(obj.subspecs)) {
-      for (const sub of obj.subspecs) {
-        if (sub && typeof sub.name === 'string') {
-          subspecs[sub.name] = {
-            sourceFiles: asStringArray(sub.source_files),
-            publicHeaderFiles: asStringArray(sub.public_header_files),
-            frameworks: asStringArray(sub.frameworks),
-          };
-        }
-      }
-    }
+    collectJsonPodspecSubspecs(obj.subspecs, '', subspecs);
+    const defaultSubspecs = asStringArray(obj.default_subspecs);
+    const swiftVersions = asStringArray(obj.swift_versions);
     return {
       name: String(obj.name ?? path.basename(filePath, '.podspec.json')),
       version: typeof obj.version === 'string' ? obj.version : undefined,
-      sourceFiles: asStringArray(obj.source_files),
-      publicHeaderFiles: asStringArray(obj.public_header_files),
-      excludeFiles: asStringArray(obj.exclude_files),
-      frameworks: asStringArray(obj.frameworks),
-      libraries: asStringArray(obj.libraries),
-      headerSearchPaths: typeof xcconfig.HEADER_SEARCH_PATHS === 'string'
-        ? xcconfig.HEADER_SEARCH_PATHS.split(/\s+/).filter(Boolean)
-        : [],
-      preprocessorDefinitions: typeof xcconfig.GCC_PREPROCESSOR_DEFINITIONS === 'string'
-        ? xcconfig.GCC_PREPROCESSOR_DEFINITIONS.split(/\s+/).filter(Boolean)
-        : [],
-      swiftVersion: typeof obj.swift_version === 'string' ? obj.swift_version : undefined,
+      sourceFiles: [...asStringArray(obj.source_files), ...asStringArray(ios.source_files)],
+      publicHeaderFiles: [
+        ...asStringArray(obj.public_header_files),
+        ...asStringArray(ios.public_header_files),
+      ],
+      privateHeaderFiles: [
+        ...asStringArray(obj.private_header_files),
+        ...asStringArray(ios.private_header_files),
+      ],
+      headerMappingsDir:
+        typeof obj.header_mappings_dir === 'string'
+          ? obj.header_mappings_dir
+          : typeof ios.header_mappings_dir === 'string'
+            ? ios.header_mappings_dir
+            : undefined,
+      headerDir:
+        typeof obj.header_dir === 'string'
+          ? obj.header_dir
+          : typeof ios.header_dir === 'string'
+            ? ios.header_dir
+            : undefined,
+      excludeFiles: [...asStringArray(obj.exclude_files), ...asStringArray(ios.exclude_files)],
+      frameworks: [...asStringArray(obj.frameworks), ...asStringArray(ios.frameworks)],
+      libraries: [...asStringArray(obj.libraries), ...asStringArray(ios.libraries)],
+      headerSearchPaths: splitXcconfigList(xcconfig.HEADER_SEARCH_PATHS),
+      preprocessorDefinitions: splitXcconfigList(xcconfig.GCC_PREPROCESSOR_DEFINITIONS),
+      swiftVersion:
+        typeof obj.swift_version === 'string'
+          ? obj.swift_version
+          : swiftVersions[swiftVersions.length - 1],
+      ...(defaultSubspecs.length > 0 ? { defaultSubspecs } : {}),
       subspecs,
     };
   }
@@ -302,29 +394,45 @@ export function parsePodspec(text: string, filePath = 'Spec.podspec'): ParsedPod
   let version: string | undefined;
   const sourceFiles: string[] = [];
   const publicHeaderFiles: string[] = [];
+  const privateHeaderFiles: string[] = [];
+  let headerMappingsDir: string | undefined;
+  let headerDir: string | undefined;
   const excludeFiles: string[] = [];
   const frameworks: string[] = [];
   const libraries: string[] = [];
   const headerSearchPaths: string[] = [];
   const preprocessorDefinitions: string[] = [];
+  const defaultSubspecs: string[] = [];
   let swiftVersion: string | undefined;
   const subspecs: ParsedPodspec['subspecs'] = {};
 
-  let activeSubspec: string | null = null;
+  const subspecStack: string[] = [];
   for (const rawLine of text.split(/\r?\n/)) {
     const line = stripRubyComment(rawLine).trim();
     if (!line) continue;
 
     const subMatch = /\.subspec\s+['"]([^'"]+)['"]\s+do\b/.exec(line);
     if (subMatch) {
-      activeSubspec = subMatch[1]!;
-      subspecs[activeSubspec] = { sourceFiles: [], publicHeaderFiles: [], frameworks: [] };
+      const fullName = subspecStack.length > 0 ? `${subspecStack[subspecStack.length - 1]}/${subMatch[1]!}` : subMatch[1]!;
+      subspecStack.push(fullName);
+      subspecs[fullName] = {
+        sourceFiles: [],
+        publicHeaderFiles: [],
+        privateHeaderFiles: [],
+        excludeFiles: [],
+        frameworks: [],
+        libraries: [],
+        headerSearchPaths: [],
+        preprocessorDefinitions: [],
+      };
       continue;
     }
-    if (line === 'end' && activeSubspec) {
-      activeSubspec = null;
+    if (line === 'end' && subspecStack.length > 0) {
+      subspecStack.pop();
       continue;
     }
+
+    const activeSubspec = subspecStack.length > 0 ? subspecStack[subspecStack.length - 1]! : null;
 
     const nameMatch = /\.name\s*=\s*['"]([^'"]+)['"]/.exec(line);
     if (nameMatch && !activeSubspec) name = nameMatch[1]!;
@@ -335,38 +443,70 @@ export function parsePodspec(text: string, filePath = 'Spec.podspec'): ParsedPod
     const swiftMatch = /\.swift_version\s*=\s*['"]([^'"]+)['"]/.exec(line);
     if (swiftMatch) swiftVersion = swiftMatch[1]!;
 
-    const srcMatch = /\.source_files\s*=\s*(.+)$/.exec(line);
+    const defSubMatch = /\.default_subspecs?\s*=\s*(.+)$/.exec(line);
+    if (defSubMatch && !activeSubspec) defaultSubspecs.push(...extractStringList(defSubMatch[1]!));
+
+    const srcMatch = /(?:\.ios)?\.source_files\s*=\s*(.+)$/.exec(line);
     if (srcMatch) {
       const list = extractStringList(srcMatch[1]!);
       if (activeSubspec) subspecs[activeSubspec]!.sourceFiles.push(...list);
       else sourceFiles.push(...list);
     }
 
-    const hdrMatch = /\.public_header_files\s*=\s*(.+)$/.exec(line);
+    const hdrMatch = /(?:\.ios)?\.public_header_files\s*=\s*(.+)$/.exec(line);
     if (hdrMatch) {
       const list = extractStringList(hdrMatch[1]!);
       if (activeSubspec) subspecs[activeSubspec]!.publicHeaderFiles.push(...list);
       else publicHeaderFiles.push(...list);
     }
 
-    const excMatch = /\.exclude_files\s*=\s*(.+)$/.exec(line);
-    if (excMatch) excludeFiles.push(...extractStringList(excMatch[1]!));
+    const privHdrMatch = /(?:\.ios)?\.private_header_files\s*=\s*(.+)$/.exec(line);
+    if (privHdrMatch) {
+      const list = extractStringList(privHdrMatch[1]!);
+      if (activeSubspec) subspecs[activeSubspec]!.privateHeaderFiles!.push(...list);
+      else privateHeaderFiles.push(...list);
+    }
 
-    const fwMatch = /\.frameworks?\s*=\s*(.+)$/.exec(line);
+    const hmdMatch = /(?:\.ios)?\.header_mappings_dir\s*=\s*['"]([^'"]+)['"]/.exec(line);
+    if (hmdMatch && !activeSubspec) headerMappingsDir = hmdMatch[1]!;
+
+    const hdMatch = /(?:\.ios)?\.header_dir\s*=\s*['"]([^'"]+)['"]/.exec(line);
+    if (hdMatch && !activeSubspec) headerDir = hdMatch[1]!;
+
+    const excMatch = /(?:\.ios)?\.exclude_files\s*=\s*(.+)$/.exec(line);
+    if (excMatch) {
+      const list = extractStringList(excMatch[1]!);
+      if (activeSubspec) subspecs[activeSubspec]!.excludeFiles!.push(...list);
+      else excludeFiles.push(...list);
+    }
+
+    const fwMatch = /(?:\.ios)?\.frameworks?\s*=\s*(.+)$/.exec(line);
     if (fwMatch) {
       const list = extractStringList(fwMatch[1]!);
       if (activeSubspec) subspecs[activeSubspec]!.frameworks.push(...list);
       else frameworks.push(...list);
     }
 
-    const libMatch = /\.librar(?:y|ies)\s*=\s*(.+)$/.exec(line);
-    if (libMatch) libraries.push(...extractStringList(libMatch[1]!));
+    const libMatch = /(?:\.ios)?\.librar(?:y|ies)\s*=\s*(.+)$/.exec(line);
+    if (libMatch) {
+      const list = extractStringList(libMatch[1]!);
+      if (activeSubspec) subspecs[activeSubspec]!.libraries!.push(...list);
+      else libraries.push(...list);
+    }
 
     const hspMatch = /['"]HEADER_SEARCH_PATHS['"]\s*=>\s*['"]([^'"]+)['"]/.exec(line);
-    if (hspMatch) headerSearchPaths.push(...hspMatch[1]!.split(/\s+/).filter(Boolean));
+    if (hspMatch) {
+      const list = splitXcconfigList(hspMatch[1]!);
+      if (activeSubspec) subspecs[activeSubspec]!.headerSearchPaths!.push(...list);
+      else headerSearchPaths.push(...list);
+    }
 
     const defMatch = /['"]GCC_PREPROCESSOR_DEFINITIONS['"]\s*=>\s*['"]([^'"]+)['"]/.exec(line);
-    if (defMatch) preprocessorDefinitions.push(...defMatch[1]!.split(/\s+/).filter(Boolean));
+    if (defMatch) {
+      const list = splitXcconfigList(defMatch[1]!);
+      if (activeSubspec) subspecs[activeSubspec]!.preprocessorDefinitions!.push(...list);
+      else preprocessorDefinitions.push(...list);
+    }
   }
 
   return {
@@ -374,12 +514,16 @@ export function parsePodspec(text: string, filePath = 'Spec.podspec'): ParsedPod
     version,
     sourceFiles,
     publicHeaderFiles,
+    ...(privateHeaderFiles.length > 0 ? { privateHeaderFiles } : {}),
+    ...(headerMappingsDir ? { headerMappingsDir } : {}),
+    ...(headerDir ? { headerDir } : {}),
     excludeFiles,
     frameworks,
     libraries,
     headerSearchPaths,
     preprocessorDefinitions,
     swiftVersion,
+    ...(defaultSubspecs.length > 0 ? { defaultSubspecs } : {}),
     subspecs,
   };
 }
@@ -410,8 +554,94 @@ function expandPodGlob(rootDir: string, patterns: readonly string[], excludePatt
   return Array.from(matched).sort();
 }
 
-export function resolveCocoaPodsProject(projectDir: string): ResolvedCocoaPodsProject {
+function discoverCachedPodDirs(
+  name: string,
+  version: string | undefined,
+  cacheDirs: readonly string[]
+): string[] {
+  const out: string[] = [];
+  for (const base of cacheDirs) {
+    if (!base || !fs.existsSync(base)) continue;
+    // Direct `<cache>/<PodName>` or `<cache>/<PodName>/<version>`
+    const direct = path.join(base, name);
+    if (fs.existsSync(direct) && fs.statSync(direct).isDirectory()) {
+      if (version) {
+        const versioned = path.join(direct, version);
+        if (fs.existsSync(versioned) && fs.statSync(versioned).isDirectory()) {
+          out.push(versioned);
+        }
+      }
+      // CocoaPods macOS cache layout: `Pods/Release/<Name>/<version>-<hash>/`
+      try {
+        const children = fs.readdirSync(direct, { withFileTypes: true }).filter((e) => e.isDirectory());
+        const exactPrefix = version
+          ? children.find((e) => e.name === version || e.name.startsWith(`${version}-`))
+          : undefined;
+        if (exactPrefix) {
+          out.push(path.join(direct, exactPrefix.name));
+        } else if (
+          children.length > 0 &&
+          !fs.existsSync(path.join(direct, `${name}.podspec`)) &&
+          !fs.existsSync(path.join(direct, `${name}.podspec.json`))
+        ) {
+          const sorted = [...children].sort((a, b) => b.name.localeCompare(a.name));
+          for (const child of sorted) {
+            const sub = path.join(direct, child.name);
+            if (
+              fs.existsSync(path.join(sub, `${name}.podspec`)) ||
+              fs.existsSync(path.join(sub, `${name}.podspec.json`)) ||
+              fs.existsSync(path.join(sub, 'Sources')) ||
+              fs.existsSync(path.join(sub, 'Classes'))
+            ) {
+              out.push(sub);
+              break;
+            }
+          }
+        }
+      } catch {
+        // ignore unreadable cache subdir
+      }
+      out.push(direct);
+    }
+    for (const bucket of ['Release', 'External']) {
+      const bucketPod = path.join(base, 'Pods', bucket, name);
+      if (fs.existsSync(bucketPod) && fs.statSync(bucketPod).isDirectory()) {
+        try {
+          const entries = fs.readdirSync(bucketPod, { withFileTypes: true }).filter((e) => e.isDirectory());
+          const matched = version
+            ? entries.find((e) => e.name === version || e.name.startsWith(`${version}-`))
+            : entries.sort((a, b) => b.name.localeCompare(a.name))[0];
+          if (matched) out.push(path.join(bucketPod, matched.name));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function defaultCocoaPodsCacheDirs(env: Record<string, string | undefined>): string[] {
+  const dirs: string[] = [];
+  if (env.COCOAPODS_CACHE_DIR) {
+    dirs.push(path.resolve(env.COCOAPODS_CACHE_DIR));
+  }
+  const home = env.HOME ?? env.USERPROFILE;
+  if (home) {
+    const macCache = path.join(home, 'Library', 'Caches', 'CocoaPods');
+    if (fs.existsSync(macCache)) dirs.push(macCache);
+    const xdgCache = path.join(home, '.cache', 'cocoapods');
+    if (fs.existsSync(xdgCache)) dirs.push(xdgCache);
+  }
+  return dirs;
+}
+
+export function resolveCocoaPodsProject(
+  projectDir: string,
+  options: ResolveCocoaPodsOptions = {}
+): ResolvedCocoaPodsProject {
   const root = path.resolve(projectDir);
+  const env = options.env ?? process.env;
   const podfilePath = path.join(root, 'Podfile');
   const lockPath = path.join(root, 'Podfile.lock');
 
@@ -457,12 +687,23 @@ export function resolveCocoaPodsProject(projectDir: string): ResolvedCocoaPodsPr
     });
   }
 
+  const podsRootDir = path.join(root, 'Pods');
+  const cacheDirs = [
+    ...(options.cacheDirs ?? []).map((d) => path.resolve(d)),
+    ...defaultCocoaPodsCacheDirs(env),
+  ];
+
   const pods: ResolvedCocoaPod[] = [];
   const allSwift = new Set<string>();
   const allObjc = new Set<string>();
   const allCCpp = new Set<string>();
   const allHeaders = new Set<string>();
   const allFrameworks = new Set<string>();
+
+  const publicHeadersRoot = path.join(podsRootDir, 'Headers', 'Public');
+  if (fs.existsSync(publicHeadersRoot) && fs.statSync(publicHeadersRoot).isDirectory()) {
+    allHeaders.add(publicHeadersRoot);
+  }
 
   for (const [name, info] of podNames.entries()) {
     if (!name || name.includes('..') || name.includes('/') || name.includes('\\')) {
@@ -473,35 +714,59 @@ export function resolveCocoaPodsProject(projectDir: string): ResolvedCocoaPodsPr
     const candidateDirs = [
       ...(info.localPath ? [path.resolve(root, info.localPath)] : []),
       ...(resolvedPodspec ? [path.dirname(resolvedPodspec)] : []),
-      path.join(root, 'Pods', name),
+      path.join(podsRootDir, name),
+      ...discoverCachedPodDirs(name, info.version, cacheDirs),
     ];
     const podRoot = candidateDirs.find((d) => fs.existsSync(d) && fs.statSync(d).isDirectory());
     if (!podRoot) {
-      warnings.push(`Pod "${name}" declared in Podfile/Podfile.lock not found locally under Pods/ or :path.`);
+      warnings.push(`Pod "${name}" declared in Podfile/Podfile.lock not found locally under Pods/, :path, or cache directories.`);
       continue;
     }
 
     const podspecCandidates = [
       ...(resolvedPodspec ? [resolvedPodspec] : []),
-      path.join(podRoot, `${name}.podspec`),
       path.join(podRoot, `${name}.podspec.json`),
+      path.join(podRoot, `${name}.podspec`),
+      path.join(podsRootDir, 'Local Podspecs', `${name}.podspec.json`),
+      path.join(podsRootDir, 'Local Podspecs', `${name}.podspec`),
     ];
     const podspecPath = podspecCandidates.find((p) => fs.existsSync(p)) ?? null;
     const spec = podspecPath ? parsePodspec(fs.readFileSync(podspecPath, 'utf8'), podspecPath) : null;
 
-    const sourcePatterns = [...(spec?.sourceFiles ?? ['**/*.{swift,m,mm,c,cc,cpp,h,hpp}'])];
+    const activeSubspecs = new Set<string>(info.subspecs);
+    if (activeSubspecs.size === 0 && spec?.defaultSubspecs) {
+      for (const defSub of spec.defaultSubspecs) activeSubspecs.add(defSub);
+    }
+
+    const sourcePatterns = [...(spec?.sourceFiles ?? [])];
+    const publicHeaderPatterns = [...(spec?.publicHeaderFiles ?? [])];
+    const excludePatterns = [...(spec?.excludeFiles ?? [])];
     const headerDirs = new Set<string>([podRoot]);
     const frameworks = new Set<string>(spec?.frameworks ?? []);
+    const libraries = new Set<string>(spec?.libraries ?? []);
+    const defines = new Set<string>(spec?.preprocessorDefinitions ?? []);
+    const rawHeaderSearchPaths = [...(spec?.headerSearchPaths ?? [])];
 
-    for (const subName of info.subspecs) {
+    for (const subName of activeSubspecs) {
       const sub = spec?.subspecs[subName];
       if (sub) {
         sourcePatterns.push(...sub.sourceFiles);
+        publicHeaderPatterns.push(...sub.publicHeaderFiles);
+        excludePatterns.push(...(sub.excludeFiles ?? []));
         for (const fw of sub.frameworks) frameworks.add(fw);
+        for (const lib of sub.libraries ?? []) libraries.add(lib);
+        for (const def of sub.preprocessorDefinitions ?? []) defines.add(def);
+        rawHeaderSearchPaths.push(...(sub.headerSearchPaths ?? []));
       }
     }
 
-    const matchedFiles = expandPodGlob(podRoot, sourcePatterns, spec?.excludeFiles ?? []);
+    if (sourcePatterns.length === 0) {
+      sourcePatterns.push('**/*.{swift,m,mm,c,cc,cpp,h,hpp}');
+    }
+
+    const matchedFiles = expandPodGlob(podRoot, sourcePatterns, excludePatterns);
+    const matchedPublicHeaders =
+      publicHeaderPatterns.length > 0 ? expandPodGlob(podRoot, publicHeaderPatterns, excludePatterns) : [];
     const swiftSources: string[] = [];
     const objcSources: string[] = [];
     const cCppSources: string[] = [];
@@ -522,9 +787,35 @@ export function resolveCocoaPodsProject(projectDir: string): ResolvedCocoaPodsPr
       }
     }
 
-    for (const hsp of spec?.headerSearchPaths ?? []) {
-      const resolved = path.resolve(podRoot, hsp.replace(/\$\(PODS_TARGET_SRCROOT\)/g, '.').replace(/^"|"$/g, ''));
-      if (fs.existsSync(resolved)) headerDirs.add(resolved);
+    for (const hdr of matchedPublicHeaders) {
+      headerDirs.add(path.dirname(hdr));
+    }
+
+    if (spec?.headerMappingsDir) {
+      const mapped = path.resolve(podRoot, spec.headerMappingsDir);
+      if (fs.existsSync(mapped) && fs.statSync(mapped).isDirectory()) headerDirs.add(mapped);
+    }
+
+    for (const podHdrBucket of [
+      path.join(podsRootDir, 'Headers', 'Public', name),
+      path.join(podsRootDir, 'Headers', 'Private', name),
+    ]) {
+      if (fs.existsSync(podHdrBucket) && fs.statSync(podHdrBucket).isDirectory()) {
+        headerDirs.add(podHdrBucket);
+      }
+    }
+
+    for (const hsp of rawHeaderSearchPaths) {
+      const expanded = hsp
+        .replace(/\$\(PODS_TARGET_SRCROOT\)/g, podRoot)
+        .replace(/\$\(PODS_ROOT\)/g, podsRootDir)
+        .replace(/\$\(SRCROOT\)/g, root)
+        .replace(/^"|"$/g, '')
+        .replace(/\/\*\*$/, '');
+      const resolved = path.isAbsolute(expanded) ? expanded : path.resolve(podRoot, expanded);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        headerDirs.add(resolved);
+      }
     }
 
     for (const hd of headerDirs) allHeaders.add(hd);
@@ -540,8 +831,8 @@ export function resolveCocoaPodsProject(projectDir: string): ResolvedCocoaPodsPr
       cCppSources,
       headerSearchPaths: Array.from(headerDirs),
       frameworks: Array.from(frameworks),
-      libraries: spec?.libraries ?? [],
-      defines: spec?.preprocessorDefinitions ?? [],
+      libraries: Array.from(libraries),
+      defines: Array.from(defines),
     });
   }
 

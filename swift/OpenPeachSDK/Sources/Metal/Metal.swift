@@ -281,7 +281,7 @@ public final class MTLRenderCommandEncoder: @unchecked Sendable {
     public private(set) var drawCallCount: Int = 0
     public private(set) var indirectDrawCount: Int = 0
     public private(set) var boundPipeline: MTLRenderPipelineState?
-    private let passDescriptor: MTLRenderPassDescriptor
+    public let passDescriptor: MTLRenderPassDescriptor
 
     public init(descriptor: MTLRenderPassDescriptor) { self.passDescriptor = descriptor }
     public func setRenderPipelineState(_ state: MTLRenderPipelineState) { boundPipeline = state }
@@ -440,4 +440,153 @@ private let sharedMetalDevice = OpenPeachMetalDevice()
 /// Returns OpenPeach's WebGPU-backed Metal device implementation.
 public func MTLCreateSystemDefaultDevice() -> (any MTLDevice)? {
     sharedMetalDevice
+}
+
+// MARK: - OpenPeach Scene3D Render Descriptor Bridge
+
+public struct MetalCameraDescriptor: Codable, Equatable, Sendable {
+    public var eye: [Float]
+    public var target: [Float]
+    public var fovDeg: Float
+    public init(eye: [Float] = [0, 1.5, 4.0], target: [Float] = [0, 0, 0], fovDeg: Float = 55.0) {
+        self.eye = eye; self.target = target; self.fovDeg = fovDeg
+    }
+}
+
+public struct MetalMaterialDescriptor: Codable, Equatable, Sendable {
+    public var r: Float
+    public var g: Float
+    public var b: Float
+    public var metallic: Float
+    public var roughness: Float
+    public init(r: Float = 0.25, g: Float = 0.65, b: Float = 0.95, metallic: Float = 0.2, roughness: Float = 0.4) {
+        self.r = r; self.g = g; self.b = b; self.metallic = metallic; self.roughness = roughness
+    }
+}
+
+public struct MetalNodeDescriptor: Codable, Equatable, Sendable {
+    public var name: String?
+    public var kind: String
+    public var position: [Float]
+    public var size: Float
+    public var rotationYRad: Float
+    public var material: MetalMaterialDescriptor
+    public init(
+        name: String? = nil,
+        kind: String = "box",
+        position: [Float] = [0, 0, 0],
+        size: Float = 1.0,
+        rotationYRad: Float = 0.0,
+        material: MetalMaterialDescriptor = MetalMaterialDescriptor()
+    ) {
+        self.name = name
+        self.kind = kind
+        self.position = position
+        self.size = size
+        self.rotationYRad = rotationYRad
+        self.material = material
+    }
+}
+
+public struct MetalRenderDescriptor: Codable, Equatable, Sendable {
+    public var framework: String
+    public var width: Int
+    public var height: Int
+    public var camera: MetalCameraDescriptor
+    public var nodes: [MetalNodeDescriptor]
+
+    public init(
+        framework: String = "Metal",
+        width: Int = 320,
+        height: Int = 240,
+        camera: MetalCameraDescriptor = MetalCameraDescriptor(),
+        nodes: [MetalNodeDescriptor] = []
+    ) {
+        self.framework = framework
+        self.width = max(1, width)
+        self.height = max(1, height)
+        self.camera = camera
+        self.nodes = nodes
+    }
+
+    public func toJSONString() -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(self), let json = String(data: data, encoding: .utf8) {
+            return json
+        }
+        return "{\"camera\":{\"eye\":[0,1.5,4],\"fovDeg\":55,\"target\":[0,0,0]},\"framework\":\"Metal\",\"height\":\(height),\"nodes\":[],\"width\":\(width)}"
+    }
+}
+
+public extension MTLRenderPassDescriptor {
+    func openpeachRenderDescriptorStruct(width: Int = 320, height: Int = 240) -> MetalRenderDescriptor {
+        let first = colorAttachments.first
+        let w = first?.texture?.width ?? width
+        let h = first?.texture?.height ?? height
+        let cc = first?.clearColor ?? MTLClearColor(red: 0.25, green: 0.65, blue: 0.95, alpha: 1.0)
+        let mat = MetalMaterialDescriptor(
+            r: Float(max(0.15, min(1.0, cc.red))),
+            g: Float(max(0.15, min(1.0, cc.green))),
+            b: Float(max(0.15, min(1.0, cc.blue))),
+            metallic: 0.2,
+            roughness: 0.4
+        )
+        return MetalRenderDescriptor(
+            framework: "Metal",
+            width: max(1, w),
+            height: max(1, h),
+            nodes: [MetalNodeDescriptor(name: "MetalPass", kind: "box", size: 1.2, rotationYRad: 0.45, material: mat)]
+        )
+    }
+
+    func openpeachRenderDescriptor(width: Int = 320, height: Int = 240) -> String {
+        openpeachRenderDescriptorStruct(width: width, height: height).toJSONString()
+    }
+}
+
+public extension MTLCommandBuffer {
+    func openpeachRenderDescriptorStruct(width: Int = 320, height: Int = 240) -> MetalRenderDescriptor {
+        var nodes: [MetalNodeDescriptor] = []
+        var outW = width
+        var outH = height
+        for (idx, enc) in renderEncoders.enumerated() {
+            let first = enc.passDescriptor.colorAttachments.first
+            if let tex = first?.texture {
+                outW = tex.width
+                outH = tex.height
+            }
+            let cc = first?.clearColor ?? MTLClearColor(red: 0.3, green: 0.65, blue: 0.95, alpha: 1.0)
+            let count = max(1, enc.drawCallCount)
+            for d in 0..<min(count, 8) {
+                let offset = Float(idx * 2 + d) * 0.6 - 0.3
+                nodes.append(
+                    MetalNodeDescriptor(
+                        name: enc.boundPipeline?.label ?? "draw_\(idx)_\(d)",
+                        kind: d % 2 == 0 ? "box" : "sphere",
+                        position: [offset, 0, 0],
+                        size: 1.1,
+                        rotationYRad: 0.4 + Float(d) * 0.3,
+                        material: MetalMaterialDescriptor(
+                            r: Float(max(0.15, min(1.0, cc.red))),
+                            g: Float(max(0.15, min(1.0, cc.green))),
+                            b: Float(max(0.15, min(1.0, cc.blue))),
+                            metallic: 0.25,
+                            roughness: 0.35
+                        )
+                    )
+                )
+            }
+        }
+        return MetalRenderDescriptor(
+            framework: "Metal",
+            width: max(1, outW),
+            height: max(1, outH),
+            nodes: nodes
+        )
+    }
+
+    func openpeachRenderDescriptor(width: Int = 320, height: Int = 240) -> String {
+        openpeachRenderDescriptorStruct(width: width, height: height).toJSONString()
+    }
 }

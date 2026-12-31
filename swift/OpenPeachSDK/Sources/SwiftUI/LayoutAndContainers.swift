@@ -688,6 +688,7 @@ public struct _OpenPeachNavigationSplitView<Sidebar: View, Content: View, Detail
     public let sidebar: Sidebar
     public let content: Content
     public let detail: Detail
+    internal let preferredCompactColumn: Binding<NavigationSplitViewColumn>?
 
     public init(
         @ViewBuilder sidebar: () -> Sidebar,
@@ -697,6 +698,7 @@ public struct _OpenPeachNavigationSplitView<Sidebar: View, Content: View, Detail
         self.sidebar = sidebar()
         self.content = content()
         self.detail = detail()
+        self.preferredCompactColumn = nil
     }
 
     public init(
@@ -709,6 +711,7 @@ public struct _OpenPeachNavigationSplitView<Sidebar: View, Content: View, Detail
         self.sidebar = sidebar()
         self.content = content()
         self.detail = detail()
+        self.preferredCompactColumn = nil
     }
 
     public init(
@@ -718,7 +721,8 @@ public struct _OpenPeachNavigationSplitView<Sidebar: View, Content: View, Detail
         @ViewBuilder content: () -> Content,
         @ViewBuilder detail: () -> Detail
     ) {
-        _ = (columnVisibility, preferredCompactColumn)
+        _ = columnVisibility
+        self.preferredCompactColumn = preferredCompactColumn
         self.sidebar = sidebar()
         self.content = content()
         self.detail = detail()
@@ -752,6 +756,7 @@ public extension _OpenPeachNavigationSplitView where Content == EmptyView {
         self.sidebar = sidebar()
         self.content = EmptyView()
         self.detail = detail()
+        self.preferredCompactColumn = nil
     }
 
     init(
@@ -763,6 +768,7 @@ public extension _OpenPeachNavigationSplitView where Content == EmptyView {
         self.sidebar = sidebar()
         self.content = EmptyView()
         self.detail = detail()
+        self.preferredCompactColumn = nil
     }
 
     init(
@@ -771,7 +777,8 @@ public extension _OpenPeachNavigationSplitView where Content == EmptyView {
         @ViewBuilder sidebar: () -> Sidebar,
         @ViewBuilder detail: () -> Detail
     ) {
-        _ = (columnVisibility, preferredCompactColumn)
+        _ = columnVisibility
+        self.preferredCompactColumn = preferredCompactColumn
         self.sidebar = sidebar()
         self.content = EmptyView()
         self.detail = detail()

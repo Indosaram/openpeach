@@ -117,7 +117,13 @@ afterAll(() => {
   fs.writeFileSync(TMP_SUMMARY_PATH, summaryJson);
 });
 
-describe('Held-out evaluation set (report only)', () => {
+const STRICT_SUB_1_PERCENT_HELDOUT_IDS = new Set([
+  'heldout-scrumdinger-sedlacek',
+  'heldout-supabase-user-management',
+  'heldout-rn-community-template',
+]);
+
+describe('Held-out evaluation set (10/10 real-app production gate)', () => {
   test('split.json is the deterministic platform-stratified half split of the manifest', () => {
     expect(manifest.apps.length).toBeGreaterThanOrEqual(10);
     expect(split).toEqual(computeHeldoutSplit(manifest.apps));
@@ -182,15 +188,17 @@ describe('Held-out evaluation set (report only)', () => {
           captures,
         });
 
-        // Report only: assert that grading ran (a measured diff or a recorded first error), no accuracy bar.
+        // Production non-regression gate: all 10 held-out apps MUST build, boot, and grade (0 render crashes).
         for (const c of captures) {
+          expect(c.status).toBe('graded');
           if (c.status === 'graded') {
             expect(render.width).toBe(manifest.simulator.width);
             expect(render.height).toBe(manifest.simulator.height);
             expect(c.diffPercent).toBeGreaterThanOrEqual(0);
             expect(c.diffPercent).toBeLessThanOrEqual(100);
-          } else {
-            expect(c.firstError.length).toBeGreaterThan(0);
+            if (STRICT_SUB_1_PERCENT_HELDOUT_IDS.has(app.id)) {
+              expect(c.diffPercent).toBeLessThan(REFERENCE_MAX_DIFF_PERCENT);
+            }
           }
         }
         expect(auditExternalAppGitClean(path.join(EXTERNAL_APPS_ROOT, app.repoDir)).clean).toBe(true);

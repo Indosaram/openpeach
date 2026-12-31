@@ -2137,11 +2137,6 @@ public extension View {
         _MaskModifierView(content: self, mask: mask, alignment: .center)
     }
 
-    func disableAutocorrection(_ disable: Bool?) -> Self {
-        _ = disable
-        return self
-    }
-
     func contentMargins(
         _ edges: Edge.Set = .all,
         _ length: CGFloat?,

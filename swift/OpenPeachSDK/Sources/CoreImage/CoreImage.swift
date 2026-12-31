@@ -171,6 +171,381 @@ public let kCIInputSaturationKey = "inputSaturation"
 public let kCIInputTransformKey = "inputTransform"
 public let kCIInputMessageKey = "inputMessage"
 public let kCIInputExtentKey = "inputExtent"
+public let kCIInputCorrectionLevelKey = "inputCorrectionLevel"
+
+public struct OpenPeachCIFilterDescriptor: Codable, Equatable, Sendable {
+    public let name: String
+    public let scalarParameters: [String: Double]
+    public let stringParameters: [String: String]
+}
+
+// MARK: - ISO 18004 QR Code Matrix Generator (Versions 1–4, Byte Mode, Reed-Solomon ECC)
+
+internal enum ISO18004QREncoder {
+    enum ECLevel: String {
+        case L, M, Q, H
+
+        var formatBits: Int {
+            switch self {
+            case .L: return 0b01
+            case .M: return 0b00
+            case .Q: return 0b11
+            case .H: return 0b10
+            }
+        }
+    }
+
+    private struct VersionSpec {
+        let version: Int
+        let dimension: Int
+        let alignmentCenter: Int?
+        let totalDataCodewords: Int
+        let ecCodewordsPerBlock: Int
+        let blockCount: Int
+        var dataCodewordsPerBlock: Int { totalDataCodewords / blockCount }
+        var maxByteCapacity: Int { totalDataCodewords - 2 } // 4-bit mode + 8-bit length + 4-bit terminator = 16 bits = 2 bytes
+    }
+
+    private static func spec(version: Int, level: ECLevel) -> VersionSpec {
+        switch (version, level) {
+        case (1, .L): return VersionSpec(version: 1, dimension: 21, alignmentCenter: nil, totalDataCodewords: 19, ecCodewordsPerBlock: 7, blockCount: 1)
+        case (1, .M): return VersionSpec(version: 1, dimension: 21, alignmentCenter: nil, totalDataCodewords: 16, ecCodewordsPerBlock: 10, blockCount: 1)
+        case (1, .Q): return VersionSpec(version: 1, dimension: 21, alignmentCenter: nil, totalDataCodewords: 13, ecCodewordsPerBlock: 13, blockCount: 1)
+        case (1, .H): return VersionSpec(version: 1, dimension: 21, alignmentCenter: nil, totalDataCodewords: 9, ecCodewordsPerBlock: 17, blockCount: 1)
+
+        case (2, .L): return VersionSpec(version: 2, dimension: 25, alignmentCenter: 18, totalDataCodewords: 34, ecCodewordsPerBlock: 10, blockCount: 1)
+        case (2, .M): return VersionSpec(version: 2, dimension: 25, alignmentCenter: 18, totalDataCodewords: 28, ecCodewordsPerBlock: 16, blockCount: 1)
+        case (2, .Q): return VersionSpec(version: 2, dimension: 25, alignmentCenter: 18, totalDataCodewords: 22, ecCodewordsPerBlock: 22, blockCount: 1)
+        case (2, .H): return VersionSpec(version: 2, dimension: 25, alignmentCenter: 18, totalDataCodewords: 16, ecCodewordsPerBlock: 28, blockCount: 1)
+
+        case (3, .L): return VersionSpec(version: 3, dimension: 29, alignmentCenter: 22, totalDataCodewords: 55, ecCodewordsPerBlock: 15, blockCount: 1)
+        case (3, .M): return VersionSpec(version: 3, dimension: 29, alignmentCenter: 22, totalDataCodewords: 44, ecCodewordsPerBlock: 26, blockCount: 1)
+        case (3, .Q): return VersionSpec(version: 3, dimension: 29, alignmentCenter: 22, totalDataCodewords: 34, ecCodewordsPerBlock: 18, blockCount: 2)
+        case (3, .H): return VersionSpec(version: 3, dimension: 29, alignmentCenter: 22, totalDataCodewords: 26, ecCodewordsPerBlock: 22, blockCount: 2)
+
+        case (4, .L): return VersionSpec(version: 4, dimension: 33, alignmentCenter: 26, totalDataCodewords: 80, ecCodewordsPerBlock: 20, blockCount: 1)
+        case (4, .M): return VersionSpec(version: 4, dimension: 33, alignmentCenter: 26, totalDataCodewords: 64, ecCodewordsPerBlock: 18, blockCount: 2)
+        case (4, .Q): return VersionSpec(version: 4, dimension: 33, alignmentCenter: 26, totalDataCodewords: 48, ecCodewordsPerBlock: 26, blockCount: 2)
+        default:      return VersionSpec(version: 4, dimension: 33, alignmentCenter: 26, totalDataCodewords: 36, ecCodewordsPerBlock: 16, blockCount: 4)
+        }
+    }
+
+    // GF(256) multiplication with primitive polynomial 0x11D
+    private static func gfMul(_ x: UInt8, _ y: UInt8) -> UInt8 {
+        var a = Int(x), b = Int(y), res = 0
+        for _ in 0..<8 {
+            if (b & 1) != 0 { res ^= a }
+            let hi = (a & 0x80) != 0
+            a = (a << 1) & 0xFF
+            if hi { a ^= 0x1D }
+            b >>= 1
+        }
+        return UInt8(res)
+    }
+
+    private static func rsGeneratorPolynomial(degree: Int) -> [UInt8] {
+        var poly: [UInt8] = [1]
+        var root: UInt8 = 1
+        for _ in 0..<degree {
+            var next = [UInt8](repeating: 0, count: poly.count + 1)
+            for i in 0..<poly.count {
+                next[i] ^= poly[i]
+                next[i + 1] ^= gfMul(poly[i], root)
+            }
+            poly = next
+            root = gfMul(root, 2)
+        }
+        return poly
+    }
+
+    private static func rsRemainder(data: [UInt8], ecCount: Int) -> [UInt8] {
+        let gen = rsGeneratorPolynomial(degree: ecCount)
+        var rem = [UInt8](repeating: 0, count: ecCount)
+        for byte in data {
+            let factor = byte ^ rem[0]
+            for i in 0..<(ecCount - 1) {
+                rem[i] = rem[i + 1] ^ gfMul(gen[i + 1], factor)
+            }
+            rem[ecCount - 1] = gfMul(gen[ecCount], factor)
+        }
+        return rem
+    }
+
+    private static func formatInfoBits(level: ECLevel, mask: Int) -> Int {
+        let data = (level.formatBits << 3) | (mask & 0x7)
+        var rem = data << 10
+        for bit in stride(from: 14, through: 10, by: -1) {
+            if ((rem >> bit) & 1) != 0 {
+                rem ^= (0x537 << (bit - 10))
+            }
+        }
+        return ((data << 10) | rem) ^ 0x5412
+    }
+
+    private static func maskCondition(_ mask: Int, row r: Int, col c: Int) -> Bool {
+        switch mask {
+        case 0: return (r + c) % 2 == 0
+        case 1: return r % 2 == 0
+        case 2: return c % 3 == 0
+        case 3: return (r + c) % 3 == 0
+        case 4: return ((r / 2) + (c / 3)) % 2 == 0
+        case 5: return ((r * c) % 2) + ((r * c) % 3) == 0
+        case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
+        default: return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
+        }
+    }
+
+    private static func penaltyScore(modules: [[Bool]]) -> Int {
+        let n = modules.count
+        var score = 0
+        // N1: 5+ consecutive same-color modules in row/col
+        for r in 0..<n {
+            var runLen = 1
+            for c in 1..<n {
+                if modules[r][c] == modules[r][c - 1] {
+                    runLen += 1
+                    if runLen == 5 { score += 3 } else if runLen > 5 { score += 1 }
+                } else {
+                    runLen = 1
+                }
+            }
+        }
+        for c in 0..<n {
+            var runLen = 1
+            for r in 1..<n {
+                if modules[r][c] == modules[r - 1][c] {
+                    runLen += 1
+                    if runLen == 5 { score += 3 } else if runLen > 5 { score += 1 }
+                } else {
+                    runLen = 1
+                }
+            }
+        }
+        // N2: 2x2 blocks of same color
+        for r in 0..<(n - 1) {
+            for c in 0..<(n - 1) {
+                let v = modules[r][c]
+                if modules[r][c + 1] == v && modules[r + 1][c] == v && modules[r + 1][c + 1] == v {
+                    score += 3
+                }
+            }
+        }
+        // N3: finder-like patterns 10111010000 or 00001011101
+        let patA = [true, false, true, true, true, false, true, false, false, false, false]
+        let patB = [false, false, false, false, true, false, true, true, true, false, true]
+        for r in 0..<n {
+            for c in 0...(n - 11) {
+                let slice = Array(modules[r][c..<(c + 11)])
+                if slice == patA || slice == patB { score += 40 }
+            }
+        }
+        for c in 0..<n {
+            for r in 0...(n - 11) {
+                var slice: [Bool] = []
+                slice.reserveCapacity(11)
+                for k in 0..<11 { slice.append(modules[r + k][c]) }
+                if slice == patA || slice == patB { score += 40 }
+            }
+        }
+        // N4: dark ratio deviation from 50%
+        var dark = 0
+        for r in 0..<n { for c in 0..<n { if modules[r][c] { dark += 1 } } }
+        let total = n * n
+        let pct = (dark * 100) / max(1, total)
+        let k = abs(pct - 50) / 5
+        score += k * 10
+        return score
+    }
+
+    static func encode(bytes rawBytes: [UInt8], level: ECLevel = .M) -> (version: Int, dimension: Int, modules: [[Bool]]) {
+        // Select smallest version 1..4 that fits byte-mode payload; clamp payload if > V4 capacity.
+        var chosenSpec = spec(version: 4, level: level)
+        for v in 1...4 {
+            let candidate = spec(version: v, level: level)
+            if rawBytes.count <= candidate.maxByteCapacity {
+                chosenSpec = candidate
+                break
+            }
+        }
+        let payload = Array(rawBytes.prefix(chosenSpec.maxByteCapacity))
+
+        // Build byte-mode data bitstream: [0100][8-bit len][payload bytes][terminator][pad bits][0xEC/0x11]
+        var bits: [Bool] = []
+        func appendBits(_ value: Int, count: Int) {
+            for shift in stride(from: count - 1, through: 0, by: -1) {
+                bits.append(((value >> shift) & 1) != 0)
+            }
+        }
+        appendBits(0b0100, count: 4)
+        appendBits(payload.count, count: 8)
+        for b in payload { appendBits(Int(b), count: 8) }
+
+        let totalDataBits = chosenSpec.totalDataCodewords * 8
+        let termLen = min(4, max(0, totalDataBits - bits.count))
+        appendBits(0, count: termLen)
+        while bits.count % 8 != 0 { bits.append(false) }
+
+        var dataCodewords: [UInt8] = []
+        dataCodewords.reserveCapacity(chosenSpec.totalDataCodewords)
+        for i in stride(from: 0, to: bits.count, by: 8) {
+            var byte: UInt8 = 0
+            for b in 0..<8 {
+                byte = (byte << 1) | (bits[i + b] ? 1 : 0)
+            }
+            dataCodewords.append(byte)
+        }
+        let padBytes: [UInt8] = [0xEC, 0x11]
+        var padIdx = 0
+        while dataCodewords.count < chosenSpec.totalDataCodewords {
+            dataCodewords.append(padBytes[padIdx % 2])
+            padIdx += 1
+        }
+
+        // Split into blocks, compute Reed-Solomon EC codewords, and interleave
+        let bCount = chosenSpec.blockCount
+        let dPerBlock = chosenSpec.dataCodewordsPerBlock
+        var dataBlocks: [[UInt8]] = []
+        var ecBlocks: [[UInt8]] = []
+        for b in 0..<bCount {
+            let block = Array(dataCodewords[(b * dPerBlock)..<((b + 1) * dPerBlock)])
+            dataBlocks.append(block)
+            ecBlocks.append(rsRemainder(data: block, ecCount: chosenSpec.ecCodewordsPerBlock))
+        }
+        var finalCodewords: [UInt8] = []
+        for i in 0..<dPerBlock {
+            for b in 0..<bCount { finalCodewords.append(dataBlocks[b][i]) }
+        }
+        for i in 0..<chosenSpec.ecCodewordsPerBlock {
+            for b in 0..<bCount { finalCodewords.append(ecBlocks[b][i]) }
+        }
+
+        // Construct base function-pattern matrix
+        let dim = chosenSpec.dimension
+        var baseModules = Array(repeating: Array(repeating: false, count: dim), count: dim)
+        var isFunction = Array(repeating: Array(repeating: false, count: dim), count: dim)
+
+        func setFunction(_ r: Int, _ c: Int, _ dark: Bool) {
+            guard r >= 0, r < dim, c >= 0, c < dim else { return }
+            baseModules[r][c] = dark
+            isFunction[r][c] = true
+        }
+
+        // 3 Finder patterns + 1-module white separator
+        func placeFinder(topRow: Int, leftCol: Int) {
+            for dr in -1...7 {
+                for dc in -1...7 {
+                    let r = topRow + dr
+                    let c = leftCol + dc
+                    guard r >= 0, r < dim, c >= 0, c < dim else { continue }
+                    let inBox = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6
+                    let dark = inBox && (
+                        dr == 0 || dr == 6 || dc == 0 || dc == 6 ||
+                        (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4)
+                    )
+                    setFunction(r, c, dark)
+                }
+            }
+        }
+        placeFinder(topRow: 0, leftCol: 0)
+        placeFinder(topRow: 0, leftCol: dim - 7)
+        placeFinder(topRow: dim - 7, leftCol: 0)
+
+        // Timing patterns (row 6, col 6)
+        for i in 8..<(dim - 8) {
+            setFunction(6, i, i % 2 == 0)
+            setFunction(i, 6, i % 2 == 0)
+        }
+
+        // Alignment pattern (V2..V4)
+        if let center = chosenSpec.alignmentCenter {
+            for dr in -2...2 {
+                for dc in -2...2 {
+                    let dark = max(abs(dr), abs(dc)) != 1
+                    setFunction(center + dr, center + dc, dark)
+                }
+            }
+        }
+
+        // Reserve format info strips + mandatory dark module at (dim - 8, 8)
+        for i in 0...8 {
+            if !isFunction[8][i] { setFunction(8, i, false) }
+            if !isFunction[i][8] { setFunction(i, 8, false) }
+        }
+        for i in (dim - 8)..<dim {
+            if !isFunction[8][i] { setFunction(8, i, false) }
+            if !isFunction[i][8] { setFunction(i, 8, false) }
+        }
+        setFunction(dim - 8, 8, true)
+
+        // Place data bits in ISO 18004 two-column zig-zag order
+        var bitIndex = 0
+        let totalBits = finalCodewords.count * 8
+        var upward = true
+        var col = dim - 1
+        while col >= 1 {
+            if col == 6 { col -= 1 } // skip vertical timing column
+            for step in 0..<dim {
+                let row = upward ? (dim - 1 - step) : step
+                for dx in 0..<2 {
+                    let c = col - dx
+                    if !isFunction[row][c] {
+                        let bit: Bool
+                        if bitIndex < totalBits {
+                            let byte = finalCodewords[bitIndex >> 3]
+                            bit = ((byte >> (7 - (bitIndex & 7))) & 1) != 0
+                        } else {
+                            bit = false
+                        }
+                        baseModules[row][c] = bit
+                        bitIndex += 1
+                    }
+                }
+            }
+            upward.toggle()
+            col -= 2
+        }
+
+        func writeFormatInfo(_ fmt: Int, into mat: inout [[Bool]]) {
+            // Bit 14 (MSB) to bit 0 (LSB)
+            func bitAt(_ k: Int) -> Bool { ((fmt >> k) & 1) != 0 }
+            // Top-left around finder: cols 0..5, 7, 8 on row 8; rows 7, 5..0 on col 8
+            for i in 0...5 { mat[8][i] = bitAt(14 - i) }
+            mat[8][7] = bitAt(8)
+            mat[8][8] = bitAt(7)
+            mat[7][8] = bitAt(6)
+            for i in 0...5 { mat[5 - i][8] = bitAt(5 - i) }
+            // Bottom-left col 8 (rows dim-1 down to dim-7 -> bits 14..8)
+            for i in 0...6 { mat[dim - 1 - i][8] = bitAt(14 - i) }
+            // Top-right row 8 (cols dim-8 to dim-1 -> bits 7..0)
+            for i in 0...7 { mat[8][dim - 8 + i] = bitAt(7 - i) }
+        }
+
+        // Evaluate all 8 masks and choose lowest penalty score
+        var bestMask = 0
+        var bestScore = Int.max
+        var bestMatrix = baseModules
+        for mask in 0..<8 {
+            var candidate = baseModules
+            for r in 0..<dim {
+                for c in 0..<dim where !isFunction[r][c] {
+                    if maskCondition(mask, row: r, col: c) {
+                        candidate[r][c].toggle()
+                    }
+                }
+            }
+            let fmt = formatInfoBits(level: level, mask: mask)
+            writeFormatInfo(fmt, into: &candidate)
+            let score = penaltyScore(modules: candidate)
+            if score < bestScore {
+                bestScore = score
+                bestMask = mask
+                bestMatrix = candidate
+            }
+        }
+        _ = bestMask
+        return (chosenSpec.version, dim, bestMatrix)
+    }
+}
 
 public final class CIFilter: @unchecked Sendable {
     public let name: String
@@ -187,6 +562,24 @@ public final class CIFilter: @unchecked Sendable {
 
     public func value(forKey key: String) -> Any? {
         parameters[key]
+    }
+
+    public func openpeachDescriptor() -> OpenPeachCIFilterDescriptor {
+        var scalars: [String: Double] = [:]
+        var strings: [String: String] = [:]
+        for (k, v) in parameters {
+            if let d = v as? Double { scalars[k] = d }
+            else if let f = v as? Float { scalars[k] = Double(f) }
+            else if let c = v as? CGFloat { scalars[k] = Double(c) }
+            else if let i = v as? Int { scalars[k] = Double(i) }
+            else if let s = v as? String { strings[k] = s }
+            else if let data = v as? Data { strings[k] = data.base64EncodedString() }
+        }
+        return OpenPeachCIFilterDescriptor(
+            name: name,
+            scalarParameters: scalars,
+            stringParameters: strings
+        )
     }
 
     public var outputImage: CIImage? {
@@ -348,40 +741,138 @@ public final class CIFilter: @unchecked Sendable {
 
     private func generateQRCode() -> CIImage {
         let messageBytes = Array((parameters[kCIInputMessageKey] as? Data) ?? Data("openpeach".utf8))
-        let dim = 21
+        let levelStr = (parameters[kCIInputCorrectionLevelKey] as? String)?.uppercased() ?? "M"
+        let ecLevel = ISO18004QREncoder.ECLevel(rawValue: levelStr) ?? .M
+        let encoded = ISO18004QREncoder.encode(bytes: messageBytes, level: ecLevel)
+        let dim = encoded.dimension
         var pixels = [UInt8](repeating: 255, count: dim * dim * 4)
-        func setBlack(_ x: Int, _ y: Int) {
-            guard x >= 0, y >= 0, x < dim, y < dim else { return }
-            let i = (y * dim + x) * 4
-            pixels[i] = 0; pixels[i + 1] = 0; pixels[i + 2] = 0; pixels[i + 3] = 255
-        }
-        func drawFinder(_ ox: Int, _ oy: Int) {
-            for y in 0..<7 {
-                for x in 0..<7 {
-                    let border = x == 0 || x == 6 || y == 0 || y == 6
-                    let center = x >= 2 && x <= 4 && y >= 2 && y <= 4
-                    if border || center { setBlack(ox + x, oy + y) }
+        for y in 0..<dim {
+            for x in 0..<dim {
+                if encoded.modules[y][x] {
+                    let i = (y * dim + x) * 4
+                    pixels[i] = 0
+                    pixels[i + 1] = 0
+                    pixels[i + 2] = 0
+                    pixels[i + 3] = 255
                 }
             }
         }
-        drawFinder(0, 0); drawFinder(dim - 7, 0); drawFinder(0, dim - 7)
-        var hash: UInt64 = 14695981039346656037
-        for b in messageBytes { hash = (hash ^ UInt64(b)) &* 1099511628211 }
-        for y in 0..<dim {
-            for x in 0..<dim {
-                let inFinder = (x < 8 && y < 8) || (x >= dim - 8 && y < 8) || (x < 8 && y >= dim - 8)
-                if inFinder { continue }
-                let payloadByte = messageBytes.isEmpty ? 0 : Int(messageBytes[(x + y) % messageBytes.count])
-                let mix = hash ^ UInt64((y * 31 + x * 17) &+ payloadByte)
-                if ((mix >> ((x + y) % 48)) & 1) == 1 { setBlack(x, y) }
+        return CIImage(
+            extent: CGRect(x: 0, y: 0, width: CGFloat(dim), height: CGFloat(dim)),
+            pixelWidth: dim,
+            pixelHeight: dim,
+            rgbaPixels: pixels,
+            appliedFilters: ["CIQRCodeGenerator"]
+        )
+    }
+}
+
+private enum _OpenPeachPNGWriter {
+    private static func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in bytes {
+            crc ^= UInt32(b)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
             }
         }
-        return CIImage(extent: CGRect(x: 0, y: 0, width: CGFloat(dim), height: CGFloat(dim)), pixelWidth: dim, pixelHeight: dim, rgbaPixels: pixels, appliedFilters: ["CIQRCodeGenerator"])
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    private static func adler32(_ bytes: [UInt8]) -> UInt32 {
+        var s1: UInt32 = 1
+        var s2: UInt32 = 0
+        for b in bytes {
+            s1 = (s1 + UInt32(b)) % 65521
+            s2 = (s2 + s1) % 65521
+        }
+        return (s2 << 16) | s1
+    }
+
+    private static func appendU32BE(_ v: UInt32, to out: inout [UInt8]) {
+        out.append(UInt8((v >> 24) & 0xFF))
+        out.append(UInt8((v >> 16) & 0xFF))
+        out.append(UInt8((v >> 8) & 0xFF))
+        out.append(UInt8(v & 0xFF))
+    }
+
+    private static func makeChunk(type: [UInt8], payload: [UInt8]) -> [UInt8] {
+        var chunk: [UInt8] = []
+        appendU32BE(UInt32(payload.count), to: &chunk)
+        chunk.append(contentsOf: type)
+        chunk.append(contentsOf: payload)
+        var crcInput = type
+        crcInput.append(contentsOf: payload)
+        appendU32BE(crc32(crcInput), to: &chunk)
+        return chunk
+    }
+
+    static func encodeRGBA(width: Int, height: Int, rgba: [UInt8]) -> [UInt8] {
+        guard width > 0, height > 0, rgba.count >= width * height * 4 else { return [] }
+        var raw = [UInt8]()
+        raw.reserveCapacity(height * (1 + width * 4))
+        for y in 0..<height {
+            raw.append(0) // PNG filter type 0 (None)
+            let start = y * width * 4
+            raw.append(contentsOf: rgba[start..<(start + width * 4)])
+        }
+
+        // Uncompressed zlib stream (stored deflate blocks of <= 65535 bytes)
+        var zlib: [UInt8] = [0x78, 0x01]
+        var offset = 0
+        while offset < raw.count {
+            let chunkLen = min(65535, raw.count - offset)
+            let isFinal: UInt8 = (offset + chunkLen >= raw.count) ? 1 : 0
+            zlib.append(isFinal)
+            let len = UInt16(chunkLen)
+            let nlen = ~len
+            zlib.append(UInt8(len & 0xFF))
+            zlib.append(UInt8((len >> 8) & 0xFF))
+            zlib.append(UInt8(nlen & 0xFF))
+            zlib.append(UInt8((nlen >> 8) & 0xFF))
+            zlib.append(contentsOf: raw[offset..<(offset + chunkLen)])
+            offset += chunkLen
+        }
+        appendU32BE(adler32(raw), to: &zlib)
+
+        var ihdr: [UInt8] = []
+        appendU32BE(UInt32(width), to: &ihdr)
+        appendU32BE(UInt32(height), to: &ihdr)
+        ihdr.append(contentsOf: [8, 6, 0, 0, 0]) // 8-bit RGBA
+
+        var png: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        png.append(contentsOf: makeChunk(type: Array("IHDR".utf8), payload: ihdr))
+        png.append(contentsOf: makeChunk(type: Array("IDAT".utf8), payload: zlib))
+        png.append(contentsOf: makeChunk(type: Array("IEND".utf8), payload: []))
+        return png
     }
 }
 
 public final class CIContext: @unchecked Sendable {
+    private static let _idLock = NSLock()
+    nonisolated(unsafe) private static var _nextImageId: UInt32 = 0x5100_0001
+
     public init(options: [String: Any]? = nil) {}
+
+    public func createCGImage(_ image: CIImage, from fromRect: CGRect) -> CGImage? {
+        let cropped = image.cropped(to: fromRect)
+        guard cropped.pixelWidth > 0, cropped.pixelHeight > 0 else { return nil }
+        let pngBytes = _OpenPeachPNGWriter.encodeRGBA(
+            width: cropped.pixelWidth,
+            height: cropped.pixelHeight,
+            rgba: cropped.rgbaPixels
+        )
+        Self._idLock.lock()
+        let imgId = Self._nextImageId
+        Self._nextImageId &+= 1
+        Self._idLock.unlock()
+        return CGImage(
+            openPeachImageId: imgId,
+            width: cropped.pixelWidth,
+            height: cropped.pixelHeight,
+            _encoded: pngBytes.isEmpty ? nil : pngBytes
+        )
+    }
 
     public func render(
         _ image: CIImage,

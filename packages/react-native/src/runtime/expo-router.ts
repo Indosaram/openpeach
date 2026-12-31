@@ -1358,6 +1358,8 @@ export function Stack(props: StackProps = {}): ReactElement {
       ? entry.routeKey.slice(layoutDir.length + 1)
       : entry.routeKey);
   const insets = useContext(SafeAreaInsetsContext);
+  const navTheme = useTheme();
+  const screenBg = navTheme?.colors?.background || NAVIGATION_THEME_BACKGROUND;
 
   const activeChild = slot?.childElement ?? null;
 
@@ -1497,7 +1499,7 @@ export function Stack(props: StackProps = {}): ReactElement {
       {
         testID: 'expo-router-stack-content',
         // react-native-screens gives each screen the navigation theme's background.
-        style: { flex: 1, backgroundColor: NAVIGATION_THEME_BACKGROUND },
+        style: { flex: 1, backgroundColor: screenBg },
       },
       React.createElement(
         SafeAreaInsetsContext.Provider,
@@ -1601,6 +1603,8 @@ interface TabItemDescriptor {
 export function Tabs(props: TabsProps = {}): ReactElement {
   const { store, entry } = useRouterStoreContext();
   const insets = useContext(SafeAreaInsetsContext);
+  const navTheme = useTheme();
+  const screenBg = navTheme?.colors?.background || NAVIGATION_THEME_BACKGROUND;
   const slot = useContext(SlotContext);
   const r = useRouter();
   const manifest = store.getManifest();
@@ -1672,9 +1676,11 @@ export function Tabs(props: TabsProps = {}): ReactElement {
         ? focusedOptions.title
         : focusedRouteName;
 
+  const tabsNavTheme = useTheme();
+  const tabsBg = tabsNavTheme?.colors?.background || NAVIGATION_THEME_BACKGROUND;
   const contentElement = React.createElement(
     'View',
-    { testID: 'expo-router-tabs-content', style: { flex: 1, backgroundColor: NAVIGATION_THEME_BACKGROUND } },
+    { testID: 'expo-router-tabs-content', style: { flex: 1, backgroundColor: tabsBg } },
     headerShown
       ? React.createElement(ElementsHeader, {
           title: headerTitle,
@@ -2027,6 +2033,8 @@ export function NativeTabs(
   const { entry } = useRouterStoreContext();
   const slot = useContext(SlotContext);
   const insets = useContext(SafeAreaInsetsContext);
+  const navTheme = useTheme();
+  const screenBg = navTheme?.colors?.background || NAVIGATION_THEME_BACKGROUND;
   const device = getActiveDevicePreset();
   const tabs = readNativeTabTriggers(props.children);
   const m = IOS_FLOATING_TAB_BAR_MEASUREMENTS[device.id];

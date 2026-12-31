@@ -39,11 +39,21 @@ import {
   discoverRustFfiCrates,
   discoverXcodeSchemes,
   parseCartfileResolved,
+  parseXcconfig,
   parseXcworkspace,
+  resolveXcodeBuildSettings,
   type CartfileResolvedEntry,
   type DiscoveredRustFfiCrate,
   type ParsedXcodeScheme,
 } from './xcode-workspace.ts';
+import {
+  resolveCocoaPodsProject,
+  type ResolvedCocoaPodsProject,
+} from './cocoapods-resolver.ts';
+import {
+  compileInterfaceBuilderFile,
+  InterfaceBuilderCompileError,
+} from './ib-compiler.ts';
 
 export type SwiftProjectType = 'xcodeproj' | 'swiftpm' | 'swift-directory';
 export type SwiftAppFramework = 'swiftui' | 'uikit' | 'mixed' | 'unknown';
@@ -188,7 +198,9 @@ export type SwiftPackageDiagnosticCode =
   | 'LOCAL_PACKAGE_OUTSIDE_ROOT'
   | 'UNRESOLVED_PRODUCT_DEPENDENCY'
   | 'MISSING_PROJECT_FILE'
-  | 'MISSING_RUST_CARGO_LOCK';
+  | 'MISSING_RUST_CARGO_LOCK'
+  | 'COCOAPODS_WARNING'
+  | 'INTERFACE_BUILDER_ERROR';
 
 export interface SwiftPackageDiagnostic {
   code: SwiftPackageDiagnosticCode;
@@ -269,6 +281,19 @@ export interface ScannedSwiftUIProject {
   rustFfiCrates?: DiscoveredRustFfiCrate[];
   /** Pinned Carthage entries parsed from `Cartfile.resolved`, when present. */
   carthageEntries?: CartfileResolvedEntry[];
+  /** Resolved CocoaPods project metadata (`Podfile` / `Podfile.lock` / pods), when present. */
+  cocoapods?: ResolvedCocoaPodsProject;
+  /** Discovered Interface Builder `.storyboard` and `.xib` files in the project. */
+  interfaceBuilderFiles?: string[];
+  /** Compiled Interface Builder Swift builder sources generated from `.storyboard` / `.xib` files. */
+  compiledInterfaceBuilder?: Array<{
+    filePath: string;
+    swiftSource: string;
+    kind: 'storyboard' | 'xib';
+    launchScreen: boolean;
+  }>;
+  /** Discovered `.xcconfig` files honored during build setting resolution. */
+  xcconfigFiles?: string[];
   /** Pre-package raw source SHA-256 preserved across `withSwiftPackages` mutation. */
   rawSourceSha256?: string;
   sourceSha256: string;
@@ -2168,6 +2193,8 @@ export function scanSwiftUIProject(
   const assetImagesets: ScannedAssetImageset[] = [];
   const assetColorsets: ScannedAssetColorset[] = [];
   const jsonResources: ScannedJsonResource[] = [];
+  const interfaceBuilderFiles: string[] = [];
+  const discoveredXcconfigFiles: string[] = [];
 
   function walk(currentDir: string): void {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) =>
@@ -2217,6 +2244,13 @@ export function scanSwiftUIProject(
           path: fullPath,
           relativePath: toPosixRelative(rootDir, fullPath),
         });
+      } else if (entry.name.endsWith('.storyboard') || entry.name.endsWith('.xib')) {
+        const resolvedIb = path.resolve(fullPath);
+        if (!pbxExcludedSourcePaths.has(resolvedIb)) {
+          interfaceBuilderFiles.push(fullPath);
+        }
+      } else if (entry.name.endsWith('.xcconfig')) {
+        discoveredXcconfigFiles.push(fullPath);
       }
     }
   }
@@ -2303,6 +2337,117 @@ export function scanSwiftUIProject(
 
   const cModules = discoverCModules(primaryBuildSettings, rootDir, swiftSources, options.env, primaryLinkedFiles);
   const effectiveEnv = options.env ?? process.env;
+
+  // Honor `.xcconfig` files discovered in project or CocoaPods Target Support Files via `xcode-workspace.ts`.
+  const xcconfigCandidates = new Set<string>(discoveredXcconfigFiles);
+  const podsSupportDir = path.join(rootDir, 'Pods', 'Target Support Files');
+  if (fs.existsSync(podsSupportDir) && fs.statSync(podsSupportDir).isDirectory()) {
+    const configLower = (effectiveConfiguration ?? 'debug').toLowerCase();
+    for (const ent of fs.readdirSync(podsSupportDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const subDir = path.join(podsSupportDir, ent.name);
+      for (const f of fs.readdirSync(subDir)) {
+        if (f.endsWith('.xcconfig') && (f.toLowerCase().includes(configLower) || !effectiveConfiguration)) {
+          xcconfigCandidates.add(path.join(subDir, f));
+        }
+      }
+    }
+  }
+  const xcconfigFiles = Array.from(xcconfigCandidates).sort((a, b) =>
+    toPosixRelative(rootDir, a).localeCompare(toPosixRelative(rootDir, b))
+  );
+  let xcconfigResolved: Record<string, string> = {};
+  if (xcconfigFiles.length > 0) {
+    try {
+      const parsedConfigs = xcconfigFiles.map((cfgPath) =>
+        parseXcconfig(cfgPath, {
+          baseDir: path.dirname(cfgPath),
+          searchDirs: [rootDir, xcodeprojDir, path.join(rootDir, 'Pods')],
+        })
+      );
+      const basePbxFlat: Record<string, string> = {};
+      for (const [k, vals] of Object.entries(primaryBuildSettings)) {
+        if (vals && vals.length > 0) basePbxFlat[k] = vals.join(' ');
+      }
+      const resolved = resolveXcodeBuildSettings({
+        parsedConfigs,
+        projectDir: rootDir,
+        searchDirs: [rootDir, xcodeprojDir, path.join(rootDir, 'Pods')],
+        context: {
+          config: effectiveConfiguration ?? 'Debug',
+          sdk: 'iphonesimulator',
+          arch: 'arm64',
+        },
+        baseSettings: {
+          SRCROOT: xcodeprojDir,
+          PROJECT_DIR: rootDir,
+          PODS_ROOT: path.join(rootDir, 'Pods'),
+          ...basePbxFlat,
+        },
+      });
+      xcconfigResolved = resolved.settings;
+      for (const key of [
+        'SWIFT_VERSION',
+        'SWIFT_ACTIVE_COMPILATION_CONDITIONS',
+        'HEADER_SEARCH_PATHS',
+        'SWIFT_INCLUDE_PATHS',
+        'OTHER_LDFLAGS',
+        'SWIFT_OBJC_BRIDGING_HEADER',
+      ] as const) {
+        if (!primaryBuildSettings[key] && xcconfigResolved[key]) {
+          if (key === 'HEADER_SEARCH_PATHS' && resolved.headerSearchPaths.length > 0) {
+            primaryBuildSettings[key] = [...resolved.headerSearchPaths];
+          } else {
+            primaryBuildSettings[key] = xcconfigResolved[key]!
+              .split(/\s+/)
+              .map((t) => t.replace(/^["']|["']$/g, ''))
+              .filter(Boolean);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed/partial xcconfig files without breaking project scans
+    }
+  }
+
+  // Wire CocoaPods resolver when Podfile or Podfile.lock exists
+  const hasCocoaPods =
+    fs.existsSync(path.join(rootDir, 'Podfile')) || fs.existsSync(path.join(rootDir, 'Podfile.lock'));
+  const cocoapods = hasCocoaPods ? resolveCocoaPodsProject(rootDir, { env: effectiveEnv }) : undefined;
+  const cocoapodsDiagnostics: SwiftPackageDiagnostic[] = (cocoapods?.warnings ?? []).map((message) => ({
+    code: 'COCOAPODS_WARNING' as const,
+    severity: 'warning' as const,
+    message,
+    sourceFile: path.join(rootDir, 'Podfile'),
+  }));
+
+  // Wire Interface Builder compiler for discovered `.storyboard` / `.xib` files
+  interfaceBuilderFiles.sort((a, b) =>
+    toPosixRelative(rootDir, a).localeCompare(toPosixRelative(rootDir, b))
+  );
+  const compiledInterfaceBuilder: NonNullable<ScannedSwiftUIProject['compiledInterfaceBuilder']> = [];
+  const ibDiagnostics: SwiftPackageDiagnostic[] = [];
+  for (const ibFile of interfaceBuilderFiles) {
+    try {
+      const compiled = compileInterfaceBuilderFile(ibFile);
+      compiledInterfaceBuilder.push({
+        filePath: ibFile,
+        swiftSource: compiled.swiftSource,
+        kind: compiled.doc.kind,
+        launchScreen: compiled.doc.launchScreen,
+      });
+    } catch (err) {
+      if (err instanceof InterfaceBuilderCompileError) {
+        ibDiagnostics.push({
+          code: 'INTERFACE_BUILDER_ERROR',
+          severity: 'warning',
+          message: err.message,
+          sourceFile: ibFile,
+        });
+      }
+    }
+  }
+
   const [swiftVersion] = expandBuildSetting(primaryBuildSettings, 'SWIFT_VERSION', rootDir, effectiveEnv);
 
   const [assetSymbols = 'YES'] = expandBuildSetting(
@@ -2339,6 +2484,7 @@ export function scanSwiftUIProject(
       [
         ...expandBuildSetting(primaryBuildSettings, 'SWIFT_INCLUDE_PATHS', xcodeprojDir, effectiveEnv),
         ...expandBuildSetting(primaryBuildSettings, 'HEADER_SEARCH_PATHS', xcodeprojDir, effectiveEnv),
+        ...(cocoapods?.headerSearchPaths ?? []),
       ]
         .map((v) => path.resolve(xcodeprojDir, v.endsWith('/**') ? v.slice(0, -3) : v))
         .filter((d) => fs.existsSync(d) && fs.statSync(d).isDirectory())
@@ -2416,7 +2562,13 @@ export function scanSwiftUIProject(
     pbxprojBuffer
   );
   const hasExplicitSelection = Boolean(
-    options.scheme || options.target || options.configuration || bridgingHeaderPath || rustDiscovery.crates.length > 0
+    options.scheme ||
+      options.target ||
+      options.configuration ||
+      bridgingHeaderPath ||
+      rustDiscovery.crates.length > 0 ||
+      cocoapods !== undefined ||
+      compiledInterfaceBuilder.length > 0
   );
   const sourceSha256 = hasExplicitSelection
     ? createHash('sha256')
@@ -2428,6 +2580,16 @@ export function scanSwiftUIProject(
             configuration: effectiveConfiguration ?? null,
             bridgingHeader: bridgingHeaderPath,
             rustCrates: rustDiscovery.crates.map((c) => `${c.libraryName}:${c.hasCargoLock}`),
+            ...(cocoapods
+              ? {
+                  cocoapods: cocoapods.pods.map((p) => `${p.name}@${p.version ?? ''}:${p.swiftSources.length}:${p.objcSources.length}`),
+                }
+              : {}),
+            ...(compiledInterfaceBuilder.length > 0
+              ? {
+                  interfaceBuilder: compiledInterfaceBuilder.map((ib) => `${toPosixRelative(rootDir, ib.filePath)}:${ib.swiftSource.length}`),
+                }
+              : {}),
           })
         )
         .digest('hex')
@@ -2458,7 +2620,13 @@ export function scanSwiftUIProject(
     swiftPackageDependencies,
     resolvedPins,
     packageResolvedPath,
-    packageDiagnostics: [...packageDiagnostics, ...missingFiles, ...rustDiagnostics],
+    packageDiagnostics: [
+      ...packageDiagnostics,
+      ...missingFiles,
+      ...rustDiagnostics,
+      ...cocoapodsDiagnostics,
+      ...ibDiagnostics,
+    ],
     cModules,
     ...(workspaceFile ? { workspaceFile } : {}),
     ...(selectedScheme ? { schemeName: selectedScheme.name } : {}),
@@ -2473,6 +2641,10 @@ export function scanSwiftUIProject(
     ...(carthageResult && carthageResult.entries.length > 0
       ? { carthageEntries: carthageResult.entries }
       : {}),
+    ...(cocoapods ? { cocoapods } : {}),
+    ...(interfaceBuilderFiles.length > 0 ? { interfaceBuilderFiles } : {}),
+    ...(compiledInterfaceBuilder.length > 0 ? { compiledInterfaceBuilder } : {}),
+    ...(xcconfigFiles.length > 0 ? { xcconfigFiles } : {}),
     ...(compilationConditions.length > 0 ? { compilationConditions } : {}),
     ...(declaresAssetSymbols ? {} : { declaresAssetSymbols }),
     ...(swiftVersion ? { swiftVersion } : {}),

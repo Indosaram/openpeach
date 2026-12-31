@@ -67,10 +67,22 @@ final class MajorAppleFrameworksTests: XCTestCase {
         qrFilter?.setValue(Data("https://openpeach.dev".utf8), forKey: kCIInputMessageKey)
         let qrImg = qrFilter?.outputImage
         XCTAssertNotNil(qrImg)
-        XCTAssertEqual(qrImg?.pixelWidth, 21)
-        XCTAssertEqual(qrImg?.pixelHeight, 21)
+        // ISO 18004 byte-mode EC-M: 21-byte URL fits in Version 2 (25x25); 9-byte payload fits in Version 1 (21x21).
+        XCTAssertEqual(qrImg?.pixelWidth, 25)
+        XCTAssertEqual(qrImg?.pixelHeight, 25)
         // Top-left finder pixel (0,0) is black (0,0,0,255)
         XCTAssertEqual(qrImg?.rgbaPixels[0], 0)
+
+        let qrV1 = CIFilter(name: "CIQRCodeGenerator")
+        qrV1?.setValue(Data("openpeach".utf8), forKey: kCIInputMessageKey)
+        XCTAssertEqual(qrV1?.outputImage?.pixelWidth, 21)
+        XCTAssertEqual(qrV1?.outputImage?.pixelHeight, 21)
+
+        let cgImg = CIContext().createCGImage(qrImg!, from: qrImg!.extent)
+        XCTAssertNotNil(cgImg)
+        XCTAssertEqual(cgImg?.width, 25)
+        XCTAssertEqual(cgImg?.height, 25)
+        XCTAssertEqual(Array(cgImg?._encoded?.prefix(4) ?? []), [137, 80, 78, 71])
     }
 
     func testContactsCrudAndAuthorization() throws {

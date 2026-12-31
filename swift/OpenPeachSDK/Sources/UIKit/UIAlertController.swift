@@ -49,6 +49,12 @@ open class UIAlertController: UIViewController {
         modalPresentationStyle = .overFullScreen
     }
 
+    public required init() {
+        self.preferredStyle = .alert
+        super.init()
+        modalPresentationStyle = .overFullScreen
+    }
+
     open override var title: String? { didSet { rebuild() } }
 
     open func addAction(_ action: UIAlertAction) {
@@ -142,6 +148,11 @@ open class UIDocumentPickerViewController: UIViewController {
     }
 
     public init(forExporting urls: [URL], asCopy: Bool = false) {
+        contentTypes = []
+        super.init()
+    }
+
+    public required init() {
         contentTypes = []
         super.init()
     }

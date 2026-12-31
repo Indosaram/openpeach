@@ -299,7 +299,12 @@ public struct RealityView: View {
     public var body: some View {
         ZStack {
             Color(red: 0.07, green: 0.08, blue: 0.11)
-            Text("RealityKit (\(content.entities.count) entities)").font(.caption).foregroundColor(.secondary)
         }
+        ._openpeachLayerSemantics(
+            role: 0,
+            textValue: openpeachRenderDescriptor(),
+            title: "RealityKit (\(content.entities.count) entities)",
+            actionTarget: "openpeach:scene3d"
+        )
     }
 }

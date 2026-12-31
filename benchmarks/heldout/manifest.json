@@ -26,6 +26,7 @@
         "initial.png"
       ],
       "license": "Apache-2.0",
+      "networkReplayFixture": "benchmarks/fixtures/heldout-supabase-user-management.json",
       "buildEnv": {
         "EXPO_PUBLIC_SUPABASE_URL": "https://heldout-placeholder.supabase.co",
         "EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY": "sb_publishable_heldout_placeholder"

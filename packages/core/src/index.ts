@@ -575,17 +575,76 @@ export {
 } from './swiftwasm-builder.ts';
 export {
   ShaderRefusalError,
+  SPIRV_CROSS_MSL_CORPUS,
+  parseMslToAst,
   compileMslToWgsl,
   compileMetallibAirToWgsl,
   runSpirvCrossMslBenchmark,
 } from './shader-compiler.ts';
+export type {
+  CompiledWgslResult,
+  MslAttribute,
+  MslTypeNode,
+  MslFieldDecl,
+  MslStructDecl,
+  MslGlobalConstDecl,
+  MslParamDecl,
+  MslFunctionDecl,
+  MslTopLevelDecl,
+  MslAstModule,
+  MslBlockStmt,
+  MslStmt,
+  MslExpr,
+} from './shader-compiler.ts';
 export {
+  MH_MAGIC_64,
+  FAT_MAGIC_BE,
+  LC_SEGMENT_64,
+  LC_SYMTAB,
+  ARM64_RELOC_UNSIGNED,
+  ARM64_RELOC_BRANCH26,
+  ARM64_RELOC_PAGE21,
+  ARM64_RELOC_PAGEOFF12,
+  ARM64_RELOC_ADDEND,
   decodeAArch64Instruction,
   parseArm64MachO,
+  createArm64HostImports,
   liftArm64BinaryToWasm,
   liftXcframeworkArm64ToWasm,
   generateSwiftInterfaceStandIn,
 } from './arm64-wasm-lifter.ts';
+export type {
+  MachOSymbol,
+  MachODataSection,
+  MachOTextReloc,
+  MachOAllSymbolInfo,
+  ParsedArm64MachO,
+  Arm64AddrMode,
+  DecodedAArch64Inst,
+  Arm64LiftOptions,
+  Arm64LiftResult,
+} from './arm64-wasm-lifter.ts';
+export {
+  isNative3DRendererAvailable,
+  render3DSceneSoftware,
+  encodeRgbaToPng as encode3DRgbaToPng,
+  encodeRgbaToPngDataUrl,
+  render3DSceneDescriptorToRgba,
+  build3DSceneLayerNode,
+} from './scene3d-bridge.ts';
+export type {
+  Scene3DCameraDescriptor,
+  Scene3DLightDescriptor,
+  Scene3DTextureDescriptor,
+  Scene3DMaterialDescriptor,
+  Scene3DIndexedMeshData,
+  Scene3DGltfDescriptor,
+  Scene3DMeshGeometryDescriptor,
+  Scene3DNodeDescriptor,
+  Scene3DRenderDescriptor,
+  Scene3DRenderResult,
+  Build3DSceneLayerOptions,
+} from './scene3d-bridge.ts';
 export type {
   ParsedXcworkspace,
   ParsedXcodeScheme,

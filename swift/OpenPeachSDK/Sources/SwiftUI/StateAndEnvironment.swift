@@ -974,16 +974,37 @@ private struct AccessibilityEnabledKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private func _readBridgedEnvironmentKey<K: UITraitBridgedEnvironmentKey>(
+    _ key: K.Type,
+    from traitCollection: UITraitCollection
+) -> Any {
+    K.read(from: traitCollection)
+}
+
 public typealias EnvironmentValues = _OpenPeachEnvironmentValues
 
 public struct _OpenPeachEnvironmentValues {
     private var storage: [ObjectIdentifier: Any] = [:]
     private var objects: [ObjectIdentifier: AnyObject] = [:]
+    internal var _traitCollection: UITraitCollection = UITraitCollection(traitsFrom: [
+        UITraitCollection(userInterfaceIdiom: .phone),
+        UITraitCollection(horizontalSizeClass: .compact),
+        UITraitCollection(verticalSizeClass: .regular),
+    ])
 
     public init() {}
 
     public subscript<K: EnvironmentKey>(key: K.Type) -> K.Value {
-        get { (storage[ObjectIdentifier(key)] as? K.Value) ?? K.defaultValue }
+        get {
+            if let stored = storage[ObjectIdentifier(key)] as? K.Value {
+                return stored
+            }
+            if let bridgedType = K.self as? any UITraitBridgedEnvironmentKey.Type,
+               let bridgedValue = _readBridgedEnvironmentKey(bridgedType, from: _traitCollection) as? K.Value {
+                return bridgedValue
+            }
+            return K.defaultValue
+        }
         set { storage[ObjectIdentifier(key)] = newValue }
     }
 
@@ -1708,7 +1729,7 @@ public struct Bindable<Value: AnyObject & Observable> {
 }
 
 @propertyWrapper
-public struct Environment<Value>: _OpenPeachDynamicProperty {
+public struct _OpenPeachEnvironment<Value>: _OpenPeachDynamicProperty {
     private let _resolver: @Sendable (EnvironmentValues) -> Value?
     private let _box: _EnvironmentBox<Value>
 
@@ -1750,6 +1771,8 @@ public struct Environment<Value>: _OpenPeachDynamicProperty {
         }
     }
 }
+
+public typealias Environment<Value> = _OpenPeachEnvironment<Value>
 
 // MARK: - Combine onReceive & Timer.publish
 

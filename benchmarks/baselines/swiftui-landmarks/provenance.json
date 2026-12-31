@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "appId": "swiftui-landmarks",
+  "baselinePng": "benchmarks/baselines/swiftui-landmarks/initial.png",
+  "sha256": "1451cf52ecb565788ca1a4128ed3286ece154230e61caea6a7e1f1ecbb3ebc24",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-16T09:34:00.000Z",
+  "verifiedAt": "2026-12-31T09:55:21.285Z",
+  "source": {
+    "repoUrl": "https://github.com/iamageo/SwiftUI-Landmarks.git",
+    "commitSha": "4fd33076c4e04002d26c7acefea50dd7f8280a4d",
+    "appDir": "external-apps/SwiftUI-Landmarks",
+    "modified": false
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2"
+    },
+    "appearance": "light",
+    "statusBarOverride": "9:41 wifi=3 cellular=4 battery=100%",
+    "command": "xcrun simctl io <udid> screenshot --type=png (visually audited genuine iOS 27.2 Simulator capture)"
+  }
+}

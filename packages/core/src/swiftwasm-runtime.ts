@@ -384,6 +384,8 @@ export interface SwiftWasmScreenConfigPatch {
   device?: DevicePresetId | DevicePreset;
   orientation?: ScreenOrientation;
   colorScheme?: 'light' | 'dark';
+  layoutDirection?: 'ltr' | 'rtl';
+  locale?: string;
 }
 
 export interface SwiftWasmAudioCommand {
@@ -1602,6 +1604,12 @@ export interface InstantiateSwiftWasmOptions {
   orientation?: ScreenOrientation;
   /** User interface style backing `op_screen_metrics` (defaults to `'light'`). */
   colorScheme?: 'light' | 'dark';
+  /** Active BiDi layout direction (`'ltr'` default or `'rtl'`). */
+  layoutDirection?: 'ltr' | 'rtl';
+  /** Active BCP-47 locale tag (e.g. `'en-US'`, `'ar-SA'`, `'ja-JP'`). */
+  locale?: string;
+  /** Maximum consecutive self-invalidating `runLoopTick()` turns before circuit-breaking runaway loops (default 64). */
+  maxConsecutiveTicks?: number;
   /** Monotonic host clock in seconds backing `op_clock_now` and `op_presentation_value` (defaults to `performance.now() / 1000`). */
   clockNow?: () => number;
   /** Optional host timezone offset in minutes west of UTC (same sign as `Date.prototype.getTimezoneOffset()`). Defaults to the host's local timezone. */
@@ -1689,6 +1697,8 @@ export async function instantiateSwiftWasmApp(
   const envVars: string[] = [
     'OPENPEACH_RUNTIME=swiftwasm',
     `TZ=${formatPosixTzFromOffsetMinutes(tzOffsetMinutes)}`,
+    ...(options.layoutDirection ? [`OPENPEACH_LAYOUT_DIRECTION=${options.layoutDirection}`] : []),
+    ...(options.locale ? [`LANG=${options.locale}`, `LC_ALL=${options.locale}`, `OPENPEACH_LOCALE=${options.locale}`] : []),
   ];
 
   const wasi: Record<string, (...args: any[]) => any> = {
@@ -2244,6 +2254,13 @@ export async function instantiateSwiftWasmApp(
   let activePreset: DevicePreset = resolveDevicePreset(options.device);
   let activeOrientation: ScreenOrientation = options.orientation ?? 'portrait';
   let activeColorScheme: 'light' | 'dark' = options.colorScheme ?? 'light';
+  let activeLayoutDirection: 'ltr' | 'rtl' | undefined = options.layoutDirection;
+  let activeLocale: string | undefined = options.locale;
+  let ptrMarshaller = new WasmPointerMarshaller(32);
+  const maxConsecutiveTicks = Math.max(1, Math.floor(options.maxConsecutiveTicks ?? 64));
+  let inRunLoopTick = false;
+  let consecutiveNeedsFrameTicks = 0;
+  let warnedTickBudget = false;
   const clockNow = options.clockNow ?? (() => nowMs() / 1000);
   const frameClockState: SwiftWasmFrameClockState = {
     timestamp: clockNow(),
@@ -2257,11 +2274,21 @@ export async function instantiateSwiftWasmApp(
     measurer: options.textMeasurer,
   });
 
+  const safeHostOffset = (rawPtr: number | bigint): number | null => {
+    try {
+      return ptrMarshaller.toHostOffset(rawPtr);
+    } catch {
+      return null;
+    }
+  };
+
   const frameworkHostImports: Partial<OpenPeachHostImports> = {
-    op_commit(bytesPtr: number, length: number): number {
+    op_commit(rawBytesPtr: number | bigint, rawLength: number | bigint): number {
       if (!memory) return OP_STATUS.UNAVAILABLE;
+      const bytesPtr = safeHostOffset(rawBytesPtr);
+      const length = safeHostOffset(rawLength);
       const bufLen = memory.buffer.byteLength;
-      if (bytesPtr < 0 || length < 0 || bytesPtr + length > bufLen) {
+      if (bytesPtr === null || length === null || bytesPtr + length > bufLen) {
         return OP_STATUS.INVALID;
       }
       try {
@@ -2277,9 +2304,10 @@ export async function instantiateSwiftWasmApp(
         throw err;
       }
     },
-    op_screen_metrics(outPtr: number): number {
+    op_screen_metrics(rawOutPtr: number | bigint): number {
       if (!memory) return OP_STATUS.UNAVAILABLE;
-      if (outPtr < 0 || outPtr + OP_SCREEN_METRICS.SIZE > memory.buffer.byteLength) {
+      const outPtr = safeHostOffset(rawOutPtr);
+      if (outPtr === null || outPtr + OP_SCREEN_METRICS.SIZE > memory.buffer.byteLength) {
         return OP_STATUS.INVALID;
       }
       const metrics = screenMetricsFromDevicePreset(activePreset, {
@@ -2290,14 +2318,17 @@ export async function instantiateSwiftWasmApp(
       return OP_STATUS.OK;
     },
     op_text_measure: textMeasureImport,
-    op_image_info(namePtr: number, nameLength: number, outPtr: number): number {
+    op_image_info(rawNamePtr: number | bigint, rawNameLength: number | bigint, rawOutPtr: number | bigint): number {
       if (!memory) return OP_STATUS.UNAVAILABLE;
+      const namePtr = safeHostOffset(rawNamePtr);
+      const nameLength = safeHostOffset(rawNameLength);
+      const outPtr = safeHostOffset(rawOutPtr);
       const bufLen = memory.buffer.byteLength;
       if (
-        namePtr < 0 ||
-        nameLength < 0 ||
+        namePtr === null ||
+        nameLength === null ||
+        outPtr === null ||
         namePtr + nameLength > bufLen ||
-        outPtr < 0 ||
         outPtr + OP_IMAGE_INFO.SIZE > bufLen
       ) {
         return OP_STATUS.INVALID;
@@ -2353,19 +2384,23 @@ export async function instantiateSwiftWasmApp(
       return cached.id;
     },
     op_font_register(
-      dataPtr: number,
-      length: number,
-      familyOutPtr: number,
-      familyCapacity: number
+      rawDataPtr: number | bigint,
+      rawLength: number | bigint,
+      rawFamilyOutPtr: number | bigint,
+      rawFamilyCapacity: number | bigint
     ): number {
       if (!memory) return OP_STATUS.UNAVAILABLE;
+      const dataPtr = safeHostOffset(rawDataPtr);
+      const length = safeHostOffset(rawLength);
+      const familyOutPtr = safeHostOffset(rawFamilyOutPtr);
+      const familyCapacity = safeHostOffset(rawFamilyCapacity);
       const bufLen = memory.buffer.byteLength;
       if (
-        dataPtr < 0 ||
-        length < 0 ||
+        dataPtr === null ||
+        length === null ||
+        familyOutPtr === null ||
+        familyCapacity === null ||
         dataPtr + length > bufLen ||
-        familyOutPtr < 0 ||
-        familyCapacity < 0 ||
         familyOutPtr + familyCapacity > bufLen
       ) {
         return OP_STATUS.INVALID;
@@ -2382,9 +2417,10 @@ export async function instantiateSwiftWasmApp(
     op_clock_now(): number {
       return clockNow();
     },
-    op_frame_clock(outPtr: number): number {
+    op_frame_clock(rawOutPtr: number | bigint): number {
       if (!memory) return OP_STATUS.UNAVAILABLE;
-      if (outPtr < 0 || outPtr + OP_FRAME_CLOCK.SIZE > memory.buffer.byteLength) {
+      const outPtr = safeHostOffset(rawOutPtr);
+      if (outPtr === null || outPtr + OP_FRAME_CLOCK.SIZE > memory.buffer.byteLength) {
         return OP_STATUS.INVALID;
       }
       const dv = getView();
@@ -2402,11 +2438,13 @@ export async function instantiateSwiftWasmApp(
     op_presentation_value(
       layerId: number,
       fieldId: number,
-      outPtr: number,
-      capacity: number
+      rawOutPtr: number | bigint,
+      rawCapacity: number | bigint
     ): number {
       if (!memory) return OP_STATUS.UNAVAILABLE;
-      if (outPtr < 0 || capacity < 0 || outPtr + capacity > memory.buffer.byteLength) {
+      const outPtr = safeHostOffset(rawOutPtr);
+      const capacity = safeHostOffset(rawCapacity);
+      if (outPtr === null || capacity === null || outPtr + capacity > memory.buffer.byteLength) {
         return OP_STATUS.INVALID;
       }
       return commitApplier.writePresentationValue(
@@ -2503,6 +2541,7 @@ export async function instantiateSwiftWasmApp(
 
   const exp = instance.exports as Record<string, any>;
   memory = exp.memory as WebAssembly.Memory;
+  ptrMarshaller = WasmPointerMarshaller.detectFromExports(instance.exports);
 
   // Initialize Swift WASI runtime if _start is exported
   if (typeof exp._start === 'function') {
@@ -2789,21 +2828,80 @@ export async function instantiateSwiftWasmApp(
       return commitApplier;
     },
     getCommitScene(sceneOptions?: SceneInputOptions) {
-      return commitApplier.toSceneInput(sceneOptions);
+      const root = commitApplier.toSceneInput(sceneOptions);
+      if (!root) return null;
+      const hydrateNode = (node: SceneNodeInput): void => {
+        const sem = node.semantics;
+        if (sem) {
+          if (sem.mapRegion && !node.mapRegion) {
+            node.mapRegion = sem.mapRegion;
+          }
+          if (sem.mapAnnotations && !node.mapAnnotations) {
+            node.mapAnnotations = sem.mapAnnotations;
+          }
+          if (sem.scene3dDescriptor && !node.scene3dDescriptor) {
+            node.scene3dDescriptor = sem.scene3dDescriptor;
+          }
+          if (sem.layoutDirection && !node.style?.layoutDirection) {
+            node.style = { ...(node.style ?? {}), layoutDirection: sem.layoutDirection };
+          }
+          if (sem.locale && !node.style?.locale) {
+            node.style = { ...(node.style ?? {}), locale: sem.locale };
+          }
+        }
+        if (Array.isArray(node.children)) {
+          for (const child of node.children) hydrateNode(child);
+        }
+      };
+      hydrateNode(root);
+      if (activeLayoutDirection && !root.style?.layoutDirection) {
+        root.style = { ...(root.style ?? {}), layoutDirection: activeLayoutDirection };
+      }
+      if (activeLocale && !root.style?.locale) {
+        root.style = { ...(root.style ?? {}), locale: activeLocale };
+      }
+      return root;
     },
     runLoopTick(frameClock?: Partial<SwiftWasmFrameClockState>) {
-      const duration = frameClock?.duration ?? 1 / activePreset.fps;
-      const timestamp = frameClock?.timestamp ?? clockNow();
-      frameClockState.timestamp = timestamp;
-      frameClockState.duration = duration;
-      frameClockState.targetTimestamp = frameClock?.targetTimestamp ?? timestamp + duration;
-      frameClockState.frameIndex = frameClock?.frameIndex ?? frameClockState.frameIndex + 1;
-      if (typeof exp.op_run_loop_tick === 'function') {
-        const status = (exp.op_run_loop_tick as () => number)();
-        const mustKeepTicking = cModuleInterface !== null && !options.onCModuleCallback;
-        return mustKeepTicking ? status | OP_TICK.NEEDS_FRAME : status;
+      if (inRunLoopTick) {
+        console.warn('[openpeach] Re-entrant runLoopTick() suppressed to prevent unbounded recursion.');
+        return 0;
       }
-      return 0;
+      inRunLoopTick = true;
+      try {
+        const duration = frameClock?.duration ?? 1 / activePreset.fps;
+        const timestamp = frameClock?.timestamp ?? clockNow();
+        frameClockState.timestamp = timestamp;
+        frameClockState.duration = duration;
+        frameClockState.targetTimestamp = frameClock?.targetTimestamp ?? timestamp + duration;
+        frameClockState.frameIndex = frameClock?.frameIndex ?? frameClockState.frameIndex + 1;
+        if (typeof exp.op_run_loop_tick === 'function') {
+          let status = (exp.op_run_loop_tick as () => number)();
+          const mustKeepTicking = cModuleInterface !== null && !options.onCModuleCallback;
+          if (mustKeepTicking) {
+            status |= OP_TICK.NEEDS_FRAME;
+          }
+          if ((status & OP_TICK.NEEDS_FRAME) !== 0 && !mustKeepTicking) {
+            consecutiveNeedsFrameTicks += 1;
+            if (consecutiveNeedsFrameTicks >= maxConsecutiveTicks) {
+              if (!warnedTickBudget) {
+                warnedTickBudget = true;
+                console.warn(
+                  `[openpeach] runLoopTick exceeded consecutive self-invalidation budget (${maxConsecutiveTicks}); clearing OP_TICK.NEEDS_FRAME to prevent runaway loop.`
+                );
+              }
+              status &= ~OP_TICK.NEEDS_FRAME;
+            }
+          } else {
+            consecutiveNeedsFrameTicks = 0;
+            warnedTickBudget = false;
+          }
+          return status;
+        }
+        return 0;
+      } finally {
+        inRunLoopTick = false;
+      }
     },
     dispatchTouch(
       phase: number,
@@ -2812,6 +2910,8 @@ export async function instantiateSwiftWasmApp(
       timestamp?: number,
       touchId = 1
     ) {
+      consecutiveNeedsFrameTicks = 0;
+      warnedTickBudget = false;
       if (typeof exp.op_dispatch_touch === 'function') {
         const t = timestamp ?? clockNow();
         return (
@@ -2827,6 +2927,8 @@ export async function instantiateSwiftWasmApp(
       return 0;
     },
     dispatchKey(phase: number, keyCode: number, modifiers = 0, timestamp?: number) {
+      consecutiveNeedsFrameTicks = 0;
+      warnedTickBudget = false;
       if (typeof exp.op_dispatch_key === 'function') {
         const t = timestamp ?? clockNow();
         return (
@@ -2844,7 +2946,7 @@ export async function instantiateSwiftWasmApp(
       if (typeof exp.op_web_view_poll !== 'function') return null;
       const count = (exp.op_web_view_poll as () => number)();
       if (count === 0) return null;
-      const at = (exp.op_web_view_batch as () => number)();
+      const at = ptrMarshaller.toHostOffset((exp.op_web_view_batch as () => number | bigint)());
       return decoder.decode(getU8().slice(at, at + count));
     },
     deliverWebViews(events: string) {
@@ -2852,17 +2954,25 @@ export async function instantiateSwiftWasmApp(
       if (status !== 0) throw new Error(`The app's web views can't read ${events}`);
     },
     openURL(url: string) {
+      consecutiveNeedsFrameTicks = 0;
+      warnedTickBudget = false;
       return passText(url, exp.op_open_url) === 1;
     },
     insertText(text: string) {
+      consecutiveNeedsFrameTicks = 0;
+      warnedTickBudget = false;
       passText(text, exp.op_insert_text);
     },
     deleteBackward() {
+      consecutiveNeedsFrameTicks = 0;
+      warnedTickBudget = false;
       if (typeof exp.op_delete_backward === 'function') {
         (exp.op_delete_backward as () => void)();
       }
     },
     setScreenConfig(patch: SwiftWasmScreenConfigPatch) {
+      consecutiveNeedsFrameTicks = 0;
+      warnedTickBudget = false;
       if (patch.device !== undefined) {
         activePreset = resolveDevicePreset(patch.device);
         frameClockState.duration = 1 / activePreset.fps;
@@ -2873,6 +2983,12 @@ export async function instantiateSwiftWasmApp(
       }
       if (patch.colorScheme !== undefined) {
         activeColorScheme = patch.colorScheme;
+      }
+      if (patch.layoutDirection !== undefined) {
+        activeLayoutDirection = patch.layoutDirection;
+      }
+      if (patch.locale !== undefined) {
+        activeLocale = patch.locale;
       }
       if (typeof exp.op_screen_did_change === 'function') {
         (exp.op_screen_did_change as () => void)();

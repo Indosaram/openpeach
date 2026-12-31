@@ -78,19 +78,74 @@ open class MKMapCamera: @unchecked Sendable {
     }
 }
 
+private struct _OpenPeachMapAnnotationPayload: Encodable {
+    let title: String?
+    let subtitle: String?
+    let latitude: Double
+    let longitude: Double
+}
+
+private struct _OpenPeachMapSemanticsPayload: Encodable {
+    let latitude: Double
+    let longitude: Double
+    let latitudeDelta: Double
+    let longitudeDelta: Double
+    let annotations: [_OpenPeachMapAnnotationPayload]?
+}
+
+private func _encodeOpenPeachMapSemantics(
+    region: MKCoordinateRegion,
+    annotations: [_OpenPeachMapAnnotationPayload]
+) -> String {
+    let payload = _OpenPeachMapSemanticsPayload(
+        latitude: region.center.latitude,
+        longitude: region.center.longitude,
+        latitudeDelta: max(0.0001, region.span.latitudeDelta),
+        longitudeDelta: max(0.0001, region.span.longitudeDelta),
+        annotations: annotations.isEmpty ? nil : annotations
+    )
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    if let data = try? encoder.encode(payload), let str = String(data: data, encoding: .utf8) {
+        return str
+    }
+    return "{\"latitude\":\(region.center.latitude),\"latitudeDelta\":\(region.span.latitudeDelta),\"longitude\":\(region.center.longitude),\"longitudeDelta\":\(region.span.longitudeDelta)}"
+}
+
+@MainActor
+private protocol _OpenPeachMapAnnotationExtractable {
+    var _extractedMapAnnotation: _OpenPeachMapAnnotationPayload { get }
+}
+
+@MainActor
+private func _collectSwiftUIMapAnnotations(from value: Any, into out: inout [_OpenPeachMapAnnotationPayload], depth: Int = 0) {
+    guard depth < 6 else { return }
+    if let annot = value as? _OpenPeachMapAnnotationExtractable {
+        out.append(annot._extractedMapAnnotation)
+        return
+    }
+    let mirror = Mirror(reflecting: value)
+    for child in mirror.children {
+        _collectSwiftUIMapAnnotations(from: child.value, into: &out, depth: depth + 1)
+    }
+}
+
 @MainActor
 open class MKMapView: UIView {
     public var preferredConfiguration: MKMapConfiguration = MKStandardMapConfiguration()
     public var region: MKCoordinateRegion = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 0, longitude: 0),
         span: MKCoordinateSpan(latitudeDelta: 0.1, longitudeDelta: 0.1)
-    )
+    ) {
+        didSet { _syncMapSemantics() }
+    }
     public var camera: MKMapCamera = MKMapCamera(
         lookingAtCenter: CLLocationCoordinate2D(latitude: 0, longitude: 0),
         fromDistance: 1000,
         pitch: 0,
         heading: 0
     )
+    public private(set) var annotations: [any MKAnnotation] = []
     public var isZoomEnabled: Bool = true
     public var isScrollEnabled: Bool = true
     public var isPitchEnabled: Bool = true
@@ -100,6 +155,11 @@ open class MKMapView: UIView {
     public var showsScale: Bool = false
     public var pointOfInterestFilter: MKPointOfInterestFilter?
 
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        _syncMapSemantics()
+    }
+
     public func setRegion(_ region: MKCoordinateRegion, animated: Bool) {
         _ = animated
         self.region = region
@@ -108,6 +168,49 @@ open class MKMapView: UIView {
     public func setCamera(_ camera: MKMapCamera, animated: Bool) {
         _ = animated
         self.camera = camera
+    }
+
+    open func addAnnotation(_ annotation: any MKAnnotation) {
+        annotations.append(annotation)
+        _syncMapSemantics()
+    }
+
+    open func addAnnotations(_ annotations: [any MKAnnotation]) {
+        self.annotations.append(contentsOf: annotations)
+        _syncMapSemantics()
+    }
+
+    open func removeAnnotation(_ annotation: any MKAnnotation) {
+        annotations.removeAll { $0 === annotation }
+        _syncMapSemantics()
+    }
+
+    open func removeAnnotations(_ annotations: [any MKAnnotation]) {
+        let removeIDs = Set(annotations.map { ObjectIdentifier($0) })
+        self.annotations.removeAll { removeIDs.contains(ObjectIdentifier($0)) }
+        _syncMapSemantics()
+    }
+
+    @MainActor
+    public func openpeachMapSemanticsJSON() -> String {
+        let payloads = annotations.map {
+            _OpenPeachMapAnnotationPayload(
+                title: $0.title,
+                subtitle: $0.subtitle,
+                latitude: $0.coordinate.latitude,
+                longitude: $0.coordinate.longitude
+            )
+        }
+        return _encodeOpenPeachMapSemantics(region: region, annotations: payloads)
+    }
+
+    private func _syncMapSemantics() {
+        _openpeachSetLayerSemantics(
+            role: 0,
+            textValue: openpeachMapSemanticsJSON(),
+            title: "Map",
+            actionTarget: "openpeach:map"
+        )
     }
 }
 
@@ -171,7 +274,7 @@ public struct MapReader<Content: View>: View {
     }
 }
 
-public struct Annotation<Content: View>: View {
+public struct Annotation<Content: View>: View, _OpenPeachMapAnnotationExtractable {
     public let title: String
     public let coordinate: CLLocationCoordinate2D
     private let content: Content
@@ -180,6 +283,15 @@ public struct Annotation<Content: View>: View {
         self.title = title
         self.coordinate = coordinate
         self.content = content()
+    }
+
+    fileprivate var _extractedMapAnnotation: _OpenPeachMapAnnotationPayload {
+        _OpenPeachMapAnnotationPayload(
+            title: title,
+            subtitle: nil,
+            latitude: coordinate.latitude,
+            longitude: coordinate.longitude
+        )
     }
 
     public var body: some View {
@@ -201,9 +313,32 @@ public struct Map<Content: View>: View {
         self.content = nil
     }
 
+    public init(initialPosition: MapCameraPosition) where Content == EmptyView {
+        self.position = Binding.constant(initialPosition)
+        self.content = nil
+    }
+
+    public init(position: Binding<MapCameraPosition>, @ViewBuilder content: () -> Content) {
+        self.position = position
+        self.content = content()
+    }
+
     public init(initialPosition: MapCameraPosition, @ViewBuilder content: () -> Content) {
         self.position = Binding.constant(initialPosition)
         self.content = content()
+    }
+
+    @MainActor
+    public func openpeachMapSemanticsJSON() -> String {
+        let resolvedRegion = position.wrappedValue.region ?? MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: 37.3346, longitude: -122.0090),
+            span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+        )
+        var annots: [_OpenPeachMapAnnotationPayload] = []
+        if let content {
+            _collectSwiftUIMapAnnotations(from: content, into: &annots)
+        }
+        return _encodeOpenPeachMapSemantics(region: resolvedRegion, annotations: annots)
     }
 
     public var body: some View {
@@ -217,15 +352,16 @@ public struct Map<Content: View>: View {
 
         ZStack(alignment: .center) {
             Color(red: 220.0 / 255.0, green: 232.0 / 255.0, blue: 213.0 / 255.0)
-            VStack(spacing: 6) {
-                Text(label)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                if let content {
-                    content
-                }
+            if let content {
+                content
             }
         }
+        ._openpeachLayerSemantics(
+            role: 0,
+            textValue: openpeachMapSemanticsJSON(),
+            title: label,
+            actionTarget: "openpeach:map"
+        )
     }
 }
 

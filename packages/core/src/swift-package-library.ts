@@ -108,8 +108,24 @@ interface PackageTarget extends ManifestTarget {
   traits: ReadonlySet<string>;
 }
 
+const BUILD_TOOL_ONLY_IDENTITIES = new Set([
+  'swiftlint',
+  'swiftformat',
+  'periphery',
+  'swift-docc-plugin',
+]);
+
+function isBuildToolOnlyPackage(pkg: SwiftPackageInput): boolean {
+  if (BUILD_TOOL_ONLY_IDENTITIES.has(pkg.identity.toLowerCase())) {
+    return true;
+  }
+  return pkg.products.length > 0 && pkg.products.every((p) => /(?:BuildTool)?Plugin$/i.test(p));
+}
+
 export function* prepareSwiftPackages(input: PrepareSwiftPackagesInput): Steps<PreparedSwiftPackage[]> {
-  const { env, swiftExec, packages } = input;
+  const { env, swiftExec } = input;
+  const packages = input.packages.filter((pkg) => !isBuildToolOnlyPackage(pkg));
+  if (packages.length === 0) return [];
   const key = digest(packages.map(({ packageClause }) => packageClause).join('\n'), swiftExec);
   const resolveDir = path.join(input.workDir, `resolve-${key}`);
   fs.mkdirSync(path.join(resolveDir, 'Sources/Resolve'), { recursive: true });
