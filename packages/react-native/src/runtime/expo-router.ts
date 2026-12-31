@@ -939,6 +939,23 @@ export class ExpoRouterStore {
     this.emit();
   }
 
+  /** Replaces the current entry with `route` itself, for routes that share their URL with another. */
+  replaceWithRoute(route: ExpoRouterRouteEntry): void {
+    const nextEntry: ExpoRouterHistoryEntry = {
+      pathname: normalizePathname(route.pathnamePattern),
+      search: '',
+      params: {},
+      route,
+      routeKey: route.routeKey,
+      segments: route.segments.filter((s) => s.kind !== 'index').map((s) => s.raw),
+      matched: true,
+      presentation: route.presentation,
+    };
+    this.history = [...this.history.slice(0, this.index), nextEntry];
+    this.syncUrlToMockBus(nextEntry);
+    this.emit();
+  }
+
   navigate(href: ExpoRouterHref): void {
     const candidate = this.createEntry(href);
     const current = this.getCurrentEntry();
@@ -1269,6 +1286,88 @@ function StackScreen(_props: StackScreenProps): null {
 }
 StackScreen.displayName = 'ExpoRouterStackScreen';
 
+export interface ProtectedProps {
+  guard: boolean;
+  /** Where to go when `guard` is false. Defaults to the previous screen, else the first open one. */
+  redirectTo?: ExpoRouterHref;
+  children?: ReactNode;
+}
+
+function Protected(_props: ProtectedProps): null {
+  return null;
+}
+Protected.displayName = 'ExpoRouterProtected';
+
+interface GuardedScreen {
+  name: string;
+  redirectTo?: ExpoRouterHref;
+}
+
+/** Lifts screens out of `<Protected>`: `open` can be shown, `blocked` sit behind a failing guard. */
+function resolveGuards(children: ReactNode): { open: ReactElement[]; blocked: GuardedScreen[] } {
+  const open: ReactElement[] = [];
+  const blocked: GuardedScreen[] = [];
+  const visit = (nodes: ReactNode, failed: ProtectedProps | null): void => {
+    Children.forEach(nodes, (child) => {
+      if (!isValidElement(child)) return;
+      if (child.type === Protected) {
+        const guardProps = child.props as ProtectedProps;
+        visit(guardProps.children, failed ?? (guardProps.guard ? null : guardProps));
+        return;
+      }
+      const name = (child.props as { name?: string }).name;
+      if (!failed) open.push(child);
+      else if (name) blocked.push({ name, redirectTo: failed.redirectTo });
+    });
+  };
+  visit(children, null);
+  return { open, blocked };
+}
+
+function isRouteOfScreen(routeKey: string, layoutDir: string, screenName: string): boolean {
+  const name = screenName.replace(/^\/+|\/+$/g, '');
+  const fullKey = layoutDir ? `${layoutDir}/${name}` : name;
+  return routeKey === fullKey || routeKey.startsWith(`${fullKey}/`);
+}
+
+/** Leaves the active route when it is behind a failing guard. Returns whether it is. */
+function useBlockedRouteExit(
+  blocked: GuardedScreen[],
+  open: ReactElement[],
+  initialRouteName: string | undefined
+): boolean {
+  const { store, entry } = useRouterStoreContext();
+  const layoutDir = useContext(SlotContext)?.layoutEntry?.dirPath ?? '';
+  const guardOf = (routeKey: string) => blocked.find((s) => isRouteOfScreen(routeKey, layoutDir, s.name));
+  const activeGuard = guardOf(entry.routeKey);
+
+  useEffect(() => {
+    if (!activeGuard || store.getCurrentEntry() !== entry) return;
+    if (activeGuard.redirectTo !== undefined) {
+      store.replace(activeGuard.redirectTo);
+      return;
+    }
+    if (store.canGoBack()) {
+      store.back();
+      return;
+    }
+    const openRoutes = (store.getManifest()?.routes ?? []).filter(
+      (route) => !route.isNotFound && !route.isDynamic && !guardOf(route.routeKey)
+    );
+    const preferred = [initialRouteName, 'index', ...open.map((s) => (s.props as { name?: string }).name)];
+    for (const name of preferred) {
+      const candidates = name ? openRoutes.filter((r) => isRouteOfScreen(r.routeKey, layoutDir, name)) : [];
+      const target = candidates.find((r) => r.isIndex) ?? candidates[0];
+      if (target) {
+        store.replaceWithRoute(target);
+        return;
+      }
+    }
+  });
+
+  return activeGuard !== undefined;
+}
+
 export interface StackProps {
   screenOptions?: ExpoRouterScreenOptions;
   initialRouteName?: string;
@@ -1322,8 +1421,10 @@ export function Stack(props: StackProps = {}): ReactElement {
   const r = useRouter();
 
   const layoutDir = slot?.layoutEntry?.dirPath ?? '';
+  const { open, blocked } = resolveGuards(props.children);
+  const isBlocked = useBlockedRouteExit(blocked, open, props.initialRouteName);
   const declaredScreens: Array<{ name: string; options: ExpoRouterScreenOptions }> = [];
-  Children.forEach(props.children, (child) => {
+  open.forEach((child) => {
     if (isValidElement<StackScreenProps>(child) && child.props?.name) {
       declaredScreens.push({
         name: child.props.name,
@@ -1360,6 +1461,10 @@ export function Stack(props: StackProps = {}): ReactElement {
   const insets = useContext(SafeAreaInsetsContext);
 
   const activeChild = slot?.childElement ?? null;
+
+  if (isBlocked) {
+    return React.createElement('View', { testID: 'expo-router-stack', style: { flex: 1 } });
+  }
 
   if (showAsModal) {
     const modalContent = React.createElement(
@@ -1521,6 +1626,7 @@ export function Stack(props: StackProps = {}): ReactElement {
   );
 }
 Stack.Screen = StackScreen;
+Stack.Protected = Protected;
 
 export interface TabsScreenProps {
   name?: string;
@@ -1606,8 +1712,10 @@ export function Tabs(props: TabsProps = {}): ReactElement {
   const manifest = store.getManifest();
   const layoutDir = slot?.layoutEntry?.dirPath ?? '';
 
+  const { open, blocked } = resolveGuards(props.children);
+  const isBlocked = useBlockedRouteExit(blocked, open, props.initialRouteName);
   const declaredTabs: TabItemDescriptor[] = [];
-  Children.forEach(props.children, (child) => {
+  open.forEach((child) => {
     if (isValidElement<TabsScreenProps>(child) && child.props?.name) {
       const name = child.props.name;
       const opts = child.props.options ?? {};
@@ -1631,7 +1739,7 @@ export function Tabs(props: TabsProps = {}): ReactElement {
   // Fallback: auto-discover sibling tab routes from the manifest when Tabs has no explicit Screens
   if (declaredTabs.length === 0 && manifest) {
     for (const rt of manifest.routes) {
-      if (rt.isNotFound) continue;
+      if (rt.isNotFound || blocked.some((s) => isRouteOfScreen(rt.routeKey, layoutDir, s.name))) continue;
       const rtDir = rt.routeKey.includes('/')
         ? rt.routeKey.slice(0, rt.routeKey.lastIndexOf('/'))
         : '';
@@ -1650,7 +1758,7 @@ export function Tabs(props: TabsProps = {}): ReactElement {
   }
 
   const screenOptionsByName: Record<string, Record<string, unknown>> = {};
-  Children.forEach(props.children, (child) => {
+  open.forEach((child) => {
     if (isValidElement<{ name?: string; options?: Record<string, unknown> }>(child) && child.props?.name) {
       screenOptionsByName[child.props.name] = { ...(props.screenOptions ?? {}), ...(child.props.options ?? {}) };
     }
@@ -1684,7 +1792,7 @@ export function Tabs(props: TabsProps = {}): ReactElement {
     React.createElement(
       SafeAreaInsetsContext.Provider,
       { value: headerShown ? { ...insets, top: 0 } : insets },
-      React.createElement('View', { style: { flex: 1 } }, slot?.childElement ?? null)
+      React.createElement('View', { style: { flex: 1 } }, isBlocked ? null : slot?.childElement ?? null)
     )
   );
 
@@ -1816,6 +1924,7 @@ export function Tabs(props: TabsProps = {}): ReactElement {
   );
 }
 Tabs.Screen = TabsScreen;
+Tabs.Protected = Protected;
 
 export interface LinkProps {
   href: ExpoRouterHref;
