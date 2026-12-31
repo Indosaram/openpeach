@@ -54,6 +54,34 @@ export function validateBundledFontsDir(fontsDir: string): BundledFontBudgetResu
   };
 }
 
+const RN_RUNTIME_ENTRIES = [
+  'packages/react-native/src/index.ts',
+  'packages/react-native/src/openpeach-kit.ts',
+  ...['expo-core', 'expo-extended', 'expo-router', 'gesture-handler', 'reanimated', 'storage', 'svg'].map(
+    (name) => `packages/react-native/src/runtime/${name}.ts`
+  ),
+];
+
+function collectSourceImports(entries: string[]): string[] {
+  const transpilers = {
+    '.ts': new Bun.Transpiler({ loader: 'ts' }),
+    '.tsx': new Bun.Transpiler({ loader: 'tsx' }),
+  };
+  const seen = new Set<string>();
+  const queue = entries.map((entry) => path.join(REPO_ROOT, entry));
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const transpiler = transpilers[path.extname(file) as keyof typeof transpilers];
+    if (!transpiler) continue;
+    for (const { path: specifier } of transpiler.scanImports(fs.readFileSync(file, 'utf8'))) {
+      if (specifier.startsWith('.')) queue.push(Bun.resolveSync(specifier, path.dirname(file)));
+    }
+  }
+  return [...seen].map((file) => path.relative(REPO_ROOT, file).split(path.sep).join('/')).sort();
+}
+
 const PACK_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'op-pack-test-'));
 const SMOKE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'op-bunx-smoke-'));
 
@@ -174,6 +202,11 @@ describe('Todo 13/16 [C5] — Single-Package @openpeach/cli bunx CLI Bundle & Pa
       expect(entries).toContain(`package/docs/${asset}`);
     }
     expect(entries.some((e) => e.startsWith('package/swift/OpenPeachSDK/'))).toBe(true);
+
+    // `run` and `mcp` bundle these from source on the user's machine, so every file they import must ship.
+    expect(entries).toContain('package/packages/react-native/native/OpenPeachRNDeviceModule.c');
+    const packed = new Set(entries);
+    expect(collectSourceImports(RN_RUNTIME_ENTRIES).filter((file) => !packed.has(`package/${file}`))).toEqual([]);
 
     // Forbidden blobs & proprietary/internal files
     expect(entries.some((e) => e.includes('openpeach_landmarks.wasm'))).toBe(false);
