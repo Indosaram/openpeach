@@ -66,4 +66,39 @@ describe('RN subpath shims, @shopify/flash-list, and expo-modules-core adapters'
       fs.rmSync(projectDir, { recursive: true, force: true });
     }
   });
+
+  test("requireOptionalNativeModule from 'expo' returns null for a module the app does not have", async () => {
+    const projectDir = makeTempProject({
+      'package.json': JSON.stringify({ name: 'optional-native-module-demo', main: 'App.tsx' }),
+      'App.tsx': `
+        import { NativeModule, registerWebModule, requireNativeModule, requireOptionalNativeModule } from 'expo';
+        import { requireOptionalNativeModule as requireFromCore } from 'expo-modules-core';
+
+        class Installed extends NativeModule {}
+        registerWebModule(Installed, 'Installed');
+
+        export const missing = requireOptionalNativeModule('Missing');
+        export const missingFromCore = requireFromCore('Missing');
+        export const findsInstalled = requireOptionalNativeModule('Installed') instanceof Installed;
+        export const findsBuiltIn = requireOptionalNativeModule('ExpoLocalization')?.getLocales()[0].languageCode;
+        export const requiredIsCallable = typeof requireNativeModule('Missing').anything;
+
+        export default function App() {
+          return null;
+        }
+      `,
+    });
+
+    try {
+      const bundled = await bundleResolvedReactNativeProject(resolveReactNativeProject(projectDir));
+      const mod = await import(`data:text/javascript;base64,${Buffer.from(bundled.code).toString('base64')}`);
+      expect(mod.missing).toBeNull();
+      expect(mod.missingFromCore).toBeNull();
+      expect(mod.findsInstalled).toBe(true);
+      expect(mod.findsBuiltIn).toBe('en');
+      expect(mod.requiredIsCallable).toBe('function');
+    } finally {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
 });

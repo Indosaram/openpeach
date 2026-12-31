@@ -2634,6 +2634,11 @@ export function createProjectResolverPlugin(
                 export function registerRootComponent(component) {
                   globalThis.__openpeachRegisteredRoot = component;
                 }
+                export {
+                  CodedError, EventEmitter, NativeModule, PermissionStatus, Platform, SharedObject, SharedRef,
+                  UnavailabilityError, createPermissionHook, registerWebModule, requireNativeModule,
+                  requireNativeView, requireOptionalNativeModule, uuid,
+                } from 'expo-modules-core';
                 export default { registerRootComponent };
               `,
               loader: 'js',
@@ -3209,10 +3214,12 @@ export function createProjectResolverPlugin(
                   });
                 }
                 export function requireOptionalNativeModule(name) {
-                  return _webModules.get(name) || (globalThis.expo && globalThis.expo.modules && globalThis.expo.modules[name]) || _makeModuleProxy(name);
+                  if (_webModules.has(name)) return _webModules.get(name);
+                  const modules = globalThis.expo && globalThis.expo.modules;
+                  return (modules && name in modules && modules[name]) || null;
                 }
                 export function requireNativeModule(name) {
-                  return requireOptionalNativeModule(name);
+                  return requireOptionalNativeModule(name) || (globalThis.expo && globalThis.expo.modules && globalThis.expo.modules[name]) || _makeModuleProxy(name);
                 }
                 export function requireNativeViewManager(name) {
                   return React.forwardRef(function NativeViewStub(props, ref) {
