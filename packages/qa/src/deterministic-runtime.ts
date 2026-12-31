@@ -174,7 +174,8 @@ export function installDeterministicRuntime(
     : OriginalDate.now();
   const freezeClock = hasFreezeTime || virtualTimers;
 
-  let nextTimerId = 1;
+  const VIRTUAL_TIMER_ID_BASE = 0x4000_0000;
+  let nextTimerId = VIRTUAL_TIMER_ID_BASE;
   const tasks = new Map<number, VirtualTimerTask>();
 
   const scheduleTask = (
@@ -199,10 +200,12 @@ export function installDeterministicRuntime(
 
   const cancelTask = (id: unknown): boolean => {
     if (typeof id !== 'number') return false;
-    const task = tasks.get(id);
-    if (task) {
-      task.cancelled = true;
-      tasks.delete(id);
+    if (id >= VIRTUAL_TIMER_ID_BASE && id < nextTimerId) {
+      const task = tasks.get(id);
+      if (task) {
+        task.cancelled = true;
+        tasks.delete(id);
+      }
       return true;
     }
     return false;
@@ -330,10 +333,12 @@ export function installDeterministicRuntime(
         const prevTz = process.env.TZ;
         process.env.TZ = timeZone;
         restorers.push(() => {
-          if (hadTz && prevTz !== undefined) {
-            process.env.TZ = prevTz;
-          } else {
-            delete process.env.TZ;
+          if (process.env.TZ === timeZone) {
+            if (hadTz && prevTz !== undefined) {
+              process.env.TZ = prevTz;
+            } else {
+              delete process.env.TZ;
+            }
           }
         });
       }
@@ -431,7 +436,9 @@ export function installDeterministicRuntime(
       };
 
       const virtualCancelRaf = (id: number): void => {
-        cancelTask(id);
+        if (!cancelTask(id) && hadCancelRaf && typeof origCancelRaf === 'function') {
+          (origCancelRaf as (handle: number) => void)(id);
+        }
       };
 
       globalThis.setTimeout = virtualSetTimeout;

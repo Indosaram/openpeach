@@ -2264,4 +2264,104 @@ describe('Phase 5 Shader Compiler Conformance Suite (>= 100 MSL + LLVM/AIR Bitco
     expect(Date.now() - startMs).toBeLessThan(1000);
     expect(airRes.wgsl.length).toBeGreaterThan(0);
   });
+
+  test('adversarial R2 second-pass regressions: scope/type/call-safe WGSL binding renaming & workgroupVar collision isolation', () => {
+    // 1. Binding `tint` colliding with helper `fn tint(...)` renames binding without corrupting `tint(...)` calls
+    const tintMsl = `
+      float4 tint(float4 c, float k) { return c * k; }
+      fragment float4 fs_tint(constant float4& tint [[buffer(0)]]) {
+        return tint(tint, 0.5);
+      }
+    `;
+    const tintRes = compileMslToWgsl(tintMsl);
+    validateGeneratedWgsl(tintRes.wgsl, 'r2_p2_binding_vs_helper_fn');
+    expect(tintRes.wgsl).toContain('@group(1) @binding(0) var<uniform> tint_g1_b0: vec4<f32>;');
+    expect(tintRes.wgsl).toContain('fn tint(c: vec4<f32>, k: f32) -> vec4<f32>');
+    expect(tintRes.wgsl).toContain('return tint(tint_g1_b0, 0.5);');
+    expect(tintRes.wgsl).not.toContain('tint_g1_b0(');
+
+    // 2. Binding `Color` colliding with `struct Color` renames binding without corrupting `var c: Color = Color(...)`
+    const colorMsl = `
+      struct Color { float r; float g; float b; float a; };
+      fragment float4 fs_color(constant Color& Color [[buffer(0)]]) {
+        Color c = Color(Color.r, Color.g, Color.b, Color.a);
+        return float4(c.r, c.g, c.b, c.a);
+      }
+    `;
+    const colorRes = compileMslToWgsl(colorMsl);
+    validateGeneratedWgsl(colorRes.wgsl, 'r2_p2_binding_vs_struct_type');
+    expect(colorRes.wgsl).toContain('struct Color {');
+    expect(colorRes.wgsl).toContain('@group(1) @binding(0) var<uniform> Color_g1_b0: Color;');
+    expect(colorRes.wgsl).toContain('var c: Color = Color(Color_g1_b0.r, Color_g1_b0.g, Color_g1_b0.b, Color_g1_b0.a);');
+    expect(colorRes.wgsl).not.toContain(': Color_g1_b0');
+    expect(colorRes.wgsl).not.toContain('Color_g1_b0(');
+
+    // 3. Vertex & fragment both binding `mix` renames binding without corrupting `mix(a, b, t)` builtin calls
+    const mixMsl = `
+      vertex float4 vs_mix(constant float4& mix [[buffer(0)]]) {
+        return mix;
+      }
+      fragment float4 fs_mix(constant float4& mix [[buffer(0)]]) {
+        return mix(mix, float4(1.0), 0.5);
+      }
+    `;
+    const mixRes = compileMslToWgsl(mixMsl);
+    validateGeneratedWgsl(mixRes.wgsl, 'r2_p2_binding_vs_builtin_mix');
+    expect(mixRes.wgsl).toContain('@group(0) @binding(0) var<uniform> mix: vec4<f32>;');
+    expect(mixRes.wgsl).toContain('@group(1) @binding(0) var<uniform> mix_g1_b0: vec4<f32>;');
+    expect(mixRes.wgsl).toContain('return mix(mix_g1_b0, vec4<f32>(1.0), 0.5);');
+    expect(mixRes.wgsl).not.toContain('mix_g1_b0(');
+
+    // 4. Fragment binding `u` shadowed by local `float u = u.x; return float4(u);` rewrites outer `u.x`
+    //    to `u_g1_b0.x` while keeping local `var u`, `vec4<f32>(u)`, and `0u` numeric suffixes uncorrupted,
+    //    and pops inner `{ ... }` block shadowing cleanly.
+    const shadowMsl = `
+      vertex float4 vs_shadow(constant float4& u [[buffer(0)]]) {
+        return u;
+      }
+      fragment float4 fs_shadow(constant float4& u [[buffer(0)]]) {
+        uint zero = 0u;
+        float acc = u.y + float(zero);
+        if (acc > 0.0) {
+          float u = u.z;
+          acc += u;
+        }
+        float u = u.x + acc;
+        return float4(u);
+      }
+    `;
+    const shadowRes = compileMslToWgsl(shadowMsl);
+    validateGeneratedWgsl(shadowRes.wgsl, 'r2_p2_local_shadowing_and_numeric_suffix');
+    expect(shadowRes.wgsl).toContain('@group(1) @binding(0) var<uniform> u_g1_b0: vec4<f32>;');
+    expect(shadowRes.wgsl).toContain('var zero: u32 = 0u;');
+    expect(shadowRes.wgsl).not.toContain('0u_g1_b0');
+    expect(shadowRes.wgsl).toContain('var acc: f32 = u_g1_b0.y + f32(zero);');
+    expect(shadowRes.wgsl).toContain('var u: f32 = u_g1_b0.z;');
+    expect(shadowRes.wgsl).toContain('acc += u;');
+    expect(shadowRes.wgsl).toContain('var u: f32 = u_g1_b0.x + acc;');
+    expect(shadowRes.wgsl).toContain('return vec4<f32>(u);');
+
+    // 5. Function 1 binding `shared` + Function 2 `threadgroup float shared[16]` emits distinct module identifiers
+    const workgroupMsl = `
+      fragment float4 fs_shared(constant float4& shared [[buffer(0)]]) {
+        return shared;
+      }
+      kernel void cs_shared(
+        device float* out [[buffer(0)]],
+        uint lid [[thread_index_in_threadgroup]]
+      ) {
+        threadgroup float shared[16];
+        shared[lid] = float(lid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        out[lid] = shared[lid];
+      }
+    `;
+    const wgRes = compileMslToWgsl(workgroupMsl);
+    validateGeneratedWgsl(wgRes.wgsl, 'r2_p2_workgroup_var_module_collision');
+    expect(wgRes.wgsl).toContain('@group(1) @binding(0) var<uniform> shared: vec4<f32>;');
+    expect(wgRes.wgsl).toContain('var<workgroup> shared_g0_b0: array<f32, 16>;');
+    expect(wgRes.wgsl).toContain('shared_g0_b0[lid] = f32(lid);');
+    expect(wgRes.wgsl).toContain('out[lid] = shared_g0_b0[lid];');
+    expect(wgRes.wgsl.match(/\bvar<workgroup>\s+shared\s*:/g)).toBeNull();
+  });
 });

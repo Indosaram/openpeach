@@ -416,10 +416,19 @@ if (import.meta.main) {
         path.join(status.cacheDir, 'bin', 'canvaskit.wasm'),
         path.join(status.cacheDir, 'canvaskit.wasm'),
       ].find((p) => fs.existsSync(p));
-      if (builtJs && path.resolve(builtJs) !== path.resolve(status.jsPath)) {
+      if (!builtJs || !builtWasm) {
+        const missing = [!builtJs ? 'canvaskit.js' : null, !builtWasm ? 'canvaskit.wasm' : null]
+          .filter(Boolean)
+          .join(', ');
+        console.error(
+          `Error: Skia compile.sh exited 0 but expected Graphite CanvasKit artifact(s) are missing in ${status.cacheDir}: ${missing}.`
+        );
+        process.exit(1);
+      }
+      if (path.resolve(builtJs) !== path.resolve(status.jsPath)) {
         fs.copyFileSync(builtJs, status.jsPath);
       }
-      if (builtWasm && path.resolve(builtWasm) !== path.resolve(status.wasmPath)) {
+      if (path.resolve(builtWasm) !== path.resolve(status.wasmPath)) {
         fs.copyFileSync(builtWasm, status.wasmPath);
       }
       const manifest = generateWebGpuPipelinePrecompileManifest();

@@ -13,26 +13,95 @@ import os from 'node:os';
 import path from 'node:path';
 import React, { createContext, useContext, useMemo, type ReactNode } from 'react';
 
-const DEFAULT_SQLITE_SANDBOX_ROOT = path.join(
-  os.tmpdir(),
-  'openpeach-sqlite-sandbox',
-  `proc-${process.pid}`,
-);
-let sqliteSandboxRoot = DEFAULT_SQLITE_SANDBOX_ROOT;
+let defaultSqliteSandboxRoot: string | null = null;
+let customSqliteSandboxRoot: string | null = null;
+
+function normalizeSystemTmpPrefix(absPath: string): string {
+  const rawTmp = path.resolve(os.tmpdir());
+  let realTmp = rawTmp;
+  try {
+    realTmp = fs.realpathSync(rawTmp);
+  } catch {
+    // ignore if os.tmpdir() cannot be realpathed
+  }
+  if (rawTmp !== realTmp) {
+    if (absPath === rawTmp) return realTmp;
+    const rawPrefix = rawTmp.endsWith(path.sep) ? rawTmp : `${rawTmp}${path.sep}`;
+    if (absPath.startsWith(rawPrefix)) {
+      return path.join(realTmp, absPath.slice(rawPrefix.length));
+    }
+  }
+  if (process.platform === 'darwin') {
+    if (absPath === '/tmp' || absPath.startsWith('/tmp/')) {
+      return `/private${absPath}`;
+    }
+    if (absPath === '/var' || absPath.startsWith('/var/')) {
+      return `/private${absPath}`;
+    }
+  }
+  return absPath;
+}
+
+function assertSandboxRootSafe(rootPath: string): string {
+  const normalized = normalizeSystemTmpPrefix(path.resolve(rootPath));
+  const parsed = path.parse(normalized);
+  const rel = normalized.slice(parsed.root.length);
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cursor = parsed.root;
+  for (const seg of segments) {
+    cursor = path.join(cursor, seg);
+    try {
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink()) {
+        throw new Error(
+          `expo-sqlite: sandbox root "${rootPath}" must not contain symlinked path components ("${cursor}").`,
+        );
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        break;
+      }
+      throw err;
+    }
+  }
+  return normalized;
+}
+
+function getOrCreateDefaultSandboxRoot(): string {
+  if (defaultSqliteSandboxRoot !== null) {
+    return defaultSqliteSandboxRoot;
+  }
+  let baseTmp = path.resolve(os.tmpdir());
+  try {
+    baseTmp = fs.realpathSync(baseTmp);
+  } catch {
+    // fallback to resolved tmpdir
+  }
+  const dir = fs.mkdtempSync(path.join(baseTmp, 'openpeach-sqlite-sandbox-'));
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+  defaultSqliteSandboxRoot = dir;
+  return dir;
+}
 
 export function getSQLiteSandboxRoot(): string {
-  return sqliteSandboxRoot;
+  return customSqliteSandboxRoot ?? getOrCreateDefaultSandboxRoot();
 }
 
 export function setSQLiteSandboxRoot(rootDir: string | null | undefined): void {
   if (!rootDir || !rootDir.trim()) {
-    sqliteSandboxRoot = DEFAULT_SQLITE_SANDBOX_ROOT;
+    customSqliteSandboxRoot = null;
     return;
   }
   if (rootDir.includes('\0')) {
     throw new Error('expo-sqlite: sandbox root must not contain null bytes.');
   }
-  sqliteSandboxRoot = path.resolve(rootDir);
+  const safeRoot = assertSandboxRootSafe(rootDir);
+  customSqliteSandboxRoot = safeRoot;
 }
 
 function isAbsoluteOrDrivePath(value: string): boolean {
@@ -40,7 +109,7 @@ function isAbsoluteOrDrivePath(value: string): boolean {
     path.isAbsolute(value) ||
     value.startsWith('/') ||
     value.startsWith('\\') ||
-    /^[A-Za-z]:[\\/]/.test(value)
+    /^[A-Za-z]:/.test(value)
   );
 }
 
@@ -83,23 +152,161 @@ function resolveRealPathPreservingMissing(targetPath: string, depth = 0): string
 }
 
 function assertPathInsideSandboxRoot(candidatePath: string, label: string): string {
-  const rootReal = resolveRealPathPreservingMissing(path.resolve(sqliteSandboxRoot));
+  const activeRoot = getSQLiteSandboxRoot();
+  const safeRoot = assertSandboxRootSafe(activeRoot);
+  const rootReal = resolveRealPathPreservingMissing(safeRoot);
   const candidateReal = resolveRealPathPreservingMissing(candidatePath);
   const rel = path.relative(rootReal, candidateReal);
   if (rel === '' || rel === '.' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error(
-      `expo-sqlite: ${label} resolves outside the SQLite sandbox root ("${sqliteSandboxRoot}").`,
+      `expo-sqlite: ${label} resolves outside the SQLite sandbox root ("${activeRoot}").`,
     );
   }
   return candidateReal;
 }
 
 function assertSafeSqlStatement(source: string): void {
-  const stripped = String(source)
-    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
-    .replace(/--[^\r\n]*/g, ' ');
-  if (/\bATTACH\b/i.test(stripped)) {
-    throw new Error('expo-sqlite: SQL ATTACH statements are blocked for security reasons.');
+  const sql = String(source);
+  const len = sql.length;
+  let i = 0;
+  let sawVacuumInStmt = false;
+
+  while (i < len) {
+    const ch = sql[i]!;
+
+    // Single-quoted string literal ('...'), with '' escapes
+    if (ch === "'") {
+      i += 1;
+      while (i < len) {
+        if (sql[i] === "'") {
+          if (i + 1 < len && sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Double-quoted identifier ("..."), with "" escapes
+    if (ch === '"') {
+      i += 1;
+      while (i < len) {
+        if (sql[i] === '"') {
+          if (i + 1 < len && sql[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Backtick-quoted identifier (`...`), with `` escapes
+    if (ch === '`') {
+      i += 1;
+      while (i < len) {
+        if (sql[i] === '`') {
+          if (i + 1 < len && sql[i + 1] === '`') {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Bracketed identifier ([...])
+    if (ch === '[') {
+      i += 1;
+      while (i < len && sql[i] !== ']') {
+        i += 1;
+      }
+      if (i < len && sql[i] === ']') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Line comment (-- ... \n)
+    if (ch === '-' && i + 1 < len && sql[i + 1] === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') {
+        i += 1;
+      }
+      if (i < len && sql[i] === '\n') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment (/* ... */) — reject unterminated block comments as unsafe
+    if (ch === '/' && i + 1 < len && sql[i + 1] === '*') {
+      i += 2;
+      let closed = false;
+      while (i + 1 < len) {
+        if (sql[i] === '*' && sql[i + 1] === '/') {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error('expo-sqlite: unterminated SQL block comment is blocked for security reasons.');
+      }
+      continue;
+    }
+
+    // Statement separator
+    if (ch === ';') {
+      sawVacuumInStmt = false;
+      i += 1;
+      continue;
+    }
+
+    // Unquoted SQL keyword / identifier: [A-Za-z_][A-Za-z0-9_$]*
+    const code = ch.charCodeAt(0);
+    const isIdentStart =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      code === 95;
+    if (isIdentStart) {
+      const start = i;
+      i += 1;
+      while (i < len) {
+        const c = sql.charCodeAt(i);
+        const isIdentCont =
+          (c >= 65 && c <= 90) ||
+          (c >= 97 && c <= 122) ||
+          (c >= 48 && c <= 57) ||
+          c === 95 ||
+          c === 36;
+        if (!isIdentCont) break;
+        i += 1;
+      }
+      const token = sql.slice(start, i).toUpperCase();
+      if (token === 'ATTACH') {
+        throw new Error('expo-sqlite: SQL ATTACH statements are blocked for security reasons.');
+      }
+      if (token === 'VACUUM') {
+        sawVacuumInStmt = true;
+      } else if (token === 'INTO' && sawVacuumInStmt) {
+        throw new Error('expo-sqlite: SQL VACUUM INTO statements are blocked for security reasons.');
+      }
+      continue;
+    }
+
+    i += 1;
   }
 }
 
@@ -182,7 +389,8 @@ function resolveDatabaseLocation(databaseName: string, directory?: string): stri
     throw new Error(`expo-sqlite: path traversal ("..") is not allowed ("${databaseName}").`);
   }
 
-  const rootReal = resolveRealPathPreservingMissing(path.resolve(sqliteSandboxRoot));
+  const safeRoot = assertSandboxRootSafe(getSQLiteSandboxRoot());
+  const rootReal = resolveRealPathPreservingMissing(safeRoot);
   const candidateResolved = dirTrimmed
     ? path.resolve(rootReal, dirTrimmed, effectiveName)
     : path.resolve(rootReal, effectiveName);
@@ -209,17 +417,17 @@ export interface SQLiteExecuteAsyncResult<T = Record<string, unknown>> {
 
 export class SQLiteStatement {
   readonly source: string;
-  private readonly stmt: Statement;
-  private finalized = false;
+  readonly #stmt: Statement;
+  #finalized = false;
 
   constructor(db: Database, source: string) {
     assertSafeSqlStatement(source);
     this.source = source;
-    this.stmt = db.query(source);
+    this.#stmt = db.query(source);
   }
 
   private ensureOpen(): void {
-    if (this.finalized) {
+    if (this.#finalized) {
       throw new Error(`SQLiteStatement has already been finalized: ${this.source}`);
     }
   }
@@ -238,19 +446,19 @@ export class SQLiteStatement {
     if (returnsRows) {
       const rows =
         normalized.mode === 'none'
-          ? this.stmt.all()
+          ? this.#stmt.all()
           : normalized.mode === 'named'
-            ? this.stmt.all(normalized.value as never)
-            : this.stmt.all(...(normalized.values as never[]));
+            ? this.#stmt.all(normalized.value as never)
+            : this.#stmt.all(...(normalized.values as never[]));
       return { rows, changes: 0, lastInsertRowId: 0 };
     }
 
     const res =
       normalized.mode === 'none'
-        ? this.stmt.run()
+        ? this.#stmt.run()
         : normalized.mode === 'named'
-          ? this.stmt.run(normalized.value as never)
-          : this.stmt.run(...(normalized.values as never[]));
+          ? this.#stmt.run(normalized.value as never)
+          : this.#stmt.run(...(normalized.values as never[]));
     return {
       rows: [],
       changes: Number(res.changes ?? 0),
@@ -292,7 +500,7 @@ export class SQLiteStatement {
 
   getColumnNamesSync(): string[] {
     this.ensureOpen();
-    return [...(this.stmt.columnNames ?? [])];
+    return [...(this.#stmt.columnNames ?? [])];
   }
 
   async getColumnNamesAsync(): Promise<string[]> {
@@ -300,9 +508,9 @@ export class SQLiteStatement {
   }
 
   finalizeSync(): void {
-    if (this.finalized) return;
-    this.finalized = true;
-    this.stmt.finalize();
+    if (this.#finalized) return;
+    this.#finalized = true;
+    this.#stmt.finalize();
   }
 
   async finalizeAsync(): Promise<void> {
@@ -312,9 +520,9 @@ export class SQLiteStatement {
 
 export class SQLiteDatabase {
   readonly databaseName: string;
-  readonly nativeDatabase: Database;
-  private closed = false;
-  private txDepth = 0;
+  readonly #nativeDatabase: Database;
+  #closed = false;
+  #txDepth = 0;
 
   constructor(databaseName: string, location?: string) {
     this.databaseName = databaseName;
@@ -328,11 +536,12 @@ export class SQLiteDatabase {
       fs.mkdirSync(path.dirname(resolvedLocation), { recursive: true });
       assertPathInsideSandboxRoot(resolvedLocation, `database "${databaseName}"`);
     }
-    this.nativeDatabase = new Database(resolvedLocation);
+    this.#nativeDatabase = new Database(resolvedLocation);
+    this.#nativeDatabase.exec('PRAGMA trusted_schema = OFF;');
   }
 
   private ensureOpen(): void {
-    if (this.closed) {
+    if (this.#closed) {
       throw new Error(`SQLiteDatabase "${this.databaseName}" is closed.`);
     }
   }
@@ -340,7 +549,7 @@ export class SQLiteDatabase {
   execSync(source: string): void {
     this.ensureOpen();
     assertSafeSqlStatement(source);
-    this.nativeDatabase.exec(source);
+    this.#nativeDatabase.exec(source);
   }
 
   async execAsync(source: string): Promise<void> {
@@ -350,7 +559,7 @@ export class SQLiteDatabase {
   runSync(source: string, ...params: unknown[]): SQLiteRunResult {
     this.ensureOpen();
     assertSafeSqlStatement(source);
-    const stmt = this.nativeDatabase.query(source);
+    const stmt = this.#nativeDatabase.query(source);
     const normalized = normalizeBindParams(params);
     const res =
       normalized.mode === 'none'
@@ -371,7 +580,7 @@ export class SQLiteDatabase {
   getAllSync<T = Record<string, unknown>>(source: string, ...params: unknown[]): T[] {
     this.ensureOpen();
     assertSafeSqlStatement(source);
-    const stmt = this.nativeDatabase.query(source);
+    const stmt = this.#nativeDatabase.query(source);
     const normalized = normalizeBindParams(params);
     const rows =
       normalized.mode === 'none'
@@ -392,7 +601,7 @@ export class SQLiteDatabase {
   getFirstSync<T = Record<string, unknown>>(source: string, ...params: unknown[]): T | null {
     this.ensureOpen();
     assertSafeSqlStatement(source);
-    const stmt = this.nativeDatabase.query(source);
+    const stmt = this.#nativeDatabase.query(source);
     const normalized = normalizeBindParams(params);
     const row =
       normalized.mode === 'none'
@@ -433,7 +642,7 @@ export class SQLiteDatabase {
   prepareSync(source: string): SQLiteStatement {
     this.ensureOpen();
     assertSafeSqlStatement(source);
-    return new SQLiteStatement(this.nativeDatabase, source);
+    return new SQLiteStatement(this.#nativeDatabase, source);
   }
 
   async prepareAsync(source: string): Promise<SQLiteStatement> {
@@ -441,7 +650,7 @@ export class SQLiteDatabase {
   }
 
   isInTransactionSync(): boolean {
-    return this.txDepth > 0;
+    return this.#txDepth > 0;
   }
 
   async isInTransactionAsync(): Promise<boolean> {
@@ -450,67 +659,67 @@ export class SQLiteDatabase {
 
   withTransactionSync(task: () => void): void {
     this.ensureOpen();
-    const savepointName = this.txDepth > 0 ? `sp_${this.txDepth}` : null;
-    this.txDepth += 1;
+    const savepointName = this.#txDepth > 0 ? `sp_${this.#txDepth}` : null;
+    this.#txDepth += 1;
     try {
       if (savepointName) {
-        this.nativeDatabase.exec(`SAVEPOINT ${savepointName}`);
+        this.#nativeDatabase.exec(`SAVEPOINT ${savepointName}`);
       } else {
-        this.nativeDatabase.exec('BEGIN TRANSACTION');
+        this.#nativeDatabase.exec('BEGIN TRANSACTION');
       }
       task();
       if (savepointName) {
-        this.nativeDatabase.exec(`RELEASE SAVEPOINT ${savepointName}`);
+        this.#nativeDatabase.exec(`RELEASE SAVEPOINT ${savepointName}`);
       } else {
-        this.nativeDatabase.exec('COMMIT');
+        this.#nativeDatabase.exec('COMMIT');
       }
     } catch (err) {
       try {
         if (savepointName) {
-          this.nativeDatabase.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
-          this.nativeDatabase.exec(`RELEASE SAVEPOINT ${savepointName}`);
+          this.#nativeDatabase.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+          this.#nativeDatabase.exec(`RELEASE SAVEPOINT ${savepointName}`);
         } else {
-          this.nativeDatabase.exec('ROLLBACK');
+          this.#nativeDatabase.exec('ROLLBACK');
         }
       } catch {
         // ignore rollback error when statement already aborted transaction
       }
       throw err;
     } finally {
-      this.txDepth = Math.max(0, this.txDepth - 1);
+      this.#txDepth = Math.max(0, this.#txDepth - 1);
     }
   }
 
   async withTransactionAsync(task: () => Promise<void>): Promise<void> {
     this.ensureOpen();
-    const savepointName = this.txDepth > 0 ? `sp_${this.txDepth}` : null;
-    this.txDepth += 1;
+    const savepointName = this.#txDepth > 0 ? `sp_${this.#txDepth}` : null;
+    this.#txDepth += 1;
     try {
       if (savepointName) {
-        this.nativeDatabase.exec(`SAVEPOINT ${savepointName}`);
+        this.#nativeDatabase.exec(`SAVEPOINT ${savepointName}`);
       } else {
-        this.nativeDatabase.exec('BEGIN TRANSACTION');
+        this.#nativeDatabase.exec('BEGIN TRANSACTION');
       }
       await task();
       if (savepointName) {
-        this.nativeDatabase.exec(`RELEASE SAVEPOINT ${savepointName}`);
+        this.#nativeDatabase.exec(`RELEASE SAVEPOINT ${savepointName}`);
       } else {
-        this.nativeDatabase.exec('COMMIT');
+        this.#nativeDatabase.exec('COMMIT');
       }
     } catch (err) {
       try {
         if (savepointName) {
-          this.nativeDatabase.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
-          this.nativeDatabase.exec(`RELEASE SAVEPOINT ${savepointName}`);
+          this.#nativeDatabase.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+          this.#nativeDatabase.exec(`RELEASE SAVEPOINT ${savepointName}`);
         } else {
-          this.nativeDatabase.exec('ROLLBACK');
+          this.#nativeDatabase.exec('ROLLBACK');
         }
       } catch {
         // ignore rollback error
       }
       throw err;
     } finally {
-      this.txDepth = Math.max(0, this.txDepth - 1);
+      this.#txDepth = Math.max(0, this.#txDepth - 1);
     }
   }
 
@@ -519,9 +728,9 @@ export class SQLiteDatabase {
   }
 
   closeSync(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.nativeDatabase.close();
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#nativeDatabase.close();
   }
 
   async closeAsync(): Promise<void> {
@@ -645,7 +854,6 @@ export const ExpoSQLite = {
   deleteDatabaseAsync,
   SQLiteProvider,
   useSQLiteContext,
-  resetSQLiteDatabases,
 };
 
 export default ExpoSQLite;

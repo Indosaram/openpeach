@@ -942,16 +942,15 @@ function computeLocalContentKey(node, r, isRoot, vecKey) {
 // Skia drops a recorded picture whose bounds miss the clip. A subtree made only of such pictures can be skipped
 // before any canvas call when all of its bounds miss the painted region; the margin covers Skia's rounding.
 const SKIP_MARGIN = 4;
-function isOutsideFramePaint(node, offsetX = 0) {
+function isOutsideFramePaint(node) {
   const frameKey = framePaintRegion && frameContentKeys.get(node);
   const reach = frameKey && frameKey.reach;
   if (!reach) return false;
   const region = framePaintRegion;
-  const rx = reach.x + offsetX;
   return (
-    rx > region.x + region.width + SKIP_MARGIN ||
+    reach.x > region.x + region.width + SKIP_MARGIN ||
     reach.y > region.y + region.height + SKIP_MARGIN ||
-    rx + reach.width < region.x - SKIP_MARGIN ||
+    reach.x + reach.width < region.x - SKIP_MARGIN ||
     reach.y + reach.height < region.y - SKIP_MARGIN
   );
 }
@@ -1014,10 +1013,18 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
     for (let i = 0; i < rec.kids.length; i++) forget(rec.kids[i]);
   }
 
-  function walk(node, isRoot, parentKey, path, ancestorMatrix, ancestorClip, prev, prevWasClippedOut) {
+  function walk(node, isRoot, parentKey, path, ancestorMatrix, ancestorClip, prev, prevWasClippedOut, inheritedDir = 'ltr') {
     if (!node || (node.style && node.style.hidden === true)) return;
     const r = node.presentationRect || node.modelRect;
     if (!r) return;
+
+    const st = node.style || {};
+    const effectiveDir =
+      st.layoutDirection === 'rtl' || (node.semantics && node.semantics.layoutDirection === 'rtl')
+        ? 'rtl'
+        : st.layoutDirection === 'ltr' || (node.semantics && node.semantics.layoutDirection === 'ltr')
+          ? 'ltr'
+          : inheritedDir;
 
     const samePrevMeta =
       Boolean(
@@ -1025,7 +1032,8 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
           prev.isRoot === isRoot &&
           prev.parentKey === parentKey &&
           prev.path === path &&
-          prev.hitboxes === showHitboxes
+          prev.hitboxes === showHitboxes &&
+          prev.effectiveDir === effectiveDir
       );
 
     if (
@@ -1104,6 +1112,7 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
             width: prev.width,
             height: prev.height,
             hitboxes: prev.hitboxes,
+            effectiveDir,
             ancestorMatrix,
             ancestorClip,
             localVisual: prev.localVisual,
@@ -1163,6 +1172,7 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
           width: prev.width,
           height: prev.height,
           hitboxes: prev.hitboxes,
+          effectiveDir,
           ancestorMatrix,
           ancestorClip,
           localVisual: prev.localVisual,
@@ -1219,6 +1229,7 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
       !prev.changing &&
       prev.isRoot === isRoot &&
       prev.hitboxes === showHitboxes &&
+      prev.effectiveDir === effectiveDir &&
       (isMovedFromPrev ||
         (prev.width === r.width && prev.height === r.height && sharesContent(prev.node, node)));
     // Invariants 1 & 3: local visual outsets projected through ancestor transforms & clipped by ancestor clips
@@ -1256,8 +1267,10 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
     const frameKey = { key: localContentHash, changing, skipPicture: textChanging, reach: null };
     frameContentKeys.set(node, frameKey);
 
-    const st = node.style || {};
     const ownClips = st.overflow === 'hidden' || st.overflow === 'scroll' || Boolean(st.masksToBounds);
+    const mirrorRtlRow =
+      effectiveDir === 'rtl' &&
+      (st.flexDirection === 'row' || (node.semantics && node.semantics.role === 12));
     const rec = {
       key: nodeKey,
       parentKey,
@@ -1267,6 +1280,7 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
       width: r.width,
       height: r.height,
       hitboxes: showHitboxes,
+      effectiveDir,
       ancestorMatrix,
       ancestorClip,
       localVisual,
@@ -1344,17 +1358,27 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
       return kid;
     };
     for (let i = 0; i < children.length; i++) {
+      const ch = children[i];
       const childPath = `${path}.${i}`;
-      const prevKid = prevKids.length > 0 ? prevKidOf(children[i], childPath, i) : undefined;
+      const prevKid = prevKids.length > 0 ? prevKidOf(ch, childPath, i) : undefined;
+      let thisChildAncestorMatrix = childAncestorMatrix;
+      if (mirrorRtlRow && ch && (ch.presentationRect || ch.modelRect)) {
+        const cr = ch.presentationRect || ch.modelRect;
+        const mirroredDx = r.x + r.width - (cr.x - r.x) - cr.width - cr.x;
+        if (mirroredDx !== 0) {
+          thisChildAncestorMatrix = mulMatrix2D(childAncestorMatrix, [1, 0, mirroredDx, 0, 1, 0]);
+        }
+      }
       const kid = walk(
-        children[i],
+        ch,
         false,
         nodeKey,
         childPath,
-        childAncestorMatrix,
+        thisChildAncestorMatrix,
         childClip,
         prevKid,
-        kidsWereClippedOut
+        kidsWereClippedOut,
+        effectiveDir
       );
       if (!kid) {
         if (prevKid) {
@@ -1417,7 +1441,7 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt, prevRoot) {
     return rec;
   }
 
-  const root = walk(rootNode, true, null, '0', IDENTITY_MATRIX_2D, viewportRect, prevRoot, false);
+  const root = walk(rootNode, true, null, '0', IDENTITY_MATRIX_2D, viewportRect, prevRoot, false, 'ltr');
   if (root && root !== prevRoot) {
     if (prevRoot && prevRoot.worldBounds !== null) previous.set(prevRoot.key, prevRoot);
     if (root.worldBounds !== null) current.set(root.key, root);
@@ -1519,6 +1543,7 @@ function computeDirtyUnionForFrame(prevRecords, currRecords, glassLayers, extraD
     if (
       prev.parentKey !== curr.parentKey ||
       prev.localContentHash !== curr.localContentHash ||
+      prev.effectiveDir !== curr.effectiveDir ||
       !sameTransform(prev, curr)
     ) {
       if (prev.worldBounds && addRect(prev.worldBounds)) return fullReturn();
@@ -5401,11 +5426,10 @@ function paintNodeSkia(
   plainMatrix = true,
   textSurface = null,
   inheritedDir = 'ltr',
-  inheritedLocale = undefined,
-  paintOffsetX = 0
+  inheritedLocale = undefined
 ) {
   if (!node || (node.style && node.style.hidden === true)) return;
-  if (isOutsideFramePaint(node, paintOffsetX)) return;
+  if (isOutsideFramePaint(node)) return;
   const r = node.presentationRect || node.modelRect;
   if (!r) return;
 
@@ -5519,18 +5543,16 @@ function paintNodeSkia(
         let surface = textSurfaceAfter(node, textSurface);
         const paintChild = (ch, idx) => {
           if (!ch) return;
+          if (isOutsideFramePaint(ch)) return;
           if (mirrorRtlRow && (ch.presentationRect || ch.modelRect)) {
             const cr = ch.presentationRect || ch.modelRect;
             const mirroredDx = r.x + r.width - (cr.x - r.x) - cr.width - cr.x;
-            const childOffsetX = paintOffsetX + mirroredDx;
-            if (isOutsideFramePaint(ch, childOffsetX)) return;
             skCanvas.save();
             skCanvas.translate(mirroredDx, 0);
-            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale, childOffsetX);
+            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale);
             skCanvas.restore();
           } else {
-            if (isOutsideFramePaint(ch, paintOffsetX)) return;
-            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale, paintOffsetX);
+            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale);
           }
         };
         if (isolateRoundedClip) {

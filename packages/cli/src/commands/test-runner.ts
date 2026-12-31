@@ -635,6 +635,7 @@ export async function runExtendedTestCommand(
   let networkTape: NetworkReplayTape | undefined;
   let restoreNetwork: (() => void) | null = null;
   let session: AgentSession | null = null;
+  let bodyThrew = false;
 
   try {
     if (deterministicFlag || freezeTimeFlag !== undefined || parsedSeed !== undefined) {
@@ -941,15 +942,42 @@ export async function runExtendedTestCommand(
     }
 
     return suiteResult.passed ? 0 : 1;
+  } catch (err) {
+    bodyThrew = true;
+    throw err;
   } finally {
+    let firstCleanupError: unknown = null;
+    let hasCleanupError = false;
+    const recordCleanupError = (err: unknown) => {
+      if (!hasCleanupError) {
+        hasCleanupError = true;
+        firstCleanupError = err;
+      }
+    };
     try {
       if (recordNetworkPath && networkTape) {
         networkTape.saveToFile(path.resolve(cwd, recordNetworkPath));
       }
-    } finally {
+    } catch (err) {
+      recordCleanupError(err);
+    }
+    try {
       restoreNetwork?.();
+    } catch (err) {
+      recordCleanupError(err);
+    }
+    try {
       deterministicHandle?.restore();
+    } catch (err) {
+      recordCleanupError(err);
+    }
+    try {
       await session?.dispose?.();
+    } catch (err) {
+      recordCleanupError(err);
+    }
+    if (!bodyThrew && hasCleanupError) {
+      throw firstCleanupError;
     }
   }
 }

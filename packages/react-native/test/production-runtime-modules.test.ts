@@ -43,6 +43,7 @@ import {
   openDatabaseAsync,
   openDatabaseSync,
   resetSQLiteDatabases,
+  setSQLiteSandboxRoot,
   SQLiteProvider,
   useSQLiteContext,
 } from '../src/runtime/sqlite.ts';
@@ -414,20 +415,100 @@ describe('Production Runtime Modules', () => {
     deleteDatabaseSync('missing.db', nonExistentSubdir);
     expect(fs.existsSync(expectedSubdirPath)).toBe(false);
 
-    // Block ATTACH DATABASE (including obfuscated comments) across all SQL entrypoints
+    // Block ATTACH DATABASE (including obfuscated comments), VACUUM INTO, and drive-relative paths
+    expect(() => openDatabaseSync('C:relative.db')).toThrow(/absolute/i);
+    expect(() => openDatabaseSync('app.db', undefined, 'D:sub')).toThrow(/absolute/i);
+
+    // Reject symlinked sandbox root components
+    const symlinkBase = fs.mkdtempSync(path.join(os.tmpdir(), 'op-sqlite-sym-'));
+    const realTarget = path.join(symlinkBase, 'real');
+    const linkRoot = path.join(symlinkBase, 'link');
+    fs.mkdirSync(realTarget, { recursive: true });
+    fs.symlinkSync(realTarget, linkRoot);
+    try {
+      expect(() => setSQLiteSandboxRoot(linkRoot)).toThrow(/symlink/i);
+      expect(() => setSQLiteSandboxRoot(path.join(linkRoot, 'child'))).toThrow(/symlink/i);
+    } finally {
+      setSQLiteSandboxRoot(null);
+      fs.rmSync(symlinkBase, { recursive: true, force: true });
+    }
+
     const memDb = openDatabaseSync(':memory:');
+    // B4: raw bun:sqlite Database & Statement must NOT be accessible as public properties
+    expect((memDb as unknown as Record<string, unknown>).nativeDatabase).toBeUndefined();
+    expect(Object.keys(memDb)).not.toContain('nativeDatabase');
+    const stmt = memDb.prepareSync('SELECT 1 AS ok');
+    expect((stmt as unknown as Record<string, unknown>).stmt).toBeUndefined();
+    stmt.finalizeSync();
+
+    // B5: PRAGMA trusted_schema must be OFF (0)
+    const trustedRow = memDb.getFirstSync<{ trusted_schema: number }>('PRAGMA trusted_schema');
+    expect(trustedRow?.trusted_schema).toBe(0);
+
+    // B5: Lexer blocks ATTACH, line+block comment trick, string+block comment trick, unterminated /*, and VACUUM INTO
     expect(() => memDb.execSync("ATTACH DATABASE '/tmp/pwn.db' AS pwn")).toThrow(/ATTACH/i);
     expect(() => memDb.execSync("/* comment */ attach /* x */ database ':memory:' as pwn")).toThrow(/ATTACH/i);
     expect(() => memDb.execSync("-- line comment\nAtTaCh DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.execSync("-- /*\nATTACH DATABASE '/tmp/pwn.db' AS pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.execSync("SELECT '/*'; ATTACH DATABASE '/tmp/pwn.db' AS pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.execSync("SELECT 1 /* unterminated")).toThrow(/unterminated/i);
+    expect(() => memDb.execSync("VACUUM INTO '/tmp/pwn.db'")).toThrow(/VACUUM INTO/i);
+    expect(() => memDb.execSync("VACUUM main /* c */ INTO '/tmp/pwn.db'")).toThrow(/VACUUM INTO/i);
     expect(() => memDb.runSync("ATTACH DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
     expect(() => memDb.prepareSync("ATTACH DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
     expect(() => memDb.getFirstSync("ATTACH DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
     expect(() => memDb.getAllSync("ATTACH DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
     await expect(memDb.execAsync("ATTACH DATABASE ':memory:' AS pwn")).rejects.toThrow(/ATTACH/i);
+
+    // Legitimate string literals containing 'attach' and plain VACUUM must PASS
+    memDb.execSync('CREATE TABLE notes (body TEXT)');
+    memDb.execSync("INSERT INTO notes VALUES ('please attach photo')");
+    memDb.execSync('VACUUM;');
+    const savedNote = memDb.getFirstSync<{ body: string }>('SELECT body FROM notes');
+    expect(savedNote?.body).toBe('please attach photo');
     memDb.closeSync();
+
+    // B3: Bundled 'expo-sqlite' module shim MUST NOT export setSQLiteSandboxRoot / getSQLiteSandboxRoot / resetSQLiteDatabases
+    const projDir = makeTempProject({
+      'package.json': JSON.stringify({
+        name: 'sqlite-export-check',
+        main: 'App.tsx',
+        dependencies: { react: '19.0.0', 'react-native': '0.79.0', 'expo-sqlite': '15.0.0' },
+      }),
+      'App.tsx': `
+import * as SQLiteNs from 'expo-sqlite';
+import SQLiteDefault from 'expo-sqlite';
+export const leaked = {
+  nsSet: typeof (SQLiteNs as any).setSQLiteSandboxRoot,
+  nsGet: typeof (SQLiteNs as any).getSQLiteSandboxRoot,
+  nsReset: typeof (SQLiteNs as any).resetSQLiteDatabases,
+  defSet: typeof (SQLiteDefault as any).setSQLiteSandboxRoot,
+  defGet: typeof (SQLiteDefault as any).getSQLiteSandboxRoot,
+  defReset: typeof (SQLiteDefault as any).resetSQLiteDatabases,
+  hasOpen: typeof SQLiteNs.openDatabaseSync,
+};
+export default function App() { return null; }
+`,
+    });
+    try {
+      const resolved = resolveReactNativeProject(projDir);
+      const bundled = await bundleResolvedReactNativeProject(resolved);
+      const mod = await import(`${bundled.bundlePath}?t=${Date.now()}`);
+      expect(mod.leaked).toEqual({
+        nsSet: 'undefined',
+        nsGet: 'undefined',
+        nsReset: 'undefined',
+        defSet: 'undefined',
+        defGet: 'undefined',
+        defReset: 'undefined',
+        hasOpen: 'function',
+      });
+    } finally {
+      fs.rmSync(projDir, { recursive: true, force: true });
+    }
   });
 
-  test('runtime/visual-primitives.ts security: captureRef sanitizes fileName traversal and allowlists format', async () => {
+  test('runtime/visual-primitives.ts security: captureRef uses private 0o700 dir, sanitizes fileName traversal, allowlists format, and rejects symlinks', async () => {
     const tmpRoot = path.resolve(os.tmpdir());
     const uri = await captureRef(
       { style: { width: 16, height: 16 } },
@@ -435,9 +516,30 @@ describe('Production Runtime Modules', () => {
     );
     expect(uri.startsWith('file://')).toBe(true);
     const outPath = path.resolve(uri.slice('file://'.length));
+    const privateDir = path.dirname(outPath);
     expect(outPath.startsWith(tmpRoot + path.sep)).toBe(true);
+    expect(path.basename(privateDir)).toMatch(/^openpeach-viewshot-/);
+    expect(fs.statSync(privateDir).mode & 0o777).toBe(0o700);
     expect(path.basename(outPath)).toBe('escape.png');
     if (fs.existsSync(outPath)) fs.rmSync(outPath, { force: true });
+
+    // Pre-placed symlink inside private dir must be rejected
+    const symlinkTarget = path.join(privateDir, 'victim-target.txt');
+    const symlinkPath = path.join(privateDir, 'sym-shot.png');
+    fs.writeFileSync(symlinkTarget, 'keep-me', 'utf8');
+    fs.symlinkSync(symlinkTarget, symlinkPath);
+    try {
+      await expect(
+        captureRef(
+          { style: { width: 16, height: 16 } },
+          { result: 'tmpfile', fileName: 'sym-shot', format: 'png' },
+        ),
+      ).rejects.toThrow(/symlink/i);
+      expect(fs.readFileSync(symlinkTarget, 'utf8')).toBe('keep-me');
+    } finally {
+      fs.rmSync(symlinkPath, { force: true });
+      fs.rmSync(symlinkTarget, { force: true });
+    }
 
     const dotUri = await captureRef(
       { style: { width: 16, height: 16 } },
@@ -447,6 +549,38 @@ describe('Production Runtime Modules', () => {
     expect(dotOutPath.startsWith(tmpRoot + path.sep)).toBe(true);
     expect(path.basename(dotOutPath)).toMatch(/^openpeach-viewshot-.*\.jpg$/);
     if (fs.existsSync(dotOutPath)) fs.rmSync(dotOutPath, { force: true });
+  });
+
+  test('fabric-renderer.ts (m3): async event handler rejection via dispatchEvent is caught into root.getErrors() without unhandled rejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    let targetTag = -1;
+    const root = renderFabricRoot(
+      React.createElement(
+        View as any,
+        {
+          testID: 'async-btn',
+          ref: (inst: ReactFabricHostComponent | null) => {
+            if (inst) targetTag = inst._nativeTag;
+          },
+          onPress: async () => {
+            throw new Error('async press boom');
+          },
+        },
+        React.createElement(Text as any, {}, 'Tap'),
+      ),
+    );
+    try {
+      expect(targetTag).toBeGreaterThan(0);
+      expect(root.dispatchEvent(targetTag, 'topPress', {})).toBe(true);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+      expect(root.getErrors().some((e) => String((e.error as Error)?.message).includes('async press boom'))).toBe(true);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      root.unmount();
+    }
   });
 
   test('runtime/maps.ts: MapView emits mapRegion, overlays, and imperative animateToRegion', async () => {

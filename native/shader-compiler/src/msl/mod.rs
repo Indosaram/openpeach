@@ -1502,6 +1502,7 @@ struct LowerState {
     workgroup_vars: Vec<ShaderWorkgroupVar>,
     seen_wg_vars: HashSet<String>,
     extra_bindings: Vec<ShaderBinding>,
+    occupied_bindings: HashSet<(u32, u32)>,
     auto_sampler_idx: u32,
     uses_atomics: bool,
     uses_tg: bool,
@@ -1936,7 +1937,12 @@ fn lower_stmt(stmt: &MslStmt, state: &mut LowerState, indent: &str, group: u32) 
                 }
                 let wgsl_ty = map_msl_type_node(&eff);
                 if eff.base_name == "sampler" {
-                    let b = 32 + state.auto_sampler_idx;
+                    let mut b = 32 + state.auto_sampler_idx;
+                    while state.occupied_bindings.contains(&(group, b)) {
+                        state.auto_sampler_idx += 1;
+                        b = 32 + state.auto_sampler_idx;
+                    }
+                    state.occupied_bindings.insert((group, b));
                     state.auto_sampler_idx += 1;
                     state.extra_bindings.push(ShaderBinding {
                         group,
@@ -2236,11 +2242,34 @@ pub fn parse_msl(source: &str) -> Result<ShaderIrModule, ShaderRefusalError> {
         }
     }
 
+    let mut occupied_bindings: HashSet<(u32, u32)> = HashSet::new();
+    for d in &decls {
+        if let MslTopDecl::Function(f) = d {
+            if f.stage == ShaderStage::Helper {
+                continue;
+            }
+            let group = if f.stage == ShaderStage::Fragment { 1 } else { 0 };
+            for p in &f.params {
+                if let Some(a) = p.attrs.iter().find(|a| a.name == "buffer") {
+                    let idx = a.args.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    occupied_bindings.insert((group, idx));
+                } else if let Some(a) = p.attrs.iter().find(|a| a.name == "texture") {
+                    let idx = a.args.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    occupied_bindings.insert((group, 16 + idx));
+                } else if let Some(a) = p.attrs.iter().find(|a| a.name == "sampler") {
+                    let idx = a.args.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    occupied_bindings.insert((group, 32 + idx));
+                }
+            }
+        }
+    }
+
     let mut state = LowerState {
         user_locations: HashMap::new(),
         workgroup_vars: Vec::new(),
         seen_wg_vars: HashSet::new(),
         extra_bindings: Vec::new(),
+        occupied_bindings,
         auto_sampler_idx: 0,
         uses_atomics: false,
         uses_tg: false,

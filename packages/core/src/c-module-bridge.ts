@@ -325,7 +325,7 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
   );
 
   const isDestructorFn = (name: string): boolean =>
-    /(?:^|_)(?:free|destroy|close|release|dispose|delete|shutdown|unref)$/i.test(name);
+    /(?:^|_)(?:free|destroy|close|release|dispose|delete|shutdown)$/i.test(name);
 
   const importsObj: Record<string, (...args: WasmScalar[]) => WasmScalar | undefined> = Object.fromEntries(
     module.functions.map((fn, index) => {
@@ -336,9 +336,12 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
               if (value.kind === 'handle') acc.push(at);
               return acc;
             }, []);
-      // Only auto-release unambiguously owned handles when a destructor takes exactly one handle parameter.
+      // Only auto-release unambiguously owned handles when a single-parameter destructor takes that handle.
       const autoReleaseParamIndex =
-        handleParamIndices.length === 1 && isDestructorFn(fn.name)
+        !('unsupported' in fn) &&
+        fn.params.length === 1 &&
+        handleParamIndices.length === 1 &&
+        isDestructorFn(fn.name)
           ? handleParamIndices[0]!
           : -1;
       return [

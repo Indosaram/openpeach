@@ -286,4 +286,46 @@ mod tests {
         assert!(out.wgsl.contains("return v4;"));
         assert!(!out.wgsl.contains("return vec4<f32>(1.0, 1.0, 1.0, 1.0);"));
     }
+
+    #[test]
+    fn rewrites_colliding_bindings_without_corrupting_calls_types_or_locals_and_avoids_sampler_slot_collision() {
+        let msl = r#"
+            struct Color { float r; float g; float b; float a; };
+            float4 tint(float4 c, float k) { return c * k; }
+
+            vertex float4 vs_main(
+                constant float4& mix [[buffer(0)]],
+                constant float4& u [[buffer(1)]]
+            ) {
+                return mix + u;
+            }
+
+            fragment float4 fs_main(
+                constant Color& Color [[buffer(0)]],
+                constant float4& tint [[buffer(1)]],
+                constant float4& mix [[buffer(2)]],
+                constant float4& u [[buffer(3)]],
+                texture2d<float> tex [[texture(0)]],
+                sampler explicitSamp [[sampler(0)]]
+            ) {
+                constexpr sampler autoSamp(filter::linear);
+                Color c = Color(Color.r, Color.g, Color.b, Color.a);
+                float u = u.x;
+                float4 s0 = tex.sample(explicitSamp, float2(u));
+                float4 s1 = tex.sample(autoSamp, float2(c.r));
+                return mix(tint(tint, 0.5), s0 + s1, mix.x);
+            }
+        "#;
+        let out = compile_msl_to_wgsl(msl).expect("shader with colliding names should compile");
+        assert!(out.wgsl.contains("@group(1) @binding(0) var<uniform> Color_g1_b0: Color;"));
+        assert!(out.wgsl.contains("@group(1) @binding(1) var<uniform> tint_g1_b1: vec4<f32>;"));
+        assert!(out.wgsl.contains("@group(1) @binding(2) var<uniform> mix_g1_b2: vec4<f32>;"));
+        assert!(out.wgsl.contains("@group(1) @binding(3) var<uniform> u_g1_b3: vec4<f32>;"));
+        assert!(out.wgsl.contains("@group(1) @binding(32) var explicitSamp: sampler;"));
+        assert!(out.wgsl.contains("@group(1) @binding(33) var autoSamp: sampler;"));
+        assert!(out.wgsl.contains("var c: Color = Color(Color_g1_b0.r, Color_g1_b0.g, Color_g1_b0.b, Color_g1_b0.a);"));
+        assert!(out.wgsl.contains("var u: f32 = u_g1_b3.x;"));
+        assert!(out.wgsl.contains("textureSample(tex, explicitSamp, vec2<f32>(u))"));
+        assert!(out.wgsl.contains("return mix(tint(tint_g1_b1, 0.5), s0 + s1, mix_g1_b2.x);"));
+    }
 }

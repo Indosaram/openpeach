@@ -1736,6 +1736,30 @@ async function resolveNodeCaptureBounds(
   return { width: options?.width ?? 393, height: options?.height ?? 852 };
 }
 
+let viewShotPrivateDir: string | null = null;
+
+function getOrCreateViewShotDir(): string {
+  if (viewShotPrivateDir !== null) {
+    try {
+      const st = fs.lstatSync(viewShotPrivateDir);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        return viewShotPrivateDir;
+      }
+    } catch {
+      // recreate private dir if deleted
+    }
+    viewShotPrivateDir = null;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-viewshot-'));
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+  viewShotPrivateDir = dir;
+  return dir;
+}
+
 export async function captureRef(
   viewRef: unknown,
   options: CaptureOptions = {},
@@ -1765,16 +1789,43 @@ export async function captureRef(
       : '';
   const safeStem = !rawSanitized || rawSanitized.startsWith('.') ? defaultStem : rawSanitized;
   const baseName = `${safeStem}.${format}`;
-  const tmpRoot = path.resolve(os.tmpdir());
-  const tmpPrefix = tmpRoot.endsWith(path.sep) ? tmpRoot : `${tmpRoot}${path.sep}`;
-  const outPath = path.resolve(tmpRoot, baseName);
-  if (!outPath.startsWith(tmpPrefix)) {
+  const privateDir = path.resolve(getOrCreateViewShotDir());
+  const privateDirPrefix = privateDir.endsWith(path.sep) ? privateDir : `${privateDir}${path.sep}`;
+  const outPath = path.resolve(privateDir, baseName);
+  if (!outPath.startsWith(privateDirPrefix)) {
     throw new Error(`captureRef: output path "${outPath}" escapes temp directory`);
   }
   try {
-    fs.writeFileSync(outPath, pngBytes);
-  } catch {
+    const existing = fs.lstatSync(outPath);
+    if (existing.isSymbolicLink()) {
+      throw new Error(`captureRef: refusing to write to symlink "${outPath}"`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  const noFollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | noFollowFlag;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(outPath, openFlags, 0o600);
+    fs.writeFileSync(fd, pngBytes);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      throw new Error(`captureRef: refusing to follow symlink "${outPath}"`);
+    }
     // virtual fallback if tmpdir is read-only
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
   }
   const uri = `file://${outPath}`;
   capturedViewShots.set(uri, { uri, width, height, format, bytes: pngBytes });

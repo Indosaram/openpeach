@@ -329,6 +329,7 @@ export interface DetoxDevice {
 
 export interface DetoxDriverOptions {
   platform?: 'ios' | 'android';
+  getPlatform?: () => 'ios' | 'android';
   screenshotsDir?: string;
   /** Maximum iterations for `waitFor(...).whileElement(...).scroll(...)`. Defaults to 50. */
   maxScrollIterations?: number;
@@ -933,6 +934,11 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const MAX_DETOX_WAIT_TIMEOUT_MS = 60_000;
+const MAX_DETOX_WAIT_STEPS = 4000;
+const MAX_DETOX_MULTI_TAP_TIMES = 100;
+const MAX_DETOX_LONG_PRESS_DURATION_MS = 60_000;
+
 /**
  * Creates a Detox-compatible test driver backed by an OpenPeach `QARunner`.
  */
@@ -1168,7 +1174,8 @@ export function createDetoxDriver(
         if (!Number.isInteger(times) || times < 1) {
           throw new RangeError(`Detox.multiTap: times must be an integer >= 1, got ${times}`);
         }
-        for (let i = 0; i < times; i++) {
+        const clampedTimes = Math.min(MAX_DETOX_MULTI_TAP_TIMES, times);
+        for (let i = 0; i < clampedTimes; i++) {
           const { node } = resolveEntryOrThrow(matcher, 'multiTap', index);
           if (isUniqueTestIdNode(node)) {
             qaRunner.tap(node.testID!);
@@ -1182,7 +1189,10 @@ export function createDetoxDriver(
         const { node } = resolveEntryOrThrow(matcher, 'longPress', index);
         const pt = getCenterPoint(qaRunner.loop.scene, node);
         const startTs = qaRunner.loop.displayTimestampMs ?? 0;
-        const holdMs = Math.max(500, durationMs);
+        const clampedDuration = Number.isFinite(durationMs)
+          ? Math.max(0, Math.min(MAX_DETOX_LONG_PRESS_DURATION_MS, durationMs))
+          : 600;
+        const holdMs = Math.max(500, clampedDuration);
         qaRunner.loop.enqueueInput({ type: 'pointerDown', x: pt.x, y: pt.y, timestampMs: startTs });
         qaRunner.loop.step(0);
 
@@ -1199,7 +1209,7 @@ export function createDetoxDriver(
         qaRunner.trace.push({
           action: 'tap',
           target: node.testID ?? formatTargetDesc(matcher, index),
-          value: `longPress:${durationMs}`,
+          value: `longPress:${clampedDuration}`,
           frame: frame.frameNumber,
           hash: frame.sceneHash,
         });
@@ -1232,7 +1242,9 @@ export function createDetoxDriver(
         qaRunner.loop.enqueueInput({ type: 'pointerDown', x: sx, y: sy, timestampMs: startTs });
         qaRunner.loop.step(0);
 
-        const holdMs = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
+        const holdMs = Number.isFinite(durationMs)
+          ? Math.max(0, Math.min(MAX_DETOX_LONG_PRESS_DURATION_MS, durationMs))
+          : 0;
         if (holdMs > 0) {
           const holdSteps = Math.max(1, Math.ceil(holdMs / 100));
           for (let i = 0; i < holdSteps; i++) {
@@ -1795,16 +1807,17 @@ export function createDetoxDriver(
   function createWaitFor(target: DetoxElement, negated: boolean): DetoxWaitFor {
     const makeAction = (assertion: string, ...args: unknown[]): DetoxWaitForAction => ({
       async withTimeout(ms: number): Promise<void> {
-        const timeoutMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+        const rawMs = Number.isFinite(ms) ? ms : 0;
+        const timeoutMs = Math.max(0, Math.min(MAX_DETOX_WAIT_TIMEOUT_MS, rawMs));
         let last = evaluateAssertion(target, assertion, args, negated);
         if (last.ok) return;
         if (timeoutMs === 0) {
           throw new Error(last.message);
         }
 
-        const frameDt = qaRunner.loop.frameDurationMs ?? 16;
+        const frameDt = Math.max(1, qaRunner.loop.frameDurationMs ?? 16);
         if (options.deterministicWait) {
-          const maxSteps = Math.max(1, Math.ceil(timeoutMs / frameDt));
+          const maxSteps = Math.min(MAX_DETOX_WAIT_STEPS, Math.max(1, Math.ceil(timeoutMs / frameDt)));
           for (let i = 0; i < maxSteps; i++) {
             qaRunner.loop.step(frameDt);
             last = evaluateAssertion(target, assertion, args, negated);
@@ -1822,7 +1835,9 @@ export function createDetoxDriver(
           if (last.ok) return;
         }
 
-        while (Date.now() < deadline) {
+        let wallSteps = 0;
+        while (Date.now() < deadline && wallSteps < MAX_DETOX_WAIT_STEPS) {
+          wallSteps += 1;
           const remaining = deadline - Date.now();
           await sleepMs(Math.min(15, Math.max(1, remaining)));
           qaRunner.loop.step(frameDt);
@@ -1919,9 +1934,13 @@ export function createDetoxDriver(
   // device
   // -------------------------------------------------------------------------
 
-  const detectedPlatform: 'ios' | 'android' =
-    options.platform ??
-    (qaRunner.loop.profile?.os === 'android' ? 'android' : 'ios');
+  const getLivePlatform = (): 'ios' | 'android' => {
+    if (options.getPlatform) return options.getPlatform();
+    if (options.platform) return options.platform;
+    return qaRunner.loop.profile?.os === 'android' ? 'android' : 'ios';
+  };
+
+  const detectedPlatform: 'ios' | 'android' = getLivePlatform();
 
   const initialOrientation: DetoxOrientation =
     qaRunner.loop.profile && qaRunner.loop.profile.width > qaRunner.loop.profile.height
@@ -1951,8 +1970,11 @@ export function createDetoxDriver(
 
   const device: DetoxDevice = {
     get state(): DetoxDeviceState {
+      const platform = getLivePlatform();
+      deviceState.platform = platform;
       return {
         ...deviceState,
+        platform,
         location: deviceState.location ? { ...deviceState.location } : null,
         lastLaunchOptions: deviceState.lastLaunchOptions
           ? { ...deviceState.lastLaunchOptions }
@@ -2015,7 +2037,9 @@ export function createDetoxDriver(
     },
 
     getPlatform(): 'ios' | 'android' {
-      return deviceState.platform;
+      const platform = getLivePlatform();
+      deviceState.platform = platform;
+      return platform;
     },
 
     async pressBack(): Promise<void> {

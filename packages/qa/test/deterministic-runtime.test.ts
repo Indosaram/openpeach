@@ -200,4 +200,72 @@ describe('Deterministic Runtime Sandbox (deterministic-runtime.ts)', () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(hostFired).toBe(false);
   });
+
+  test('M4 & m6 (Audit 2): clearing a fired virtual timer never cancels pre-existing real host timer, guards TZ restore, and forwards unknown cancelAnimationFrame IDs', async () => {
+    // 1. M4: Disjoint virtual timer IDs prevent already-fired virtual clearTimeout from cancelling real host timer
+    let hostFired = false;
+    const hostId = setTimeout(() => {
+      hostFired = true;
+    }, 35);
+
+    const handle = installDeterministicRuntime({
+      freezeTimeIso: '2026-01-01T00:00:00.000Z',
+      virtualTimers: true,
+    });
+    activeHandles.push(handle);
+
+    let virtualFired = false;
+    const virtualId = setTimeout(() => {
+      virtualFired = true;
+    }, 10);
+    expect(Number(virtualId)).toBeGreaterThanOrEqual(0x4000_0000);
+
+    // Fire virtual timer first, then call clearTimeout(virtualId) after it already fired
+    handle.advanceClockMs(20);
+    expect(virtualFired).toBe(true);
+    clearTimeout(virtualId);
+
+    handle.restore();
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    expect(hostFired).toBe(true);
+    clearTimeout(hostId);
+
+    // 2. m6a: TZ restore guard does not clobber a newer process.env.TZ override
+    const origTz = process.env.TZ;
+    const hadOrigTz = Object.prototype.hasOwnProperty.call(process.env, 'TZ');
+    const tzHandle = installDeterministicRuntime({ timeZone: 'UTC' });
+    try {
+      expect(process.env.TZ).toBe('UTC');
+      process.env.TZ = 'Asia/Seoul';
+      tzHandle.restore();
+      expect(process.env.TZ).toBe('Asia/Seoul');
+    } finally {
+      if (hadOrigTz && origTz !== undefined) process.env.TZ = origTz;
+      else delete process.env.TZ;
+    }
+
+    // 3. m6b: virtualCancelRaf forwards unknown host rAF IDs to original cancelAnimationFrame
+    const g = globalThis as Record<string, unknown>;
+    const hadCancel = Object.prototype.hasOwnProperty.call(globalThis, 'cancelAnimationFrame');
+    const prevCancel = g.cancelAnimationFrame;
+    const forwardedIds: number[] = [];
+    g.cancelAnimationFrame = (id: number) => {
+      forwardedIds.push(id);
+    };
+    try {
+      const rafHandle = installDeterministicRuntime({ virtualTimers: true });
+      try {
+        const vRaf = (g.requestAnimationFrame as (cb: (t: number) => void) => number)(() => {});
+        (g.cancelAnimationFrame as (id: number) => void)(vRaf);
+        (g.cancelAnimationFrame as (id: number) => void)(vRaf); // second cancel of virtual ID must NOT forward!
+        (g.cancelAnimationFrame as (id: number) => void)(77); // pre-existing host rAF ID MUST forward!
+        expect(forwardedIds).toEqual([77]);
+      } finally {
+        rafHandle.restore();
+      }
+    } finally {
+      if (hadCancel) g.cancelAnimationFrame = prevCancel;
+      else delete g.cancelAnimationFrame;
+    }
+  });
 });

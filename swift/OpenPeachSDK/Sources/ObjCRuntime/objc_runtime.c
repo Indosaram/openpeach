@@ -1052,12 +1052,15 @@ void objc_setAssociatedObject(id object, const void *key, id value, objc_Associa
     id new_val = value;
     if (new_val) {
         if (op_assoc_is_copy(policy)) {
-            SEL sel_copy = sel_registerName("copy");
-            if (new_val->isa && !op_is_block_object(new_val) &&
-                class_respondsToSelector(new_val->isa, sel_copy)) {
-                new_val = op_objc_send_id(new_val, sel_copy);
+            if (op_is_block_object(new_val)) {
+                new_val = (id)_Block_copy(new_val);
             } else {
-                new_val = objc_retain(new_val);
+                SEL sel_copy = sel_registerName("copy");
+                if (new_val->isa && class_respondsToSelector(new_val->isa, sel_copy)) {
+                    new_val = op_objc_send_id(new_val, sel_copy);
+                } else {
+                    new_val = objc_retain(new_val);
+                }
             }
         } else if (op_assoc_is_retained(policy)) {
             new_val = objc_retain(new_val);
@@ -1173,7 +1176,10 @@ static bool op_is_immortal_object(id obj) {
 id objc_retain(id obj) {
     if (!obj) return nil;
     if (op_is_block_object(obj)) {
-        return (id)_Block_copy(obj);
+        if ((void *)obj->isa == (void *)_NSConcreteMallocBlock) {
+            return (id)_Block_copy(obj);
+        }
+        return obj;
     }
     if (op_is_immortal_object(obj)) return obj;
     op_rc_entry_t *e = op_rc_find(obj);
@@ -1239,7 +1245,7 @@ void objc_storeStrong(id *location, id obj) {
     if (!location) return;
     id prev = *location;
     if (prev == obj) return;
-    objc_retain(obj);
+    obj = objc_retain(obj);
     *location = obj;
     objc_release(prev);
 }
@@ -1315,12 +1321,13 @@ void _Block_release(const void *arg) {
         return;
     }
     size_t size = aBlock->descriptor ? (size_t)aBlock->descriptor->size : sizeof(struct op_block_layout);
+    aBlock->flags &= ~(OP_BLOCK_NEEDS_FREE | OP_BLOCK_REFCOUNT_MASK);
+    op_weak_zero_all_for_target((id)aBlock);
     if (aBlock->flags & OP_BLOCK_HAS_COPY_DISPOSE) {
         struct op_block_descriptor_2 *d2 =
             (struct op_block_descriptor_2 *)(aBlock->descriptor + 1);
         if (d2->dispose) d2->dispose(aBlock);
     }
-    op_weak_zero_all_for_target((id)aBlock);
     op_weak_unregister_range(aBlock, size);
     free(aBlock);
 }
@@ -1399,6 +1406,7 @@ static void op_block_byref_release(const void *arg) {
     size_t sz = (byref->size >= sizeof(struct op_block_byref))
         ? (size_t)byref->size
         : sizeof(struct op_block_byref);
+    byref->flags &= ~(OP_BLOCK_BYREF_NEEDS_FREE | OP_BLOCK_BYREF_REFCOUNT_MASK);
     if (byref->flags & OP_BLOCK_BYREF_HAS_COPY_DISPOSE) {
         struct op_block_byref_2 *byref2 = (struct op_block_byref_2 *)(byref + 1);
         if (byref2->byref_dispose) {
@@ -1923,6 +1931,11 @@ static NSUInteger op_cstr_hash(id self, SEL _cmd) {
     return s ? (NSUInteger)op_hash_str(s->c_string) : 0;
 }
 
+static id op_cstr_copy(id self, SEL _cmd) {
+    (void)_cmd;
+    return objc_retain(self);
+}
+
 static struct objc_class g_ns_constant_string_meta = {
     &g_ns_constant_string_meta,
     NULL,
@@ -1946,6 +1959,41 @@ struct objc_class _OBJC_CLASS_NSConstantString = {
     1, NULL, NULL, 0, 0
 };
 
+typedef struct op_cstr_entry {
+    struct op_constant_string str;
+    struct op_cstr_entry *next;
+} op_cstr_entry_t;
+
+#define OP_CSTR_BUCKETS 128
+static op_cstr_entry_t *g_cstr_buckets[OP_CSTR_BUCKETS];
+
+static struct op_constant_string *op_intern_constant_string(const char *utf8) {
+    if (!utf8) return NULL;
+    op_bootstrap_builtin_classes();
+    size_t len = strlen(utf8);
+    uint32_t idx = op_hash_str(utf8) & (OP_CSTR_BUCKETS - 1);
+    for (op_cstr_entry_t *e = g_cstr_buckets[idx]; e != NULL; e = e->next) {
+        if (e->str.length == (uint32_t)len &&
+            e->str.c_string &&
+            strcmp(e->str.c_string, utf8) == 0) {
+            return &e->str;
+        }
+    }
+    op_cstr_entry_t *entry = (op_cstr_entry_t *)calloc(1, sizeof(op_cstr_entry_t));
+    if (!entry) return NULL;
+    char *dup = op_strdup(utf8);
+    if (!dup) {
+        free(entry);
+        return NULL;
+    }
+    entry->str.isa = &_OBJC_CLASS_NSConstantString;
+    entry->str.c_string = dup;
+    entry->str.length = (uint32_t)len;
+    entry->next = g_cstr_buckets[idx];
+    g_cstr_buckets[idx] = entry;
+    return &entry->str;
+}
+
 static void op_bootstrap_builtin_classes(void) {
     if (g_builtins_bootstrapped) return;
     g_builtins_bootstrapped = 1;
@@ -1959,6 +2007,7 @@ static void op_bootstrap_builtin_classes(void) {
     class_addMethod(&_OBJC_CLASS_NSConstantString, sel_registerName("isEqual:"), (IMP)(void *)op_cstr_isEqual, "c@:@");
     class_addMethod(&_OBJC_CLASS_NSConstantString, sel_registerName("isEqualToString:"), (IMP)(void *)op_cstr_isEqual, "c@:@");
     class_addMethod(&_OBJC_CLASS_NSConstantString, sel_registerName("hash"), (IMP)(void *)op_cstr_hash, "I@:");
+    class_addMethod(&_OBJC_CLASS_NSConstantString, sel_registerName("copy"), (IMP)(void *)op_cstr_copy, "@@:");
 }
 
 const char *op_objc_constant_string_utf8(id obj, size_t *out_len) {
@@ -2177,24 +2226,22 @@ void op_objc_notify_keypath(id object, const char *keypath, id old_value, id new
             idx++;
         }
     }
-    struct op_constant_string key_str;
-    key_str.isa = &_OBJC_CLASS_NSConstantString;
-    key_str.c_string = keypath;
-    key_str.length = (uint32_t)strlen(keypath);
+    struct op_constant_string *key_str = op_intern_constant_string(keypath);
+    const char *stable_key = key_str ? key_str->c_string : keypath;
 
     for (size_t i = 0; i < idx; i++) {
-        if (!op_kvo_entry_exists(object, snaps[i].observer, keypath, snaps[i].callback, snaps[i].context)) {
+        if (!op_kvo_entry_exists(object, snaps[i].observer, stable_key, snaps[i].callback, snaps[i].context)) {
             continue;
         }
         if (snaps[i].callback) {
-            snaps[i].callback(snaps[i].observer, object, keypath, old_value, new_value, snaps[i].context);
+            snaps[i].callback(snaps[i].observer, object, stable_key, old_value, new_value, snaps[i].context);
         } else if (snaps[i].observer && snaps[i].observer->isa) {
             SEL sel_obs = sel_registerName("observeValueForKeyPath:ofObject:change:context:");
             id obs = snaps[i].observer;
             struct objc_method *m = op_resolve_and_forward(&obs, sel_obs, NULL);
             if (m && m->imp && m->imp != (IMP)op_nil_imp) {
                 typedef void (*kvo_imp_t)(id, SEL, id, id, id, void *);
-                ((kvo_imp_t)(void *)m->imp)(obs, sel_obs, (id)&key_str, object, new_value, snaps[i].context);
+                ((kvo_imp_t)(void *)m->imp)(obs, sel_obs, (id)key_str, object, new_value, snaps[i].context);
             }
         }
     }

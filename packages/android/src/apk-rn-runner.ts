@@ -443,10 +443,19 @@ interface SandboxRuntime {
 
 const MAX_TREE_DEPTH = 64;
 const MAX_NODE_COUNT = 4096;
+const MAX_STYLE_BUDGET = MAX_NODE_COUNT * 4;
 const MAX_FLATTEN_DEPTH = 32;
 const MAX_CONSOLE_LOGS = 1000;
 const MAX_LOG_ENTRY_LENGTH = 4096;
 const DISALLOWED_STYLE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const HOST_ERR_BRAND = Object.freeze(Object.create(null));
+const HOST_FN_FALLBACK_ERR = Object.freeze(
+  Object.assign(Object.create(null), {
+    __opErr: true,
+    __opBrand: HOST_ERR_BRAND,
+    message: 'Host bridge error',
+  })
+);
 
 function nullProto<T extends Record<string, unknown>>(entries: T): T {
   return Object.assign(Object.create(null), entries) as T;
@@ -526,23 +535,286 @@ function createSandboxRuntime(
   const elementHostChildren = new WeakMap<object, unknown[]>();
   const validContextProviders = new WeakMap<object, object>();
 
-  let makeGuestPair: (a: unknown, b: unknown) => [unknown, unknown] = (a, b) => [a, b];
-  let makeGuestArray: (items: readonly unknown[], len: number) => unknown[] = (items) => [...items];
-  let makeGuestError: (message: string) => unknown = (message) =>
-    Object.freeze(nullProto({ name: 'Error', message }));
+  // One-shot non-reentrant trampoline: consumes pendingCall BEFORE invoking and stores result
+  // strictly in host closure memory (never returning host objects into guest realm).
+  let pendingCall: { fn: (...args: unknown[]) => unknown; args: unknown[] } | null = null;
+  let pendingResult: unknown = undefined;
+  let pendingHostError: unknown = null;
+  let hasPendingHostError = false;
 
-  // Wrap every host function exposed to the VM as an arrow function (no `.prototype`),
-  // with null [[Prototype]] (no `.constructor`), converting ANY host exception to a guest Error.
+  const sandboxGlobal: Record<string, unknown> = Object.create(null);
+  const sandboxContext = vm.createContext(sandboxGlobal, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  // Bind an unguessable lexical const inside the VM context (NOT on globalThis / not enumerable),
+  // install the VM-realm host-function shim factory (with stack-headroom probe + VM Error conversion),
+  // AND construct Animated strictly inside the guest realm so zero host prototypes/Errors leak.
+  const invokeIdent = `__op_inv_${crypto.randomBytes(12).toString('hex')}__`;
+  const bootstrapHelpers = new vm.Script(
+    `const ${invokeIdent} = (() => {
+      let slot = null;
+      return {
+        bind(fn) { slot = fn; },
+        run() { if (slot) slot(); },
+      };
+    })();
+    ((runPendingHost, errBrand) => {
+      const GArray = Array;
+      const GError = Error;
+      const reflectApply = Reflect.apply;
+      ${invokeIdent}.bind(runPendingHost);
+
+      // Non-tail-recursive stack headroom probe so stack exhaustion ALWAYS throws VM-realm RangeError
+      function probeStack(n) {
+        if (n <= 0) return 0;
+        return (probeStack(n - 1) + 1) | 0;
+      }
+
+      function wrapHostFn(rawHostFn) {
+        return (...args) => {
+          probeStack(256);
+          const res = reflectApply(rawHostFn, undefined, args);
+          if (
+            res !== null &&
+            typeof res === 'object' &&
+            res.__opErr === true &&
+            res.__opBrand === errBrand
+          ) {
+            throw new GError(typeof res.message === 'string' ? res.message : 'Host bridge error');
+          }
+          return res;
+        };
+      }
+
+      function lerpRange(input, inRange, outRange, extrapolate) {
+        if (!inRange || !outRange || inRange.length === 0 || outRange.length === 0) return input;
+        const n = Math.min(inRange.length, outRange.length);
+        if (n === 1) return outRange[0];
+        let seg = 0;
+        if (input <= inRange[0]) {
+          if (extrapolate === 'clamp') return outRange[0];
+          seg = 0;
+        } else if (input >= inRange[n - 1]) {
+          if (extrapolate === 'clamp') return outRange[n - 1];
+          seg = n - 2;
+        } else {
+          for (let i = 0; i < n - 1; i++) {
+            if (input >= inRange[i] && input <= inRange[i + 1]) { seg = i; break; }
+          }
+        }
+        const inMin = inRange[seg];
+        const inMax = inRange[seg + 1];
+        const t = inMax === inMin ? 0 : (input - inMin) / (inMax - inMin);
+        const o0 = outRange[seg];
+        const o1 = outRange[seg + 1];
+        if (typeof o0 === 'number' && typeof o1 === 'number') {
+          return o0 + (o1 - o0) * t;
+        }
+        return t < 0.5 ? o0 : o1;
+      }
+
+      class AnimatedValue {
+        constructor(initial) {
+          this.$$openpeachAnimated = true;
+          this._value = typeof initial === 'number' ? initial : 0;
+          this._offset = 0;
+          this._listeners = {};
+          this._nextListenerId = 1;
+        }
+        __getValue() { return this._value + this._offset; }
+        setValue(v) {
+          this._value = typeof v === 'number' ? v : 0;
+          const cur = this.__getValue();
+          for (const k of Object.keys(this._listeners)) {
+            try { this._listeners[k]({ value: cur }); } catch {}
+          }
+        }
+        setOffset(o) { this._offset = typeof o === 'number' ? o : 0; }
+        flattenOffset() { this._value += this._offset; this._offset = 0; }
+        extractOffset() { this._offset += this._value; this._value = 0; }
+        addListener(cb) {
+          const id = String(this._nextListenerId++);
+          if (typeof cb === 'function') this._listeners[id] = cb;
+          return id;
+        }
+        removeListener(id) { delete this._listeners[String(id)]; }
+        removeAllListeners() { this._listeners = {}; }
+        stopAnimation(cb) { if (typeof cb === 'function') cb(this.__getValue()); }
+        interpolate(config) {
+          const parent = this;
+          const cfg = config || {};
+          return {
+            $$openpeachAnimated: true,
+            __getValue() {
+              return lerpRange(parent.__getValue(), cfg.inputRange, cfg.outputRange, cfg.extrapolate || 'extend');
+            },
+          };
+        }
+      }
+
+      class AnimatedValueXY {
+        constructor(init) {
+          this.$$openpeachAnimated = true;
+          this.x = new AnimatedValue(init && typeof init.x === 'number' ? init.x : 0);
+          this.y = new AnimatedValue(init && typeof init.y === 'number' ? init.y : 0);
+        }
+        setValue(v) {
+          if (v && typeof v === 'object') {
+            if (typeof v.x === 'number') this.x.setValue(v.x);
+            if (typeof v.y === 'number') this.y.setValue(v.y);
+          }
+        }
+        __getValue() { return { x: this.x.__getValue(), y: this.y.__getValue() }; }
+        getLayout() { return { left: this.x, top: this.y }; }
+        getTranslateTransform() { return [{ translateX: this.x }, { translateY: this.y }]; }
+      }
+
+      function makeCompositeAnim(target, config) {
+        return {
+          start(cb) {
+            if (target && config && config.toValue !== undefined) {
+              if (typeof target.setValue === 'function') {
+                const tv = config.toValue;
+                target.setValue(tv && typeof tv.__getValue === 'function' ? tv.__getValue() : tv);
+              }
+            }
+            if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+          reset() {},
+        };
+      }
+
+      const Animated = Object.freeze({
+        Value: AnimatedValue,
+        ValueXY: AnimatedValueXY,
+        View: 'View',
+        Text: 'Text',
+        Image: 'Image',
+        ScrollView: 'ScrollView',
+        FlatList: 'FlatList',
+        createAnimatedComponent: (comp) => comp,
+        timing: makeCompositeAnim,
+        spring: makeCompositeAnim,
+        decay: makeCompositeAnim,
+        delay: () => ({ start(cb) { if (typeof cb === 'function') cb({ finished: true }); }, stop() {} }),
+        sequence: (anims) => ({
+          start(cb) {
+            if (Array.isArray(anims)) {
+              for (let i = 0; i < anims.length; i++) {
+                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
+              }
+            }
+            if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+        }),
+        parallel: (anims) => ({
+          start(cb) {
+            if (Array.isArray(anims)) {
+              for (let i = 0; i < anims.length; i++) {
+                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
+              }
+            }
+            if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+        }),
+        stagger: (_ms, anims) => ({
+          start(cb) {
+            if (Array.isArray(anims)) {
+              for (let i = 0; i < anims.length; i++) {
+                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
+              }
+            }
+            if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+        }),
+        loop: (anim) => ({
+          start(cb) {
+            if (anim && typeof anim.start === 'function') anim.start(cb);
+            else if (typeof cb === 'function') cb({ finished: true });
+          },
+          stop() {},
+        }),
+        add: (a, b) => ({
+          $$openpeachAnimated: true,
+          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) + (b && b.__getValue ? b.__getValue() : Number(b) || 0),
+        }),
+        subtract: (a, b) => ({
+          $$openpeachAnimated: true,
+          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) - (b && b.__getValue ? b.__getValue() : Number(b) || 0),
+        }),
+        multiply: (a, b) => ({
+          $$openpeachAnimated: true,
+          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) * (b && b.__getValue ? b.__getValue() : Number(b) || 0),
+        }),
+      });
+
+      return {
+        makePair: (a, b) => { const r = new GArray(2); r[0] = a; r[1] = b; return r; },
+        makeArray: (items, len) => { const r = new GArray(len); for (let i = 0; i < len; i++) r[i] = items[i]; return r; },
+        makeError: (msg) => new GError(typeof msg === 'string' ? msg : 'Sandbox error'),
+        wrapHostFn,
+        Animated,
+      };
+    })`,
+    { filename: 'openpeach-sandbox-bootstrap.js' }
+  ).runInContext(sandboxContext) as (
+    runPendingHost: () => void,
+    errBrand: object
+  ) => {
+    makePair: (a: unknown, b: unknown) => [unknown, unknown];
+    makeArray: (items: readonly unknown[], len: number) => unknown[];
+    makeError: (msg: string) => unknown;
+    wrapHostFn: <T extends (...args: any[]) => any>(rawHostFn: T) => T;
+    Animated: Record<string, unknown>;
+  };
+
+  const runPendingHost = () => {
+    const current = pendingCall;
+    pendingCall = null; // Consume immediately before invocation to block re-entrancy
+    if (!current) return;
+    try {
+      pendingResult = current.fn(...current.args);
+    } catch (err) {
+      pendingHostError = err;
+      hasPendingHostError = true;
+    }
+  };
+  Object.setPrototypeOf(runPendingHost, null);
+
+  const guestHelpers = bootstrapHelpers(runPendingHost, HOST_ERR_BRAND);
+  const makeGuestPair = guestHelpers.makePair;
+  const makeGuestArray = guestHelpers.makeArray;
+  const makeGuestError = guestHelpers.makeError;
+  const wrapGuestHostFn = guestHelpers.wrapHostFn;
+  const Animated = guestHelpers.Animated;
+
+  // Wrap EVERY host function exposed to guest code in a VM-realm shim that:
+  // 1. Probes VM stack headroom before crossing to host (exhaustion -> VM-realm RangeError)
+  // 2. Catches ALL host exceptions into a null-proto branded error envelope (zero-call fallback)
+  // 3. Rethrows as a VM-realm Error inside the VM shim.
   const guardHostFn = <T extends (...args: any[]) => any>(fn: T): T => {
-    const wrapped = ((...args: unknown[]) => {
+    const rawWrapped = ((...args: unknown[]) => {
       try {
         return fn(...args);
       } catch (err) {
-        throw makeGuestError(safeErrorText(err));
+        try {
+          return Object.assign(Object.create(null), {
+            __opErr: true,
+            __opBrand: HOST_ERR_BRAND,
+            message: safeErrorText(err),
+          });
+        } catch {
+          return HOST_FN_FALLBACK_ERR;
+        }
       }
     }) as unknown as T;
-    Object.setPrototypeOf(wrapped, null);
-    return wrapped;
+    Object.setPrototypeOf(rawWrapped, null);
+    return wrapGuestHostFn(rawWrapped);
   };
 
   function flattenChildren(
@@ -577,10 +849,19 @@ function createSandboxRuntime(
     return out;
   }
 
-  function sanitizePlainRecord(raw: unknown): Record<string, unknown> {
+  function sanitizePlainRecord(
+    raw: unknown,
+    budget: { count: number } = { count: 0 },
+    maxKeys = MAX_NODE_COUNT
+  ): Record<string, unknown> {
     const out: Record<string, unknown> = Object.create(null);
     if (!raw || typeof raw !== 'object') return out;
     const keys = Object.keys(raw as Record<string, unknown>);
+    const remaining = Math.max(0, maxKeys - budget.count);
+    if (keys.length > remaining) {
+      throw new Error(`Maximum object property count (${maxKeys}) exceeded`);
+    }
+    budget.count += keys.length;
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i]!;
       if (DISALLOWED_STYLE_KEYS.has(key)) continue;
@@ -756,51 +1037,53 @@ function createSandboxRuntime(
   function flattenStyleInternal(
     style: unknown,
     depth = 0,
-    budget: { count: number } = { count: 0 }
+    budget: { count: number } = { count: 0 },
+    maxBudget = MAX_NODE_COUNT
   ): Record<string, unknown> {
     if (depth > MAX_FLATTEN_DEPTH) return Object.create(null);
     budget.count += 1;
-    if (budget.count > MAX_NODE_COUNT) {
-      throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+    if (budget.count > maxBudget) {
+      throw new Error(`Maximum style entries (${maxBudget}) exceeded`);
     }
     if (!style) return Object.create(null);
     if (Array.isArray(style)) {
       const acc: Record<string, unknown> = Object.create(null);
       const len = style.length;
-      if (len > Math.max(0, MAX_NODE_COUNT - budget.count)) {
-        throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+      if (len > Math.max(0, maxBudget - budget.count)) {
+        throw new Error(`Maximum style entries (${maxBudget}) exceeded`);
       }
       for (let i = 0; i < len; i++) {
-        Object.assign(acc, flattenStyleInternal(style[i], depth + 1, budget));
+        Object.assign(acc, flattenStyleInternal(style[i], depth + 1, budget, maxBudget));
       }
       return acc;
     }
     if (typeof style === 'object') {
-      const raw = sanitizePlainRecord(style);
+      const raw = sanitizePlainRecord(style, budget, maxBudget);
       const out: Record<string, unknown> = Object.create(null);
       const keys = Object.keys(raw);
-      if (keys.length > Math.max(0, MAX_NODE_COUNT - budget.count)) {
-        throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
-      }
       for (const key of keys) {
-        budget.count += 1;
-        if (budget.count > MAX_NODE_COUNT) {
-          throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
-        }
         const val = raw[key];
         if (key === 'transform' && Array.isArray(val)) {
-          if (val.length > Math.max(0, MAX_NODE_COUNT - budget.count)) {
-            throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+          if (val.length > Math.max(0, maxBudget - budget.count)) {
+            throw new Error(`Maximum style entries (${maxBudget}) exceeded`);
           }
           for (let t = 0; t < val.length; t++) {
             budget.count += 1;
-            if (budget.count > MAX_NODE_COUNT) {
-              throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+            if (budget.count > maxBudget) {
+              throw new Error(`Maximum style entries (${maxBudget}) exceeded`);
             }
             const entry = val[t];
             if (!entry || typeof entry !== 'object') continue;
-            const rec = sanitizePlainRecord(entry);
-            for (const tk of Object.keys(rec)) {
+            const rec = sanitizePlainRecord(entry, budget, maxBudget);
+            const tKeys = Object.keys(rec);
+            if (tKeys.length > Math.max(0, maxBudget - budget.count)) {
+              throw new Error(`Maximum style entries (${maxBudget}) exceeded`);
+            }
+            for (const tk of tKeys) {
+              budget.count += 1;
+              if (budget.count > maxBudget) {
+                throw new Error(`Maximum style entries (${maxBudget}) exceeded`);
+              }
               const unwrapped = unwrapAnimatedScalar(rec[tk]);
               if (typeof unwrapped === 'number' && Number.isFinite(unwrapped)) {
                 out[tk] = unwrapped;
@@ -820,7 +1103,7 @@ function createSandboxRuntime(
   }
 
   const flattenStyle = guardHostFn((style: unknown): Record<string, unknown> =>
-    flattenStyleInternal(style, 0, { count: 0 })
+    flattenStyleInternal(style, 0, { count: 0 }, MAX_NODE_COUNT)
   );
 
   const absoluteFillObject = Object.freeze(
@@ -902,282 +1185,7 @@ function createSandboxRuntime(
     })
   );
 
-  // Placeholder filled after guest-realm bootstrap constructs Animated safely inside VM realm
-  let ReactNativeApi: Record<string, unknown> = Object.create(null);
-
-  const sandboxRequire = guardHostFn((modName: string): unknown => {
-    if (modName === 'react') return ReactApi;
-    if (modName === 'react-native') return ReactNativeApi;
-    throw makeGuestError(
-      `Module "${safeFormatValue(modName)}" is not available in the OpenPeach APK sandbox.`
-    );
-  });
-
-  const sandboxGlobal: Record<string, unknown> = nullProto({
-    React: ReactApi,
-    View,
-    SafeAreaView,
-    Text,
-    Button,
-    TouchableOpacity,
-    TouchableHighlight,
-    TouchableWithoutFeedback,
-    Pressable,
-    TextInput,
-    ScrollView,
-    FlatList,
-    SectionList,
-    Image,
-    Switch,
-    Modal,
-    ActivityIndicator,
-    StatusBar,
-    KeyboardAvoidingView,
-    StyleSheet,
-    Platform,
-    Dimensions,
-    AppRegistry,
-    require: sandboxRequire,
-    module: sandboxModule,
-    exports: sandboxModule.exports,
-    __DEV__: true,
-    console: sandboxConsole,
-    setTimeout: guardHostFn(() => 0),
-    clearTimeout: guardHostFn(() => {}),
-  });
-  sandboxGlobal.global = sandboxGlobal;
-  sandboxGlobal.globalThis = sandboxGlobal;
-
-  // One-shot non-reentrant trampoline: consumes pendingCall BEFORE invoking and stores result
-  // strictly in host closure memory (never returning host objects into guest realm).
-  let pendingCall: { fn: (...args: unknown[]) => unknown; args: unknown[] } | null = null;
-  let pendingResult: unknown = undefined;
-  let pendingHostError: unknown = null;
-  let hasPendingHostError = false;
-
-  const sandboxContext = vm.createContext(sandboxGlobal, {
-    codeGeneration: { strings: false, wasm: false },
-  });
-
-  // Bind an unguessable lexical const inside the VM context (NOT on globalThis / not enumerable)
-  // AND construct Animated strictly inside the guest realm so `new Animated.Value(0)` works
-  // without exposing any host-realm prototype or `Function` constructor.
-  const invokeIdent = `__op_inv_${crypto.randomBytes(12).toString('hex')}__`;
-  const bootstrapHelpers = new vm.Script(
-    `const ${invokeIdent} = (() => {
-      let slot = null;
-      return {
-        bind(fn) { slot = fn; },
-        run() { if (slot) slot(); },
-      };
-    })();
-    ((runPendingHost) => {
-      const GArray = Array;
-      const GError = Error;
-      ${invokeIdent}.bind(runPendingHost);
-
-      function lerpRange(input, inRange, outRange, extrapolate) {
-        if (!inRange || !outRange || inRange.length === 0 || outRange.length === 0) return input;
-        const n = Math.min(inRange.length, outRange.length);
-        if (n === 1) return outRange[0];
-        let seg = 0;
-        if (input <= inRange[0]) {
-          if (extrapolate === 'clamp') return outRange[0];
-          seg = 0;
-        } else if (input >= inRange[n - 1]) {
-          if (extrapolate === 'clamp') return outRange[n - 1];
-          seg = n - 2;
-        } else {
-          for (let i = 0; i < n - 1; i++) {
-            if (input >= inRange[i] && input <= inRange[i + 1]) { seg = i; break; }
-          }
-        }
-        const inMin = inRange[seg];
-        const inMax = inRange[seg + 1];
-        const t = inMax === inMin ? 0 : (input - inMin) / (inMax - inMin);
-        const o0 = outRange[seg];
-        const o1 = outRange[seg + 1];
-        if (typeof o0 === 'number' && typeof o1 === 'number') {
-          return o0 + (o1 - o0) * t;
-        }
-        return t < 0.5 ? o0 : o1;
-      }
-
-      class AnimatedValue {
-        constructor(initial) {
-          this.$$openpeachAnimated = true;
-          this._value = typeof initial === 'number' ? initial : 0;
-          this._offset = 0;
-          this._listeners = {};
-          this._nextListenerId = 1;
-        }
-        __getValue() { return this._value + this._offset; }
-        setValue(v) {
-          this._value = typeof v === 'number' ? v : 0;
-          const cur = this.__getValue();
-          for (const k of Object.keys(this._listeners)) {
-            try { this._listeners[k]({ value: cur }); } catch {}
-          }
-        }
-        setOffset(o) { this._offset = typeof o === 'number' ? o : 0; }
-        flattenOffset() { this._value += this._offset; this._offset = 0; }
-        extractOffset() { this._offset += this._value; this._value = 0; }
-        addListener(cb) {
-          const id = String(this._nextListenerId++);
-          if (typeof cb === 'function') this._listeners[id] = cb;
-          return id;
-        }
-        removeListener(id) { delete this._listeners[String(id)]; }
-        removeAllListeners() { this._listeners = {}; }
-        stopAnimation(cb) { if (typeof cb === 'function') cb(this.__getValue()); }
-        interpolate(config) {
-          const parent = this;
-          const cfg = config || {};
-          return {
-            $$openpeachAnimated: true,
-            __getValue() {
-              return lerpRange(parent.__getValue(), cfg.inputRange, cfg.outputRange, cfg.extrapolate || 'extend');
-            },
-          };
-        }
-      }
-
-      class AnimatedValueXY {
-        constructor(init) {
-          this.$$openpeachAnimated = true;
-          this.x = new AnimatedValue(init && typeof init.x === 'number' ? init.x : 0);
-          this.y = new AnimatedValue(init && typeof init.y === 'number' ? init.y : 0);
-        }
-        setValue(v) {
-          if (v && typeof v === 'object') {
-            if (typeof v.x === 'number') this.x.setValue(v.x);
-            if (typeof v.y === 'number') this.y.setValue(v.y);
-          }
-        }
-        __getValue() { return { x: this.x.__getValue(), y: this.y.__getValue() }; }
-        getLayout() { return { left: this.x, top: this.y }; }
-        getTranslateTransform() { return [{ translateX: this.x }, { translateY: this.y }]; }
-      }
-
-      function makeCompositeAnim(target, config) {
-        return {
-          start(cb) {
-            if (target && config && config.toValue !== undefined) {
-              if (typeof target.setValue === 'function') {
-                const tv = config.toValue;
-                target.setValue(tv && typeof tv.__getValue === 'function' ? tv.__getValue() : tv);
-              }
-            }
-            if (typeof cb === 'function') cb({ finished: true });
-          },
-          stop() {},
-          reset() {},
-        };
-      }
-
-      const Animated = Object.freeze({
-        Value: AnimatedValue,
-        ValueXY: AnimatedValueXY,
-        View: 'View',
-        Text: 'Text',
-        Image: 'Image',
-        ScrollView: 'ScrollView',
-        FlatList: 'FlatList',
-        createAnimatedComponent: (comp) => comp,
-        timing: makeCompositeAnim,
-        spring: makeCompositeAnim,
-        decay: makeCompositeAnim,
-        delay: () => ({ start(cb) { if (typeof cb === 'function') cb({ finished: true }); }, stop() {} }),
-        sequence: (anims) => ({
-          start(cb) {
-            if (Array.isArray(anims)) {
-              for (let i = 0; i < anims.length; i++) {
-                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
-              }
-            }
-            if (typeof cb === 'function') cb({ finished: true });
-          },
-          stop() {},
-        }),
-        parallel: (anims) => ({
-          start(cb) {
-            if (Array.isArray(anims)) {
-              for (let i = 0; i < anims.length; i++) {
-                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
-              }
-            }
-            if (typeof cb === 'function') cb({ finished: true });
-          },
-          stop() {},
-        }),
-        stagger: (_ms, anims) => ({
-          start(cb) {
-            if (Array.isArray(anims)) {
-              for (let i = 0; i < anims.length; i++) {
-                if (anims[i] && typeof anims[i].start === 'function') anims[i].start();
-              }
-            }
-            if (typeof cb === 'function') cb({ finished: true });
-          },
-          stop() {},
-        }),
-        loop: (anim) => ({
-          start(cb) {
-            if (anim && typeof anim.start === 'function') anim.start(cb);
-            else if (typeof cb === 'function') cb({ finished: true });
-          },
-          stop() {},
-        }),
-        add: (a, b) => ({
-          $$openpeachAnimated: true,
-          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) + (b && b.__getValue ? b.__getValue() : Number(b) || 0),
-        }),
-        subtract: (a, b) => ({
-          $$openpeachAnimated: true,
-          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) - (b && b.__getValue ? b.__getValue() : Number(b) || 0),
-        }),
-        multiply: (a, b) => ({
-          $$openpeachAnimated: true,
-          __getValue: () => (a && a.__getValue ? a.__getValue() : Number(a) || 0) * (b && b.__getValue ? b.__getValue() : Number(b) || 0),
-        }),
-      });
-
-      return {
-        makePair: (a, b) => { const r = new GArray(2); r[0] = a; r[1] = b; return r; },
-        makeArray: (items, len) => { const r = new GArray(len); for (let i = 0; i < len; i++) r[i] = items[i]; return r; },
-        makeError: (msg) => new GError(typeof msg === 'string' ? msg : 'Sandbox error'),
-        Animated,
-      };
-    })`,
-    { filename: 'openpeach-sandbox-bootstrap.js' }
-  ).runInContext(sandboxContext) as (runPendingHost: () => void) => {
-    makePair: (a: unknown, b: unknown) => [unknown, unknown];
-    makeArray: (items: readonly unknown[], len: number) => unknown[];
-    makeError: (msg: string) => unknown;
-    Animated: Record<string, unknown>;
-  };
-
-  const runPendingHost = guardHostFn(() => {
-    const current = pendingCall;
-    pendingCall = null; // Consume immediately before invocation to block re-entrancy
-    if (!current) return;
-    try {
-      pendingResult = current.fn(...current.args);
-    } catch (err) {
-      pendingHostError = err;
-      hasPendingHostError = true;
-    }
-  });
-
-  const guestHelpers = bootstrapHelpers(runPendingHost);
-  makeGuestPair = guestHelpers.makePair;
-  makeGuestArray = guestHelpers.makeArray;
-  makeGuestError = guestHelpers.makeError;
-
-  const Animated = guestHelpers.Animated;
-  sandboxGlobal.Animated = Animated;
-
-  ReactNativeApi = Object.freeze(
+  const ReactNativeApi = Object.freeze(
     nullProto({
       View,
       SafeAreaView,
@@ -1204,6 +1212,50 @@ function createSandboxRuntime(
       Animated,
     })
   );
+
+  const sandboxRequire = guardHostFn((modName: string): unknown => {
+    if (modName === 'react') return ReactApi;
+    if (modName === 'react-native') return ReactNativeApi;
+    throw new Error(
+      `Module "${safeFormatValue(modName)}" is not available in the OpenPeach APK sandbox.`
+    );
+  });
+
+  Object.assign(sandboxGlobal, {
+    React: ReactApi,
+    View,
+    SafeAreaView,
+    Text,
+    Button,
+    TouchableOpacity,
+    TouchableHighlight,
+    TouchableWithoutFeedback,
+    Pressable,
+    TextInput,
+    ScrollView,
+    FlatList,
+    SectionList,
+    Image,
+    Switch,
+    Modal,
+    ActivityIndicator,
+    StatusBar,
+    KeyboardAvoidingView,
+    StyleSheet,
+    Platform,
+    Dimensions,
+    AppRegistry,
+    Animated,
+    require: sandboxRequire,
+    module: sandboxModule,
+    exports: sandboxModule.exports,
+    __DEV__: true,
+    console: sandboxConsole,
+    setTimeout: guardHostFn(() => 0),
+    clearTimeout: guardHostFn(() => {}),
+  });
+  sandboxGlobal.global = sandboxGlobal;
+  sandboxGlobal.globalThis = sandboxGlobal;
 
   const guardedInvokeScript = new vm.Script(`${invokeIdent}.run();`, {
     filename: 'openpeach-sandbox-invoke.js',
@@ -1242,14 +1294,15 @@ function createSandboxRuntime(
     scrollOffsets: Map<string, number>,
     textOverrides: Map<string, string>,
     depth: number,
-    counter: { count: number }
+    counter: { count: number },
+    styleBudget: { count: number }
   ): SceneNodeInput | null {
     if (!slot) return null;
     if (typeof slot === 'function') {
       const el = createElement(slot as (props: Record<string, unknown>) => unknown, nullProto({}));
-      return toSceneNodeInput(el, slotPath, scrollOffsets, textOverrides, depth + 1, counter);
+      return toSceneNodeInput(el, slotPath, scrollOffsets, textOverrides, depth + 1, counter, styleBudget);
     }
-    return toSceneNodeInput(slot, slotPath, scrollOffsets, textOverrides, depth + 1, counter);
+    return toSceneNodeInput(slot, slotPath, scrollOffsets, textOverrides, depth + 1, counter, styleBudget);
   }
 
   function collectTextChildren(
@@ -1304,7 +1357,8 @@ function createSandboxRuntime(
     scrollOffsets: Map<string, number>,
     textOverrides: Map<string, string>,
     depth = 0,
-    counter: { count: number } = { count: 0 }
+    counter: { count: number } = { count: 0 },
+    styleBudget: { count: number } = { count: 0 }
   ): SceneNodeInput | null {
     if (depth > MAX_TREE_DEPTH) {
       throw new Error(`RN scene tree exceeded maximum depth (${MAX_TREE_DEPTH})`);
@@ -1336,7 +1390,8 @@ function createSandboxRuntime(
           scrollOffsets,
           textOverrides,
           depth + 1,
-          counter
+          counter,
+          styleBudget
         );
         if (mapped !== null) children.push(mapped);
       }
@@ -1371,7 +1426,8 @@ function createSandboxRuntime(
             scrollOffsets,
             textOverrides,
             depth + 1,
-            counter
+            counter,
+            styleBudget
           );
         } finally {
           stack.pop();
@@ -1390,7 +1446,8 @@ function createSandboxRuntime(
           scrollOffsets,
           textOverrides,
           depth + 1,
-          counter
+          counter,
+          styleBudget
         );
       } finally {
         activeHookPath = prevPath;
@@ -1403,7 +1460,7 @@ function createSandboxRuntime(
     const props = (
       isAuthenticElement
         ? candidate.props ?? nullProto({})
-        : sanitizePlainRecord(candidate)
+        : sanitizePlainRecord(candidate, styleBudget, MAX_STYLE_BUDGET)
     ) as Record<string, unknown>;
     const rawChildren: unknown[] = isAuthenticElement
       ? elementHostChildren.get(node) ?? []
@@ -1421,7 +1478,7 @@ function createSandboxRuntime(
       rawType === 'Pressable' && typeof props.style === 'function'
         ? (props.style as (state: Record<string, unknown>) => unknown)(nullProto({ pressed: false }))
         : props.style;
-    const flatStyle = flattenStyleInternal(rawStyleProp, 0, { count: 0 });
+    const flatStyle = flattenStyleInternal(rawStyleProp, 0, styleBudget, MAX_STYLE_BUDGET);
     const testID = typeof props.testID === 'string' ? props.testID : undefined;
     const accessibilityLabel =
       typeof props.accessibilityLabel === 'string' ? props.accessibilityLabel : undefined;
@@ -1516,7 +1573,7 @@ function createSandboxRuntime(
       if (typeof props.source === 'string') {
         sourceRef = props.source;
       } else if (props.source && typeof props.source === 'object') {
-        const sObj = sanitizePlainRecord(props.source);
+        const sObj = sanitizePlainRecord(props.source, styleBudget, MAX_STYLE_BUDGET);
         if (typeof sObj.uri === 'string') sourceRef = sObj.uri;
         else if (typeof sObj.name === 'string') sourceRef = sObj.name;
       }
@@ -1613,7 +1670,8 @@ function createSandboxRuntime(
         scrollOffsets,
         textOverrides,
         depth,
-        counter
+        counter,
+        styleBudget
       );
       if (header) listChildren.push(header);
 
@@ -1629,7 +1687,8 @@ function createSandboxRuntime(
           scrollOffsets,
           textOverrides,
           depth,
-          counter
+          counter,
+          styleBudget
         );
         if (empty) listChildren.push(empty);
       } else if (renderItem) {
@@ -1650,7 +1709,8 @@ function createSandboxRuntime(
               scrollOffsets,
               textOverrides,
               depth,
-              counter
+              counter,
+              styleBudget
             );
             if (sep) listChildren.push(sep);
           }
@@ -1661,7 +1721,8 @@ function createSandboxRuntime(
             scrollOffsets,
             textOverrides,
             depth + 1,
-            counter
+            counter,
+            styleBudget
           );
           if (mapped !== null) listChildren.push(mapped);
         }
@@ -1673,11 +1734,12 @@ function createSandboxRuntime(
         scrollOffsets,
         textOverrides,
         depth,
-        counter
+        counter,
+        styleBudget
       );
       if (footer) listChildren.push(footer);
 
-      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, { count: 0 });
+      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, styleBudget, MAX_STYLE_BUDGET);
       return {
         type: 'ScrollView',
         testID,
@@ -1706,7 +1768,8 @@ function createSandboxRuntime(
         scrollOffsets,
         textOverrides,
         depth,
-        counter
+        counter,
+        styleBudget
       );
       if (header) listChildren.push(header);
 
@@ -1731,7 +1794,8 @@ function createSandboxRuntime(
           scrollOffsets,
           textOverrides,
           depth,
-          counter
+          counter,
+          styleBudget
         );
         if (empty) listChildren.push(empty);
       } else {
@@ -1747,7 +1811,7 @@ function createSandboxRuntime(
           }
           const sec = sections[s];
           if (!sec || typeof sec !== 'object') continue;
-          const secObj = sanitizePlainRecord(sec);
+          const secObj = sanitizePlainRecord(sec, styleBudget, MAX_STYLE_BUDGET);
           if (renderSectionHeader) {
             const hdrEl = renderSectionHeader(nullProto({ section: secObj }));
             const mappedHdr = toSceneNodeInput(
@@ -1756,7 +1820,8 @@ function createSandboxRuntime(
               scrollOffsets,
               textOverrides,
               depth + 1,
-              counter
+              counter,
+              styleBudget
             );
             if (mappedHdr) listChildren.push(mappedHdr);
           }
@@ -1783,7 +1848,8 @@ function createSandboxRuntime(
                 scrollOffsets,
                 textOverrides,
                 depth + 1,
-                counter
+                counter,
+                styleBudget
               );
               if (mappedItem) listChildren.push(mappedItem);
             }
@@ -1796,7 +1862,8 @@ function createSandboxRuntime(
               scrollOffsets,
               textOverrides,
               depth + 1,
-              counter
+              counter,
+              styleBudget
             );
             if (mappedFtr) listChildren.push(mappedFtr);
           }
@@ -1809,11 +1876,12 @@ function createSandboxRuntime(
         scrollOffsets,
         textOverrides,
         depth,
-        counter
+        counter,
+        styleBudget
       );
       if (footer) listChildren.push(footer);
 
-      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, { count: 0 });
+      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, styleBudget, MAX_STYLE_BUDGET);
       return {
         type: 'ScrollView',
         testID,
@@ -1851,7 +1919,8 @@ function createSandboxRuntime(
         scrollOffsets,
         textOverrides,
         depth + 1,
-        counter
+        counter,
+        styleBudget
       );
       if (mapped !== null) mappedChildren.push(mapped);
     }
@@ -1860,7 +1929,7 @@ function createSandboxRuntime(
       const scrollKey = testID ?? pathKey;
       const offset = scrollOffsets.get(scrollKey) ?? 0;
       const horizontal = props.horizontal === true;
-      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, { count: 0 });
+      const contentStyle = flattenStyleInternal(props.contentContainerStyle, 0, styleBudget, MAX_STYLE_BUDGET);
       return {
         type: 'ScrollView',
         testID,

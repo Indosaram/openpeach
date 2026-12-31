@@ -1608,10 +1608,11 @@ interface LowerContext {
   readonly userLocationMap: Map<string, number>;
   readonly bindings: string[];
   readonly seenBindings: Set<string>;
+  readonly occupiedBindingSlots: Set<string>;
   readonly bindingVarByKey: Map<string, string>;
   readonly usedModuleNames: Set<string>;
   readonly workgroupVars: string[];
-  readonly seenWorkgroupVars: Set<string>;
+  readonly workgroupVarByKey: Map<string, string>;
   usesDualSourceBlending: boolean;
   usesAtomics: boolean;
   usesThreadgroupMemory: boolean;
@@ -1639,47 +1640,714 @@ function allocModuleBindingName(
   return candidate;
 }
 
-function rewriteWgslIdentifiers(code: string, renames: ReadonlyMap<string, string>): string {
+function allocWorkgroupVar(
+  ctx: LowerContext,
+  rawName: string,
+  wgslType: string,
+  groupIdx: number,
+  bindingRenames?: Map<string, string>
+): void {
+  const wgKey = `${rawName}:${wgslType}`;
+  const existing = ctx.workgroupVarByKey.get(wgKey);
+  if (existing !== undefined) {
+    if (existing !== rawName) {
+      bindingRenames?.set(rawName, existing);
+    }
+    return;
+  }
+  const emittedName = allocModuleBindingName(ctx, rawName, groupIdx, ctx.workgroupVars.length);
+  ctx.workgroupVarByKey.set(wgKey, emittedName);
+  ctx.workgroupVars.push(`var<workgroup> ${emittedName}: ${wgslType};`);
+  if (emittedName !== rawName) {
+    bindingRenames?.set(rawName, emittedName);
+  }
+}
+
+const WGSL_TEMPLATE_IDENTS = new Set<string>([
+  'vec2',
+  'vec3',
+  'vec4',
+  'mat2x2',
+  'mat2x3',
+  'mat2x4',
+  'mat3x2',
+  'mat3x3',
+  'mat3x4',
+  'mat4x2',
+  'mat4x3',
+  'mat4x4',
+  'array',
+  'atomic',
+  'ptr',
+  'bitcast',
+  'var',
+]);
+
+function isWgslIdentStart(ch: number): boolean {
+  return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95;
+}
+
+function isWgslIdentContinue(ch: number): boolean {
+  return isWgslIdentStart(ch) || (ch >= 48 && ch <= 57);
+}
+
+function isWgslDigit(ch: number): boolean {
+  return ch >= 48 && ch <= 57;
+}
+
+function isWgslHexDigit(ch: number): boolean {
+  return isWgslDigit(ch) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102);
+}
+
+function isWgslTemplateIdent(ident: string): boolean {
+  return WGSL_TEMPLATE_IDENTS.has(ident) || ident.startsWith('texture_');
+}
+
+function skipWsAndComments(code: string, start: number): number {
+  const len = code.length;
+  let k = start;
+  while (k < len) {
+    const ch = code[k]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      k += 1;
+    } else if (ch === '/' && k + 1 < len && code[k + 1] === '/') {
+      k += 2;
+      while (k < len && code[k] !== '\n') k += 1;
+    } else if (ch === '/' && k + 1 < len && code[k + 1] === '*') {
+      k += 2;
+      let cdepth = 1;
+      while (k < len && cdepth > 0) {
+        if (code[k] === '/' && k + 1 < len && code[k + 1] === '*') {
+          cdepth += 1;
+          k += 2;
+        } else if (code[k] === '*' && k + 1 < len && code[k + 1] === '/') {
+          cdepth -= 1;
+          k += 2;
+        } else {
+          k += 1;
+        }
+      }
+    } else {
+      break;
+    }
+  }
+  return k;
+}
+
+function scanWgslTemplateListEnd(
+  code: string,
+  ltIdx: number,
+  allowAnyFollowing: boolean
+): number {
+  const len = code.length;
+  if (ltIdx >= len || code[ltIdx] !== '<') return -1;
+  if (ltIdx + 1 < len && (code[ltIdx + 1] === '=' || code[ltIdx + 1] === '<')) return -1;
+
+  let j = ltIdx + 1;
+  let depth = 1;
+  let paren = 0;
+  let bracket = 0;
+
+  while (j < len) {
+    const ch = code[j]!;
+    if (ch === '/' && j + 1 < len && code[j + 1] === '/') {
+      j += 2;
+      while (j < len && code[j] !== '\n') j += 1;
+      continue;
+    }
+    if (ch === '/' && j + 1 < len && code[j + 1] === '*') {
+      j += 2;
+      let cdepth = 1;
+      while (j < len && cdepth > 0) {
+        if (code[j] === '/' && j + 1 < len && code[j + 1] === '*') {
+          cdepth += 1;
+          j += 2;
+        } else if (code[j] === '*' && j + 1 < len && code[j + 1] === '/') {
+          cdepth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      j += 1;
+      while (j < len && code[j] !== quote) {
+        if (code[j] === '\\' && j + 1 < len) j += 2;
+        else j += 1;
+      }
+      if (j < len) j += 1;
+      continue;
+    }
+    if (ch === '(') {
+      paren += 1;
+      j += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (paren === 0) return -1;
+      paren -= 1;
+      j += 1;
+      continue;
+    }
+    if (ch === '[') {
+      bracket += 1;
+      j += 1;
+      continue;
+    }
+    if (ch === ']') {
+      if (bracket === 0) return -1;
+      bracket -= 1;
+      j += 1;
+      continue;
+    }
+    if (paren === 0 && bracket === 0) {
+      if (ch === ';' || ch === '{' || ch === '}' || ch === ':' || ch === '=') {
+        return -1;
+      }
+      if (ch === '!' && j + 1 < len && code[j + 1] === '=') return -1;
+      if (ch === '&' && j + 1 < len && code[j + 1] === '&') return -1;
+      if (ch === '|' && j + 1 < len && code[j + 1] === '|') return -1;
+      if (ch === '<') {
+        if (j + 1 < len && (code[j + 1] === '=' || code[j + 1] === '<')) return -1;
+        depth += 1;
+        j += 1;
+        continue;
+      }
+      if (ch === '>') {
+        depth -= 1;
+        if (depth === 0) {
+          if (allowAnyFollowing) return j;
+          const k = skipWsAndComments(code, j + 1);
+          if (k >= len) return j;
+          const next = code[k]!;
+          if (
+            next === '(' ||
+            next === ')' ||
+            next === ',' ||
+            next === ';' ||
+            next === '=' ||
+            next === '{' ||
+            next === '}' ||
+            next === '>' ||
+            next === ']'
+          ) {
+            return j;
+          }
+          return -1;
+        }
+        j += 1;
+        continue;
+      }
+    }
+    j += 1;
+  }
+  return -1;
+}
+
+function rewriteWgslIdentifiers(
+  code: string,
+  renames: ReadonlyMap<string, string>,
+  initialShadowed?: ReadonlySet<string>
+): string {
   if (renames.size === 0) return code;
+
+  const scopes: Array<Set<string>> = [new Set<string>(initialShadowed)];
+  const isShadowed = (name: string): boolean => {
+    for (let s = scopes.length - 1; s >= 0; s -= 1) {
+      if (scopes[s]!.has(name)) return true;
+    }
+    return false;
+  };
+
   let out = '';
   let i = 0;
   const len = code.length;
+
+  let prevWasDot = false;
+  let lastTokenKind: 'other' | 'ident' | 'var_kw' = 'other';
+  let lastIdent = '';
+
+  let expectDeclName = false;
+  let expectNonVarDeclName = false;
+  let pendingShadow: string | null = null;
+  let inType = false;
+  let inAliasType = false;
+  let templateDepth = 0;
+
+  let afterForKeyword = false;
+  let forParenDepth = 0;
+  let forBodyPending = false;
+
+  let afterFnName = false;
+  let inFnParams = false;
+  let fnParamParenDepth = 0;
+  let fnParamsPending: string[] = [];
+  let expectFnParamName = false;
+
   while (i < len) {
-    const ch = code.charCodeAt(i);
-    const isIdentStart = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95;
-    if (isIdentStart) {
+    const ch = code[i]!;
+    const cc = code.charCodeAt(i);
+
+    // Line comments
+    if (ch === '/' && i + 1 < len && code[i + 1] === '/') {
       const start = i;
-      i += 1;
-      while (i < len) {
-        const c = code.charCodeAt(i);
-        if (
-          (c >= 65 && c <= 90) ||
-          (c >= 97 && c <= 122) ||
-          (c >= 48 && c <= 57) ||
-          c === 95
-        ) {
-          i += 1;
+      i += 2;
+      while (i < len && code[i] !== '\n') i += 1;
+      out += code.slice(start, i);
+      continue;
+    }
+
+    // Nested block comments
+    if (ch === '/' && i + 1 < len && code[i + 1] === '*') {
+      const start = i;
+      i += 2;
+      let cdepth = 1;
+      while (i < len && cdepth > 0) {
+        if (code[i] === '/' && i + 1 < len && code[i + 1] === '*') {
+          cdepth += 1;
+          i += 2;
+        } else if (code[i] === '*' && i + 1 < len && code[i + 1] === '/') {
+          cdepth -= 1;
+          i += 2;
         } else {
-          break;
+          i += 1;
         }
       }
+      out += code.slice(start, i);
+      continue;
+    }
+
+    // String literals
+    if (ch === '"' || ch === "'") {
+      const start = i;
+      const quote = ch;
+      i += 1;
+      while (i < len && code[i] !== quote) {
+        if (code[i] === '\\' && i + 1 < len) i += 2;
+        else i += 1;
+      }
+      if (i < len) i += 1;
+      out += code.slice(start, i);
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      continue;
+    }
+
+    // Whitespace preserves token-adjacency state
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Attributes `@name` or `@name(...)`
+    if (ch === '@') {
+      const start = i;
+      i += 1;
+      while (i < len && (code[i] === ' ' || code[i] === '\t')) i += 1;
+      if (i < len && isWgslIdentStart(code.charCodeAt(i))) {
+        i += 1;
+        while (i < len && isWgslIdentContinue(code.charCodeAt(i))) i += 1;
+      }
+      let k = i;
+      while (k < len && (code[k] === ' ' || code[k] === '\t')) k += 1;
+      if (k < len && code[k] === '(') {
+        i = k + 1;
+        let pdepth = 1;
+        while (i < len && pdepth > 0) {
+          if (code[i] === '/' && i + 1 < len && code[i + 1] === '/') {
+            i += 2;
+            while (i < len && code[i] !== '\n') i += 1;
+          } else if (code[i] === '/' && i + 1 < len && code[i + 1] === '*') {
+            i += 2;
+            let cdepth = 1;
+            while (i < len && cdepth > 0) {
+              if (code[i] === '/' && i + 1 < len && code[i + 1] === '*') {
+                cdepth += 1;
+                i += 2;
+              } else if (code[i] === '*' && i + 1 < len && code[i + 1] === '/') {
+                cdepth -= 1;
+                i += 2;
+              } else {
+                i += 1;
+              }
+            }
+          } else if (code[i] === '"' || code[i] === "'") {
+            const q = code[i]!;
+            i += 1;
+            while (i < len && code[i] !== q) {
+              if (code[i] === '\\' && i + 1 < len) i += 2;
+              else i += 1;
+            }
+            if (i < len) i += 1;
+          } else if (code[i] === '(') {
+            pdepth += 1;
+            i += 1;
+          } else if (code[i] === ')') {
+            pdepth -= 1;
+            i += 1;
+          } else {
+            i += 1;
+          }
+        }
+      }
+      out += code.slice(start, i);
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      continue;
+    }
+
+    // Numeric literals (prevent rewriting suffixes such as `0u`, `1.0h`, `0x1fu`)
+    if (isWgslDigit(cc) || (ch === '.' && i + 1 < len && isWgslDigit(code.charCodeAt(i + 1)))) {
+      const start = i;
+      if (ch === '0' && i + 1 < len && (code[i + 1] === 'x' || code[i + 1] === 'X')) {
+        i += 2;
+        while (i < len && isWgslHexDigit(code.charCodeAt(i))) i += 1;
+      } else {
+        while (i < len && isWgslDigit(code.charCodeAt(i))) i += 1;
+        if (i < len && code[i] === '.') {
+          i += 1;
+          while (i < len && isWgslDigit(code.charCodeAt(i))) i += 1;
+        }
+        if (i < len && (code[i] === 'e' || code[i] === 'E')) {
+          i += 1;
+          if (i < len && (code[i] === '+' || code[i] === '-')) i += 1;
+          while (i < len && isWgslDigit(code.charCodeAt(i))) i += 1;
+        }
+      }
+      while (i < len && isWgslIdentContinue(code.charCodeAt(i))) i += 1;
+      out += code.slice(start, i);
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      afterForKeyword = false;
+      afterFnName = false;
+      continue;
+    }
+
+    // Identifiers and keywords
+    if (isWgslIdentStart(cc)) {
+      const start = i;
+      i += 1;
+      while (i < len && isWgslIdentContinue(code.charCodeAt(i))) i += 1;
       const ident = code.slice(start, i);
-      const replacement = renames.get(ident);
-      if (replacement !== undefined) {
-        let p = start - 1;
-        while (p >= 0 && (code[p] === ' ' || code[p] === '\t')) p -= 1;
-        const prev = p >= 0 ? code[p] : '';
-        if (prev !== '.' && prev !== '@') {
-          out += replacement;
+      const wasDot = prevWasDot;
+      prevWasDot = false;
+
+      if (wasDot) {
+        out += ident;
+        lastTokenKind = 'ident';
+        lastIdent = ident;
+        continue;
+      }
+
+      if (templateDepth > 0) {
+        out += ident;
+        lastTokenKind = 'ident';
+        lastIdent = ident;
+        continue;
+      }
+
+      if (expectDeclName) {
+        out += ident;
+        expectDeclName = false;
+        pendingShadow = ident;
+        lastTokenKind = 'ident';
+        lastIdent = ident;
+        continue;
+      }
+
+      if (expectNonVarDeclName) {
+        out += ident;
+        expectNonVarDeclName = false;
+        lastTokenKind = 'ident';
+        lastIdent = ident;
+        continue;
+      }
+
+      if (inFnParams && fnParamParenDepth === 1 && expectFnParamName) {
+        out += ident;
+        fnParamsPending.push(ident);
+        expectFnParamName = false;
+        lastTokenKind = 'ident';
+        lastIdent = ident;
+        continue;
+      }
+
+      if (!inType && !inAliasType) {
+        if (ident === 'var') {
+          out += ident;
+          expectDeclName = true;
+          lastTokenKind = 'var_kw';
+          lastIdent = ident;
+          continue;
+        }
+        if (ident === 'let' || ident === 'const' || ident === 'override') {
+          out += ident;
+          expectDeclName = true;
+          lastTokenKind = 'other';
+          lastIdent = ident;
+          continue;
+        }
+        if (ident === 'struct') {
+          out += ident;
+          expectNonVarDeclName = true;
+          lastTokenKind = 'other';
+          lastIdent = ident;
+          continue;
+        }
+        if (ident === 'alias') {
+          out += ident;
+          expectNonVarDeclName = true;
+          inAliasType = true;
+          lastTokenKind = 'other';
+          lastIdent = ident;
+          continue;
+        }
+        if (ident === 'fn') {
+          out += ident;
+          expectNonVarDeclName = true;
+          afterFnName = true;
+          lastTokenKind = 'other';
+          lastIdent = ident;
+          continue;
+        }
+        if (ident === 'for') {
+          out += ident;
+          afterForKeyword = true;
+          lastTokenKind = 'other';
+          lastIdent = ident;
           continue;
         }
       }
-      out += ident;
-    } else {
-      out += code[i]!;
-      i += 1;
+
+      if (inType || inAliasType) {
+        out += ident;
+        lastTokenKind = 'ident';
+        lastIdent = ident;
+        continue;
+      }
+
+      let k = i;
+      while (k < len && (code[k] === ' ' || code[k] === '\t')) k += 1;
+      const followedByParen = k < len && code[k] === '(';
+      const followedByTemplate =
+        k < len &&
+        code[k] === '<' &&
+        isWgslTemplateIdent(ident) &&
+        scanWgslTemplateListEnd(code, k, false) >= 0;
+
+      const replacement = renames.get(ident);
+      if (
+        replacement !== undefined &&
+        !followedByParen &&
+        !followedByTemplate &&
+        !isShadowed(ident)
+      ) {
+        out += replacement;
+      } else {
+        out += ident;
+      }
+      lastTokenKind = 'ident';
+      lastIdent = ident;
+      continue;
     }
+
+    // Arrow `->` starts return type position
+    if (ch === '-' && i + 1 < len && code[i + 1] === '>') {
+      out += '->';
+      i += 2;
+      inType = true;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      continue;
+    }
+
+    if (ch === '.') {
+      out += '.';
+      i += 1;
+      prevWasDot = true;
+      lastTokenKind = 'other';
+      continue;
+    }
+
+    if (ch === ':') {
+      out += ':';
+      i += 1;
+      if (templateDepth === 0) inType = true;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      continue;
+    }
+
+    if (ch === '=') {
+      out += '=';
+      i += 1;
+      if (templateDepth === 0 && !inAliasType) inType = false;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      continue;
+    }
+
+    if (ch === ';') {
+      out += ';';
+      i += 1;
+      inType = false;
+      inAliasType = false;
+      expectDeclName = false;
+      expectNonVarDeclName = false;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      if (pendingShadow !== null) {
+        scopes[scopes.length - 1]!.add(pendingShadow);
+        pendingShadow = null;
+      }
+      if (forBodyPending) {
+        forBodyPending = false;
+        if (scopes.length > 1) scopes.pop();
+      }
+      continue;
+    }
+
+    if (ch === ',') {
+      out += ',';
+      i += 1;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      if (templateDepth === 0) {
+        inType = false;
+        if (inFnParams && fnParamParenDepth === 1) {
+          expectFnParamName = true;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '<') {
+      if (templateDepth > 0) {
+        if (!(i + 1 < len && (code[i + 1] === '=' || code[i + 1] === '<'))) {
+          templateDepth += 1;
+        }
+      } else if (lastTokenKind === 'var_kw' && scanWgslTemplateListEnd(code, i, true) >= 0) {
+        templateDepth = 1;
+      } else if (
+        (inType || inAliasType) &&
+        lastTokenKind === 'ident' &&
+        scanWgslTemplateListEnd(code, i, true) >= 0
+      ) {
+        templateDepth = 1;
+      } else if (
+        lastTokenKind === 'ident' &&
+        isWgslTemplateIdent(lastIdent) &&
+        scanWgslTemplateListEnd(code, i, false) >= 0
+      ) {
+        templateDepth = 1;
+      }
+      out += '<';
+      i += 1;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      continue;
+    }
+
+    if (ch === '>') {
+      if (templateDepth > 0) templateDepth -= 1;
+      out += '>';
+      i += 1;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      continue;
+    }
+
+    if (ch === '(') {
+      out += '(';
+      i += 1;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      if (afterForKeyword) {
+        afterForKeyword = false;
+        scopes.push(new Set<string>());
+        forParenDepth = 1;
+      } else if (forParenDepth > 0) {
+        forParenDepth += 1;
+      } else if (afterFnName) {
+        afterFnName = false;
+        inFnParams = true;
+        fnParamParenDepth = 1;
+        expectFnParamName = true;
+        fnParamsPending = [];
+      } else if (inFnParams) {
+        fnParamParenDepth += 1;
+      }
+      continue;
+    }
+
+    if (ch === ')') {
+      out += ')';
+      i += 1;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      if (templateDepth === 0) inType = false;
+      if (forParenDepth > 0) {
+        forParenDepth -= 1;
+        if (forParenDepth === 0) {
+          if (pendingShadow !== null) {
+            scopes[scopes.length - 1]!.add(pendingShadow);
+            pendingShadow = null;
+          }
+          forBodyPending = true;
+        }
+      } else if (inFnParams) {
+        fnParamParenDepth -= 1;
+        if (fnParamParenDepth === 0) {
+          inFnParams = false;
+          expectFnParamName = false;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '{') {
+      out += '{';
+      i += 1;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      inType = false;
+      inAliasType = false;
+      expectDeclName = false;
+      expectNonVarDeclName = false;
+      afterForKeyword = false;
+      afterFnName = false;
+      if (forBodyPending) {
+        forBodyPending = false;
+      } else {
+        const nextScope = new Set<string>();
+        for (const p of fnParamsPending) nextScope.add(p);
+        fnParamsPending = [];
+        scopes.push(nextScope);
+      }
+      continue;
+    }
+
+    if (ch === '}') {
+      out += '}';
+      i += 1;
+      prevWasDot = false;
+      lastTokenKind = 'other';
+      inType = false;
+      pendingShadow = null;
+      if (scopes.length > 1) scopes.pop();
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+    prevWasDot = false;
+    lastTokenKind = 'other';
   }
+
   return out;
 }
 
@@ -2111,12 +2779,16 @@ function lowerStmt(
         // `constexpr sampler s(...)` inside function -> hoist to module-scope sampler binding
         if (effType.baseName === 'sampler') {
           let bindIdx = 32 + ctx.autoSamplerCounter;
-          while (ctx.seenBindings.has(`${groupIdx}:${bindIdx}`)) {
+          while (
+            ctx.seenBindings.has(`${groupIdx}:${bindIdx}`) ||
+            ctx.occupiedBindingSlots.has(`${groupIdx}:${bindIdx}`)
+          ) {
             ctx.autoSamplerCounter += 1;
             bindIdx = 32 + ctx.autoSamplerCounter;
           }
           const key = `${groupIdx}:${bindIdx}`;
           ctx.seenBindings.add(key);
+          ctx.occupiedBindingSlots.add(key);
           ctx.autoSamplerCounter += 1;
           const emittedName = allocModuleBindingName(ctx, decl.name, groupIdx, bindIdx);
           ctx.bindingVarByKey.set(key, emittedName);
@@ -2130,11 +2802,7 @@ function lowerStmt(
         // `threadgroup T tile[N];` -> hoist to module-scope `var<workgroup>`
         if (effType.addressSpace === 'threadgroup') {
           ctx.usesThreadgroupMemory = true;
-          if (!ctx.seenWorkgroupVars.has(decl.name)) {
-            ctx.seenWorkgroupVars.add(decl.name);
-            ctx.usedModuleNames.add(decl.name);
-            ctx.workgroupVars.push(`var<workgroup> ${decl.name}: ${wgslType};`);
-          }
+          allocWorkgroupVar(ctx, decl.name, wgslType, groupIdx, bindingRenames);
           continue;
         }
 
@@ -2270,16 +2938,35 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
     }
   }
 
+  const occupiedBindingSlots = new Set<string>();
+  for (const decl of ast.declarations) {
+    if (decl.kind !== 'function' || decl.stage === 'helper') continue;
+    const g = decl.stage === 'fragment' ? 1 : 0;
+    for (const p of decl.params) {
+      const bufAttr = p.attrs.find((a) => a.name === 'buffer');
+      const texAttr = p.attrs.find((a) => a.name === 'texture');
+      const smpAttr = p.attrs.find((a) => a.name === 'sampler');
+      if (bufAttr) {
+        occupiedBindingSlots.add(`${g}:${Number.parseInt(bufAttr.args[0] ?? '0', 10) || 0}`);
+      } else if (texAttr) {
+        occupiedBindingSlots.add(`${g}:${16 + (Number.parseInt(texAttr.args[0] ?? '0', 10) || 0)}`);
+      } else if (smpAttr) {
+        occupiedBindingSlots.add(`${g}:${32 + (Number.parseInt(smpAttr.args[0] ?? '0', 10) || 0)}`);
+      }
+    }
+  }
+
   const ctx: LowerContext = {
     structNames,
     interstageStructNames,
     userLocationMap: new Map<string, number>(),
     bindings: [],
     seenBindings: new Set<string>(),
+    occupiedBindingSlots,
     bindingVarByKey: new Map<string, string>(),
     usedModuleNames,
     workgroupVars: [],
-    seenWorkgroupVars: new Set<string>(),
+    workgroupVarByKey: new Map<string, string>(),
     usesDualSourceBlending: false,
     usesAtomics: false,
     usesThreadgroupMemory: false,
@@ -2343,6 +3030,7 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
     }
 
     const wgslParams: string[] = [];
+    const paramNames = new Set<string>();
     for (const p of decl.params) {
       const wgslType = mapMslTypeNode(p.type);
       if (wgslType.includes('f16')) ctx.usesHalfPrecision = true;
@@ -2417,16 +3105,13 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
         }
       } else if (decl.stage !== 'helper' && (tgAttr || p.type.addressSpace === 'threadgroup')) {
         ctx.usesThreadgroupMemory = true;
-        if (!ctx.seenWorkgroupVars.has(p.name)) {
-          ctx.seenWorkgroupVars.add(p.name);
-          ctx.usedModuleNames.add(p.name);
-          const wgType = indexedNames.has(p.name) && !wgslType.startsWith('array<')
-            ? `array<${wgslType}, 256>`
-            : wgslType;
-          ctx.workgroupVars.push(`var<workgroup> ${p.name}: ${wgType};`);
-        }
+        const wgType = indexedNames.has(p.name) && !wgslType.startsWith('array<')
+          ? `array<${wgslType}, 256>`
+          : wgslType;
+        allocWorkgroupVar(ctx, p.name, wgType, groupIdx, bindingRenames);
       } else {
         const attrStr = lowerParamAttr(p.attrs, ctx, paramUsedLocations);
+        paramNames.add(p.name);
         wgslParams.push(`${attrStr ? `${attrStr} ` : ''}${p.name}: ${wgslType}`);
       }
     }
@@ -2434,14 +3119,15 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
     const retType = mapMslTypeNode(decl.returnType);
     if (retType.includes('f16')) ctx.usesHalfPrecision = true;
     const rawBodyLines = lowerStmt(decl.body, ctx, '  ', groupIdx, bindingRenames);
-    const bodyLines =
+    const rawBodyText = rawBodyLines.join('\n');
+    const bodyText =
       bindingRenames.size > 0
-        ? rawBodyLines.map((line) => rewriteWgslIdentifiers(line, bindingRenames))
-        : rawBodyLines;
+        ? rewriteWgslIdentifiers(rawBodyText, bindingRenames, paramNames)
+        : rawBodyText;
 
     if (decl.stage === 'helper') {
       const retSig = retType ? ` -> ${retType}` : '';
-      helperBlocks.push(`fn ${decl.name}(${wgslParams.join(', ')})${retSig} {\n${bodyLines.join('\n')}\n}`);
+      helperBlocks.push(`fn ${decl.name}(${wgslParams.join(', ')})${retSig} {\n${bodyText}\n}`);
     } else {
       let stageAttr = `@${decl.stage}`;
       if (decl.stage === 'compute') {
@@ -2468,7 +3154,7 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
       entryPoints.push(decl.name);
       stageKinds.push(decl.stage);
       entryBlocks.push(
-        `${stageAttr}\nfn ${decl.name}(${wgslParams.join(', ')})${retSig} {\n${bodyLines.join('\n')}\n}`
+        `${stageAttr}\nfn ${decl.name}(${wgslParams.join(', ')})${retSig} {\n${bodyText}\n}`
       );
     }
   }

@@ -586,7 +586,6 @@ export const DEFAULT_TURBO_EXPO_BINDINGS: readonly TurboExpoModuleBinding[] = [
       'deleteDatabaseAsync',
       'SQLiteProvider',
       'useSQLiteContext',
-      'resetSQLiteDatabases',
     ],
     defaultExport: 'ExpoSQLite',
     matchSubpaths: true,

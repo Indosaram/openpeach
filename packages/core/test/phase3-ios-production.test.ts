@@ -10,6 +10,7 @@ import {
   compileMslToWgsl,
   computeLayout,
   encode3DRgbaToPng,
+  getCanvasKit,
   instantiateSwiftWasmApp,
   liftXcframeworkArm64ToWasm,
   parseInterfaceBuilderXml,
@@ -365,6 +366,11 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
         } else if (fnIndex === 3) {
           seenHandleArgs.push(reader.integer(), reader.integer());
           writer.integer(0);
+        } else if (fnIndex === 4) {
+          // kv_delete(dbHandle, keyStr): 1 handle + 1 text
+          seenHandleArgs.push(reader.integer());
+          reader.data();
+          writer.integer(0);
         } else {
           seenHandleArgs.push(reader.integer());
           writer.integer(0);
@@ -388,6 +394,16 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
             ],
             result: { kind: 'void' },
           },
+          {
+            name: 'kv_delete',
+            params: [
+              { kind: 'handle', type: 'Db' },
+              { kind: 'text' },
+            ],
+            result: { kind: 'void' },
+          },
+          { name: 'item_unref', params: [{ kind: 'handle', type: 'Obj' }], result: { kind: 'void' } },
+          { name: 'db_close', params: [{ kind: 'handle', type: 'Db' }], result: { kind: 'void' } },
         ],
         callbacks: [],
         records: [],
@@ -427,15 +443,31 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
     expect(freed.length).toBe(0);
     expect(imports.obj_ping!(handles[0]!)).toBe(1);
 
-    // Single-handle destructor frees its handle immediately
-    imports.obj_destroy!(handles[5]!);
+    // M5: Multi-argument container API (`kv_delete(dbHandle, keyStr)`) and `item_unref(handle)` MUST NOT release the live handle
+    const keyPtr = 64;
+    new Uint8Array(memory.buffer, keyPtr, 4).set([107, 101, 121, 0]);
+    imports.kv_delete!(handles[0]!, keyPtr);
+    expect(getCModuleAppHandleCount(imports)).toBe(6);
+    expect(freed.length).toBe(0);
+    imports.item_unref!(handles[0]!);
+    expect(getCModuleAppHandleCount(imports)).toBe(6);
+    expect(freed.length).toBe(0);
+    expect(imports.obj_ping!(handles[0]!)).toBe(1);
+
+    // Single-argument destructor `db_close(dbHandle)` DOES release its handle immediately
+    imports.db_close!(handles[3]!);
     expect(getCModuleAppHandleCount(imports)).toBe(5);
     expect(freed.length).toBe(1);
 
+    // Single-handle destructor frees its handle immediately
+    imports.obj_destroy!(handles[5]!);
+    expect(getCModuleAppHandleCount(imports)).toBe(4);
+    expect(freed.length).toBe(2);
+
     // Manual release + releaseAll
     expect(releaseCModuleAppHandle(imports, handles[4]!)).toBe(true);
-    expect(getCModuleAppHandleCount(imports)).toBe(4);
-    expect(releaseAllCModuleHandles(imports)).toBe(4);
+    expect(getCModuleAppHandleCount(imports)).toBe(3);
+    expect(releaseAllCModuleHandles(imports)).toBe(3);
     expect(getCModuleAppHandleCount(imports)).toBe(0);
     expect(allocated.size).toBe(0);
 
@@ -689,12 +721,117 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
     }
     expect(redPinPixels).toBeGreaterThan(10);
 
-    // 4. Verify compositor-worker.js includes RTL/locale & 3D rasterizer wiring and has valid JS syntax
+    // 4. Verify compositor-worker.js includes RTL/locale & 3D rasterizer wiring, valid JS syntax,
+    //    and M4 RTL dirty-rect & worldBounds coordinate-space parity (including under ancestor scale + partial repaint).
     const workerPath = path.resolve(import.meta.dir, '../../web/public/compositor-worker.js');
     const workerSource = fs.readFileSync(workerPath, 'utf8');
     expect(workerSource).toContain('TextDirection.RTL');
     expect(workerSource).toContain('rasterize3DDescriptorWorker');
-    expect(() => new Function(workerSource)).not.toThrow();
+    const ck = await getCanvasKit();
+    const mockSelf: Record<string, unknown> = {
+      location: { href: 'http://127.0.0.1/compositor-worker.js' },
+      postMessage() {},
+    };
+    new Function('self', 'performance', workerSource)(mockSelf, { now: () => 1000 });
+    const internals = mockSelf.__OPENPEACH_COMPOSITOR_INTERNALS__ as {
+      initForTest: (opts: unknown) => void;
+      renderSceneForTest: (scene: unknown) => { pngBytes?: Uint8Array | null } | null;
+      getSkiaLifecycleStats: () => { lastDirtyRect: { x: number; y: number; width: number; height: number } | null; lastDirtyRectClipped: boolean };
+      collectSceneLayerRecords: (
+        root: unknown,
+        viewport: { x: number; y: number; width: number; height: number },
+        dt: number,
+        prevRoot: unknown
+      ) => {
+        root: unknown;
+        previous: Map<string, { worldBounds: { x: number; y: number; width: number; height: number } | null }> | null;
+        current: Map<string, { worldBounds: { x: number; y: number; width: number; height: number } | null }>;
+        glassLayers: unknown[];
+      };
+      computeDirtyUnionForFrame: (
+        prev: Map<string, unknown> | null,
+        curr: Map<string, unknown>,
+        glass: unknown[],
+        extra: unknown[],
+        viewport: { x: number; y: number; width: number; height: number }
+      ) => { dirtyUnion: { x: number; y: number; width: number; height: number } | null; isEmpty: boolean };
+    };
+    let capturedSurface: ReturnType<typeof ck.MakeSurface> | null = null;
+    internals.initForTest({
+      ck: {
+        ...ck,
+        MakeWebGLCanvasSurface: () => {
+          capturedSurface = ck.MakeSurface(200, 80);
+          return capturedSurface;
+        },
+      },
+      targetCanvas: { width: 200, height: 80, addEventListener() {}, removeEventListener() {} },
+      width: 200,
+      height: 80,
+      devicePixelRatio: 1,
+    });
+    const makeWorkerRtlScene = (redColor: string, scale = 1) => ({
+      testID: 'row',
+      type: 'View',
+      modelRect: { x: 0, y: 0, width: 200, height: 80 },
+      presentationRect: { x: 0, y: 0, width: 200, height: 80 },
+      presentationTransform: scale === 1 ? undefined : { scale, anchorX: 0, anchorY: 0 },
+      style: { flexDirection: 'row', layoutDirection: 'rtl', backgroundColor: '#FFFFFF' },
+      children: [
+        {
+          testID: 'red',
+          type: 'View',
+          modelRect: { x: 0, y: 0, width: 80, height: 80 },
+          presentationRect: { x: 0, y: 0, width: 80, height: 80 },
+          style: { backgroundColor: redColor },
+          children: [],
+        },
+        {
+          testID: 'blue',
+          type: 'View',
+          modelRect: { x: 80, y: 0, width: 80, height: 80 },
+          presentationRect: { x: 80, y: 0, width: 80, height: 80 },
+          style: { backgroundColor: '#0000FF' },
+          children: [],
+        },
+      ],
+    });
+    // Frame 1 (cold render) -> Frame 2 (mutate only 'red' -> '#00FF00'): partial repaint must clip strictly to mirrored x=120..200 and actually paint green there!
+    internals.renderSceneForTest(makeWorkerRtlScene('#FF0000', 1));
+    internals.renderSceneForTest(makeWorkerRtlScene('#00FF00', 1));
+    const stats = internals.getSkiaLifecycleStats();
+    expect(stats.lastDirtyRectClipped).toBe(true);
+    expect(stats.lastDirtyRect).toEqual({ x: 120, y: 0, width: 80, height: 80 });
+    const imgInfo = { width: 200, height: 80, colorType: ck.ColorType.RGBA_8888, alphaType: ck.AlphaType.Unpremul, colorSpace: ck.ColorSpace.SRGB };
+    const snap = capturedSurface!.makeImageSnapshot();
+    const workerPixels = snap.readPixels(0, 0, imgInfo) as Uint8Array;
+    snap.delete();
+    const workerRight = sampleRgb(workerPixels, 200, 160, 40);
+    const workerMid = sampleRgb(workerPixels, 200, 80, 40);
+    const workerLeft = sampleRgb(workerPixels, 200, 20, 40);
+    // Right mirrored slot [120..200] was repainted green
+    expect(workerRight[1]).toBeGreaterThan(200);
+    expect(workerRight[0]).toBeLessThan(30);
+    // Middle mirrored slot [40..120] remained blue
+    expect(workerMid[2]).toBeGreaterThan(200);
+    expect(workerMid[0]).toBeLessThan(30);
+    // Left gap [0..40] remained white
+    expect(workerLeft[0]).toBeGreaterThan(200);
+    expect(workerLeft[1]).toBeGreaterThan(200);
+    expect(workerLeft[2]).toBeGreaterThan(200);
+
+    const vp = { x: 0, y: 0, width: 200, height: 80 };
+    const f1 = internals.collectSceneLayerRecords(makeWorkerRtlScene('#FF0000', 1), vp, 0, null);
+    expect(f1.current.get('id:red')?.worldBounds).toEqual({ x: 120, y: 0, width: 80, height: 80 });
+    expect(f1.current.get('id:blue')?.worldBounds).toEqual({ x: 40, y: 0, width: 80, height: 80 });
+    const f2 = internals.collectSceneLayerRecords(makeWorkerRtlScene('#00FF00', 1), vp, 0, f1.root);
+    const dirty = internals.computeDirtyUnionForFrame(f2.previous, f2.current, f2.glassLayers, [], vp);
+    expect(dirty.isEmpty).toBe(false);
+    expect(dirty.dirtyUnion).toEqual({ x: 120, y: 0, width: 80, height: 80 });
+    // Under ancestor scale=0.5 around (0,0), mirrored worldBounds scale accurately to x=60..100
+    const fScaled = internals.collectSceneLayerRecords(makeWorkerRtlScene('#FF0000', 0.5), vp, 0, null);
+    expect(fScaled.current.get('id:red')?.worldBounds).toEqual({ x: 60, y: 0, width: 40, height: 40 });
+    expect(fScaled.current.get('id:blue')?.worldBounds).toEqual({ x: 20, y: 0, width: 40, height: 40 });
   });
 
   test('ObjCRuntime C hardening: __block heap copy, resolveInstanceMethod:, forwardingTargetForSelector:, and KVO execute cleanly', () => {
@@ -748,6 +885,8 @@ struct test_weak_block {
 };
 
 static int g_block_dispose_count = 0;
+static id g_weak_to_disposing_block = nil;
+static int g_weak_was_zero_in_dispose = 0;
 static void test_weak_block_copy(void *dst, const void *src) {
     struct test_weak_block *d = (struct test_weak_block *)dst;
     const struct test_weak_block *s = (const struct test_weak_block *)src;
@@ -756,6 +895,9 @@ static void test_weak_block_copy(void *dst, const void *src) {
 static void test_weak_block_dispose(const void *src) {
     (void)src;
     g_block_dispose_count++;
+    if (g_weak_to_disposing_block == nil && objc_loadWeakRetained(&g_weak_to_disposing_block) == nil) {
+        g_weak_was_zero_in_dispose = 1;
+    }
 }
 
 static struct test_block_full_desc g_weak_block_desc = {
@@ -845,6 +987,8 @@ static void test_kvo_cb(id observer, id object, const char *keypath, id old_val,
 }
 
 static int g_objc_kvo_calls = 0;
+static id g_objc_kvo_saved_keypath = nil;
+static id g_objc_kvo_copied_keypath = nil;
 static char g_objc_kvo_keybuf[64] = {0};
 static void objc_kvo_observe_imp(id self, SEL _cmd, id keyPath, id object, id change, void *ctx) {
     (void)self; (void)_cmd; (void)object; (void)change; (void)ctx;
@@ -854,6 +998,8 @@ static void objc_kvo_observe_imp(id self, SEL _cmd, id keyPath, id object, id ch
     assert(len < sizeof(g_objc_kvo_keybuf));
     memcpy(g_objc_kvo_keybuf, utf8, len);
     g_objc_kvo_keybuf[len] = '\\0';
+    objc_storeStrong(&g_objc_kvo_saved_keypath, keyPath);
+    g_objc_kvo_copied_keypath = op_objc_send_id(keyPath, sel_registerName("copy"));
     g_objc_kvo_calls++;
 }
 
@@ -903,21 +1049,43 @@ int main(void) {
     _Block_object_dispose(byrefSlot, 3 | 128);
     assert(g_dealloc_count == 0);
 
-    /* Stack block copied via objc_retain, retained again, released twice -> weak slot unregistered before free */
+    /* B1: objc_retain(stackBlock) returns stackBlock unchanged (no relocation / no leak),
+       while objc_setAssociatedObject(..., OBJC_ASSOCIATION_COPY) and objc_retainBlock promote stack blocks to heap.
+       m1: inside d2->dispose during _Block_release, a __weak reference to the releasing block is ALREADY nil! */
     struct test_weak_block stack_blk;
     memset(&stack_blk, 0, sizeof(stack_blk));
     stack_blk.isa = _NSConcreteStackBlock;
     stack_blk.flags = (1 << 25);
     stack_blk.descriptor = &g_weak_block_desc.d1;
     stack_blk.weak_captured = trackedTarget;
-    id heap_blk = objc_retain((id)&stack_blk);
+
+    assert(objc_retain((id)&stack_blk) == (id)&stack_blk);
+    objc_release((id)&stack_blk);
+    assert(g_block_dispose_count == 0);
+
+    static const char kAssocBlockKey = 0;
+    objc_setAssociatedObject(trackedTarget, &kAssocBlockKey, (id)&stack_blk, OBJC_ASSOCIATION_COPY);
+    id assoc_blk = objc_getAssociatedObject(trackedTarget, &kAssocBlockKey);
+    assert(assoc_blk != nil);
+    assert(assoc_blk != (id)&stack_blk);
+    assert(assoc_blk->isa == (Class)_NSConcreteMallocBlock);
+    objc_setAssociatedObject(trackedTarget, &kAssocBlockKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    assert(g_block_dispose_count == 1);
+
+    id heap_blk = objc_retainBlock((id)&stack_blk);
     assert(heap_blk != (id)&stack_blk);
     assert(heap_blk->isa == (Class)_NSConcreteMallocBlock);
     assert(objc_retain(heap_blk) == heap_blk);
-    objc_release(heap_blk);
-    assert(g_block_dispose_count == 0);
+    objc_initWeak(&g_weak_to_disposing_block, heap_blk);
+    assert(g_weak_to_disposing_block == heap_blk);
+    g_weak_was_zero_in_dispose = 0;
     objc_release(heap_blk);
     assert(g_block_dispose_count == 1);
+    assert(g_weak_to_disposing_block == heap_blk);
+    objc_release(heap_blk);
+    assert(g_block_dispose_count == 2);
+    assert(g_weak_was_zero_in_dispose == 1);
+    assert(g_weak_to_disposing_block == nil);
     /* Disposing trackedTarget now must NOT write into freed heap_blk memory! */
     objc_release(trackedTarget);
     assert(g_dealloc_count == 1);
@@ -957,14 +1125,30 @@ int main(void) {
     op_objc_notify_keypath(dynObj, "score", nil, g_forward_target);
     assert(g_kvo_fires == 1);
 
-    /* B2: ObjC selector KVO receives valid NSConstantString keypath */
+    /* M1: ObjC selector KVO receives an immortal interned NSConstantString keypath that survives
+       return + stack buffer overwrite, AND responds to [keyPath copy] returning non-nil! */
     Class kvoObsCls = op_objc_register_swift_class("ObjCKvoObserver", NULL, 0);
     op_objc_add_method(kvoObsCls, "observeValueForKeyPath:ofObject:change:context:", "v@:@@@^v", (IMP)objc_kvo_observe_imp, false);
     id kvoObs = class_createInstance(kvoObsCls, 0);
     assert(op_objc_add_observer(dynObj, kvoObs, "health", NULL, NULL));
-    op_objc_notify_keypath(dynObj, "health", nil, g_forward_target);
+    {
+        char stack_keybuf[16];
+        strcpy(stack_keybuf, "health");
+        op_objc_notify_keypath(dynObj, stack_keybuf, nil, g_forward_target);
+        memset(stack_keybuf, 'X', sizeof(stack_keybuf) - 1);
+        stack_keybuf[sizeof(stack_keybuf) - 1] = '\\0';
+    }
     assert(g_objc_kvo_calls == 1);
     assert(strcmp(g_objc_kvo_keybuf, "health") == 0);
+    assert(g_objc_kvo_saved_keypath != nil);
+    assert(g_objc_kvo_copied_keypath != nil);
+    {
+        size_t saved_len = 0, copied_len = 0;
+        const char *saved_utf8 = op_objc_constant_string_utf8(g_objc_kvo_saved_keypath, &saved_len);
+        const char *copied_utf8 = op_objc_constant_string_utf8(g_objc_kvo_copied_keypath, &copied_len);
+        assert(saved_utf8 != NULL && saved_len == 6 && strcmp(saved_utf8, "health") == 0);
+        assert(copied_utf8 != NULL && copied_len == 6 && strcmp(copied_utf8, "health") == 0);
+    }
     assert(op_objc_remove_observer(dynObj, kvoObs, "health"));
 
     /* B2: Re-entrant observer removal skips removed observer cleanly */

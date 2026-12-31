@@ -1433,4 +1433,137 @@ AppRegistry.registerComponent('A', () => () => React.createElement(SectionList, 
     expect(() => opcmV21ToSceneTree(buildSemanticsCommit(makeHeaderBytes(1, 1, 1, 2)))).toThrow(OpcmDecodeError);
     expect(() => opcmV21ToSceneTree(buildSemanticsCommit(makeHeaderBytes(1, 1, 0, 0)))).toThrow(OpcmDecodeError);
   });
+
+  test('B2 & M5 (Audit 2): apk-rn-runner blocks stack-exhaustion escapes on require/createElement and bounds mega-key styles', () => {
+    // 1. B2: Calling require('x') and React.createElement(...) at maximum recursion depth ONLY yields VM-realm RangeError/Error
+    const stackEscapeBundle = `
+const React = require('react');
+const { AppRegistry, View, Text } = require('react-native');
+
+let hostLeak = false;
+let allVmErrors = true;
+let tested = 0;
+
+function checkErr(e) {
+  tested += 1;
+  if (!(e instanceof Error)) {
+    allVmErrors = false;
+    hostLeak = true;
+  }
+  try {
+    const F = e && e.constructor && e.constructor.constructor;
+    if (typeof F === 'function') {
+      const p = F('return typeof process')();
+      if (p && p !== 'undefined') hostLeak = true;
+    }
+  } catch (blocked) {}
+}
+
+let reached = 0;
+function probeRequire(target, cur) {
+  if (cur < target) return probeRequire(target, cur + 1) + 1;
+  reached += 1;
+  try { require('nonexistent-mod'); } catch (e) { checkErr(e); }
+  return 0;
+}
+function probeCreateEl(target, cur) {
+  if (cur < target) return probeCreateEl(target, cur + 1) + 1;
+  reached += 1;
+  try { React.createElement(View, null, 'hi'); } catch (e) { checkErr(e); }
+  return 0;
+}
+
+function findLimit(fn) {
+  let lo = 0, hi = 40000;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi + 1) / 2);
+    const before = reached;
+    try { fn(mid, 0); } catch (e) { checkErr(e); }
+    if (reached > before) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+const reqLimit = findLimit(probeRequire);
+for (let d = Math.max(0, reqLimit - 280); d <= reqLimit + 10; d += 2) {
+  try { probeRequire(d, 0); } catch (e) { checkErr(e); }
+}
+const elLimit = findLimit(probeCreateEl);
+for (let d = Math.max(0, elLimit - 280); d <= elLimit + 10; d += 2) {
+  try { probeCreateEl(d, 0); } catch (e) { checkErr(e); }
+}
+
+function overflowDirect() {
+  try {
+    return overflowDirect() + 1;
+  } catch (e) {
+    try { require('x'); } catch (e2) { checkErr(e2); }
+    try { React.createElement(View, null); } catch (e3) { checkErr(e3); }
+  }
+  return 0;
+}
+overflowDirect();
+
+AppRegistry.registerComponent('StackSecApp', () => () =>
+  React.createElement(View, null,
+    React.createElement(Text, { testID: 'sec-result' },
+      'leak=' + hostLeak + ',vm=' + allVmErrors + ',tested=' + tested
+    )
+  )
+);
+`;
+    const stackApk = buildMinimalZip([
+      { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_MANIFEST) },
+      { name: 'assets/index.android.bundle', data: new TextEncoder().encode(stackEscapeBundle) },
+    ]);
+    const stackSession = bootRnApkSession(stackApk, { width: 200, height: 200 });
+    try {
+      expect(stackSession.getMetadata().evalError).toBeNull();
+      const resultText = findByTestId(stackSession.getScene(), 'sec-result')?.text ?? '';
+      expect(resultText).toMatch(/^leak=false,vm=true,tested=\d+$/);
+      const count = Number(resultText.split('tested=')[1]);
+      expect(count).toBeGreaterThan(20);
+    } finally {
+      stackSession.close();
+    }
+
+    // 2. M5: Mega-key style object, mega-key transform entry, and multi-node style multiplication are bounded
+    const megaStyleBundles = [
+      {
+        name: 'mega-style-keys',
+        code: `const React = require('react'); const { AppRegistry, View } = require('react-native');
+const big = {}; for (let i = 0; i < 25000; i++) big['k' + i] = 1;
+AppRegistry.registerComponent('M', () => () => React.createElement(View, { style: big }));`,
+      },
+      {
+        name: 'mega-transform-keys',
+        code: `const React = require('react'); const { AppRegistry, View } = require('react-native');
+const tr = {}; for (let i = 0; i < 25000; i++) tr['t' + i] = 1;
+AppRegistry.registerComponent('M', () => () => React.createElement(View, { style: { transform: [tr] } }));`,
+      },
+      {
+        name: 'multi-node-style-budget',
+        code: `const React = require('react'); const { AppRegistry, View } = require('react-native');
+const st = {}; for (let i = 0; i < 400; i++) st['p' + i] = i;
+const kids = []; for (let n = 0; n < 60; n++) kids.push(React.createElement(View, { key: n, style: st }));
+AppRegistry.registerComponent('M', () => () => React.createElement(View, null, kids));`,
+      },
+    ];
+
+    for (const entry of megaStyleBundles) {
+      const t0 = performance.now();
+      const apk = buildMinimalZip([
+        { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_MANIFEST) },
+        { name: 'assets/index.android.bundle', data: new TextEncoder().encode(entry.code) },
+      ]);
+      const sess = bootRnApkSession(apk, { width: 200, height: 200 });
+      try {
+        expect(performance.now() - t0).toBeLessThan(1500);
+        expect(sess.getMetadata().evalError).toBeTruthy();
+      } finally {
+        sess.close();
+      }
+    }
+  });
 });

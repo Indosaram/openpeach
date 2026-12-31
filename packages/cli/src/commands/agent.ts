@@ -546,6 +546,7 @@ function wrapLiveFabricTree(
   node: any,
   root: FabricRoot,
   errors: AgentRuntimeError[],
+  harvestFabricErrors?: () => void,
   seen = new WeakSet<object>()
 ): any {
   if (!node || typeof node !== 'object') return node;
@@ -579,11 +580,13 @@ function wrapLiveFabricTree(
     wrapped[handlerName] = (...args: unknown[]) => {
       if (root.isUnmounted()) return undefined;
       try {
+        let dispatchedViaTag = false;
         const res = root.flushSync(() => {
           if (typeof fn === 'function') {
             return fn(...args);
           }
           if (reactTag !== undefined) {
+            dispatchedViaTag = true;
             return root.dispatchEvent(reactTag, fabricEventName, args[0]);
           }
           return undefined;
@@ -598,6 +601,11 @@ function wrapLiveFabricTree(
               recordCapturedError(errors, 'unhandledRejection', err, handlerName);
             });
           }
+        } else if (dispatchedViaTag && harvestFabricErrors) {
+          harvestFabricErrors();
+          queueMicrotask(() => {
+            harvestFabricErrors();
+          });
         }
         return res;
       } catch (err) {
@@ -616,7 +624,7 @@ function wrapLiveFabricTree(
 
   if (Array.isArray(node.children)) {
     wrapped.children = node.children.map((child: any) =>
-      wrapLiveFabricTree(child, root, errors, seen)
+      wrapLiveFabricTree(child, root, errors, harvestFabricErrors, seen)
     );
   }
   return wrapped;
@@ -664,7 +672,7 @@ function createLiveFabricAdapter(
   const readLiveTree = () => {
     harvestFabricErrors();
     const live = root.getSceneTree();
-    return wrapLiveFabricTree(live ?? fallbackScene, root, errors);
+    return wrapLiveFabricTree(live ?? fallbackScene, root, errors, harvestFabricErrors);
   };
 
   const handleOpenURL = async (url: string): Promise<boolean> => {
@@ -673,7 +681,7 @@ function createLiveFabricAdapter(
     }
     try {
       const supported = await Linking.canOpenURL(url);
-      if (!supported) return false;
+      if (!supported || root.isUnmounted()) return false;
       root.flushSync(() => {
         triggerMockDeepLink(url);
       });
@@ -1130,10 +1138,18 @@ export async function createAgentSession(options: AgentSessionOptions = {}): Pro
   const device = resolveDevice(options.device);
 
   let app = await createAgentApp(target, device, projectDir);
-  await installSkiaTextMeasurer();
-  let loop = new FrameLoop({ renderRoot: app.render, profile: device.id });
-  let qa = new QARunner(loop);
-  let detox = createDetoxDriver(qa as unknown as QARunnerLike);
+  let loop: FrameLoop;
+  let qa: QARunner;
+  let detox: DetoxDriver;
+  try {
+    await installSkiaTextMeasurer();
+    loop = new FrameLoop({ renderRoot: app.render, profile: device.id });
+    qa = new QARunner(loop);
+    detox = createDetoxDriver(qa as unknown as QARunnerLike);
+  } catch (err) {
+    await app.dispose?.();
+    throw err;
+  }
   const sessionErrors: AgentRuntimeError[] = [];
 
   const session: AgentSession = {

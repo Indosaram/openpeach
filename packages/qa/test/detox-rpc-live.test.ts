@@ -789,4 +789,323 @@ describe('Adversarial Review R1 Regression Tests (B1, M4)', () => {
     }
     expect(() => deserializeDetoxMatcher(localDriver, deepMatcher)).toThrow(/nesting depth/);
   });
+
+  test('B1 & M1 (Audit 2): Maestro VM blocks stack-exhaustion escapes across all http modes, bounds sparse arrays, and times out Proxy/getter output traps', async () => {
+    const loop = new FrameLoop({
+      renderRoot: () => ({
+        type: 'View',
+        testID: 'root',
+        style: { width: 320, height: 640 },
+      }),
+    });
+    const driver = createLocalMaestroDriver(new QARunner(loop) as unknown as QARunnerLike);
+
+    // Binary-search exact stack overflow depth of probeAt, then sweep every offset in [limit-280, limit+10]
+    const stackProbeScript = `appId: com.openpeach.sec
+---
+- evalScript: |
+    output.hostLeak = false;
+    output.tested = 0;
+    output.allVmErrors = true;
+    output.reachedHttp = 0;
+
+    function verifyError(e) {
+      output.tested = output.tested + 1;
+      if (!(e instanceof Error)) {
+        output.allVmErrors = false;
+        output.hostLeak = true;
+      }
+      try {
+        var F = e && e.constructor && e.constructor.constructor;
+        if (typeof F === 'function') {
+          var p = F('return typeof process')();
+          if (p && p !== 'undefined') output.hostLeak = true;
+        }
+      } catch (blocked) {}
+    }
+
+    function probeAt(target, cur) {
+      if (cur < target) return probeAt(target, cur + 1) + 1;
+      output.reachedHttp = output.reachedHttp + 1;
+      try {
+        http.get('https://example.test/stack');
+      } catch (e) {
+        verifyError(e);
+      }
+      return 0;
+    }
+
+    var lo = 0;
+    var hi = 40000;
+    while (lo < hi) {
+      var mid = Math.floor((lo + hi + 1) / 2);
+      var before = output.reachedHttp;
+      try {
+        probeAt(mid, 0);
+      } catch (e) {
+        verifyError(e);
+      }
+      if (output.reachedHttp > before) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    var start = Math.max(0, lo - 280);
+    for (var d = start; d <= lo + 10; d += 2) {
+      try {
+        probeAt(d, 0);
+      } catch (outer) {
+        verifyError(outer);
+      }
+    }
+
+    // Also test inside catch block right at stack overflow
+    function overflowAndCall() {
+      try {
+        return overflowAndCall() + 1;
+      } catch (e) {
+        try {
+          http.get('https://example.test/stack');
+        } catch (e2) {
+          verifyError(e2);
+        }
+      }
+      return 0;
+    }
+    overflowAndCall();
+`;
+
+    // Mode 1: no tape / no custom httpHandler (pure VM error)
+    const noTapeRes = await new MaestroRunner({
+      driver,
+      writeFailureBundleOnError: false,
+    }).runYaml(stackProbeScript, { name: 'b1-stack-no-tape' });
+    expect(noTapeRes.passed).toBe(true);
+    expect(noTapeRes.output.hostLeak).toBe(false);
+    expect(noTapeRes.output.allVmErrors).toBe(true);
+    expect(Number(noTapeRes.output.tested)).toBeGreaterThan(10);
+
+    // Mode 2: NetworkReplayTape (pure VM JSON lookup, zero host bridge)
+    const tape = new NetworkReplayTape();
+    tape.recordJson('GET', 'https://example.test/stack', { ok: true });
+    tape.recordJson(
+      'POST',
+      'https://example.test/gql?b=2&a=1',
+      { data: { ok: 42 } },
+      { requestBody: JSON.stringify({ query: 'query Ping { ok }' }), matchHeaders: { 'x-env': 'qa' } }
+    );
+    const tapeRunner = new MaestroRunner({
+      driver,
+      networkTape: tape,
+      writeFailureBundleOnError: false,
+    });
+    const tapeStackRes = await tapeRunner.runYaml(stackProbeScript, { name: 'b1-stack-tape' });
+    expect(tapeStackRes.passed).toBe(true);
+    expect(tapeStackRes.output.hostLeak).toBe(false);
+    expect(tapeStackRes.output.allVmErrors).toBe(true);
+
+    // Verify pure-VM tape lookup still matches normalized query params, POST body SHA-256 & headers
+    const tapeLookupRes = await tapeRunner.runYaml(
+      `appId: com.openpeach.sec
+---
+- evalScript: |
+    var r = http.post('https://example.test/gql?a=1&b=2#frag', {
+      headers: { 'X-Env': 'qa' },
+      body: { query: 'query Ping { ok }' }
+    });
+    output.status = r.status;
+    output.parsed = json(r.body).data.ok;
+`,
+      { name: 'b1-vm-tape-lookup' }
+    );
+    expect(tapeLookupRes.passed).toBe(true);
+    expect(tapeLookupRes.output.status).toBe(200);
+    expect(tapeLookupRes.output.parsed).toBe(42);
+
+    // Mode 3: Custom host MaestroSandboxHttpHandler (VM stack probe + zero-call host fallback)
+    const customRunner = new MaestroRunner({
+      driver,
+      writeFailureBundleOnError: false,
+      httpHandler: {
+        request(_method, url) {
+          throw new Error(`custom boom for ${url}`);
+        },
+      },
+    });
+    const customStackRes = await customRunner.runYaml(stackProbeScript, { name: 'b1-stack-custom' });
+    expect(customStackRes.passed).toBe(true);
+    expect(customStackRes.output.hostLeak).toBe(false);
+    expect(customStackRes.output.allVmErrors).toBe(true);
+    expect(Number(customStackRes.output.tested)).toBeGreaterThan(10);
+
+    // M1a: Accessor getter on output must NOT execute/hang host extraction
+    const tGetter = performance.now();
+    const getterRes = await new MaestroRunner({
+      driver,
+      writeFailureBundleOnError: false,
+    }).runYaml(
+      `appId: com.openpeach.sec
+---
+- evalScript: |
+    output.safe = 'ok';
+    Object.defineProperty(output, 'hang', {
+      enumerable: true,
+      get: function() { while (true) {} }
+    });
+`,
+      { name: 'm1-getter-skip' }
+    );
+    expect(performance.now() - tGetter).toBeLessThan(1500);
+    expect(getterRes.passed).toBe(true);
+    expect(getterRes.output.safe).toBe('ok');
+    expect('hang' in getterRes.output).toBe(false);
+
+    // M1b: Infinite-loop Proxy trap on output is aborted by VM timeout instead of hanging host
+    const tProxy = performance.now();
+    const proxyRes = await new MaestroRunner({
+      driver,
+      writeFailureBundleOnError: false,
+    }).runYaml(
+      `appId: com.openpeach.sec
+---
+- evalScript: |
+    output.trap = new Proxy({}, {
+      ownKeys: function() { while (true) {} },
+      getOwnPropertyDescriptor: function() { while (true) {} }
+    });
+`,
+      { name: 'm1-proxy-timeout' }
+    );
+    expect(performance.now() - tProxy).toBeLessThan(4500);
+    expect(proxyRes.passed).toBe(false);
+
+    // M1c: Sparse array new Array(1e8) on output fails immediately with node-count budget error
+    const tSparse = performance.now();
+    const sparseRes = await new MaestroRunner({
+      driver,
+      writeFailureBundleOnError: false,
+    }).runYaml(
+      `appId: com.openpeach.sec
+---
+- evalScript: |
+    output.x = new Array(1e8);
+`,
+      { name: 'm1-sparse-array' }
+    );
+    expect(performance.now() - tSparse).toBeLessThan(1000);
+    expect(sparseRes.passed).toBe(false);
+    expect(sparseRes.error).toContain('maximum node count');
+  });
+
+  test('M2, M3 & m5 (Audit 2): Detox waitFor.withTimeout enforces write lease, clamps timeoutMs/multiTap/longPress, and updates platform on setDeviceModel', async () => {
+    const stateDir = makeTempDir('openpeach-m3-detox-');
+    const manager = new SimBridgeManager({ stateDir });
+    const opened = await manager.openSim({
+      target: 'demo',
+      device: 'iphone-17-pro',
+      identity: 'alice',
+      claim: true,
+    });
+
+    const bridge = startSimBridgeServer({ port: 0, manager, writeRecord: false });
+    cleanups.push(() => bridge.stop());
+
+    const postDetox = async (
+      op: string,
+      payload: Record<string, unknown> = {},
+      opts: { identity?: string; simId?: string } = {}
+    ) => {
+      return fetch(`${bridge.url}/__openpeach__/detox`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(opts.identity ? { 'x-openpeach-identity': opts.identity } : {}),
+        },
+        body: JSON.stringify({
+          op,
+          payload,
+          ...(opts.simId ? { simId: opts.simId } : {}),
+        }),
+      });
+    };
+
+    // M3a: waitFor.withTimeout with timeoutMs > 0 MUST enforce write lease on claimed sim
+    const waitConflict = await postDetox(
+      'waitFor.withTimeout',
+      {
+        matcher: { kind: 'text', value: 'Never Appears' },
+        assertion: 'toBeVisible',
+        args: [],
+        timeoutMs: 100,
+      },
+      { identity: 'bob', simId: opened.id }
+    );
+    expect(waitConflict.status).toBe(409);
+    expect(((await waitConflict.json()) as { code?: string }).code).toBe('LEASE_CONFLICT');
+
+    // M3b: waitFor.withTimeout clamps timeoutMs: 1e12 without hanging (deterministicWait mode)
+    const tWait = performance.now();
+    const waitClamped = await postDetox(
+      'waitFor.withTimeout',
+      {
+        matcher: { kind: 'text', value: 'Never Appears' },
+        assertion: 'toBeVisible',
+        args: [],
+        timeoutMs: 1e12,
+      },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(performance.now() - tWait).toBeLessThan(3000);
+    expect(waitClamped.status).toBeGreaterThanOrEqual(400);
+    const waitBody = (await waitClamped.json()) as { error?: string };
+    expect(waitBody.error).toContain('timed out after 60000ms');
+
+    // M3c: multiTap clamps times: 1e9 to 100 and longPress clamps durationMs: 1e12 without hanging
+    const tMulti = performance.now();
+    const multiRes = await postDetox(
+      'element.multiTap',
+      { matcher: { kind: 'id', value: 'btn-inc' }, times: 1e9 },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(multiRes.status).toBe(200);
+    expect(performance.now() - tMulti).toBeLessThan(3000);
+
+    const expectAfterMulti = await postDetox(
+      'expect',
+      { matcher: { kind: 'text', value: 'Count: 100' }, assertion: 'toBeVisible', args: [] },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(expectAfterMulti.status).toBe(200);
+
+    const tLong = performance.now();
+    const longRes = await postDetox(
+      'element.longPress',
+      { matcher: { kind: 'id', value: 'btn-inc' }, durationMs: 1e12 },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(longRes.status).toBe(200);
+    expect(performance.now() - tLong).toBeLessThan(3000);
+
+    // m5: switching device model from iOS -> Android updates device.getPlatform() cleanly
+    const platBefore = (await (await postDetox('device.getPlatform', {}, { simId: opened.id })).json()) as {
+      result?: string;
+    };
+    expect(platBefore.result).toBe('ios');
+
+    manager.setDeviceModel(opened.id, 'pixel-9', 'alice');
+    const platAfter = (await (await postDetox('device.getPlatform', {}, { simId: opened.id })).json()) as {
+      result?: string;
+    };
+    expect(platAfter.result).toBe('android');
+
+    // M2: concurrent Detox RPC calls with owner vs non-owner identities remain isolated via AsyncLocalStorage
+    const [ownerRes, intruderRes] = await Promise.all([
+      postDetox('device.setLocation', { lat: 10, lon: 20 }, { identity: 'alice', simId: opened.id }),
+      postDetox('device.setLocation', { lat: 99, lon: 99 }, { identity: 'bob', simId: opened.id }),
+    ]);
+    expect(ownerRes.status).toBe(200);
+    expect(intruderRes.status).toBe(409);
+  });
 });

@@ -8,6 +8,7 @@
  * scaffolding, and persistent live flow drafting (`MaestroDraftSession`).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1207,34 +1208,59 @@ function resolveConfinedPath(
 }
 
 const MAX_SANDBOX_VALUE_DEPTH = 32;
+const MAX_SANDBOX_NODES = 10_000;
+const HOST_HTTP_FALLBACK_ERR = Object.freeze(
+  Object.assign(Object.create(null), { ok: false, error: 'HTTP bridge error' })
+);
 
 function toSandboxSafeValue(
   val: unknown,
   makeVmArray: () => unknown[],
   seen = new WeakMap<object, unknown>(),
   depth = 0,
-  maxDepth = MAX_SANDBOX_VALUE_DEPTH
+  maxDepth = MAX_SANDBOX_VALUE_DEPTH,
+  budget: { remaining: number } = { remaining: MAX_SANDBOX_NODES }
 ): unknown {
   if (depth > maxDepth) {
     throw new Error(`Maestro sandbox value exceeded maximum nesting depth (${maxDepth})`);
   }
+  if (budget.remaining <= 0) {
+    throw new Error(`Maestro sandbox value exceeded maximum node count (${MAX_SANDBOX_NODES})`);
+  }
+  budget.remaining -= 1;
   if (val === null || typeof val !== 'object') {
     return typeof val === 'function' ? undefined : val;
   }
   if (seen.has(val as object)) return seen.get(val as object);
   if (Array.isArray(val)) {
+    const len = val.length;
+    if (len > budget.remaining) {
+      throw new Error(`Maestro sandbox value exceeded maximum node count (${MAX_SANDBOX_NODES})`);
+    }
     const arr = makeVmArray();
     seen.set(val as object, arr);
-    for (let i = 0; i < val.length; i++) {
-      arr.push(toSandboxSafeValue(val[i], makeVmArray, seen, depth + 1, maxDepth));
+    for (let i = 0; i < len; i++) {
+      arr.push(toSandboxSafeValue(val[i], makeVmArray, seen, depth + 1, maxDepth, budget));
     }
     return arr;
   }
+  const keys = Object.keys(val as Record<string, unknown>);
+  if (keys.length > budget.remaining) {
+    throw new Error(`Maestro sandbox value exceeded maximum node count (${MAX_SANDBOX_NODES})`);
+  }
   const safeObj = Object.create(null) as Record<string, unknown>;
   seen.set(val as object, safeObj);
-  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    safeObj[k] = toSandboxSafeValue(v, makeVmArray, seen, depth + 1, maxDepth);
+    safeObj[k] = toSandboxSafeValue(
+      (val as Record<string, unknown>)[k],
+      makeVmArray,
+      seen,
+      depth + 1,
+      maxDepth,
+      budget
+    );
   }
   return safeObj;
 }
@@ -1243,28 +1269,49 @@ function fromSandboxValue(
   val: unknown,
   seen = new WeakMap<object, unknown>(),
   depth = 0,
-  maxDepth = MAX_SANDBOX_VALUE_DEPTH
+  maxDepth = MAX_SANDBOX_VALUE_DEPTH,
+  budget: { remaining: number } = { remaining: MAX_SANDBOX_NODES }
 ): unknown {
   if (depth > maxDepth) {
     throw new Error(`Maestro sandbox value exceeded maximum nesting depth (${maxDepth})`);
   }
+  if (budget.remaining <= 0) {
+    throw new Error(`Maestro sandbox value exceeded maximum node count (${MAX_SANDBOX_NODES})`);
+  }
+  budget.remaining -= 1;
   if (val === null || typeof val !== 'object') {
     return typeof val === 'function' ? undefined : val;
   }
   if (seen.has(val as object)) return seen.get(val as object);
   if (Array.isArray(val)) {
+    const len = val.length;
+    if (len > budget.remaining) {
+      throw new Error(`Maestro sandbox value exceeded maximum node count (${MAX_SANDBOX_NODES})`);
+    }
     const arr: unknown[] = [];
     seen.set(val as object, arr);
-    for (let i = 0; i < val.length; i++) {
-      arr.push(fromSandboxValue(val[i], seen, depth + 1, maxDepth));
+    for (let i = 0; i < len; i++) {
+      const desc = Object.getOwnPropertyDescriptor(val, i);
+      if (!desc || !('value' in desc)) {
+        arr.push(undefined);
+      } else {
+        arr.push(fromSandboxValue(desc.value, seen, depth + 1, maxDepth, budget));
+      }
     }
     return arr;
   }
+  const keys = Object.keys(val as Record<string, unknown>);
+  if (keys.length > budget.remaining) {
+    throw new Error(`Maestro sandbox value exceeded maximum node count (${MAX_SANDBOX_NODES})`);
+  }
   const plain: Record<string, unknown> = {};
   seen.set(val as object, plain);
-  for (const k of Object.keys(val as Record<string, unknown>)) {
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    plain[k] = fromSandboxValue((val as Record<string, unknown>)[k], seen, depth + 1, maxDepth);
+    const desc = Object.getOwnPropertyDescriptor(val, k);
+    if (!desc || !('value' in desc)) continue;
+    plain[k] = fromSandboxValue(desc.value, seen, depth + 1, maxDepth, budget);
   }
   return plain;
 }
@@ -1284,30 +1331,6 @@ export interface MaestroSandboxHttpHandler {
   ): MaestroSandboxHttpResponse;
 }
 
-function createNetworkTapeHttpHandler(tape: NetworkReplayTape): MaestroSandboxHttpHandler {
-  return {
-    request(method, url, options) {
-      const recorded = tape.replay(method, url, options?.body, options?.headers);
-      if (!recorded) {
-        throw new Error(`Maestro http.${method.toLowerCase()} miss: unrecorded request ${method.toUpperCase()} ${url}`);
-      }
-      const safeHeaders = Object.create(null) as Record<string, string>;
-      if (recorded.headers && typeof recorded.headers === 'object') {
-        for (const [k, v] of Object.entries(recorded.headers)) {
-          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-          if (v !== undefined) safeHeaders[k] = String(v);
-        }
-      }
-      return {
-        ok: recorded.status >= 200 && recorded.status < 300,
-        status: recorded.status,
-        headers: safeHeaders,
-        body: recorded.body,
-      };
-    },
-  };
-}
-
 function safeHostErrorMessage(err: unknown, fallback: string): string {
   try {
     if (err instanceof Error && typeof err.message === 'string') {
@@ -1319,13 +1342,20 @@ function safeHostErrorMessage(err: unknown, fallback: string): string {
   }
 }
 
+interface MaestroSandboxBootstrapHandle {
+  makeVmArray: () => unknown[];
+  setRefs: (outRef: unknown, maestroRef: unknown) => void;
+  setResult: (val: unknown) => void;
+}
+
 function runInMaestroSandbox(
   code: string,
   env: Record<string, unknown>,
   output: Record<string, unknown>,
   maestroCtx?: MaestroRuntimeContext,
   syncMutations = false,
-  httpHandler?: MaestroSandboxHttpHandler
+  httpHandler?: MaestroSandboxHttpHandler,
+  networkTape?: NetworkReplayTape
 ): unknown {
   const sandbox = Object.create(null) as Record<string, unknown>;
   sandbox.ShadowRealm = undefined;
@@ -1334,89 +1364,554 @@ function runInMaestroSandbox(
     codeGeneration: { strings: false, wasm: false },
   });
 
-  // Define `json` helper inside the VM realm so its constructor is VM-realm Function (blocked by codeGeneration: strings: false)
-  vm.runInContext(
-    'function json(text) { return JSON.parse(String(text)); }',
-    ctx,
-    { timeout: MAESTRO_VM_TIMEOUT_MS }
-  );
-  const makeVmArray = vm.runInContext(
-    '(function() { return []; })',
-    ctx,
-    { timeout: MAESTRO_VM_TIMEOUT_MS }
-  ) as () => unknown[];
+  const internalIdent = `__op_m_${crypto.randomBytes(12).toString('hex')}__`;
 
-  // Tape-routed synchronous http client bridged into the VM realm without leaking host prototypes or host Errors
-  const dispatchHttp = (
-    rawMethod: unknown,
-    rawUrl: unknown,
-    rawOpts?: unknown
-  ): unknown => {
-    try {
-      const method = String(rawMethod ?? 'GET');
-      const url = String(rawUrl ?? '');
-      if (!httpHandler) {
-        return Object.assign(Object.create(null), {
-          ok: false,
-          error: `Maestro http.${method.toLowerCase()}("${url}") requires a NetworkReplayTape (pass --network-tape or MaestroRunnerOptions.networkTape)`,
+  // Choose HTTP transport mode:
+  // 1. Custom host httpHandler -> hardened bridge with VM-side arg coercion + stack headroom probe
+  // 2. NetworkReplayTape only -> 100% pure VM-realm JSON lookup (ZERO host callback!)
+  // 3. Neither -> 100% pure VM-realm Error throw (ZERO host callback!)
+  const httpMode = httpHandler ? 'bridge' : networkTape ? 'tape' : 'none';
+  const tapeJsonLiteral =
+    httpMode === 'tape' ? JSON.stringify(JSON.stringify(networkTape!.toObject().entries)) : '""';
+
+  if (httpMode === 'bridge') {
+    const dispatchHttp = (
+      rawMethod: string,
+      rawUrl: string,
+      rawHeadersJson: string,
+      hasBody: boolean,
+      rawBody: string
+    ): unknown => {
+      try {
+        const method = String(rawMethod);
+        const url = String(rawUrl);
+        const headers = Object.create(null) as Record<string, string>;
+        if (rawHeadersJson) {
+          const parsedHeaders = JSON.parse(rawHeadersJson) as Record<string, unknown>;
+          if (parsedHeaders && typeof parsedHeaders === 'object') {
+            for (const k of Object.keys(parsedHeaders)) {
+              if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+              const v = parsedHeaders[k];
+              if (v !== undefined) headers[k] = String(v);
+            }
+          }
+        }
+        const res = httpHandler!.request(method, url, {
+          headers,
+          body: hasBody ? String(rawBody) : undefined,
+        });
+        const safeHeaders = Object.create(null) as Record<string, string>;
+        if (res.headers && typeof res.headers === 'object') {
+          for (const k of Object.keys(res.headers)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            const v = res.headers[k];
+            if (v !== undefined) safeHeaders[k] = String(v);
+          }
+        }
+        const responseJson = JSON.stringify({
+          ok: Boolean(res.ok),
+          status: Number(res.status),
+          headers: safeHeaders,
+          body: typeof res.body === 'string' ? res.body : String(res.body ?? ''),
+        });
+        return Object.assign(Object.create(null), { ok: true, responseJson });
+      } catch (err) {
+        try {
+          return Object.assign(Object.create(null), {
+            ok: false,
+            error: safeHostErrorMessage(err, 'HTTP request failed'),
+          });
+        } catch {
+          return HOST_HTTP_FALLBACK_ERR;
+        }
+      }
+    };
+    Object.setPrototypeOf(dispatchHttp, null);
+    sandbox.__opHttpBridge = dispatchHttp;
+  }
+
+  const bootstrapHandle = vm.runInContext(
+    `function json(text) { return JSON.parse(String(text)); }
+    const ${internalIdent} = (function(bridge) {
+      const VmError = Error;
+      const VmRangeError = RangeError;
+      const VmString = String;
+      const VmObject = Object;
+      const VmArray = Array;
+      const VmJSON = JSON;
+      const VmNumber = Number;
+      const VmMath = Math;
+      const objCreate = VmObject.create;
+      const objKeys = VmObject.keys;
+      const objFreeze = VmObject.freeze;
+      const getOwnDesc = VmObject.getOwnPropertyDescriptor;
+      const isArr = VmArray.isArray;
+      const jsonParse = VmJSON.parse;
+      const jsonStringify = VmJSON.stringify;
+      const MAX_DEPTH = ${MAX_SANDBOX_VALUE_DEPTH};
+      const MAX_NODES = ${MAX_SANDBOX_NODES};
+
+      // Non-tail-recursive stack headroom probe so stack exhaustion ALWAYS throws VM-realm RangeError
+      function probeStack(n) {
+        if (n <= 0) return 0;
+        return (probeStack(n - 1) + 1) | 0;
+      }
+
+      function sanitizeValue(val, depth, budget, ancestors, ancLen) {
+        if (depth > MAX_DEPTH) {
+          throw new VmError('Maestro sandbox value exceeded maximum nesting depth (' + MAX_DEPTH + ')');
+        }
+        if (budget.remaining <= 0) {
+          throw new VmError('Maestro sandbox value exceeded maximum node count (' + MAX_NODES + ')');
+        }
+        budget.remaining -= 1;
+        if (val === null || val === undefined) return val;
+        const t = typeof val;
+        if (t === 'boolean' || t === 'number' || t === 'string') return val;
+        if (t === 'bigint') return VmString(val);
+        if (t !== 'object') return undefined;
+
+        for (let ai = 0; ai < ancLen; ai++) {
+          if (ancestors[ai] === val) return undefined;
+        }
+
+        if (isArr(val)) {
+          const len = val.length;
+          if (len > budget.remaining) {
+            throw new VmError('Maestro sandbox value exceeded maximum node count (' + MAX_NODES + ')');
+          }
+          ancestors[ancLen] = val;
+          const outArr = new VmArray(len);
+          for (let i = 0; i < len; i++) {
+            const desc = getOwnDesc(val, i);
+            if (!desc || !('value' in desc)) {
+              outArr[i] = null;
+            } else {
+              const v = sanitizeValue(desc.value, depth + 1, budget, ancestors, ancLen + 1);
+              outArr[i] = v === undefined ? null : v;
+            }
+          }
+          ancestors[ancLen] = undefined;
+          return outArr;
+        }
+
+        const keys = objKeys(val);
+        const kLen = keys.length;
+        if (kLen > budget.remaining) {
+          throw new VmError('Maestro sandbox value exceeded maximum node count (' + MAX_NODES + ')');
+        }
+        ancestors[ancLen] = val;
+        const outObj = objCreate(null);
+        for (let i = 0; i < kLen; i++) {
+          const k = keys[i];
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          const desc = getOwnDesc(val, k);
+          if (!desc || !('value' in desc)) continue;
+          const v = sanitizeValue(desc.value, depth + 1, budget, ancestors, ancLen + 1);
+          if (v !== undefined) {
+            outObj[k] = v;
+          }
+        }
+        ancestors[ancLen] = undefined;
+        return outObj;
+      }
+
+      function coerceRequestArgs(rawMethod, rawUrl, rawOpts) {
+        const method = VmString(rawMethod === undefined || rawMethod === null ? 'GET' : rawMethod);
+        const url = VmString(rawUrl === undefined || rawUrl === null ? '' : rawUrl);
+        const headersObj = objCreate(null);
+        let hasBody = false;
+        let bodyStr = '';
+        if (rawOpts && typeof rawOpts === 'object' && !isArr(rawOpts)) {
+          const hdrDesc = getOwnDesc(rawOpts, 'headers');
+          const rawHeaders = hdrDesc && 'value' in hdrDesc ? hdrDesc.value : undefined;
+          if (rawHeaders && typeof rawHeaders === 'object' && !isArr(rawHeaders)) {
+            const hKeys = objKeys(rawHeaders);
+            if (hKeys.length > MAX_NODES) {
+              throw new VmError('Maestro sandbox value exceeded maximum node count (' + MAX_NODES + ')');
+            }
+            for (let i = 0; i < hKeys.length; i++) {
+              const hk = hKeys[i];
+              if (hk === '__proto__' || hk === 'constructor' || hk === 'prototype') continue;
+              const vDesc = getOwnDesc(rawHeaders, hk);
+              if (!vDesc || !('value' in vDesc) || vDesc.value === undefined) continue;
+              headersObj[hk] = VmString(vDesc.value);
+            }
+          }
+          const bodyDesc = getOwnDesc(rawOpts, 'body');
+          const rawBody = bodyDesc && 'value' in bodyDesc ? bodyDesc.value : undefined;
+          if (rawBody !== undefined && rawBody !== null) {
+            hasBody = true;
+            if (typeof rawBody === 'string') {
+              bodyStr = rawBody;
+            } else {
+              const cleanBody = sanitizeValue(rawBody, 0, { remaining: MAX_NODES }, [], 0);
+              bodyStr = jsonStringify(cleanBody);
+              if (typeof bodyStr !== 'string') bodyStr = '';
+            }
+          }
+        }
+        return { method, url, headersObj, headersJson: jsonStringify(headersObj), hasBody, bodyStr };
+      }
+
+      const mode = ${JSON.stringify(httpMode)};
+      const tapeEntries = mode === 'tape' ? jsonParse(${tapeJsonLiteral}) : null;
+
+      // Pure VM-realm NetworkReplayTape lookup helpers (SHA-256, URL normalization, GraphQL op extraction)
+      const SHA_K = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+      ];
+      function sha256Hex16(str) {
+        const bytes = [];
+        for (let i = 0; i < str.length; i++) {
+          let cp = str.charCodeAt(i);
+          if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+            const lo = str.charCodeAt(i + 1);
+            if (lo >= 0xdc00 && lo <= 0xdfff) {
+              cp = ((cp - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+              i++;
+            }
+          }
+          if (cp < 0x80) bytes.push(cp);
+          else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+          else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+          else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        }
+        const bitLenHi = VmMath.floor((bytes.length * 8) / 0x100000000);
+        const bitLenLo = (bytes.length * 8) >>> 0;
+        bytes.push(0x80);
+        while ((bytes.length % 64) !== 56) bytes.push(0);
+        bytes.push(
+          (bitLenHi >>> 24) & 0xff, (bitLenHi >>> 16) & 0xff, (bitLenHi >>> 8) & 0xff, bitLenHi & 0xff,
+          (bitLenLo >>> 24) & 0xff, (bitLenLo >>> 16) & 0xff, (bitLenLo >>> 8) & 0xff, bitLenLo & 0xff
+        );
+        let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+        let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+        const w = new VmArray(64);
+        for (let off = 0; off < bytes.length; off += 64) {
+          for (let i = 0; i < 16; i++) {
+            const j = off + i * 4;
+            w[i] = ((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>> 0;
+          }
+          for (let i = 16; i < 64; i++) {
+            const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+            const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+          }
+          let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+          for (let i = 0; i < 64; i++) {
+            const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+            const ch = (e & f) ^ ((~e) & g);
+            const temp1 = (h + S1 + ch + SHA_K[i] + w[i]) >>> 0;
+            const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+            const maj = (a & b) ^ (a & c) ^ (b & c);
+            const temp2 = (S0 + maj) >>> 0;
+            h = g; g = f; f = e; e = (d + temp1) >>> 0;
+            d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+          }
+          h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+          h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+        }
+        const hex8 = function(n) { return ('00000000' + (n >>> 0).toString(16)).slice(-8); };
+        return hex8(h0) + hex8(h1);
+      }
+
+      function cmpCodePoints(a, b) {
+        let i = 0;
+        while (i < a.length && i < b.length) {
+          const ca = a.codePointAt(i);
+          const cb = b.codePointAt(i);
+          if (ca !== cb) return ca - cb;
+          i += ca > 0xffff ? 2 : 1;
+        }
+        return a.length - b.length;
+      }
+
+      function decodeQueryPart(s) {
+        try { return decodeURIComponent(s.replace(/\\+/g, ' ')); } catch { return s; }
+      }
+      function encodeQueryPart(s) {
+        return encodeURIComponent(s).replace(/%20/g, '+').replace(/[!'()*]/g, function(c) {
+          return '%' + c.charCodeAt(0).toString(16).toUpperCase();
         });
       }
-      const optsObj =
-        rawOpts && typeof rawOpts === 'object' && !Array.isArray(rawOpts)
-          ? (rawOpts as Record<string, unknown>)
-          : undefined;
-      const headers = Object.create(null) as Record<string, string>;
-      if (optsObj?.headers && typeof optsObj.headers === 'object') {
-        for (const k of Object.keys(optsObj.headers as Record<string, unknown>)) {
-          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-          const v = (optsObj.headers as Record<string, unknown>)[k];
-          if (v !== undefined) headers[k] = String(v);
-        }
-      }
-      const body =
-        optsObj?.body === undefined || optsObj?.body === null
-          ? undefined
-          : typeof optsObj.body === 'string'
-            ? optsObj.body
-            : JSON.stringify(fromSandboxValue(optsObj.body));
-      const res = httpHandler.request(method, url, { headers, body });
-      const value = toSandboxSafeValue(res, makeVmArray);
-      return Object.assign(Object.create(null), { ok: true, value });
-    } catch (err) {
-      return Object.assign(Object.create(null), {
-        ok: false,
-        error: safeHostErrorMessage(err, 'HTTP request failed'),
-      });
-    }
-  };
-  Object.setPrototypeOf(dispatchHttp, null);
 
-  sandbox.__opHttpBridge = dispatchHttp;
-  vm.runInContext(
-    `const http = (function(bridge) {
-      function invoke(method, url, opts) {
-        var res = bridge(method, url, opts);
-        if (!res || !res.ok) {
-          throw new Error(res && res.error ? res.error : 'HTTP request failed');
+      function normalizeUrlVm(raw) {
+        const trimmed = raw.trim();
+        const hashIdx = trimmed.indexOf('#');
+        const noHash = hashIdx === -1 ? trimmed : trimmed.slice(0, hashIdx);
+        const qIdx = noHash.indexOf('?');
+        const basePart = qIdx === -1 ? noHash : noHash.slice(0, qIdx);
+        const queryPart = qIdx === -1 ? '' : noHash.slice(qIdx + 1);
+        let sortedSearch = '';
+        if (queryPart.length > 0) {
+          const pairs = [];
+          const segs = queryPart.split('&');
+          for (let i = 0; i < segs.length; i++) {
+            if (segs[i].length === 0) continue;
+            const eq = segs[i].indexOf('=');
+            const k = eq === -1 ? decodeQueryPart(segs[i]) : decodeQueryPart(segs[i].slice(0, eq));
+            const v = eq === -1 ? '' : decodeQueryPart(segs[i].slice(eq + 1));
+            pairs.push([k, v]);
+          }
+          pairs.sort(function(a, b) {
+            const kc = cmpCodePoints(a[0], b[0]);
+            return kc !== 0 ? kc : cmpCodePoints(a[1], b[1]);
+          });
+          if (pairs.length > 0) {
+            const enc = [];
+            for (let i = 0; i < pairs.length; i++) {
+              enc.push(encodeQueryPart(pairs[i][0]) + '=' + encodeQueryPart(pairs[i][1]));
+            }
+            sortedSearch = '?' + enc.join('&');
+          }
         }
-        return res.value;
+        const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\\/\\/([^/]*)(.*)$/.exec(basePart);
+        if (!m) {
+          const relPath = basePart.startsWith('/') ? basePart : '/' + basePart;
+          return relPath + sortedSearch;
+        }
+        const proto = m[1].toLowerCase() + ':';
+        const auth = m[2];
+        const pathPart = m[3] && m[3].length > 0 ? m[3] : '/';
+        const colonIdx = auth.lastIndexOf(':');
+        let host = auth.toLowerCase();
+        let port = '';
+        if (colonIdx !== -1 && auth.indexOf(']') < colonIdx) {
+          const maybePort = auth.slice(colonIdx + 1);
+          if (/^\\d+$/.test(maybePort)) {
+            host = auth.slice(0, colonIdx).toLowerCase();
+            port = maybePort;
+          }
+        }
+        const isDefPort = (proto === 'http:' && port === '80') || (proto === 'https:' && port === '443');
+        const portStr = port && !isDefPort ? ':' + port : '';
+        return proto + '//' + host + portStr + pathPart + sortedSearch;
       }
-      return Object.freeze({
-        get: function(url, opts) { return invoke('GET', url, opts); },
-        post: function(url, opts) { return invoke('POST', url, opts); },
-        put: function(url, opts) { return invoke('PUT', url, opts); },
-        delete: function(url, opts) { return invoke('DELETE', url, opts); },
+
+      function extractGqlOpVm(bodyText) {
+        if (!bodyText) return undefined;
+        const t = bodyText.trim();
+        if (!t.startsWith('{')) return undefined;
+        try {
+          const p = jsonParse(t);
+          if (p && typeof p.operationName === 'string' && p.operationName.trim().length > 0) {
+            return p.operationName.trim();
+          }
+          if (p && typeof p.query === 'string') {
+            const gm = /\\b(?:query|mutation|subscription)\\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(p.query);
+            if (gm && gm[1]) return gm[1];
+          }
+        } catch {}
+        return undefined;
+      }
+
+      function headersSubsetVm(required, actual) {
+        if (!required) return true;
+        const rKeys = objKeys(required);
+        if (rKeys.length === 0) return true;
+        if (!actual) return false;
+        for (let i = 0; i < rKeys.length; i++) {
+          const k = rKeys[i];
+          if (actual[k.toLowerCase()] !== required[k]) return false;
+        }
+        return true;
+      }
+
+      function replayFromTapeVm(method, url, headersObj, hasBody, bodyStr) {
+        const normMethod = method.trim().toUpperCase();
+        const normUrl = normalizeUrlVm(url);
+        const bodyHash =
+          hasBody && bodyStr.length > 0 && normMethod !== 'GET' && normMethod !== 'HEAD'
+            ? sha256Hex16(bodyStr)
+            : undefined;
+        const normHeaders = objCreate(null);
+        const hKeys = objKeys(headersObj);
+        for (let i = 0; i < hKeys.length; i++) {
+          const hk = hKeys[i];
+          normHeaders[hk.trim().toLowerCase()] = VmString(headersObj[hk]).trim();
+        }
+        const incomingGql = hasBody ? extractGqlOpVm(bodyStr) : undefined;
+        const candidates = [];
+        for (let i = 0; i < tapeEntries.length; i++) {
+          const entry = tapeEntries[i];
+          if (entry && entry.method === normMethod && entry.url === normUrl) {
+            candidates.push(entry);
+          }
+        }
+        let matched = null;
+        // 1-2. Specialized entries (matchHeaders / graphqlOperation)
+        let bestScore = -1;
+        for (let i = 0; i < candidates.length; i++) {
+          const c = candidates[i];
+          if (!c.matchHeaders && !c.graphqlOperation) continue;
+          if (c.graphqlOperation && c.graphqlOperation !== incomingGql) continue;
+          if (!headersSubsetVm(c.matchHeaders, normHeaders)) continue;
+          if (c.requestBodyHash !== undefined && c.requestBodyHash !== bodyHash) continue;
+          let score = 0;
+          if (c.requestBodyHash !== undefined) score += 4;
+          if (c.graphqlOperation) score += 2;
+          if (c.matchHeaders) score += objKeys(c.matchHeaders).length;
+          if (score > bestScore) {
+            bestScore = score;
+            matched = c;
+          }
+        }
+        // 3. Exact body match (non-specialized)
+        if (!matched && bodyHash !== undefined) {
+          for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (!c.matchHeaders && !c.graphqlOperation && c.requestBodyHash === bodyHash) {
+              matched = c;
+              break;
+            }
+          }
+        }
+        // 4. Bodyless entry (non-specialized)
+        if (!matched) {
+          for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (!c.matchHeaders && !c.graphqlOperation && c.requestBodyHash === undefined) {
+              matched = c;
+              break;
+            }
+          }
+        }
+        // 5. Single entry when caller supplied no body
+        if (!matched && bodyHash === undefined && candidates.length === 1) {
+          const single = candidates[0];
+          if (!single.graphqlOperation && headersSubsetVm(single.matchHeaders, normHeaders)) {
+            matched = single;
+          }
+        }
+        if (!matched || !matched.response) {
+          throw new VmError(
+            'Maestro http.' + method.toLowerCase() + ' miss: unrecorded request ' + normMethod + ' ' + url
+          );
+        }
+        const rec = matched.response;
+        const outHeaders = objCreate(null);
+        if (rec.headers && typeof rec.headers === 'object') {
+          const rk = objKeys(rec.headers);
+          for (let i = 0; i < rk.length; i++) {
+            const k = rk[i];
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            if (rec.headers[k] !== undefined) outHeaders[k] = VmString(rec.headers[k]);
+          }
+        }
+        const status = VmNumber(rec.status);
+        return {
+          ok: status >= 200 && status < 300,
+          status: status,
+          headers: outHeaders,
+          body: typeof rec.body === 'string' ? rec.body : VmString(rec.body == null ? '' : rec.body),
+        };
+      }
+
+      function invokeHttp(rawMethod, rawUrl, rawOpts) {
+        const coerced = coerceRequestArgs(rawMethod, rawUrl, rawOpts);
+        if (mode === 'none') {
+          throw new VmError(
+            'Maestro http.' +
+              coerced.method.toLowerCase() +
+              '("' +
+              coerced.url +
+              '") requires a NetworkReplayTape (pass --network-tape or MaestroRunnerOptions.networkTape)'
+          );
+        }
+        if (mode === 'tape') {
+          return replayFromTapeVm(
+            coerced.method,
+            coerced.url,
+            coerced.headersObj,
+            coerced.hasBody,
+            coerced.bodyStr
+          );
+        }
+        // Custom host bridge: verify VM-realm stack headroom before crossing to host
+        probeStack(256);
+        const res = bridge(
+          coerced.method,
+          coerced.url,
+          coerced.headersJson,
+          coerced.hasBody,
+          coerced.bodyStr
+        );
+        if (!res || !res.ok) {
+          throw new VmError(
+            res && typeof res.error === 'string' ? res.error : 'HTTP request failed'
+          );
+        }
+        return jsonParse(res.responseJson);
+      }
+
+      const httpApi = objFreeze({
+        get: function(url, opts) { return invokeHttp('GET', url, opts); },
+        post: function(url, opts) { return invokeHttp('POST', url, opts); },
+        put: function(url, opts) { return invokeHttp('PUT', url, opts); },
+        delete: function(url, opts) { return invokeHttp('DELETE', url, opts); },
         request: function(url, opts) {
-          var m = (opts && opts.method) ? String(opts.method) : 'GET';
-          return invoke(m, url, opts);
+          var m = 'GET';
+          if (opts && typeof opts === 'object') {
+            var md = getOwnDesc(opts, 'method');
+            if (md && 'value' in md && md.value) m = VmString(md.value);
+          }
+          return invokeHttp(m, url, opts);
         }
       });
-    })(__opHttpBridge);`,
+
+      let outRef = null;
+      let maeRef = null;
+      let pendingResult = undefined;
+
+      return {
+        httpApi: httpApi,
+        makeVmArray: function() { return new VmArray(); },
+        setRefs: function(o, m) { outRef = o; maeRef = m; },
+        setResult: function(r) { pendingResult = r; },
+        extract: function(doSync, includeResult) {
+          const budget = { remaining: MAX_NODES };
+          const envelope = objCreate(null);
+          if (doSync && outRef && typeof outRef === 'object') {
+            envelope.output = sanitizeValue(outRef, 0, budget, [], 0);
+          }
+          if (doSync && maeRef && typeof maeRef === 'object') {
+            const cDesc = getOwnDesc(maeRef, 'copiedText');
+            if (cDesc && 'value' in cDesc && typeof cDesc.value === 'string') {
+              envelope.hasCopiedText = true;
+              envelope.copiedText = cDesc.value;
+            }
+          }
+          if (includeResult) {
+            const r = pendingResult;
+            pendingResult = undefined;
+            const clean = sanitizeValue(r, 0, budget, [], 0);
+            if (clean !== undefined) {
+              envelope.resultDefined = true;
+              envelope.result = clean;
+            } else {
+              envelope.resultDefined = false;
+            }
+          }
+          return jsonStringify(envelope);
+        }
+      };
+    })(typeof __opHttpBridge === 'function' ? __opHttpBridge : null);
+    const http = ${internalIdent}.httpApi;
+    ({ makeVmArray: ${internalIdent}.makeVmArray, setRefs: ${internalIdent}.setRefs, setResult: ${internalIdent}.setResult });`,
     ctx,
     { timeout: MAESTRO_VM_TIMEOUT_MS }
-  );
+  ) as MaestroSandboxBootstrapHandle;
   delete sandbox.__opHttpBridge;
 
+  const makeVmArray = bootstrapHandle.makeVmArray;
   const safeOutput = toSandboxSafeValue(output, makeVmArray) as Record<string, unknown>;
   const safeMaestro = toSandboxSafeValue(
     maestroCtx ?? { copiedText: '', platform: 'ios' },
@@ -1427,6 +1922,7 @@ function runInMaestroSandbox(
   sandbox.output = safeOutput;
   sandbox.maestro = safeMaestro;
   sandbox.env = safeEnv;
+  bootstrapHandle.setRefs(safeOutput, safeMaestro);
 
   for (const [k, v] of Object.entries(env)) {
     if (!VALID_JS_IDENT.test(k) || RESERVED_JS_WORDS.has(k) || BLOCKED_SANDBOX_KEYS.has(k)) {
@@ -1436,24 +1932,47 @@ function runInMaestroSandbox(
   }
 
   const rawResult = vm.runInContext(code, ctx, { timeout: MAESTRO_VM_TIMEOUT_MS });
+  const rawIsObject = rawResult !== null && typeof rawResult === 'object';
 
-  if (syncMutations) {
-    const nextKeys = new Set(Object.keys(safeOutput));
-    for (const existingKey of Object.keys(output)) {
-      if (!nextKeys.has(existingKey)) {
-        delete output[existingKey];
+  if (syncMutations || rawIsObject) {
+    if (rawIsObject) {
+      bootstrapHandle.setResult(rawResult);
+    }
+    const extractedJson = vm.runInContext(
+      `${internalIdent}.extract(${syncMutations ? 'true' : 'false'}, ${rawIsObject ? 'true' : 'false'})`,
+      ctx,
+      { timeout: MAESTRO_VM_TIMEOUT_MS }
+    ) as string;
+    const extracted = JSON.parse(extractedJson) as {
+      output?: Record<string, unknown>;
+      hasCopiedText?: boolean;
+      copiedText?: string;
+      resultDefined?: boolean;
+      result?: unknown;
+    };
+
+    if (syncMutations && extracted.output && typeof extracted.output === 'object') {
+      const nextKeys = new Set(Object.keys(extracted.output));
+      for (const existingKey of Object.keys(output)) {
+        if (!nextKeys.has(existingKey)) {
+          delete output[existingKey];
+        }
+      }
+      for (const k of nextKeys) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        output[k] = extracted.output[k];
+      }
+      if (maestroCtx && extracted.hasCopiedText && typeof extracted.copiedText === 'string') {
+        maestroCtx.copiedText = extracted.copiedText;
       }
     }
-    for (const k of nextKeys) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      output[k] = fromSandboxValue(safeOutput[k]);
-    }
-    if (maestroCtx && typeof safeMaestro.copiedText === 'string') {
-      maestroCtx.copiedText = safeMaestro.copiedText;
+
+    if (rawIsObject) {
+      return extracted.resultDefined ? extracted.result : undefined;
     }
   }
 
-  return fromSandboxValue(rawResult);
+  return typeof rawResult === 'function' ? undefined : rawResult;
 }
 
 /**
@@ -1641,7 +2160,8 @@ function executeMaestroScript(
   env: Record<string, unknown>,
   output: Record<string, unknown>,
   maestroCtx: MaestroRuntimeContext,
-  httpHandler?: MaestroSandboxHttpHandler
+  httpHandler?: MaestroSandboxHttpHandler,
+  networkTape?: NetworkReplayTape
 ): unknown {
   let code = scriptBody.trim();
   const singleExpr = extractSingleWrappedExpression(code);
@@ -1654,7 +2174,8 @@ function executeMaestroScript(
     output,
     maestroCtx,
     true,
-    httpHandler
+    httpHandler,
+    networkTape
   );
 }
 
@@ -2727,6 +3248,7 @@ export class MaestroRunner {
   private readonly deterministicWait: boolean;
   private readonly seed: number | undefined;
   private readonly httpHandler: MaestroSandboxHttpHandler | undefined;
+  private readonly networkTape: NetworkReplayTape | undefined;
   private readonly retries: number;
   private readonly renderScreenshot?: (
     scene: SceneNode | null
@@ -2746,9 +3268,8 @@ export class MaestroRunner {
     this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 3000;
     this.deterministicWait = options.deterministicWait ?? false;
     this.seed = options.seed;
-    this.httpHandler =
-      options.httpHandler ??
-      (options.networkTape ? createNetworkTapeHttpHandler(options.networkTape) : undefined);
+    this.httpHandler = options.httpHandler;
+    this.networkTape = options.networkTape;
     this.retries =
       typeof options.retries === 'number' && Number.isFinite(options.retries) && options.retries > 0
         ? Math.floor(options.retries)
@@ -3743,7 +4264,7 @@ export class MaestroRunner {
 
       case 'evalScript': {
         const scriptStr = typeof rawArgs === 'string' ? rawArgs : String(rawArgs ?? '');
-        executeMaestroScript(scriptStr, env, output, maestroCtx, this.httpHandler);
+        executeMaestroScript(scriptStr, env, output, maestroCtx, this.httpHandler, this.networkTape);
         return done();
       }
 
@@ -3767,7 +4288,14 @@ export class MaestroRunner {
             ? normalizeStringRecord((args as Record<string, unknown>).env)
             : {};
         const scriptBody = fs.readFileSync(scriptPath, 'utf8');
-        executeMaestroScript(scriptBody, { ...env, ...extraEnv }, output, maestroCtx, this.httpHandler);
+        executeMaestroScript(
+          scriptBody,
+          { ...env, ...extraEnv },
+          output,
+          maestroCtx,
+          this.httpHandler,
+          this.networkTape
+        );
         return done({ details: { file: scriptPath } });
       }
 

@@ -1422,7 +1422,10 @@ export function flushFabricSync<R>(fn?: () => R): R {
  * Registers the `ReactFabric` synthetic event handler onto `bridge.nativeFabricUIManager`
  * so `FabricEventEmitter` dispatches invoke live React prop callbacks inside `flushSync`.
  */
-function wireFabricEventHandler(bridge: FabricBridge): void {
+function wireFabricEventHandler(
+  bridge: FabricBridge,
+  onAsyncError?: (error: unknown) => void,
+): void {
   bridge.nativeFabricUIManager.registerEventHandler((eventTarget, type, payload) => {
     if (!eventTarget || typeof eventTarget !== 'object') return;
     const record = eventTarget as Partial<FabricEventTargetRecord>;
@@ -1433,7 +1436,7 @@ function wireFabricEventHandler(bridge: FabricBridge): void {
     const handler = record.props[propName];
     if (typeof handler !== 'function') return;
 
-    flushFabricSync(() => {
+    const res = flushFabricSync(() => {
       if (propName === 'onChangeText') {
         const textVal =
           typeof payload === 'string'
@@ -1448,11 +1451,20 @@ function wireFabricEventHandler(bridge: FabricBridge): void {
                     'string'
                 ? (payload as { nativeEvent: { text: string } }).nativeEvent.text
                 : '';
-        (handler as (text: string) => void)(textVal);
-      } else {
-        (handler as (arg?: unknown) => void)(payload);
+        return (handler as (text: string) => unknown)(textVal);
       }
+      return (handler as (arg?: unknown) => unknown)(payload);
     });
+
+    if (res && typeof (res as { then?: unknown }).then === 'function') {
+      Promise.resolve(res).catch((err) => {
+        if (onAsyncError) {
+          onAsyncError(err);
+        } else {
+          console.error(`[ReactFabric] Unhandled async error in ${propName}:`, err);
+        }
+      });
+    }
   });
 }
 
@@ -1555,12 +1567,6 @@ export function createFabricRoot(options: CreateFabricRootOptions = {}): FabricR
   let activeFallbackReason: string | null = loadedRenderer.upstreamFallbackReason;
   let activeUpstreamModule: UpstreamReactFabricModule | null = loadedRenderer.upstreamModule;
 
-  // Only wire the vendored event handler eagerly when using the vendored host;
-  // when upstream is active, avoid overwriting any handler registered by upstream.
-  if (activeRendererMode !== 'upstream') {
-    wireFabricEventHandler(bridge);
-  }
-
   const rootTag = options.rootTag ?? allocateFabricRootTag();
   const container: FabricContainer = {
     rootTag,
@@ -1585,6 +1591,16 @@ export function createFabricRoot(options: CreateFabricRootOptions = {}): FabricR
     });
     options.onUncaughtError?.(error, errorInfo);
   };
+
+  const onAsyncEventError = (error: unknown) => {
+    onUncaughtError(error, { componentStack: null });
+  };
+
+  // Only wire the vendored event handler eagerly when using the vendored host;
+  // when upstream is active, avoid overwriting any handler registered by upstream.
+  if (activeRendererMode !== 'upstream') {
+    wireFabricEventHandler(bridge, onAsyncEventError);
+  }
 
   const onCaughtError = (
     error: unknown,
@@ -1676,7 +1692,7 @@ export function createFabricRoot(options: CreateFabricRootOptions = {}): FabricR
             activeUpstreamModule!.render(wrapped, rootTag, null, true);
           });
           if (!bridge.eventEmitter.hasHandler()) {
-            wireFabricEventHandler(bridge);
+            wireFabricEventHandler(bridge, onAsyncEventError);
           }
           const scene = getSceneTree();
           notifyCommitListeners(scene);
@@ -1690,7 +1706,7 @@ export function createFabricRoot(options: CreateFabricRootOptions = {}): FabricR
           if (bridge.getLayerIdForTag(rootTag) !== undefined || bridge.getStats().mountedTags > 0) {
             bridge.nativeFabricUIManager.completeRoot(rootTag, []);
           }
-          wireFabricEventHandler(bridge);
+          wireFabricEventHandler(bridge, onAsyncEventError);
         }
       }
 

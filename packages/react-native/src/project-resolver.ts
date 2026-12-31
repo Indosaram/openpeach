@@ -3286,7 +3286,17 @@ export function createProjectResolverPlugin(
 
           case 'expo-sqlite':
             return {
-              contents: `export * from ${JSON.stringify(SQLITE_RUNTIME_PATH)};\nexport { default } from ${JSON.stringify(SQLITE_RUNTIME_PATH)};\n`,
+              contents: `export {
+  SQLiteDatabase,
+  SQLiteStatement,
+  openDatabaseSync,
+  openDatabaseAsync,
+  deleteDatabaseSync,
+  deleteDatabaseAsync,
+  SQLiteProvider,
+  useSQLiteContext,
+  default,
+} from ${JSON.stringify(SQLITE_RUNTIME_PATH)};\n`,
               loader: 'js',
             };
 
