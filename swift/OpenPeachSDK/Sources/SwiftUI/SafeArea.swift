@@ -93,6 +93,7 @@ extension ScrollView: _FillsSafeAreaRoom {}
 extension List: _FillsSafeAreaRoom {}
 extension Form: _FillsSafeAreaRoom {}
 extension NavigationStack: _FillsSafeAreaRoom {}
+extension _OpenPeachNavigationSplitView: _FillsSafeAreaRoom {}
 extension NavigationView: _FillsSafeAreaRoom {}
 extension TabView: _FillsSafeAreaRoom {}
 extension _SafeAreaInsetModifierView: _FillsSafeAreaRoom {}

@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "appId": "swiftui-flashzilla",
+  "baselinePng": "benchmarks/baselines/swiftui-flashzilla/initial.png",
+  "sha256": "b55342cd7cefad92792aa6f41f744c9309fdd896943c6e83899554646e558d39",
+  "width": 2622,
+  "height": 1206,
+  "scale": 3,
+  "capturedAt": "2026-12-31T08:29:40.000Z",
+  "replaces": {
+    "sha256": "f22b7452a4d5f0ba41a26598e2f2d269054cba0ae51021234f2fd6de253e7825",
+    "reason": "Previous Dec 16 oracle was a broken portrait stub capture with half-white screen and blue 'Button' text instead of launching the unmodified FlashzillaApp target (landscape-only INFOPLIST_KEY_UISupportedInterfaceOrientations, full-bleed background, Time: 100 capsule, Start Again, and plus.circle button)."
+  },
+  "source": {
+    "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+    "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+    "appDir": "external-apps/HackingWithSwift/SwiftUI/project17",
+    "modified": false
+  },
+  "build": {
+    "xcode": "27.3 (27C47)",
+    "steps": [
+      "cp -R external-apps/HackingWithSwift/SwiftUI/project17 /tmp/op-sim-recapture/project17",
+      "xcodebuild -project /tmp/op-sim-recapture/project17/Flashzilla.xcodeproj -scheme Flashzilla -configuration Release -sdk iphonesimulator -destination 'id=<iPhone-17-Pro-iOS-27.2>' CODE_SIGNING_ALLOWED=NO build"
+    ],
+    "configuration": "Release",
+    "bundleId": "com.hackingwithswift.Flashzilla"
+  },
+  "capture": {
+    "simulator": {
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "orientation": "landscape",
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "command": "xcrun simctl io <udid> screenshot --type=png (first opaque post-launch frame showing Time: 100)"
+  }
+}

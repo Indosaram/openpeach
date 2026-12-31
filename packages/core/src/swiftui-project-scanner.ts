@@ -231,6 +231,8 @@ export interface ScannedSwiftUIProject {
   jsonResources: ScannedJsonResource[];
   /** Info.plist of the app target, as an XML property list with its build settings filled in. */
   infoPlist?: string;
+  /** Default iPhone orientation inferred from Info.plist / `INFOPLIST_KEY_UISupportedInterfaceOrientations`. */
+  defaultOrientation?: 'portrait' | 'landscape';
   /** External SwiftPM dependencies parsed read-only from `Package.swift`, `Package.resolved`, and `.xcodeproj/project.pbxproj`. */
   swiftPackageDependencies: ScannedSwiftPackageDependency[];
   /** Pinned resolutions parsed read-only from `Package.resolved` (v1/v2/v3). */
@@ -2374,6 +2376,29 @@ export function scanSwiftUIProject(
   const schemeEnvironmentVariables = selectedScheme?.enabledEnvironment;
 
   const infoPlist = primaryTarget && makeInfoPlist(primaryTarget, rootDir, effectiveEnv);
+  const defaultOrientation: 'portrait' | 'landscape' | undefined = (() => {
+    const rawSettings =
+      primaryBuildSettings?.INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone ??
+      primaryBuildSettings?.INFOPLIST_KEY_UISupportedInterfaceOrientations ??
+      null;
+    const rawOrientations: string[] = [];
+    if (rawSettings && rawSettings.length > 0) {
+      for (const entry of rawSettings) {
+        rawOrientations.push(...entry.split(/\s+/).filter(Boolean));
+      }
+    } else if (infoPlist) {
+      const m = /<key>UISupportedInterfaceOrientations<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(infoPlist);
+      if (m) {
+        for (const s of m[1]!.matchAll(/<string>([^<]+)<\/string>/g)) {
+          rawOrientations.push(s[1]!.trim());
+        }
+      }
+    }
+    if (rawOrientations.length === 0) return undefined;
+    const hasLandscape = rawOrientations.some((o) => /Landscape/i.test(o));
+    const hasPortrait = rawOrientations.some((o) => /Portrait/i.test(o));
+    return hasLandscape && !hasPortrait ? 'landscape' : 'portrait';
+  })();
 
   const baseSourceSha256 = computeSourceSha256(
     rootDir,
@@ -2429,6 +2454,7 @@ export function scanSwiftUIProject(
     assetColorsets,
     jsonResources,
     ...(infoPlist ? { infoPlist } : {}),
+    ...(defaultOrientation ? { defaultOrientation } : {}),
     swiftPackageDependencies,
     resolvedPins,
     packageResolvedPath,

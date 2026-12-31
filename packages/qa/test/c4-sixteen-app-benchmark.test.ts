@@ -669,8 +669,8 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
         });
         const renderTimeMs = Math.round(performance.now() - startedAt);
 
-        expect(rendered.width).toBe(1206);
-        expect(rendered.height).toBe(2622);
+        expect(rendered.width).toBe(runtime.orientation === 'landscape' ? 2622 : 1206);
+        expect(rendered.height).toBe(runtime.orientation === 'landscape' ? 1206 : 2622);
         expect(grade.passed).toBe(true);
         expect(grade.diffPercent).toBeLessThan(1.0);
 

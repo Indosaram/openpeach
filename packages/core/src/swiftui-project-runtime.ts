@@ -193,6 +193,7 @@ export interface SwiftUIProjectRuntime {
   build: SwiftWasmBuildResult;
   handle: SwiftWasmAppHandle;
   resolveImage: SwiftUIImageResolver;
+  orientation: 'portrait' | 'landscape';
 }
 
 /**
@@ -210,12 +211,14 @@ export async function loadSwiftUIProject(
   }
   const resolveImage = createAssetCatalogsImageResolver(build.scan.assetCatalogs);
   const device = resolveDevicePreset();
+  const orientation: 'portrait' | 'landscape' = build.scan.defaultOrientation ?? 'portrait';
   const skiaTextMeasurer = await createHostSkiaTextMeasurer({ scale: device.scale });
   const handle = await instantiateSwiftWasmApp({
     wasmBytes: new Uint8Array(fs.readFileSync(build.wasmPath)),
     appName: build.appStructName ?? build.scan.appDelegateName ?? null,
     files,
     device,
+    orientation: orientation === 'landscape' ? 'landscapeLeft' : 'portrait',
     textMeasurer: () => getTextMeasurer() ?? skiaTextMeasurer,
     resolveImageInfo: (name) => {
       const hit = resolveImage(name);
@@ -232,6 +235,7 @@ export async function loadSwiftUIProject(
     build,
     handle,
     resolveImage,
+    orientation,
   };
 }
 
@@ -278,11 +282,16 @@ export interface RenderedSwiftUIScene {
  * renders it over the window's `systemBackground`.
  */
 export async function renderSwiftUISceneWithSkia(
-  runtime: Pick<SwiftUIProjectRuntime, 'resolveImage'> & Partial<Pick<SwiftUIProjectRuntime, 'handle'>>,
+  runtime: Pick<SwiftUIProjectRuntime, 'resolveImage'> &
+    Partial<Pick<SwiftUIProjectRuntime, 'handle' | 'orientation'>>,
   sceneOrPayload: SceneNodeInput | null,
   options: RenderSwiftUISceneOptions
 ): Promise<RenderedSwiftUIScene> {
-  const device = options.device ?? resolveDevicePreset();
+  const baseDevice = options.device ?? resolveDevicePreset();
+  const device =
+    !options.device && runtime.orientation === 'landscape'
+      ? { ...baseDevice, width: baseDevice.height, height: baseDevice.width }
+      : baseDevice;
   const restoreMeasurer = await installSkiaTextMeasurer({ scale: device.scale });
   let sceneInput: SceneNodeInput | null;
   let renderResult: SkiaRenderResult;

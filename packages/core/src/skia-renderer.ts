@@ -2314,6 +2314,30 @@ function drawRasterImage(
 
     canvas.save();
     clipRoundedOrRect(ck, canvas, 0, 0, w, h, radius, style.cornerCurve, style.maskedCorners);
+    let drawDstRect = dstRect;
+    const imgMat =
+      typeof (canvas as unknown as { getTotalMatrix?: () => number[] }).getTotalMatrix === 'function'
+        ? (canvas as unknown as { getTotalMatrix: () => number[] }).getTotalMatrix()
+        : null;
+    if (
+      imgMat &&
+      Math.abs(imgMat[1] ?? 0) < 1e-6 &&
+      Math.abs(imgMat[3] ?? 0) < 1e-6 &&
+      (imgMat[0] ?? 0) > 0 &&
+      (imgMat[4] ?? 0) > 0
+    ) {
+      const sx = imgMat[0] as number;
+      const tx = imgMat[2] as number;
+      const sy = imgMat[4] as number;
+      const ty = imgMat[5] as number;
+      const l = (Math.round(sx * dstRect[0]! + tx) - tx) / sx;
+      const t = (Math.round(sy * dstRect[1]! + ty) - ty) / sy;
+      const r = (Math.round(sx * dstRect[2]! + tx) - tx) / sx;
+      const b = (Math.round(sy * dstRect[3]! + ty) - ty) / sy;
+      if (r > l && b > t) {
+        drawDstRect = ck.LTRBRect(l, t, r, b);
+      }
+    }
     if (typeof (canvas as unknown as Record<string, unknown>).drawImageRectOptions === 'function') {
       (canvas as unknown as {
         drawImageRectOptions: (
@@ -2324,9 +2348,9 @@ function drawRasterImage(
           m: EmbindEnumEntity,
           p: Paint
         ) => void;
-      }).drawImageRectOptions(img, srcRect, dstRect, ck.FilterMode.Linear, ck.MipmapMode.None, paint);
+      }).drawImageRectOptions(img, srcRect, drawDstRect, ck.FilterMode.Linear, ck.MipmapMode.None, paint);
     } else {
-      canvas.drawImageRect(img, srcRect, dstRect, paint);
+      canvas.drawImageRect(img, srcRect, drawDstRect, paint);
     }
     canvas.restore();
   } finally {

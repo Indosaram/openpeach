@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "appId": "swiftui-moonshot",
+  "baselinePng": "benchmarks/baselines/swiftui-moonshot/initial.png",
+  "sha256": "6fa0a6605f229297d547c7e8acc1e1e215b6a6aa1f13e7ea40845c59e67e86df",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-31T08:21:40.000Z",
+  "replaces": {
+    "sha256": "e59287533b904f390fc57f3cb438d5e64c1ff0ec1a7e65f5f8196c559627a39f",
+    "reason": "Previous Dec 16 oracle was captured inside a light-mode NavigationStack host with a white background and back button instead of launching the unmodified MoonshotApp target (.background(.darkBackground) + .preferredColorScheme(.dark))."
+  },
+  "source": {
+    "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+    "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+    "appDir": "external-apps/HackingWithSwift/SwiftUI/project8",
+    "modified": false
+  },
+  "build": {
+    "xcode": "27.3 (27C47)",
+    "steps": [
+      "cp -R external-apps/HackingWithSwift/SwiftUI/project8 /tmp/op-sim-recapture/project8",
+      "xcodebuild -project /tmp/op-sim-recapture/project8/Moonshot.xcodeproj -scheme Moonshot -configuration Release -sdk iphonesimulator -destination 'id=<iPhone-17-Pro-iOS-27.2>' CODE_SIGNING_ALLOWED=NO build"
+    ],
+    "configuration": "Release",
+    "bundleId": "com.hackingwithswift.Moonshot"
+  },
+  "capture": {
+    "simulator": {
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "command": "xcrun simctl io <udid> screenshot --type=png"
+  }
+}

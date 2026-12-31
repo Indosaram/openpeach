@@ -2025,10 +2025,24 @@ private func _layoutVStack(
         return _RenderedNode(view: container, size: .zero)
     }
 
+    let isEmptyContainer: (_RenderedNode) -> Bool = { node in
+        !node.isSpacer
+            && node.size == .zero
+            && node.view.subviews.isEmpty
+            && (node.view.backgroundColor == nil || node.view.backgroundColor == .clear)
+    }
     let gapAfter: (Int) -> CGFloat = { idx in
         guard idx < children.count - 1 else { return 0 }
-        if omitSpacerSpacing && (children[idx].isSpacer || children[idx + 1].isSpacer) {
-            return 0
+        if omitSpacerSpacing {
+            if children[idx].isSpacer || children[idx + 1].isSpacer {
+                return 0
+            }
+            if isEmptyContainer(children[idx]) || isEmptyContainer(children[idx + 1]) {
+                return 0
+            }
+            if children[idx].contentView is UILabel && children[idx + 1].contentView is UILabel {
+                return 2
+            }
         }
         return spacing
     }
@@ -3298,11 +3312,6 @@ private func _renderNavigationContainer<Root: View>(
     }
     var renderedRoot = renderPage()
     sink.apply(to: rootVC)
-
-    let isScrollRoot = (renderedRoot.contentView is UIScrollView) && !(renderedRoot.contentView is UITableView)
-    if isScrollRoot && sink.displayMode == nil && context.tabBarBottomInset == 0 {
-        rootVC.navigationItem.largeTitleDisplayMode = .never
-    }
 
     let effectiveScheme = sink.preferredColorScheme ?? context.environment.colorScheme
     if let scheme = sink.preferredColorScheme {
@@ -5025,6 +5034,16 @@ extension _BackgroundModifierView: _OpenPeachMultiChildRenderable, _OpenPeachPri
         bg.view.layoutIfNeeded()
         _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
         _reconcileSubviews(of: container, desired: [bg.view, child.view])
+        if child.contentView is UIScrollView {
+            func firstOpaqueBg(_ view: UIView) -> UIColor? {
+                if let col = view.backgroundColor, col != .clear { return col }
+                if view.subviews.count == 1 { return firstOpaqueBg(view.subviews[0]) }
+                return nil
+            }
+            if let bgCol = firstOpaqueBg(bg.view) {
+                context.navigationSink?.contentBackgroundColor = bgCol
+            }
+        }
         var node = _RenderedNode(view: container, size: child.size, expandsWidth: child.expandsWidth, expandsHeight: child.expandsHeight)
         node._yield(like: child)
         node.hasRigidWidth = child.hasRigidWidth

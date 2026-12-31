@@ -120,11 +120,13 @@ describe('Track 1: Live Real-App Proof Corpus Runner & Dashboard', () => {
       'tmp/rn.json',
       '--check-only',
       '--json',
+      '--real-apps',
     ]);
     expect(parsed.outPath).toBe('tmp/custom-corpus.json');
     expect(parsed.rnReportPath).toBe('tmp/rn.json');
     expect(parsed.checkOnly).toBe(true);
     expect(parsed.json).toBe(true);
+    expect(parsed.mode).toBe('real-apps');
   });
 
   test('runProofCorpus renders all 13 apps with real RGBA diff < 1.0% and writes --rn-report in --check-only mode', async () => {
@@ -211,6 +213,17 @@ describe('Track 1: Live Real-App Proof Corpus Runner & Dashboard', () => {
     expect(corpus.sdkModules).toBeGreaterThanOrEqual(45);
     expect(corpus.sdkDeclarations).toBeGreaterThan(500);
     expect(corpus.apps.length).toBeGreaterThanOrEqual(13);
+    if (corpus.corpusKind === 'real-apps') {
+      expect(corpus.apps.length).toBeGreaterThanOrEqual(16);
+      expect(corpus.simulatorOracle).toContain('iOS 27.2');
+      const oracleApps = corpus.apps.filter((a) => a.verificationMode === 'ios-simulator-oracle');
+      expect(oracleApps.length).toBeGreaterThanOrEqual(16);
+      for (const app of oracleApps) {
+        expect(app.unmodifiedGitClean).toBe(true);
+        expect(app.resolution).toBeDefined();
+        expect(['1206x2622', '2622x1206']).toContain(app.resolution!);
+      }
+    }
 
     for (const app of corpus.apps) {
       expect(app.bootMs).toBeGreaterThan(0);

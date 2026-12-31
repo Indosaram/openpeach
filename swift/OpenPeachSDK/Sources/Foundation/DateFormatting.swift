@@ -152,6 +152,12 @@ internal enum _OpenPeachGregorian {
         return "\(c.day) \(monthStr) \(c.year)"
     }
 
+    static func formatUSAbbreviatedDate(_ date: Date, timeZoneOffsetSeconds: Int? = nil) -> String {
+        let c = components(from: date, timeZoneOffsetSeconds: timeZoneOffsetSeconds)
+        let monthStr = abbreviatedMonths[max(0, min(11, c.month - 1))]
+        return "\(monthStr) \(c.day), \(c.year)"
+    }
+
     static func formatLongDate(_ date: Date, timeZoneOffsetSeconds: Int? = nil) -> String {
         let c = components(from: date, timeZoneOffsetSeconds: timeZoneOffsetSeconds)
         let monthStr = fullMonths[max(0, min(11, c.month - 1))]
@@ -339,7 +345,7 @@ public extension Date {
         let offset = _OpenPeachGregorian.localTimeZoneOffsetSeconds()
         var parts: [String] = []
         if date == .abbreviated {
-            parts.append(_OpenPeachGregorian.formatAbbreviatedDate(self, timeZoneOffsetSeconds: offset))
+            parts.append(_OpenPeachGregorian.formatUSAbbreviatedDate(self, timeZoneOffsetSeconds: offset))
         } else if date == .numeric {
             parts.append(_OpenPeachGregorian.formatNumericDate(self, timeZoneOffsetSeconds: offset))
         } else if date == .long || date == .complete {

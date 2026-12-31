@@ -138,6 +138,7 @@
             <th>Application</th>
             <th>Platform</th>
             <th>Framework</th>
+            <th>Oracle / Mode</th>
             <th>Pixel Diff</th>
             <th>Boot Time</th>
             <th>Frame / FPS</th>
@@ -220,7 +221,8 @@
       const sdkDecls = sdkDeclsVal !== null ? sdkDeclsVal.toLocaleString() : '—';
 
       const metaEl = document.getElementById('corpus-meta');
-      metaEl.textContent = `Commit ${data.commit || 'HEAD'} · Updated ${data.updatedAt || '—'}`;
+      const oracleNote = data.simulatorOracle ? ` · ${data.simulatorOracle}` : '';
+      metaEl.textContent = `Commit ${data.commit || 'HEAD'}${oracleNote} · Updated ${data.updatedAt || '—'}`;
 
       const rnDetails = [`Essentials ${essentialsPct}%`, `Top-100 ${top100Pct}%`];
       if (rnSupported !== null && rnDirect !== null) {
@@ -289,9 +291,30 @@
 
       const tbody = document.getElementById('proof-rows');
       if (filtered.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" class="empty-row">No applications match the active filters.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="9" class="empty-row">No applications match the active filters.</td></tr>';
         return;
       }
+
+      const formatModeLabel = (app) => {
+        const mode = String(app.verificationMode || '');
+        const res = app.resolution ? ` (${app.resolution})` : '';
+        if (mode === 'ios-simulator-oracle') return `iOS 27.2 Sim Oracle${res}`;
+        if (mode === 'kotlinc-jvm-opcm-vs-canonical') return `kotlinc + OPCM v2.1${res}`;
+        if (mode === 'fabric-vs-canonical') return 'Fabric vs Canonical';
+        if (mode === 'ca-commit-vs-canonical') return 'CA OPCM vs Canonical';
+        if (mode === 'compose-opcm-vs-canonical') return 'Compose OPCM v2.1';
+        return mode || 'Verified';
+      };
+
+      const renderAppNameCell = (app) => {
+        const url = typeof app.repoUrl === 'string' && /^https:\/\/[^\s"'<>]+$/i.test(app.repoUrl)
+          ? app.repoUrl
+          : null;
+        if (url) {
+          return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="color:var(--ink);text-decoration:underline;text-decoration-color:rgba(249,115,22,0.55);">${esc(app.name)}</a>`;
+        }
+        return esc(app.name);
+      };
 
       tbody.innerHTML = filtered
         .map((a) => {
@@ -309,15 +332,17 @@
           }
           const badgeOk = verified && fresh;
           const badgeLabel = !verified ? 'Failed' : fresh ? 'Fresh' : 'Expired';
+          const commitDisplay = a.upstreamCommit ? `${a.commit} / ${a.upstreamCommit}` : a.commit;
           return (
             `<tr>` +
-            `<td>${esc(a.name)}</td>` +
+            `<td>${renderAppNameCell(a)}</td>` +
             `<td>${esc(formatPlatformLabel(a.platform))}</td>` +
             `<td>${esc(a.framework)}</td>` +
+            `<td>${esc(formatModeLabel(a))}</td>` +
             `<td>${esc(diff)}%</td>` +
             `<td>${esc(bootText)}</td>` +
             `<td>${esc(frameText)}</td>` +
-            `<td><code>${esc(a.commit)}</code></td>` +
+            `<td><code>${esc(commitDisplay)}</code></td>` +
             `<td><span class="pill ${badgeOk ? 'pill-fresh' : 'pill-stale'}">${esc(badgeLabel)}</span></td>` +
             `</tr>`
           );
