@@ -340,12 +340,13 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
     }
   });
 
-  test('c-module-bridge fixes 1-byte malloc handle leak (release + bounded LRU) and provides non-blocking async transport', async () => {
+  test('c-module-bridge preserves live handles without premature eviction, guards multi-handle destructors, and provides non-blocking async transport', async () => {
     let nextAddr = 1024;
     const allocated = new Set<number>();
     const freed: number[] = [];
     const memory = new WebAssembly.Memory({ initial: 1 });
     let nextServerHandle = 100n;
+    const seenHandleArgs: bigint[] = [];
 
     const transport: CModuleTransport = {
       homeDirectory: '/tmp',
@@ -358,7 +359,14 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
         writer.integer(C_FRAME.result);
         if (fnIndex === 0) {
           writer.integer(nextServerHandle++);
+        } else if (fnIndex === 2) {
+          seenHandleArgs.push(reader.integer());
+          writer.integer(1);
+        } else if (fnIndex === 3) {
+          seenHandleArgs.push(reader.integer(), reader.integer());
+          writer.integer(0);
         } else {
+          seenHandleArgs.push(reader.integer());
           writer.integer(0);
         }
         return writer.finish();
@@ -371,6 +379,15 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
         functions: [
           { name: 'obj_create', params: [], result: { kind: 'handle', type: 'Obj' } },
           { name: 'obj_destroy', params: [{ kind: 'handle', type: 'Obj' }], result: { kind: 'void' } },
+          { name: 'obj_ping', params: [{ kind: 'handle', type: 'Obj' }], result: { kind: 'scalar', scalar: 'i32' } },
+          {
+            name: 'db_cursor_close',
+            params: [
+              { kind: 'handle', type: 'Db' },
+              { kind: 'handle', type: 'Cursor' },
+            ],
+            result: { kind: 'void' },
+          },
         ],
         callbacks: [],
         records: [],
@@ -394,22 +411,31 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
       maxHandles: 4,
     });
 
-    // Allocate 6 handles with maxHandles=4 -> 2 oldest must be evicted & freed automatically
+    // Allocate 6 handles with soft threshold maxHandles=4 -> all 6 live handles MUST remain valid (no UAF eviction)
     const handles: number[] = [];
     for (let i = 0; i < 6; i++) {
       handles.push(Number(imports.obj_create!()));
     }
-    expect(getCModuleAppHandleCount(imports)).toBe(4);
-    expect(freed.length).toBe(2);
+    expect(getCModuleAppHandleCount(imports)).toBe(6);
+    expect(freed.length).toBe(0);
+    // Oldest live handle is still usable
+    expect(imports.obj_ping!(handles[0]!)).toBe(1);
 
-    // Explicit destructor frees the handle immediately
+    // Multi-handle destructor (`db_cursor_close(db, cursor)`) MUST NOT auto-free the parent `db` handle
+    imports.db_cursor_close!(handles[0]!, handles[1]!);
+    expect(getCModuleAppHandleCount(imports)).toBe(6);
+    expect(freed.length).toBe(0);
+    expect(imports.obj_ping!(handles[0]!)).toBe(1);
+
+    // Single-handle destructor frees its handle immediately
     imports.obj_destroy!(handles[5]!);
-    expect(getCModuleAppHandleCount(imports)).toBe(3);
+    expect(getCModuleAppHandleCount(imports)).toBe(5);
+    expect(freed.length).toBe(1);
 
     // Manual release + releaseAll
     expect(releaseCModuleAppHandle(imports, handles[4]!)).toBe(true);
-    expect(getCModuleAppHandleCount(imports)).toBe(2);
-    expect(releaseAllCModuleHandles(imports)).toBe(2);
+    expect(getCModuleAppHandleCount(imports)).toBe(4);
+    expect(releaseAllCModuleHandles(imports)).toBe(4);
     expect(getCModuleAppHandleCount(imports)).toBe(0);
     expect(allocated.size).toBe(0);
 
@@ -691,6 +717,51 @@ describe('Phase 3: Production iOS Engine, ObjC Runtime, CocoaPods, IB, wasm64, R
 
 extern void _Block_object_assign(void *destArg, const void *object, const int flags);
 extern void _Block_object_dispose(const void *object, const int flags);
+extern void *_Block_copy(const void *arg);
+extern void _Block_release(const void *arg);
+extern void *_NSConcreteStackBlock[32];
+extern void *_NSConcreteGlobalBlock[32];
+extern void *_NSConcreteMallocBlock[32];
+
+struct test_block_desc_1 {
+    unsigned long reserved;
+    unsigned long size;
+};
+
+struct test_block_desc_2 {
+    void (*copy)(void *dst, const void *src);
+    void (*dispose)(const void *src);
+};
+
+struct test_block_full_desc {
+    struct test_block_desc_1 d1;
+    struct test_block_desc_2 d2;
+};
+
+struct test_weak_block {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *, ...);
+    struct test_block_desc_1 *descriptor;
+    id weak_captured;
+};
+
+static int g_block_dispose_count = 0;
+static void test_weak_block_copy(void *dst, const void *src) {
+    struct test_weak_block *d = (struct test_weak_block *)dst;
+    const struct test_weak_block *s = (const struct test_weak_block *)src;
+    _Block_object_assign(&d->weak_captured, s->weak_captured, 3 | 16);
+}
+static void test_weak_block_dispose(const void *src) {
+    (void)src;
+    g_block_dispose_count++;
+}
+
+static struct test_block_full_desc g_weak_block_desc = {
+    { 0, sizeof(struct test_weak_block) },
+    { test_weak_block_copy, test_weak_block_dispose }
+};
 
 struct test_byref {
     void *isa;
@@ -773,11 +844,83 @@ static void test_kvo_cb(id observer, id object, const char *keypath, id old_val,
     assert(ctx == (void *)0x1234);
 }
 
+static int g_objc_kvo_calls = 0;
+static char g_objc_kvo_keybuf[64] = {0};
+static void objc_kvo_observe_imp(id self, SEL _cmd, id keyPath, id object, id change, void *ctx) {
+    (void)self; (void)_cmd; (void)object; (void)change; (void)ctx;
+    size_t len = 0;
+    const char *utf8 = op_objc_constant_string_utf8(keyPath, &len);
+    assert(utf8 != NULL);
+    assert(len < sizeof(g_objc_kvo_keybuf));
+    memcpy(g_objc_kvo_keybuf, utf8, len);
+    g_objc_kvo_keybuf[len] = '\\0';
+    g_objc_kvo_calls++;
+}
+
+static int g_reentrant_second_fires = 0;
+static id g_reentrant_second_obs = nil;
+static void reentrant_removing_cb(id observer, id object, const char *keypath, id old_val, id new_val, void *ctx) {
+    (void)observer; (void)old_val; (void)new_val; (void)ctx;
+    if (g_reentrant_second_obs) {
+        op_objc_remove_observer(object, g_reentrant_second_obs, keypath);
+    }
+}
+static void reentrant_second_cb(id observer, id object, const char *keypath, id old_val, id new_val, void *ctx) {
+    (void)observer; (void)object; (void)keypath; (void)old_val; (void)new_val; (void)ctx;
+    g_reentrant_second_fires++;
+}
+
+static int g_dealloc_count = 0;
+static void tracked_dealloc(id self, SEL _cmd) {
+    (void)_cmd;
+    g_dealloc_count++;
+    object_dispose(self);
+}
+
 int main(void) {
     struct test_byref *heap_byref = make_escaped_byref();
     assert(heap_byref->value == 5678);
     _Block_object_dispose(heap_byref, 8);
     assert(g_dispose_called == 1);
+
+    /* B1: Global block is immortal; malloc block retains/releases via _Block_copy/_Block_release
+       and unregisters internal weak slots before free; BYREF_CALLER does not double-retain/release. */
+    struct test_weak_block global_blk;
+    memset(&global_blk, 0, sizeof(global_blk));
+    global_blk.isa = _NSConcreteGlobalBlock;
+    global_blk.flags = (1 << 28);
+    assert(objc_retain((id)&global_blk) == (id)&global_blk);
+    objc_release((id)&global_blk);
+
+    Class trackedCls = op_objc_register_swift_class("TrackedObj", NULL, 0);
+    op_objc_add_method(trackedCls, "dealloc", "v@:", (IMP)tracked_dealloc, false);
+    id trackedTarget = class_createInstance(trackedCls, 0);
+
+    /* BYREF_CALLER (128) assign/dispose must not retain or release the object */
+    id byrefSlot = nil;
+    _Block_object_assign(&byrefSlot, trackedTarget, 3 | 128);
+    assert(byrefSlot == trackedTarget);
+    _Block_object_dispose(byrefSlot, 3 | 128);
+    assert(g_dealloc_count == 0);
+
+    /* Stack block copied via objc_retain, retained again, released twice -> weak slot unregistered before free */
+    struct test_weak_block stack_blk;
+    memset(&stack_blk, 0, sizeof(stack_blk));
+    stack_blk.isa = _NSConcreteStackBlock;
+    stack_blk.flags = (1 << 25);
+    stack_blk.descriptor = &g_weak_block_desc.d1;
+    stack_blk.weak_captured = trackedTarget;
+    id heap_blk = objc_retain((id)&stack_blk);
+    assert(heap_blk != (id)&stack_blk);
+    assert(heap_blk->isa == (Class)_NSConcreteMallocBlock);
+    assert(objc_retain(heap_blk) == heap_blk);
+    objc_release(heap_blk);
+    assert(g_block_dispose_count == 0);
+    objc_release(heap_blk);
+    assert(g_block_dispose_count == 1);
+    /* Disposing trackedTarget now must NOT write into freed heap_blk memory! */
+    objc_release(trackedTarget);
+    assert(g_dealloc_count == 1);
 
     Class dynCls = op_objc_register_swift_class("DynResolver", NULL, 0);
     op_objc_add_method(dynCls, "resolveInstanceMethod:", "c@::", (IMP)dynamic_resolve_instance_method, true);
@@ -792,6 +935,10 @@ int main(void) {
     Class proxyCls = op_objc_register_swift_class("ProxyObj", NULL, 0);
     op_objc_add_method(proxyCls, "forwardingTargetForSelector:", "@@::", (IMP)proxy_forwarding_target, false);
     id proxyObj = class_createInstance(proxyCls, 0);
+
+    /* B2: objc_msg_lookup must NOT return forwarding target's IMP for proxyObj */
+    IMP rawLookup = objc_msg_lookup(proxyObj, sel_registerName("forwardedValue"));
+    assert(rawLookup != (IMP)target_forwarded_value);
 
     int32_t fwdVal = op_objc_send_i32(proxyObj, sel_registerName("forwardedValue"));
     assert(fwdVal == 999);
@@ -809,6 +956,29 @@ int main(void) {
     assert(op_objc_remove_observer(dynObj, proxyObj, "score"));
     op_objc_notify_keypath(dynObj, "score", nil, g_forward_target);
     assert(g_kvo_fires == 1);
+
+    /* B2: ObjC selector KVO receives valid NSConstantString keypath */
+    Class kvoObsCls = op_objc_register_swift_class("ObjCKvoObserver", NULL, 0);
+    op_objc_add_method(kvoObsCls, "observeValueForKeyPath:ofObject:change:context:", "v@:@@@^v", (IMP)objc_kvo_observe_imp, false);
+    id kvoObs = class_createInstance(kvoObsCls, 0);
+    assert(op_objc_add_observer(dynObj, kvoObs, "health", NULL, NULL));
+    op_objc_notify_keypath(dynObj, "health", nil, g_forward_target);
+    assert(g_objc_kvo_calls == 1);
+    assert(strcmp(g_objc_kvo_keybuf, "health") == 0);
+    assert(op_objc_remove_observer(dynObj, kvoObs, "health"));
+
+    /* B2: Re-entrant observer removal skips removed observer cleanly */
+    id remObs1 = class_createInstance(kvoObsCls, 0);
+    id remObs2 = class_createInstance(kvoObsCls, 0);
+    g_reentrant_second_obs = remObs2;
+    /* Add remObs2 first so remObs1 is prepended at head and fires first */
+    assert(op_objc_add_observer(dynObj, remObs2, "pulse", reentrant_second_cb, NULL));
+    assert(op_objc_add_observer(dynObj, remObs1, "pulse", reentrant_removing_cb, NULL));
+    op_objc_notify_keypath(dynObj, "pulse", nil, nil);
+    assert(g_reentrant_second_fires == 0);
+    objc_release(remObs1);
+    objc_release(remObs2);
+    objc_release(kvoObs);
 
     assert(op_objc_add_observer(dynObj, proxyObj, "title", test_kvo_cb, (void *)0x1234));
     object_dispose(proxyObj);

@@ -1608,6 +1608,8 @@ interface LowerContext {
   readonly userLocationMap: Map<string, number>;
   readonly bindings: string[];
   readonly seenBindings: Set<string>;
+  readonly bindingVarByKey: Map<string, string>;
+  readonly usedModuleNames: Set<string>;
   readonly workgroupVars: string[];
   readonly seenWorkgroupVars: Set<string>;
   usesDualSourceBlending: boolean;
@@ -1615,6 +1617,70 @@ interface LowerContext {
   usesThreadgroupMemory: boolean;
   usesHalfPrecision: boolean;
   autoSamplerCounter: number;
+}
+
+function allocModuleBindingName(
+  ctx: LowerContext,
+  baseName: string,
+  groupIdx: number,
+  bindingIdx: number
+): string {
+  if (!ctx.usedModuleNames.has(baseName)) {
+    ctx.usedModuleNames.add(baseName);
+    return baseName;
+  }
+  let candidate = `${baseName}_g${groupIdx}_b${bindingIdx}`;
+  let suffix = 2;
+  while (ctx.usedModuleNames.has(candidate)) {
+    candidate = `${baseName}_g${groupIdx}_b${bindingIdx}_${suffix}`;
+    suffix += 1;
+  }
+  ctx.usedModuleNames.add(candidate);
+  return candidate;
+}
+
+function rewriteWgslIdentifiers(code: string, renames: ReadonlyMap<string, string>): string {
+  if (renames.size === 0) return code;
+  let out = '';
+  let i = 0;
+  const len = code.length;
+  while (i < len) {
+    const ch = code.charCodeAt(i);
+    const isIdentStart = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95;
+    if (isIdentStart) {
+      const start = i;
+      i += 1;
+      while (i < len) {
+        const c = code.charCodeAt(i);
+        if (
+          (c >= 65 && c <= 90) ||
+          (c >= 97 && c <= 122) ||
+          (c >= 48 && c <= 57) ||
+          c === 95
+        ) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      const ident = code.slice(start, i);
+      const replacement = renames.get(ident);
+      if (replacement !== undefined) {
+        let p = start - 1;
+        while (p >= 0 && (code[p] === ' ' || code[p] === '\t')) p -= 1;
+        const prev = p >= 0 ? code[p] : '';
+        if (prev !== '.' && prev !== '@') {
+          out += replacement;
+          continue;
+        }
+      }
+      out += ident;
+    } else {
+      out += code[i]!;
+      i += 1;
+    }
+  }
+  return out;
 }
 
 function allocateUserLocation(
@@ -1720,7 +1786,11 @@ function lowerFieldAttrs(
   return out.join(' ');
 }
 
-function lowerParamAttr(attrs: MslAttribute[], ctx: LowerContext): string {
+function lowerParamAttr(
+  attrs: MslAttribute[],
+  ctx: LowerContext,
+  usedLocations: Set<number>
+): string {
   const out: string[] = [];
   for (const attr of attrs) {
     switch (attr.name) {
@@ -1760,6 +1830,7 @@ function lowerParamAttr(attrs: MslAttribute[], ctx: LowerContext): string {
       case 'attribute':
       case 'color': {
         const idx = Number.parseInt(attr.args[0] ?? '0', 10) || 0;
+        usedLocations.add(idx);
         out.push(`@location(${idx})`);
         break;
       }
@@ -1771,8 +1842,7 @@ function lowerParamAttr(attrs: MslAttribute[], ctx: LowerContext): string {
       }
       case 'user': {
         const userKey = attr.args[0] || 'user0';
-        const used = new Set<number>();
-        const loc = allocateUserLocation(userKey, ctx.userLocationMap, used);
+        const loc = allocateUserLocation(userKey, ctx.userLocationMap, usedLocations);
         out.push(`@location(${loc})`);
         break;
       }
@@ -2006,7 +2076,8 @@ function lowerStmt(
   stmt: MslStmt,
   ctx: LowerContext,
   indent: string,
-  groupIdx: number
+  groupIdx: number,
+  bindingRenames?: Map<string, string>
 ): string[] {
   switch (stmt.kind) {
     case 'empty':
@@ -2014,7 +2085,7 @@ function lowerStmt(
     case 'block': {
       const out: string[] = [];
       for (const s of stmt.stmts) {
-        out.push(...lowerStmt(s, ctx, indent, groupIdx));
+        out.push(...lowerStmt(s, ctx, indent, groupIdx, bindingRenames));
       }
       return out;
     }
@@ -2039,12 +2110,19 @@ function lowerStmt(
 
         // `constexpr sampler s(...)` inside function -> hoist to module-scope sampler binding
         if (effType.baseName === 'sampler') {
-          const bindIdx = 32 + ctx.autoSamplerCounter;
-          const key = `${groupIdx}:${bindIdx}`;
-          if (!ctx.seenBindings.has(key)) {
-            ctx.seenBindings.add(key);
+          let bindIdx = 32 + ctx.autoSamplerCounter;
+          while (ctx.seenBindings.has(`${groupIdx}:${bindIdx}`)) {
             ctx.autoSamplerCounter += 1;
-            ctx.bindings.push(`@group(${groupIdx}) @binding(${bindIdx}) var ${decl.name}: sampler;`);
+            bindIdx = 32 + ctx.autoSamplerCounter;
+          }
+          const key = `${groupIdx}:${bindIdx}`;
+          ctx.seenBindings.add(key);
+          ctx.autoSamplerCounter += 1;
+          const emittedName = allocModuleBindingName(ctx, decl.name, groupIdx, bindIdx);
+          ctx.bindingVarByKey.set(key, emittedName);
+          ctx.bindings.push(`@group(${groupIdx}) @binding(${bindIdx}) var ${emittedName}: sampler;`);
+          if (emittedName !== decl.name) {
+            bindingRenames?.set(decl.name, emittedName);
           }
           continue;
         }
@@ -2054,6 +2132,7 @@ function lowerStmt(
           ctx.usesThreadgroupMemory = true;
           if (!ctx.seenWorkgroupVars.has(decl.name)) {
             ctx.seenWorkgroupVars.add(decl.name);
+            ctx.usedModuleNames.add(decl.name);
             ctx.workgroupVars.push(`var<workgroup> ${decl.name}: ${wgslType};`);
           }
           continue;
@@ -2074,12 +2153,12 @@ function lowerStmt(
     }
     case 'if': {
       const cond = lowerExpr(stmt.cond, ctx);
-      const thenBody = lowerStmt(stmt.thenBranch, ctx, `${indent}  `, groupIdx);
+      const thenBody = lowerStmt(stmt.thenBranch, ctx, `${indent}  `, groupIdx, bindingRenames);
       const lines: string[] = [`${indent}if (${cond}) {`, ...thenBody];
       if (!stmt.elseBranch) {
         lines.push(`${indent}}`);
       } else if (stmt.elseBranch.kind === 'if') {
-        const sub = lowerStmt(stmt.elseBranch, ctx, indent, groupIdx);
+        const sub = lowerStmt(stmt.elseBranch, ctx, indent, groupIdx, bindingRenames);
         if (sub.length > 0) {
           lines.push(`${indent}} else ${sub[0]!.trimStart()}`);
           lines.push(...sub.slice(1));
@@ -2088,7 +2167,7 @@ function lowerStmt(
         }
       } else {
         lines.push(`${indent}} else {`);
-        lines.push(...lowerStmt(stmt.elseBranch, ctx, `${indent}  `, groupIdx));
+        lines.push(...lowerStmt(stmt.elseBranch, ctx, `${indent}  `, groupIdx, bindingRenames));
         lines.push(`${indent}}`);
       }
       return lines;
@@ -2096,12 +2175,12 @@ function lowerStmt(
     case 'for': {
       let initPart = '';
       if (stmt.init) {
-        const initLines = lowerStmt(stmt.init, ctx, '', groupIdx);
+        const initLines = lowerStmt(stmt.init, ctx, '', groupIdx, bindingRenames);
         initPart = (initLines[0] ?? '').replace(/;\s*$/, '');
       }
       const condPart = stmt.cond ? lowerExpr(stmt.cond, ctx) : '';
       const updatePart = stmt.update ? lowerUpdateExprAsStmt(stmt.update, ctx) : '';
-      const bodyLines = lowerStmt(stmt.body, ctx, `${indent}  `, groupIdx);
+      const bodyLines = lowerStmt(stmt.body, ctx, `${indent}  `, groupIdx, bindingRenames);
       return [
         `${indent}for (${initPart}; ${condPart}; ${updatePart}) {`,
         ...bodyLines,
@@ -2110,12 +2189,12 @@ function lowerStmt(
     }
     case 'while': {
       const cond = lowerExpr(stmt.cond, ctx);
-      const bodyLines = lowerStmt(stmt.body, ctx, `${indent}  `, groupIdx);
+      const bodyLines = lowerStmt(stmt.body, ctx, `${indent}  `, groupIdx, bindingRenames);
       return [`${indent}while (${cond}) {`, ...bodyLines, `${indent}}`];
     }
     case 'do_while': {
       const cond = lowerExpr(stmt.cond, ctx);
-      const bodyLines = lowerStmt(stmt.body, ctx, `${indent}  `, groupIdx);
+      const bodyLines = lowerStmt(stmt.body, ctx, `${indent}  `, groupIdx, bindingRenames);
       return [
         `${indent}loop {`,
         ...bodyLines,
@@ -2130,7 +2209,9 @@ function lowerStmt(
       const lines: string[] = [`${indent}switch (${expr}) {`];
       for (const c of stmt.cases) {
         const filteredStmts = c.stmts.filter((s) => s.kind !== 'break');
-        const bodyLines = filteredStmts.flatMap((s) => lowerStmt(s, ctx, `${indent}    `, groupIdx));
+        const bodyLines = filteredStmts.flatMap((s) =>
+          lowerStmt(s, ctx, `${indent}    `, groupIdx, bindingRenames)
+        );
         if (c.values === null) {
           lines.push(`${indent}  default: {`, ...bodyLines, `${indent}  }`);
         } else {
@@ -2182,12 +2263,21 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
     }
   }
 
+  const usedModuleNames = new Set<string>(structNames);
+  for (const decl of ast.declarations) {
+    if (decl.kind === 'global_const' || decl.kind === 'function') {
+      usedModuleNames.add(decl.name);
+    }
+  }
+
   const ctx: LowerContext = {
     structNames,
     interstageStructNames,
     userLocationMap: new Map<string, number>(),
     bindings: [],
     seenBindings: new Set<string>(),
+    bindingVarByKey: new Map<string, string>(),
+    usedModuleNames,
     workgroupVars: [],
     seenWorkgroupVars: new Set<string>(),
     usesDualSourceBlending: false,
@@ -2242,6 +2332,16 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
     const indexedNames = new Set<string>();
     collectIndexedIdentifiersInStmt(decl.body, indexedNames);
 
+    const bindingRenames = new Map<string, string>();
+    const paramUsedLocations = new Set<number>();
+    for (const p of decl.params) {
+      for (const a of p.attrs) {
+        if (a.name === 'attribute' || a.name === 'color') {
+          paramUsedLocations.add(Number.parseInt(a.args[0] ?? '0', 10) || 0);
+        }
+      }
+    }
+
     const wgslParams: string[] = [];
     for (const p of decl.params) {
       const wgslType = mapMslTypeNode(p.type);
@@ -2256,8 +2356,18 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
       if (decl.stage !== 'helper' && bufAttr) {
         const b = Number.parseInt(bufAttr.args[0] ?? '0', 10) || 0;
         const key = `${groupIdx}:${b}`;
-        if (!ctx.seenBindings.has(key)) {
+        const existingName = ctx.bindingVarByKey.get(key);
+        if (existingName !== undefined) {
+          if (existingName !== p.name) {
+            bindingRenames.set(p.name, existingName);
+          }
+        } else {
           ctx.seenBindings.add(key);
+          const emittedName = allocModuleBindingName(ctx, p.name, groupIdx, b);
+          ctx.bindingVarByKey.set(key, emittedName);
+          if (emittedName !== p.name) {
+            bindingRenames.set(p.name, emittedName);
+          }
           const isDevice = p.type.addressSpace === 'device';
           const isArrayBuf =
             (isDevice || p.type.isPointer) &&
@@ -2269,40 +2379,65 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
               ? 'storage, read'
               : 'storage, read_write'
             : 'uniform';
-          ctx.bindings.push(`@group(${groupIdx}) @binding(${b}) var<${space}> ${p.name}: ${finalType};`);
+          ctx.bindings.push(`@group(${groupIdx}) @binding(${b}) var<${space}> ${emittedName}: ${finalType};`);
         }
       } else if (decl.stage !== 'helper' && texAttr) {
         const b = 16 + (Number.parseInt(texAttr.args[0] ?? '0', 10) || 0);
         const key = `${groupIdx}:${b}`;
-        if (!ctx.seenBindings.has(key)) {
+        const existingName = ctx.bindingVarByKey.get(key);
+        if (existingName !== undefined) {
+          if (existingName !== p.name) {
+            bindingRenames.set(p.name, existingName);
+          }
+        } else {
           ctx.seenBindings.add(key);
-          ctx.bindings.push(`@group(${groupIdx}) @binding(${b}) var ${p.name}: ${wgslType};`);
+          const emittedName = allocModuleBindingName(ctx, p.name, groupIdx, b);
+          ctx.bindingVarByKey.set(key, emittedName);
+          if (emittedName !== p.name) {
+            bindingRenames.set(p.name, emittedName);
+          }
+          ctx.bindings.push(`@group(${groupIdx}) @binding(${b}) var ${emittedName}: ${wgslType};`);
         }
       } else if (decl.stage !== 'helper' && smpAttr) {
         const b = 32 + (Number.parseInt(smpAttr.args[0] ?? '0', 10) || 0);
         const key = `${groupIdx}:${b}`;
-        if (!ctx.seenBindings.has(key)) {
+        const existingName = ctx.bindingVarByKey.get(key);
+        if (existingName !== undefined) {
+          if (existingName !== p.name) {
+            bindingRenames.set(p.name, existingName);
+          }
+        } else {
           ctx.seenBindings.add(key);
-          ctx.bindings.push(`@group(${groupIdx}) @binding(${b}) var ${p.name}: sampler;`);
+          const emittedName = allocModuleBindingName(ctx, p.name, groupIdx, b);
+          ctx.bindingVarByKey.set(key, emittedName);
+          if (emittedName !== p.name) {
+            bindingRenames.set(p.name, emittedName);
+          }
+          ctx.bindings.push(`@group(${groupIdx}) @binding(${b}) var ${emittedName}: sampler;`);
         }
       } else if (decl.stage !== 'helper' && (tgAttr || p.type.addressSpace === 'threadgroup')) {
         ctx.usesThreadgroupMemory = true;
         if (!ctx.seenWorkgroupVars.has(p.name)) {
           ctx.seenWorkgroupVars.add(p.name);
+          ctx.usedModuleNames.add(p.name);
           const wgType = indexedNames.has(p.name) && !wgslType.startsWith('array<')
             ? `array<${wgslType}, 256>`
             : wgslType;
           ctx.workgroupVars.push(`var<workgroup> ${p.name}: ${wgType};`);
         }
       } else {
-        const attrStr = lowerParamAttr(p.attrs, ctx);
+        const attrStr = lowerParamAttr(p.attrs, ctx, paramUsedLocations);
         wgslParams.push(`${attrStr ? `${attrStr} ` : ''}${p.name}: ${wgslType}`);
       }
     }
 
     const retType = mapMslTypeNode(decl.returnType);
     if (retType.includes('f16')) ctx.usesHalfPrecision = true;
-    const bodyLines = lowerStmt(decl.body, ctx, '  ', groupIdx);
+    const rawBodyLines = lowerStmt(decl.body, ctx, '  ', groupIdx, bindingRenames);
+    const bodyLines =
+      bindingRenames.size > 0
+        ? rawBodyLines.map((line) => rewriteWgslIdentifiers(line, bindingRenames))
+        : rawBodyLines;
 
     if (decl.stage === 'helper') {
       const retSig = retType ? ` -> ${retType}` : '';
@@ -2319,7 +2454,7 @@ export function compileMslToWgsl(mslSource: string): CompiledWgslResult {
         if (structNames.has(retType)) {
           retSig = ` -> ${retType}`;
         } else if (decl.returnAttrs.length > 0) {
-          const rAttr = lowerParamAttr(decl.returnAttrs, ctx);
+          const rAttr = lowerParamAttr(decl.returnAttrs, ctx, new Set<number>());
           retSig = ` -> ${rAttr ? `${rAttr} ` : ''}${retType}`;
         } else if (decl.stage === 'fragment') {
           retSig = ` -> @location(0) ${retType}`;
@@ -2415,12 +2550,13 @@ class LlvmBitstreamReader {
 
   readBits(width: number): number {
     if (width <= 0) return 0;
+    const w = Math.min(Math.floor(width), this.bitsRemaining);
     let val = 0;
-    for (let i = 0; i < width && this.bitPos < this.totalBits; i++) {
+    for (let i = 0; i < w; i++) {
       const byteIdx = this.bitPos >>> 3;
       const bitIdx = this.bitPos & 7;
       const bit = (this.bytes[byteIdx]! >>> bitIdx) & 1;
-      val |= bit << i;
+      if (i < 32) val |= bit << i;
       this.bitPos += 1;
     }
     return val >>> 0;
@@ -2428,15 +2564,17 @@ class LlvmBitstreamReader {
 
   readVbr(width: number): number {
     if (width <= 1) return 0;
+    const w = Math.min(32, Math.floor(width));
+    const payloadBits = w - 1;
+    const contBit = (1 << payloadBits) >>> 0;
+    const mask = (contBit - 1) >>> 0;
     let result = 0;
     let shift = 0;
-    const mask = (1 << (width - 1)) - 1;
-    const contBit = 1 << (width - 1);
     for (let guard = 0; guard < 12 && this.bitPos < this.totalBits; guard++) {
-      const chunk = this.readBits(width);
-      result += (chunk & mask) * 2 ** shift;
+      const chunk = this.readBits(w);
+      result += ((chunk & mask) >>> 0) * 2 ** shift;
       if ((chunk & contBit) === 0) break;
-      shift += width - 1;
+      shift += payloadBits;
     }
     return result;
   }
@@ -2555,7 +2693,7 @@ function decodeLlvmBitcodePayload(rawStream: Uint8Array): DecodedBitcodeModule {
   }
 
   const readAbbrevDef = (): AbbrevOp[] => {
-    const numOps = reader.readVbr(5);
+    const numOps = Math.min(reader.readVbr(5), 256);
     const ops: AbbrevOp[] = [];
     for (let i = 0; i < numOps && reader.bitsRemaining > 0; i++) {
       const isLit = reader.readBits(1);
@@ -2598,14 +2736,18 @@ function decodeLlvmBitcodePayload(rawStream: Uint8Array): DecodedBitcodeModule {
         case 'array': {
           const elemOp = abbrev[i + 1];
           i += 1;
-          const count = reader.readVbr(6);
+          const count = Math.min(reader.readVbr(6), 65536);
           for (let k = 0; k < count && reader.bitsRemaining > 0; k++) {
             if (!elemOp) break;
+            const beforeBitOffset = reader.bitOffset;
             if (elemOp.kind === 'fixed') vals.push(reader.readBits(elemOp.width));
             else if (elemOp.kind === 'vbr') vals.push(reader.readVbr(elemOp.width));
             else if (elemOp.kind === 'char6') {
               vals.push(CHAR6_ALPHABET.charCodeAt(reader.readBits(6)) || 32);
+            } else {
+              break;
             }
+            if (reader.bitOffset === beforeBitOffset) break;
           }
           break;
         }
@@ -2746,7 +2888,11 @@ function decodeLlvmBitcodePayload(rawStream: Uint8Array): DecodedBitcodeModule {
         if ((code === 1 || code === 4) && ops.length >= 2) {
           const valId = ops[0]!;
           const charStart = code === 4 ? 2 : 1;
-          const name = String.fromCharCode(...ops.slice(charStart).filter((c) => c > 0));
+          let name = '';
+          for (let idx = charStart; idx < ops.length; idx++) {
+            const c = ops[idx]!;
+            if (c > 0 && c < 128) name += String.fromCharCode(c);
+          }
           if (name) {
             valueNames.set(valId, name);
             if (valId < moduleFuncDecls.length && !moduleFuncDecls[valId]!.name) {
@@ -2759,7 +2905,11 @@ function decodeLlvmBitcodePayload(rawStream: Uint8Array): DecodedBitcodeModule {
 
       case BLOCKID_METADATA: {
         if (code === 1 && ops.length > 0) {
-          const s = String.fromCharCode(...ops.filter((c) => c >= 32 && c < 127));
+          let s = '';
+          for (let idx = 0; idx < ops.length; idx++) {
+            const c = ops[idx]!;
+            if (c >= 32 && c < 127) s += String.fromCharCode(c);
+          }
           if (s) metadataStrings.push(s);
         }
         break;
@@ -3055,7 +3205,7 @@ function decodeLlvmBitcodePayload(rawStream: Uint8Array): DecodedBitcodeModule {
 
     if (entryId === BITC_UNABBREV_RECORD) {
       const code = reader.readVbr(6);
-      const numOps = reader.readVbr(6);
+      const numOps = Math.min(reader.readVbr(6), 65536);
       const ops: number[] = [];
       for (let k = 0; k < numOps && reader.bitsRemaining > 0; k++) {
         ops.push(reader.readVbr(6));

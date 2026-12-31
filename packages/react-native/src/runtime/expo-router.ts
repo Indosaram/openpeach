@@ -1676,11 +1676,9 @@ export function Tabs(props: TabsProps = {}): ReactElement {
         ? focusedOptions.title
         : focusedRouteName;
 
-  const tabsNavTheme = useTheme();
-  const tabsBg = tabsNavTheme?.colors?.background || NAVIGATION_THEME_BACKGROUND;
   const contentElement = React.createElement(
     'View',
-    { testID: 'expo-router-tabs-content', style: { flex: 1, backgroundColor: tabsBg } },
+    { testID: 'expo-router-tabs-content', style: { flex: 1, backgroundColor: screenBg } },
     headerShown
       ? React.createElement(ElementsHeader, {
           title: headerTitle,
@@ -2058,7 +2056,7 @@ export function NativeTabs(
     { testID: 'native-tabs', style: { flex: 1 } },
     React.createElement(
       'View',
-      { testID: 'native-tabs-screen', style: { flex: 1, backgroundColor: props.backgroundColor } },
+      { testID: 'native-tabs-screen', style: { flex: 1, backgroundColor: props.backgroundColor ?? screenBg } },
       React.createElement(
         SafeAreaInsetsContext.Provider,
         { value: { ...insets, bottom: m.barHeightPt } },

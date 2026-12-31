@@ -104,14 +104,22 @@ pub fn lift_arm64_macho_to_wasm(bytes: &[u8]) -> Result<Arm64LiftReport, String>
             }
 
             let mut export_name = sym.name.clone();
-            if used_exports.contains(&export_name) {
+            let mut export_name_i64 = format!("{}_i64", export_name);
+            if used_exports.contains(&export_name) || used_exports.contains(&export_name_i64) {
                 let mut n = 2usize;
-                while used_exports.contains(&format!("{}_{}", sym.name, n)) {
+                loop {
+                    let cand = format!("{}_{}", sym.name, n);
+                    let cand_i64 = format!("{}_i64", cand);
+                    if !used_exports.contains(&cand) && !used_exports.contains(&cand_i64) {
+                        export_name = cand;
+                        export_name_i64 = cand_i64;
+                        break;
+                    }
                     n += 1;
                 }
-                export_name = format!("{}_{}", sym.name, n);
             }
             used_exports.insert(export_name.clone());
+            used_exports.insert(export_name_i64);
 
             let func_idx = candidates.len() as u32;
             local_name_map.entry(sym.name.clone()).or_insert(func_idx);

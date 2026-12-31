@@ -9,15 +9,25 @@ import { compileJsToHbc, findHermesToolchain } from '../../qa/src/hermes-vm.ts';
 import {
   AndroidJvmWorker,
   HERMES_BYTECODE_MAGIC,
+  OPCM_HEADER_SIZE,
+  OPCM_MAGIC,
+  OPCM_VERSION_MAJOR,
+  OPCM_VERSION_MINOR,
+  OP_CODE_CREATE,
+  OP_CODE_INSERT,
   OP_CODE_SET_CONTENT,
+  OP_CODE_SET_LAYER,
   OP_CONTENT_IMAGE,
   OP_CONTENT_PATH,
   OP_CONTENT_TEXT,
+  OP_FIELD_SEMANTICS,
   OP_PATH_CLOSE,
   OP_PATH_CUBIC,
   OP_PATH_LINE,
   OP_PATH_MOVE,
   OP_PATH_QUAD,
+  OP_VT_BYTES,
+  OpcmDecodeError,
   bootRnApkSession,
   bootRnApkSessionAsync,
   buildComposeWasmBrowserBundle,
@@ -30,6 +40,7 @@ import {
   findGradleBuildFiles,
   hashImageUriToId,
   instantiateComposeWasmModule,
+  opcmV21ToSceneTree,
   parseGradleAndCatalog,
   parseGradleSettingsIncludes,
   renderComposeOpcmNative,
@@ -1307,4 +1318,119 @@ AppRegistry.registerComponent('HermesLiveApp', function() { return HermesLiveApp
       asyncSession.close();
     }
   }, 60_000);
+
+  test('M2/M3/m3 security: apk-rn-runner strips untrusted imagePath, bounds sparse 1e9 arrays, and decodeOpcmSemanticsBytes rejects invalid payloads', () => {
+    // 1. M2: <Image source={{ uri: '/etc/passwd' }} /> must NOT populate host imagePath
+    const imgBundle = `
+const React = require('react');
+const { AppRegistry, View, Image } = require('react-native');
+AppRegistry.registerComponent('ImgSecApp', () => () =>
+  React.createElement(View, null,
+    React.createElement(Image, { testID: 'host-file-img', source: { uri: '/etc/passwd' } })
+  )
+);
+`;
+    const imgApk = buildMinimalZip([
+      { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_MANIFEST) },
+      { name: 'assets/index.android.bundle', data: new TextEncoder().encode(imgBundle) },
+    ]);
+    const imgSession = bootRnApkSession(imgApk, { width: 200, height: 200 });
+    try {
+      const imgNode = findByTestId(imgSession.getScene(), 'host-file-img');
+      expect(imgNode).not.toBeNull();
+      expect(imgNode?.imagePath).toBeUndefined();
+      expect(imgNode?.props?.sourceUri).toBe('/etc/passwd');
+    } finally {
+      imgSession.close();
+    }
+
+    // 2. M3: sparse new Array(1e9) in children, style, transform, SectionList must terminate immediately
+    const dosBundles = [
+      {
+        name: 'sparse-children',
+        code: `const React = require('react'); const { AppRegistry, View } = require('react-native');
+AppRegistry.registerComponent('A', () => () => React.createElement(View, { children: new Array(1e9) }));`,
+      },
+      {
+        name: 'sparse-style',
+        code: `const React = require('react'); const { AppRegistry, View } = require('react-native');
+AppRegistry.registerComponent('A', () => () => React.createElement(View, { style: new Array(1e9) }));`,
+      },
+      {
+        name: 'sparse-transform',
+        code: `const React = require('react'); const { AppRegistry, View } = require('react-native');
+AppRegistry.registerComponent('A', () => () => React.createElement(View, { style: { transform: new Array(1e9) } }));`,
+      },
+      {
+        name: 'sparse-sectionlist',
+        code: `const React = require('react'); const { AppRegistry, SectionList } = require('react-native');
+AppRegistry.registerComponent('A', () => () => React.createElement(SectionList, {
+  sections: Array.from({ length: 200 }, () => ({ data: new Array(1e9) })),
+  renderItem: () => null,
+}));`,
+      },
+    ];
+
+    for (const entry of dosBundles) {
+      const t0 = performance.now();
+      const dosApk = buildMinimalZip([
+        { name: 'AndroidManifest.xml', data: new TextEncoder().encode(SAMPLE_MANIFEST) },
+        { name: 'assets/index.android.bundle', data: new TextEncoder().encode(entry.code) },
+      ]);
+      const dosSession = bootRnApkSession(dosApk, { width: 200, height: 200 });
+      try {
+        expect(performance.now() - t0).toBeLessThan(1000);
+        expect(dosSession.getMetadata().evalError).toBeTruthy();
+      } finally {
+        dosSession.close();
+      }
+    }
+
+    // 3. m3: strict decodeOpcmSemanticsBytes validation via opcmV21ToSceneTree
+    const buildSemanticsCommit = (payloadBytes: Uint8Array) => ({
+      header: {
+        magic: OPCM_MAGIC,
+        versionMajor: OPCM_VERSION_MAJOR,
+        versionMinor: OPCM_VERSION_MINOR,
+        headerSize: OPCM_HEADER_SIZE,
+        byteLength: 24,
+        opCount: 3,
+        sequence: 1,
+      },
+      records: [
+        { opcode: OP_CODE_CREATE as typeof OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: 1, kind: 5 },
+        { opcode: OP_CODE_CREATE as typeof OP_CODE_CREATE, flags: 0, recordLength: 16, layerId: 2, kind: 1 },
+        { opcode: OP_CODE_INSERT as typeof OP_CODE_INSERT, flags: 0, recordLength: 20, parentId: 1, layerId: 2, index: 0 },
+        {
+          opcode: OP_CODE_SET_LAYER as typeof OP_CODE_SET_LAYER,
+          flags: 0,
+          recordLength: 24,
+          layerId: 2,
+          fields: [
+            {
+              fieldId: OP_FIELD_SEMANTICS,
+              valueType: OP_VT_BYTES,
+              payload: { valueType: OP_VT_BYTES as typeof OP_VT_BYTES, value: payloadBytes },
+            },
+          ],
+        },
+      ],
+    });
+
+    const makeHeaderBytes = (version: number, role: number, flags: number, extraU32?: number) => {
+      const buf = new Uint8Array(extraU32 !== undefined ? 16 : 12);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, version, true);
+      dv.setUint32(4, role, true);
+      dv.setUint32(8, flags, true);
+      if (extraU32 !== undefined) dv.setUint32(12, extraU32, true);
+      return buf;
+    };
+
+    expect(() => opcmV21ToSceneTree(buildSemanticsCommit(makeHeaderBytes(99, 1, 0)))).toThrow(OpcmDecodeError);
+    expect(() => opcmV21ToSceneTree(buildSemanticsCommit(makeHeaderBytes(1, 25, 0)))).toThrow(OpcmDecodeError);
+    expect(() => opcmV21ToSceneTree(buildSemanticsCommit(makeHeaderBytes(1, 1, 0x100)))).toThrow(OpcmDecodeError);
+    expect(() => opcmV21ToSceneTree(buildSemanticsCommit(makeHeaderBytes(1, 1, 1, 2)))).toThrow(OpcmDecodeError);
+    expect(() => opcmV21ToSceneTree(buildSemanticsCommit(makeHeaderBytes(1, 1, 0, 0)))).toThrow(OpcmDecodeError);
+  });
 });

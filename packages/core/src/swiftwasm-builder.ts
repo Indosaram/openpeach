@@ -1426,7 +1426,7 @@ export function resolveExternalSwiftDependencies(
       lowerIdentity === 'swiftformat' ||
       lowerIdentity === 'periphery' ||
       lowerIdentity === 'swift-docc-plugin' ||
-      (dep.products.length > 0 && dep.products.every((p) => /(?:BuildTool)?Plugin$/i.test(p)));
+      (dep.products.length > 0 && dep.products.every((p) => /(?:BuildTool|Command)Plugin$/i.test(p)));
     if (isBuildToolPluginOnly) {
       skippedDependencies.push(dep);
       pushUniqueDiagnostic({
@@ -4691,7 +4691,14 @@ function mergeBridgingAndRustFfi(
 
   if (hasObjcLinks && objcOutcome) {
     extraLinkerArgs.push(...objcOutcome.linkerArguments);
-    extraKeyParts.push(`objc:${objcOutcome.plan.targetTriple}:${objcOutcome.compiledObjects.join(',')}`);
+    const objHashes = objcOutcome.compiledObjects.map((objPath) => {
+      try {
+        return `${path.basename(objPath)}:${sha256Hex(fs.readFileSync(objPath))}`;
+      } catch {
+        return `${path.basename(objPath)}:missing`;
+      }
+    });
+    extraKeyParts.push(`objc:${objcOutcome.plan.targetTriple}:${objHashes.join(',')}`);
   }
 
   const rustTarget = resolvedTarget.targetTriple === 'wasm64-unknown-wasip1' ? 'wasm64-wasip1' : 'wasm32-wasip1';

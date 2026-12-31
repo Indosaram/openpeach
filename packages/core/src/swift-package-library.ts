@@ -119,7 +119,7 @@ function isBuildToolOnlyPackage(pkg: SwiftPackageInput): boolean {
   if (BUILD_TOOL_ONLY_IDENTITIES.has(pkg.identity.toLowerCase())) {
     return true;
   }
-  return pkg.products.length > 0 && pkg.products.every((p) => /(?:BuildTool)?Plugin$/i.test(p));
+  return pkg.products.length > 0 && pkg.products.every((p) => /(?:BuildTool|Command)Plugin$/i.test(p));
 }
 
 export function* prepareSwiftPackages(input: PrepareSwiftPackagesInput): Steps<PreparedSwiftPackage[]> {

@@ -38,6 +38,8 @@ import {
 } from '../src/project-resolver.ts';
 import {
   deleteDatabaseAsync,
+  deleteDatabaseSync,
+  getSQLiteSandboxRoot,
   openDatabaseAsync,
   openDatabaseSync,
   resetSQLiteDatabases,
@@ -394,6 +396,57 @@ describe('Production Runtime Modules', () => {
 
     await deleteDatabaseAsync('prod-unit.db');
     await deleteDatabaseAsync('ctx-test.db');
+  });
+
+  test('runtime/sqlite.ts security: confines paths, blocks traversal/file:///ATTACH, and deleteDatabaseSync never creates directories', async () => {
+    expect(() => openDatabaseSync('../../escape.db')).toThrow(/traversal|\.\./i);
+    expect(() => openDatabaseSync('file:///etc/passwd')).toThrow(/file:\/\//i);
+    expect(() => openDatabaseSync('/etc/passwd')).toThrow(/absolute/i);
+    expect(() => openDatabaseSync('bad\0name.db')).toThrow(/null/i);
+    expect(() => openDatabaseSync('app.db', undefined, '/tmp')).toThrow(/absolute/i);
+    expect(() => openDatabaseSync('app.db', undefined, '../escape')).toThrow(/traversal|\.\./i);
+    expect(() => deleteDatabaseSync('../../escape.db')).toThrow(/traversal|\.\./i);
+    expect(() => deleteDatabaseSync('file:///etc/passwd')).toThrow(/file:\/\//i);
+
+    // deleteDatabaseSync must NOT create directories on disk
+    const nonExistentSubdir = `never-create-${Date.now()}`;
+    const expectedSubdirPath = path.join(getSQLiteSandboxRoot(), nonExistentSubdir);
+    deleteDatabaseSync('missing.db', nonExistentSubdir);
+    expect(fs.existsSync(expectedSubdirPath)).toBe(false);
+
+    // Block ATTACH DATABASE (including obfuscated comments) across all SQL entrypoints
+    const memDb = openDatabaseSync(':memory:');
+    expect(() => memDb.execSync("ATTACH DATABASE '/tmp/pwn.db' AS pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.execSync("/* comment */ attach /* x */ database ':memory:' as pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.execSync("-- line comment\nAtTaCh DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.runSync("ATTACH DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.prepareSync("ATTACH DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.getFirstSync("ATTACH DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
+    expect(() => memDb.getAllSync("ATTACH DATABASE ':memory:' AS pwn")).toThrow(/ATTACH/i);
+    await expect(memDb.execAsync("ATTACH DATABASE ':memory:' AS pwn")).rejects.toThrow(/ATTACH/i);
+    memDb.closeSync();
+  });
+
+  test('runtime/visual-primitives.ts security: captureRef sanitizes fileName traversal and allowlists format', async () => {
+    const tmpRoot = path.resolve(os.tmpdir());
+    const uri = await captureRef(
+      { style: { width: 16, height: 16 } },
+      { result: 'tmpfile', fileName: '../../../escape', format: 'png/../../evil' as any },
+    );
+    expect(uri.startsWith('file://')).toBe(true);
+    const outPath = path.resolve(uri.slice('file://'.length));
+    expect(outPath.startsWith(tmpRoot + path.sep)).toBe(true);
+    expect(path.basename(outPath)).toBe('escape.png');
+    if (fs.existsSync(outPath)) fs.rmSync(outPath, { force: true });
+
+    const dotUri = await captureRef(
+      { style: { width: 16, height: 16 } },
+      { result: 'tmpfile', fileName: '..', format: 'jpg' },
+    );
+    const dotOutPath = path.resolve(dotUri.slice('file://'.length));
+    expect(dotOutPath.startsWith(tmpRoot + path.sep)).toBe(true);
+    expect(path.basename(dotOutPath)).toMatch(/^openpeach-viewshot-.*\.jpg$/);
+    if (fs.existsSync(dotOutPath)) fs.rmSync(dotOutPath, { force: true });
   });
 
   test('runtime/maps.ts: MapView emits mapRegion, overlays, and imperative animateToRegion', async () => {

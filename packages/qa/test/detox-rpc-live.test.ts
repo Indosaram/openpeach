@@ -6,6 +6,8 @@ import { createRequire } from 'node:module';
 import { FrameLoop, QARunner, installSkiaTextMeasurer, type SceneNodeInput } from '../../core/src/index.ts';
 import {
   createDetoxDriver,
+  deserializeDetoxMatcher,
+  dispatchDetoxRpc,
   generateDetoxShimModule,
   type QARunnerLike,
 } from '../../detox/src/index.ts';
@@ -578,5 +580,213 @@ describe('Phase 0 — Visual Masking, SSIM, Network Replay, Maestro & AI Repair 
     expect(jsonDoc.mode).toBe('self-check-only');
     expect(jsonDoc.grade).toBeNull();
     expect(jsonDoc.score).toBeNull();
+
+    const htmlDoc = fs.readFileSync(card.reportHtmlPath, 'utf8');
+    expect(htmlDoc).toContain('<tr class="row-pass">');
+    expect(htmlDoc).toContain('<td>—</td>');
+    expect(htmlDoc).not.toContain('<td>FAIL</td>');
+  });
+});
+
+describe('Adversarial Review R1 Regression Tests (B1, M4)', () => {
+  test('B1: Maestro VM http.get without tape throws VM-realm Error (blocks host Function escape) and enforces depth cap', async () => {
+    const loop = new FrameLoop({
+      renderRoot: () => ({
+        type: 'View',
+        testID: 'root',
+        style: { width: 320, height: 640 },
+        children: [{ type: 'Text', testID: 'ok', text: 'ok' }],
+      }),
+    });
+    const driver = createLocalMaestroDriver(new QARunner(loop) as unknown as QARunnerLike);
+    const runner = new MaestroRunner({ driver, writeFailureBundleOnError: false });
+
+    const yaml = `appId: com.openpeach.sec
+---
+- evalScript: |
+    output.escaped = 'no';
+    output.isVmError = false;
+    try {
+      http.get('https://example.test/no-tape');
+    } catch (e) {
+      output.isVmError = e instanceof Error;
+      output.errMsg = e && e.message ? String(e.message) : '';
+      try {
+        var F = e && e.constructor && e.constructor.constructor;
+        if (typeof F === 'function') {
+          var probe = F('return typeof process')();
+          if (probe && probe !== 'undefined') output.escaped = 'ESCAPED:' + probe;
+        }
+      } catch (inner) {
+        output.blocked = true;
+      }
+    }
+- assertTrue: \${output.isVmError == true}
+- assertTrue: \${output.escaped == "no"}
+- assertTrue: \${output.blocked == true}
+`;
+
+    const res = await runner.runYaml(yaml, { name: 'b1-vm-http-escape' });
+    expect(res.passed).toBe(true);
+    expect(res.output.escaped).toBe('no');
+    expect(res.output.isVmError).toBe(true);
+    expect(res.output.blocked).toBe(true);
+    expect(String(res.output.errMsg)).toContain('NetworkReplayTape');
+
+    // Deeply nested object passed to http.post hits recursion depth limit cleanly inside VM
+    const tape = new NetworkReplayTape();
+    tape.recordJson('POST', 'https://example.test/deep', { ok: true });
+    const deepRunner = new MaestroRunner({
+      driver,
+      networkTape: tape,
+      writeFailureBundleOnError: false,
+    });
+    const deepYaml = `appId: com.openpeach.sec
+---
+- evalScript: |
+    var cur = {};
+    var root = cur;
+    for (var i = 0; i < 64; i++) { cur.next = {}; cur = cur.next; }
+    output.caught = false;
+    try {
+      http.post('https://example.test/deep', { body: root });
+    } catch (e) {
+      output.caught = e instanceof Error && String(e.message).indexOf('maximum nesting depth') !== -1;
+    }
+- assertTrue: \${output.caught == true}
+`;
+    const deepRes = await deepRunner.runYaml(deepYaml, { name: 'b1-depth-cap' });
+    expect(deepRes.passed).toBe(true);
+    expect(deepRes.output.caught).toBe(true);
+  });
+
+  test('M4: POST /__openpeach__/detox survives reloadReactNative, enforces write lease, returns 404 after closeSim, and blocks prototype/depth exploits', async () => {
+    const stateDir = makeTempDir('openpeach-m4-detox-');
+    const manager = new SimBridgeManager({ stateDir });
+    const opened = await manager.openSim({ target: 'demo', identity: 'alice', claim: true });
+
+    const bridge = startSimBridgeServer({ port: 0, manager, writeRecord: false });
+    cleanups.push(() => bridge.stop());
+
+    const postDetox = async (
+      op: string,
+      payload: Record<string, unknown> = {},
+      opts: { identity?: string; simId?: string } = {}
+    ) => {
+      return fetch(`${bridge.url}/__openpeach__/detox`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(opts.identity ? { 'x-openpeach-identity': opts.identity } : {}),
+        },
+        body: JSON.stringify({
+          op,
+          payload,
+          ...(opts.simId ? { simId: opts.simId } : {}),
+        }),
+      });
+    };
+
+    // 1. Mutating op by non-owner is rejected with 409 LEASE_CONFLICT
+    const conflictRes = await postDetox(
+      'element.tap',
+      { matcher: { kind: 'id', value: 'btn-inc' } },
+      { identity: 'bob', simId: opened.id }
+    );
+    expect(conflictRes.status).toBe(409);
+    expect(((await conflictRes.json()) as { code?: string }).code).toBe('LEASE_CONFLICT');
+
+    // 2. Read-only expect by non-owner still succeeds without lease conflict
+    const readRes = await postDetox(
+      'expect',
+      { matcher: { kind: 'text', value: 'Count: 0' }, assertion: 'toBeVisible', args: [] },
+      { identity: 'bob', simId: opened.id }
+    );
+    expect(readRes.status).toBe(200);
+
+    // 3. Owner taps, verifies Count: 1, reloads React Native (new FrameLoop!), and verifies Count: 0 + subsequent tap works
+    const tap1 = await postDetox(
+      'element.tap',
+      { matcher: { kind: 'id', value: 'btn-inc' } },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(tap1.status).toBe(200);
+
+    const expect1 = await postDetox(
+      'expect',
+      { matcher: { kind: 'text', value: 'Count: 1' }, assertion: 'toBeVisible', args: [] },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(expect1.status).toBe(200);
+
+    const reloadRes = await postDetox('device.reloadReactNative', {}, { identity: 'alice', simId: opened.id });
+    expect(reloadRes.status).toBe(200);
+
+    // After reload, driver must read from the NEW FrameLoop (Count: 0) and tap on it cleanly
+    const expectReset = await postDetox(
+      'expect',
+      { matcher: { kind: 'text', value: 'Count: 0' }, assertion: 'toBeVisible', args: [] },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(expectReset.status).toBe(200);
+
+    const tapAfterReload = await postDetox(
+      'element.tap',
+      { matcher: { kind: 'id', value: 'btn-inc' } },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(tapAfterReload.status).toBe(200);
+
+    const expectAfterReload = await postDetox(
+      'expect',
+      { matcher: { kind: 'text', value: 'Count: 1' }, assertion: 'toBeVisible', args: [] },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(expectAfterReload.status).toBe(200);
+
+    // 4. Closing sim evicts cached driver and returns 404 SIM_NOT_FOUND
+    manager.closeSim(opened.id);
+    const closedRes = await postDetox(
+      'expect',
+      { matcher: { kind: 'text', value: 'Count: 1' }, assertion: 'toBeVisible', args: [] },
+      { identity: 'alice', simId: opened.id }
+    );
+    expect(closedRes.status).toBe(404);
+    expect(((await closedRes.json()) as { code?: string }).code).toBe('SIM_NOT_FOUND');
+
+    // 5. Prototype methods (toString, valueOf, constructor) rejected in dispatchDetoxRpc + matcher maxDepth enforced
+    const localLoop = new FrameLoop({
+      renderRoot: () => ({
+        type: 'View',
+        testID: 'root',
+        style: { width: 200, height: 200 },
+      }),
+    });
+    const localDriver = createDetoxDriver(new QARunner(localLoop) as unknown as QARunnerLike);
+
+    for (const protoMethod of ['toString', 'valueOf', 'constructor', 'hasOwnProperty', '__proto__']) {
+      await expect(
+        dispatchDetoxRpc(localDriver, 'expect', {
+          matcher: { kind: 'id', value: 'root' },
+          assertion: protoMethod,
+          args: [],
+        })
+      ).rejects.toThrow(/unknown expect assertion/);
+
+      await expect(
+        dispatchDetoxRpc(localDriver, 'waitFor.withTimeout', {
+          matcher: { kind: 'id', value: 'root' },
+          assertion: protoMethod,
+          args: [],
+          timeoutMs: 10,
+        })
+      ).rejects.toThrow(/unknown waitFor assertion/);
+    }
+
+    let deepMatcher: Record<string, unknown> = { kind: 'id', value: 'root' };
+    for (let i = 0; i < 40; i++) {
+      deepMatcher = { kind: 'withAncestor', base: deepMatcher, ancestor: { kind: 'id', value: 'root' } };
+    }
+    expect(() => deserializeDetoxMatcher(localDriver, deepMatcher)).toThrow(/nesting depth/);
   });
 });

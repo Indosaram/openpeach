@@ -38,6 +38,12 @@ Vec3 normalize3(Vec3 v) {
   return len > 1e-6f ? Vec3{v.x / len, v.y / len, v.z / len} : Vec3{0.0f, 0.0f, 1.0f};
 }
 Vec3 lerp3(Vec3 a, Vec3 b, float t) { return a + (b - a) * t; }
+bool isFiniteVec3(Vec3 v) {
+  return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+float clampFinite01(float v) {
+  return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+}
 
 struct Texture2D {
   uint32_t width = 0;
@@ -46,18 +52,24 @@ struct Texture2D {
   std::vector<uint8_t> rgba;
 
   void sample(float u, float v, float& out_r, float& out_g, float& out_b, float& out_a) const {
-    if (width == 0 || height == 0 || rgba.empty()) {
+    if (width == 0 || height == 0 || rgba.empty() || !std::isfinite(u) || !std::isfinite(v)) {
       out_r = out_g = out_b = out_a = 1.0f;
       return;
     }
-    const float wu = u - std::floor(u);
-    const float wv = v - std::floor(v);
+    const float raw_wu = u - std::floor(u);
+    const float raw_wv = v - std::floor(v);
+    if (!std::isfinite(raw_wu) || !std::isfinite(raw_wv)) {
+      out_r = out_g = out_b = out_a = 1.0f;
+      return;
+    }
+    const float wu = std::clamp(raw_wu, 0.0f, 1.0f);
+    const float wv = std::clamp(raw_wv, 0.0f, 1.0f);
     const float fx = wu * static_cast<float>(width) - 0.5f;
     const float fy = wv * static_cast<float>(height) - 0.5f;
     const int x0 = static_cast<int>(std::floor(fx));
     const int y0 = static_cast<int>(std::floor(fy));
-    const float tx = fx - static_cast<float>(x0);
-    const float ty = fy - static_cast<float>(y0);
+    const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+    const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
 
     auto wrap = [](int c, uint32_t dim) -> uint32_t {
       const int m = static_cast<int>(dim);
@@ -360,13 +372,16 @@ uint32_t op_3d_add_mesh(
     added += 1;
   };
 
+  constexpr uint64_t kMaxMeshElements = 16ULL * 1024ULL * 1024ULL;
   if (indices && index_count >= 3) {
-    for (uint32_t i = 0; i + 2 < index_count; i += 3) {
+    const uint64_t limit = std::min<uint64_t>(static_cast<uint64_t>(index_count), kMaxMeshElements);
+    for (uint64_t i = 0; i + 2 < limit; i += 3) {
       emit_tri(indices[i], indices[i + 1], indices[i + 2]);
     }
   } else {
-    for (uint32_t i = 0; i + 2 < vertex_count; i += 3) {
-      emit_tri(i, i + 1, i + 2);
+    const uint64_t limit = std::min<uint64_t>(static_cast<uint64_t>(vertex_count), kMaxMeshElements);
+    for (uint64_t i = 0; i + 2 < limit; i += 3) {
+      emit_tri(static_cast<uint32_t>(i), static_cast<uint32_t>(i + 1), static_cast<uint32_t>(i + 2));
     }
   }
   return added;
@@ -714,7 +729,9 @@ uint32_t op_3d_render_rgba(op_3d_renderer_t* renderer, uint8_t* out_rgba, uint32
     out_rgba[i * 4 + 3] = 255;
   }
 
-  if (renderer->tris.empty()) return 0;
+  if (renderer->tris.empty() || !isFiniteVec3(renderer->eye) || !isFiniteVec3(renderer->target)) {
+    return 0;
+  }
 
   std::vector<float> zbuf(static_cast<size_t>(pixels), std::numeric_limits<float>::infinity());
   const Vec3 fwd = normalize3(renderer->target - renderer->eye);
@@ -773,12 +790,16 @@ uint32_t op_3d_render_rgba(op_3d_renderer_t* renderer, uint8_t* out_rgba, uint32
 
   for (size_t i = 0; i < renderer->tris.size(); ++i) {
     const auto& t = renderer->tris[i];
+    if (!isFiniteVec3(t.p0) || !isFiniteVec3(t.p1) || !isFiniteVec3(t.p2)) {
+      continue;
+    }
     const bool tex_alpha = (t.texture_id >= 0 &&
                             static_cast<size_t>(t.texture_id) < renderer->textures.size() &&
                             renderer->textures[static_cast<size_t>(t.texture_id)].has_translucency);
-    if (t.mat.base_a < 0.999f || tex_alpha) {
+    if ((std::isfinite(t.mat.base_a) && t.mat.base_a < 0.999f) || tex_alpha) {
       const Vec3 c = (t.p0 + t.p1 + t.p2) * (1.0f / 3.0f);
       const float cz = dot3(c - renderer->eye, fwd);
+      if (!std::isfinite(cz)) continue;
       translucent_indices.push_back({cz, i});
     } else {
       opaque_indices.push_back(i);
@@ -805,7 +826,7 @@ uint32_t op_3d_render_rgba(op_3d_renderer_t* renderer, uint8_t* out_rgba, uint32
     }
 
     const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-    if (std::fabs(area) < 1e-4f) return;
+    if (!std::isfinite(area) || std::fabs(area) < 1e-4f) return;
 
     const float fmin_x = std::clamp(std::floor(std::min({x0, x1, x2})), 0.0f, max_wf);
     const float fmax_x = std::clamp(std::ceil(std::max({x0, x1, x2})), 0.0f, max_wf);
@@ -817,8 +838,9 @@ uint32_t op_3d_render_rgba(op_3d_renderer_t* renderer, uint8_t* out_rgba, uint32
     const int max_y = static_cast<int>(fmax_y);
 
     const float inv_area = 1.0f / area;
-    const float metallic = std::clamp(mat.metallic, 0.0f, 1.0f);
-    const float roughness = std::clamp(mat.roughness, 0.04f, 1.0f);
+    if (!std::isfinite(inv_area)) return;
+    const float metallic = clampFinite01(mat.metallic);
+    const float roughness = std::isfinite(mat.roughness) ? std::clamp(mat.roughness, 0.04f, 1.0f) : 0.5f;
     const float shininess = std::max(4.0f, (1.0f - roughness) * (1.0f - roughness) * 144.0f + 4.0f);
     const Texture2D* tex =
         (tex_id >= 0 && static_cast<size_t>(tex_id) < renderer->textures.size())
@@ -832,7 +854,8 @@ uint32_t op_3d_render_rgba(op_3d_renderer_t* renderer, uint8_t* out_rgba, uint32
         const float w0 = ((x1 - fx) * (y2 - fy) - (y1 - fy) * (x2 - fx)) * inv_area;
         const float w1 = ((x2 - fx) * (y0 - fy) - (y2 - fy) * (x0 - fx)) * inv_area;
         const float w2 = 1.0f - w0 - w1;
-        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+        if (!std::isfinite(w0) || !std::isfinite(w1) || !std::isfinite(w2) ||
+            w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
 
         float depth = 0.0f;
         float b0 = w0, b1 = w1, b2 = w2;
@@ -840,13 +863,13 @@ uint32_t op_3d_render_rgba(op_3d_renderer_t* renderer, uint8_t* out_rgba, uint32
           depth = w0 * z0 + w1 * z1 + w2 * z2;
         } else {
           const float interp_iz = w0 * iz0 + w1 * iz1 + w2 * iz2;
-          if (!(interp_iz > 1e-8f)) continue;
+          if (!std::isfinite(interp_iz) || !(interp_iz > 1e-8f)) continue;
           depth = 1.0f / interp_iz;
           b0 = (w0 * iz0) * depth;
           b1 = (w1 * iz1) * depth;
           b2 = (w2 * iz2) * depth;
         }
-        if (depth < near_z || depth > far_z) continue;
+        if (!std::isfinite(depth) || depth < near_z || depth > far_z) continue;
 
         const size_t idx = static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px);
         if (depth >= zbuf[idx]) continue;
@@ -866,11 +889,11 @@ uint32_t op_3d_render_rgba(op_3d_renderer_t* renderer, uint8_t* out_rgba, uint32
         }
 
         const Vec3 albedo{
-            std::clamp(mat.base_r * tr, 0.0f, 1.0f),
-            std::clamp(mat.base_g * tg, 0.0f, 1.0f),
-            std::clamp(mat.base_b * tb, 0.0f, 1.0f),
+            clampFinite01(mat.base_r * tr),
+            clampFinite01(mat.base_g * tg),
+            clampFinite01(mat.base_b * tb),
         };
-        const float alpha = std::clamp(mat.base_a * ta, 0.0f, 1.0f);
+        const float alpha = clampFinite01(mat.base_a * ta);
         if (alpha <= 1e-4f) continue;
 
         // Schlick Fresnel base reflectance F0
@@ -920,18 +943,18 @@ uint32_t op_3d_render_rgba(op_3d_renderer_t* renderer, uint8_t* out_rgba, uint32
           lit = lit + (diff + spec) * l.color * atten;
         }
 
-        const float sr = std::clamp(lit.x, 0.0f, 1.0f);
-        const float sg = std::clamp(lit.y, 0.0f, 1.0f);
-        const float sb = std::clamp(lit.z, 0.0f, 1.0f);
+        const float sr = clampFinite01(lit.x);
+        const float sg = clampFinite01(lit.y);
+        const float sb = clampFinite01(lit.z);
 
         if (blend_alpha && alpha < 0.999f) {
           const float inv_a = 1.0f - alpha;
           const float dr = static_cast<float>(out_rgba[idx * 4 + 0]) * (1.0f / 255.0f);
           const float dg = static_cast<float>(out_rgba[idx * 4 + 1]) * (1.0f / 255.0f);
           const float db = static_cast<float>(out_rgba[idx * 4 + 2]) * (1.0f / 255.0f);
-          out_rgba[idx * 4 + 0] = static_cast<uint8_t>(std::clamp((sr * alpha + dr * inv_a) * 255.0f, 0.0f, 255.0f));
-          out_rgba[idx * 4 + 1] = static_cast<uint8_t>(std::clamp((sg * alpha + dg * inv_a) * 255.0f, 0.0f, 255.0f));
-          out_rgba[idx * 4 + 2] = static_cast<uint8_t>(std::clamp((sb * alpha + db * inv_a) * 255.0f, 0.0f, 255.0f));
+          out_rgba[idx * 4 + 0] = static_cast<uint8_t>(clampFinite01(sr * alpha + dr * inv_a) * 255.0f);
+          out_rgba[idx * 4 + 1] = static_cast<uint8_t>(clampFinite01(sg * alpha + dg * inv_a) * 255.0f);
+          out_rgba[idx * 4 + 2] = static_cast<uint8_t>(clampFinite01(sb * alpha + db * inv_a) * 255.0f);
           out_rgba[idx * 4 + 3] = 255;
         } else {
           zbuf[idx] = depth;

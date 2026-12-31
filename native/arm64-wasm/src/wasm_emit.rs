@@ -1,16 +1,18 @@
 use crate::aarch64::{AArch64Inst, AddrMode};
+use std::collections::HashSet;
 
 // Internal i64 core local layout (params 0..3 = i64 x0..x3):
 //   0..30  : i64 x0..x30
 //   31     : i64 xzr dummy
 //   32     : i64 LOCAL_LHS
 //   33     : i64 LOCAL_RHS
-//   34     : i64 LOCAL_TMP64
-//   35     : i32 LOCAL_PC
-//   36     : i32 LOCAL_SP
-//   37     : i32 LOCAL_TMP32
-//   38     : i32 LOCAL_ENTRY_SP
-//   39     : i32 LOCAL_FLAGS_IS64
+//   34..36 : i64 LOCAL_TMP64_A/B/C
+//   37     : i32 LOCAL_PC
+//   38     : i32 LOCAL_SP
+//   39     : i32 LOCAL_TMP32
+//   40     : i32 LOCAL_ENTRY_SP
+//   41     : i32 LOCAL_FLAGS_IS64
+//   42     : i32 LOCAL_FLAGS_IS_ADD
 const LOCAL_LHS: u8 = 32;
 const LOCAL_RHS: u8 = 33;
 const LOCAL_TMP64_A: u8 = 34;
@@ -21,6 +23,7 @@ const LOCAL_SP: u8 = 38;
 const LOCAL_TMP32: u8 = 39;
 const LOCAL_ENTRY_SP: u8 = 40;
 const LOCAL_FLAGS_IS64: u8 = 41;
+const LOCAL_FLAGS_IS_ADD: u8 = 42;
 
 #[derive(Debug, Clone)]
 pub struct WasmDataSegment {
@@ -167,10 +170,106 @@ fn emit_wasm_store64(b: &mut Vec<u8>, bytes: u8) {
     }
 }
 
+fn emit_add_nv_xor64(b: &mut Vec<u8>) {
+    // res ^ ((lhs ^ res) & (rhs ^ res)) — sign bit equals (N ^ V) for addition.
+    b.extend_from_slice(&[
+        0x20, LOCAL_TMP64_A,
+        0x20, LOCAL_LHS, 0x20, LOCAL_TMP64_A, 0x85,
+        0x20, LOCAL_RHS, 0x20, LOCAL_TMP64_A, 0x85,
+        0x83,
+        0x85,
+    ]);
+}
+
+fn emit_add_nv_xor32(b: &mut Vec<u8>) {
+    // res32 ^ ((lhs32 ^ res32) & (rhs32 ^ res32)) — sign bit equals (N ^ V) for 32-bit addition.
+    b.extend_from_slice(&[
+        0x20, LOCAL_TMP32,
+        0x20, LOCAL_LHS, 0xA7, 0x20, LOCAL_TMP32, 0x73,
+        0x20, LOCAL_RHS, 0xA7, 0x20, LOCAL_TMP32, 0x73,
+        0x71,
+        0x73,
+    ]);
+}
+
 fn emit_cond_check(b: &mut Vec<u8>, cond: u8) {
+    let cc = cond & 0xF;
+    b.extend_from_slice(&[0x20, LOCAL_FLAGS_IS_ADD, 0x04, 0x7F]); // if (flags_is_add) -> i32
+    b.extend_from_slice(&[0x20, LOCAL_FLAGS_IS64, 0x04, 0x7F]); // if (flags_is64) -> i32
+    b.extend_from_slice(&[0x20, LOCAL_LHS, 0x20, LOCAL_RHS, 0x7C, 0x21, LOCAL_TMP64_A]);
+    match cc {
+        0x0 => b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x50]),
+        0x1 => b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x42, 0x00, 0x52]),
+        0x2 => b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x20, LOCAL_LHS, 0x54]),
+        0x3 => b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x20, LOCAL_LHS, 0x5A]),
+        0x8 => b.extend_from_slice(&[
+            0x20, LOCAL_TMP64_A, 0x20, LOCAL_LHS, 0x54,
+            0x20, LOCAL_TMP64_A, 0x42, 0x00, 0x52, 0x71,
+        ]),
+        0x9 => b.extend_from_slice(&[
+            0x20, LOCAL_TMP64_A, 0x20, LOCAL_LHS, 0x5A,
+            0x20, LOCAL_TMP64_A, 0x50, 0x72,
+        ]),
+        0xA => {
+            emit_add_nv_xor64(b);
+            b.extend_from_slice(&[0x42, 0x00, 0x59]);
+        }
+        0xB => {
+            emit_add_nv_xor64(b);
+            b.extend_from_slice(&[0x42, 0x00, 0x53]);
+        }
+        0xC => {
+            b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x42, 0x00, 0x52]);
+            emit_add_nv_xor64(b);
+            b.extend_from_slice(&[0x42, 0x00, 0x59, 0x71]);
+        }
+        0xD => {
+            b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x50]);
+            emit_add_nv_xor64(b);
+            b.extend_from_slice(&[0x42, 0x00, 0x53, 0x72]);
+        }
+        _ => b.push(0x00),
+    }
+    b.push(0x05); // else (32-bit ADDS)
+    b.extend_from_slice(&[0x20, LOCAL_LHS, 0xA7, 0x20, LOCAL_RHS, 0xA7, 0x6A, 0x21, LOCAL_TMP32]);
+    match cc {
+        0x0 => b.extend_from_slice(&[0x20, LOCAL_TMP32, 0x45]),
+        0x1 => b.extend_from_slice(&[0x20, LOCAL_TMP32, 0x41, 0x00, 0x47]),
+        0x2 => b.extend_from_slice(&[0x20, LOCAL_TMP32, 0x20, LOCAL_LHS, 0xA7, 0x49]),
+        0x3 => b.extend_from_slice(&[0x20, LOCAL_TMP32, 0x20, LOCAL_LHS, 0xA7, 0x4F]),
+        0x8 => b.extend_from_slice(&[
+            0x20, LOCAL_TMP32, 0x20, LOCAL_LHS, 0xA7, 0x49,
+            0x20, LOCAL_TMP32, 0x41, 0x00, 0x47, 0x71,
+        ]),
+        0x9 => b.extend_from_slice(&[
+            0x20, LOCAL_TMP32, 0x20, LOCAL_LHS, 0xA7, 0x4F,
+            0x20, LOCAL_TMP32, 0x45, 0x72,
+        ]),
+        0xA => {
+            emit_add_nv_xor32(b);
+            b.extend_from_slice(&[0x41, 0x00, 0x4E]);
+        }
+        0xB => {
+            emit_add_nv_xor32(b);
+            b.extend_from_slice(&[0x41, 0x00, 0x48]);
+        }
+        0xC => {
+            b.extend_from_slice(&[0x20, LOCAL_TMP32, 0x41, 0x00, 0x47]);
+            emit_add_nv_xor32(b);
+            b.extend_from_slice(&[0x41, 0x00, 0x4E, 0x71]);
+        }
+        0xD => {
+            b.extend_from_slice(&[0x20, LOCAL_TMP32, 0x45]);
+            emit_add_nv_xor32(b);
+            b.extend_from_slice(&[0x41, 0x00, 0x48, 0x72]);
+        }
+        _ => b.push(0x00),
+    }
+    b.push(0x0B); // end if (flags_is64)
+    b.push(0x05); // else (SUBS)
     b.extend_from_slice(&[0x20, LOCAL_FLAGS_IS64, 0x04, 0x7F]); // if (result i32)
     b.extend_from_slice(&[0x20, LOCAL_LHS, 0x20, LOCAL_RHS]);
-    b.push(match cond & 0xF {
+    b.push(match cc {
         0x0 => 0x51, // i64.eq
         0x1 => 0x52, // i64.ne
         0x2 => 0x5A, // i64.ge_u
@@ -185,7 +284,7 @@ fn emit_cond_check(b: &mut Vec<u8>, cond: u8) {
     });
     b.push(0x05); // else
     b.extend_from_slice(&[0x20, LOCAL_LHS, 0xA7, 0x20, LOCAL_RHS, 0xA7]);
-    b.push(match cond & 0xF {
+    b.push(match cc {
         0x0 => 0x46, // i32.eq
         0x1 => 0x47, // i32.ne
         0x2 => 0x4F, // i32.ge_u
@@ -198,7 +297,8 @@ fn emit_cond_check(b: &mut Vec<u8>, cond: u8) {
         0xD => 0x4C, // i32.le_s
         _ => 0x00,
     });
-    b.push(0x0B); // end if
+    b.push(0x0B); // end if (flags_is64)
+    b.push(0x0B); // end if (flags_is_add)
 }
 
 fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher: bool) {
@@ -286,16 +386,20 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
             if is64 {
                 emit_get_or_sp64(b, rn);
                 if set_flags {
-                    b.extend_from_slice(&[0x22, LOCAL_LHS, 0x41, 1, 0x21, LOCAL_FLAGS_IS64]);
+                    b.extend_from_slice(&[
+                        0x22, LOCAL_LHS,
+                        0x41, 1, 0x21, LOCAL_FLAGS_IS64,
+                        0x41, 1, 0x21, LOCAL_FLAGS_IS_ADD,
+                    ]);
                 }
                 b.push(0x42);
                 push_sleb64(b, imm as i64);
+                if set_flags {
+                    b.extend_from_slice(&[0x22, LOCAL_RHS]);
+                }
                 b.push(0x7C);
                 if set_flags {
                     emit_set64(b, rd);
-                    b.push(0x42);
-                    push_sleb64(b, -(imm as i64));
-                    b.extend_from_slice(&[0x21, LOCAL_RHS]);
                 } else {
                     emit_set_or_sp64(b, rd);
                 }
@@ -305,16 +409,17 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
                     b.extend_from_slice(&[
                         0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xAD, 0x21, LOCAL_LHS,
                         0x41, 0, 0x21, LOCAL_FLAGS_IS64,
+                        0x41, 1, 0x21, LOCAL_FLAGS_IS_ADD,
                     ]);
                 }
                 b.push(0x41);
                 push_sleb(b, imm as i32);
+                if set_flags {
+                    b.extend_from_slice(&[0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xAD, 0x21, LOCAL_RHS]);
+                }
                 b.push(0x6A);
                 if set_flags {
                     emit_set_from32(b, rd);
-                    b.push(0x41);
-                    push_sleb(b, (imm as i32).wrapping_neg());
-                    b.extend_from_slice(&[0xAD, 0x21, LOCAL_RHS]);
                 } else {
                     emit_set_addr32(b, rd);
                 }
@@ -325,7 +430,11 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
             if is64 {
                 emit_get_or_sp64(b, rn);
                 if set_flags {
-                    b.extend_from_slice(&[0x22, LOCAL_LHS, 0x41, 1, 0x21, LOCAL_FLAGS_IS64]);
+                    b.extend_from_slice(&[
+                        0x22, LOCAL_LHS,
+                        0x41, 1, 0x21, LOCAL_FLAGS_IS64,
+                        0x41, 0, 0x21, LOCAL_FLAGS_IS_ADD,
+                    ]);
                 }
                 b.push(0x42);
                 push_sleb64(b, imm as i64);
@@ -344,6 +453,7 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
                     b.extend_from_slice(&[
                         0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xAD, 0x21, LOCAL_LHS,
                         0x41, 0, 0x21, LOCAL_FLAGS_IS64,
+                        0x41, 0, 0x21, LOCAL_FLAGS_IS_ADD,
                     ]);
                 }
                 b.push(0x41);
@@ -388,7 +498,11 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
             if is64 {
                 emit_get64(b, rn);
                 if set_flags {
-                    b.extend_from_slice(&[0x22, LOCAL_LHS, 0x41, 1, 0x21, LOCAL_FLAGS_IS64]);
+                    b.extend_from_slice(&[
+                        0x22, LOCAL_LHS,
+                        0x41, 1, 0x21, LOCAL_FLAGS_IS64,
+                        0x41, 0, 0x21, LOCAL_FLAGS_IS_ADD,
+                    ]);
                 }
                 emit_get64(b, rm);
                 if shift_amt > 0 {
@@ -407,6 +521,7 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
                     b.extend_from_slice(&[
                         0x22, LOCAL_TMP32, 0x20, LOCAL_TMP32, 0xAD, 0x21, LOCAL_LHS,
                         0x41, 0, 0x21, LOCAL_FLAGS_IS64,
+                        0x41, 0, 0x21, LOCAL_FLAGS_IS_ADD,
                     ]);
                 }
                 emit_get32(b, rm);
@@ -426,7 +541,11 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
         AArch64Inst::AddExt { rd, rn, rm, option, shift_amt, is64, is_sub, set_flags } => {
             emit_get_or_sp64(b, rn);
             if set_flags {
-                b.extend_from_slice(&[0x22, LOCAL_LHS, 0x41, if is64 { 1 } else { 0 }, 0x21, LOCAL_FLAGS_IS64]);
+                b.extend_from_slice(&[
+                    0x22, LOCAL_LHS,
+                    0x41, if is64 { 1 } else { 0 }, 0x21, LOCAL_FLAGS_IS64,
+                    0x41, if is_sub { 0 } else { 1 }, 0x21, LOCAL_FLAGS_IS_ADD,
+                ]);
             }
             emit_get64(b, rm);
             match option & 7 {
@@ -457,16 +576,28 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
             }
             set_next_pc(b, pc + 1);
         }
-        AArch64Inst::Mul { rd, rn, rm, ra, sub, is64 } => {
+        AArch64Inst::Mul { rd, rn, rm, ra, sub, is64, widen_signed } => {
+            let emit_mul_op64 = |buf: &mut Vec<u8>, reg: u8| {
+                emit_get64(buf, reg);
+                match widen_signed {
+                    Some(true) => buf.push(0xC4), // i64.extend32_s
+                    Some(false) => {
+                        buf.push(0x42);
+                        push_sleb64(buf, 0xFFFF_FFFF);
+                        buf.push(0x83); // i64.and
+                    }
+                    None => {}
+                }
+            };
             if is64 {
                 if sub && ra != 31 {
                     emit_get64(b, ra);
-                    emit_get64(b, rn);
-                    emit_get64(b, rm);
+                    emit_mul_op64(b, rn);
+                    emit_mul_op64(b, rm);
                     b.extend_from_slice(&[0x7E, 0x7D]);
                 } else {
-                    emit_get64(b, rn);
-                    emit_get64(b, rm);
+                    emit_mul_op64(b, rn);
+                    emit_mul_op64(b, rm);
                     b.push(0x7E);
                     if ra != 31 {
                         emit_get64(b, ra);
@@ -526,15 +657,48 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
             set_next_pc(b, pc + 1);
         }
         AArch64Inst::Div { rd, rn, rm, signed, is64 } => {
+            // ARM64 SDIV/UDIV never trap: divide-by-zero yields 0, and signed INT_MIN / -1 yields INT_MIN.
             if is64 {
                 emit_get64(b, rn);
+                b.extend_from_slice(&[0x21, LOCAL_TMP64_A]);
                 emit_get64(b, rm);
-                b.push(if signed { 0x7F } else { 0x80 });
+                b.extend_from_slice(&[0x22, LOCAL_TMP64_B, 0x50, 0x04, 0x7E]); // if (rm == 0) -> i64
+                b.extend_from_slice(&[0x42, 0x00]);
+                b.push(0x05); // else
+                if signed {
+                    b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x42]);
+                    push_sleb64(b, i64::MIN);
+                    b.extend_from_slice(&[0x51, 0x20, LOCAL_TMP64_B, 0x42, 0x7F, 0x51, 0x71, 0x04, 0x7E]);
+                    b.push(0x42);
+                    push_sleb64(b, i64::MIN);
+                    b.push(0x05);
+                    b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x20, LOCAL_TMP64_B, 0x7F]);
+                    b.push(0x0B);
+                } else {
+                    b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0x20, LOCAL_TMP64_B, 0x80]);
+                }
+                b.push(0x0B);
                 emit_set64(b, rd);
             } else {
                 emit_get32(b, rn);
+                b.extend_from_slice(&[0xAD, 0x21, LOCAL_TMP64_A]);
                 emit_get32(b, rm);
-                b.push(if signed { 0x6D } else { 0x6E });
+                b.extend_from_slice(&[0x22, LOCAL_TMP32, 0x45, 0x04, 0x7F]); // if (rm32 == 0) -> i32
+                b.extend_from_slice(&[0x41, 0x00]);
+                b.push(0x05); // else
+                if signed {
+                    b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0xA7, 0x41]);
+                    push_sleb(b, i32::MIN);
+                    b.extend_from_slice(&[0x46, 0x20, LOCAL_TMP32, 0x41, 0x7F, 0x46, 0x71, 0x04, 0x7F]);
+                    b.push(0x41);
+                    push_sleb(b, i32::MIN);
+                    b.push(0x05);
+                    b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0xA7, 0x20, LOCAL_TMP32, 0x6D]);
+                    b.push(0x0B);
+                } else {
+                    b.extend_from_slice(&[0x20, LOCAL_TMP64_A, 0xA7, 0x20, LOCAL_TMP32, 0x6E]);
+                }
+                b.push(0x0B);
                 emit_set_from32(b, rd);
             }
             set_next_pc(b, pc + 1);
@@ -717,7 +881,7 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
             emit_wasm_store64(b, bytes);
             set_next_pc(b, pc + 1);
         }
-        AArch64Inst::Ldp { rt, rt2, rn, offset, stride, mode } => {
+        AArch64Inst::Ldp { rt, rt2, rn, offset, stride, signed, mode } => {
             match mode {
                 AddrMode::Offset => {
                     emit_get_addr32(b, rn);
@@ -735,10 +899,10 @@ fn emit_single_inst(b: &mut Vec<u8>, inst: &AArch64Inst, pc: i32, use_dispatcher
                 }
             }
             b.extend_from_slice(&[0x20, LOCAL_TMP32]);
-            emit_wasm_load64(b, stride, false);
+            emit_wasm_load64(b, stride, signed);
             emit_set64(b, rt);
             b.extend_from_slice(&[0x20, LOCAL_TMP32, 0x41]); push_sleb(b, stride as i32); b.push(0x6A);
-            emit_wasm_load64(b, stride, false);
+            emit_wasm_load64(b, stride, signed);
             emit_set64(b, rt2);
             if mode == AddrMode::PostIndex {
                 b.extend_from_slice(&[0x20, LOCAL_TMP32, 0x41]); push_sleb(b, offset); b.push(0x6A);
@@ -914,25 +1078,42 @@ pub fn emit_lifted_wasm_ex(
     global_sec.push(0x0B);
     wasm.extend_from_slice(&section(6, &global_sec));
 
-    // Section 7: Exports (memory + <name> i32 wrapper + <name>_i64 core)
-    let mut exp_sec = Vec::new();
-    push_uleb(&mut exp_sec, 1 + num_funcs * 2);
-    exp_sec.push(6);
-    exp_sec.extend_from_slice(b"memory");
-    exp_sec.extend_from_slice(&[0x02, 0]);
+    // Section 7: Exports (memory + <name> i32 wrapper + <name>_i64 core, guaranteed unique)
+    let mut used_export_names: HashSet<String> = HashSet::from(["memory".to_string()]);
+    let mut export_entries: Vec<(String, u32)> = Vec::with_capacity(funcs.len() * 2);
     for (idx, (name, _, _)) in funcs.iter().enumerate() {
         let core_idx = num_imports + idx as u32;
         let wrap_idx = num_imports + num_funcs + idx as u32;
-        push_uleb(&mut exp_sec, name.len() as u32);
-        exp_sec.extend_from_slice(name.as_bytes());
+        let mut unique_name = name.clone();
+        let mut unique_name64 = format!("{}_i64", unique_name);
+        if used_export_names.contains(&unique_name) || used_export_names.contains(&unique_name64) {
+            let mut n = 2usize;
+            loop {
+                let cand = format!("{}_{}", name, n);
+                let cand64 = format!("{}_i64", cand);
+                if !used_export_names.contains(&cand) && !used_export_names.contains(&cand64) {
+                    unique_name = cand;
+                    unique_name64 = cand64;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        used_export_names.insert(unique_name.clone());
+        used_export_names.insert(unique_name64.clone());
+        export_entries.push((unique_name, wrap_idx));
+        export_entries.push((unique_name64, core_idx));
+    }
+    let mut exp_sec = Vec::new();
+    push_uleb(&mut exp_sec, 1 + export_entries.len() as u32);
+    exp_sec.push(6);
+    exp_sec.extend_from_slice(b"memory");
+    exp_sec.extend_from_slice(&[0x02, 0]);
+    for (exp_name, func_idx) in &export_entries {
+        push_uleb(&mut exp_sec, exp_name.len() as u32);
+        exp_sec.extend_from_slice(exp_name.as_bytes());
         exp_sec.push(0x00);
-        push_uleb(&mut exp_sec, wrap_idx);
-
-        let name64 = format!("{}_i64", name);
-        push_uleb(&mut exp_sec, name64.len() as u32);
-        exp_sec.extend_from_slice(name64.as_bytes());
-        exp_sec.push(0x00);
-        push_uleb(&mut exp_sec, core_idx);
+        push_uleb(&mut exp_sec, *func_idx);
     }
     wasm.extend_from_slice(&section(7, &exp_sec));
 
@@ -946,11 +1127,11 @@ pub fn emit_lifted_wasm_ex(
         if *trap_only {
             body.extend_from_slice(&[0, 0x00, 0x0B]);
         } else {
-            // 2 local groups: 33 i64 locals (4..36) + 5 i32 locals (37..41)
+            // 2 local groups: 33 i64 locals (4..36) + 6 i32 locals (37..42)
             body.push(2);
             push_uleb(&mut body, 33);
             body.push(0x7E);
-            push_uleb(&mut body, 5);
+            push_uleb(&mut body, 6);
             body.push(0x7F);
 
             // entry_sp = sp = global[0]

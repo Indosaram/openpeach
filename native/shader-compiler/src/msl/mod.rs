@@ -121,15 +121,23 @@ fn tokenize_msl(source: &str) -> Vec<Token> {
         // Block comment
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
+            let mut closed = false;
             while i + 1 < len {
                 if bytes[i] == b'\n' {
                     line += 1;
                 }
                 if bytes[i] == b'*' && bytes[i + 1] == b'/' {
                     i += 2;
+                    closed = true;
                     break;
                 }
                 i += 1;
+            }
+            if !closed {
+                if i < len && bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i = len;
             }
             continue;
         }
@@ -2118,7 +2126,11 @@ fn lower_field_attrs(
     }
 }
 
-fn lower_param_attrs(attrs: &[MslAttr], state: &mut LowerState) -> Option<String> {
+fn lower_param_attrs(
+    attrs: &[MslAttr],
+    state: &mut LowerState,
+    used_locs: &mut HashSet<u32>,
+) -> Option<String> {
     let mut parts = Vec::new();
     for a in attrs {
         match a.name.as_str() {
@@ -2137,6 +2149,7 @@ fn lower_param_attrs(attrs: &[MslAttr], state: &mut LowerState) -> Option<String
             "stage_in" => {}
             "attribute" | "color" => {
                 let n = a.args.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                used_locs.insert(n);
                 parts.push(format!("@location({})", n));
             }
             "index" => {
@@ -2148,8 +2161,7 @@ fn lower_param_attrs(attrs: &[MslAttr], state: &mut LowerState) -> Option<String
             }
             "user" => {
                 let key = a.args.first().map(String::as_str).unwrap_or("user0");
-                let mut used = HashSet::new();
-                let loc = state.alloc_user_loc(key, &mut used);
+                let loc = state.alloc_user_loc(key, used_locs);
                 parts.push(format!("@location({})", loc));
             }
             _ => {}
@@ -2288,6 +2300,15 @@ pub fn parse_msl(source: &str) -> Result<ShaderIrModule, ShaderRefusalError> {
 
                 let mut params = Vec::new();
                 let mut bindings = Vec::new();
+                let mut param_used_locs = HashSet::new();
+                for p in &f.params {
+                    for a in &p.attrs {
+                        if a.name == "attribute" || a.name == "color" {
+                            let n = a.args.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                            param_used_locs.insert(n);
+                        }
+                    }
+                }
                 let prev_atomics = state.uses_atomics;
                 let prev_tg = state.uses_tg;
                 let prev_dual = state.uses_dual;
@@ -2380,7 +2401,7 @@ pub fn parse_msl(source: &str) -> Result<ShaderIrModule, ShaderRefusalError> {
                         }
                     }
 
-                    let p_attr = lower_param_attrs(&p.attrs, &mut state);
+                    let p_attr = lower_param_attrs(&p.attrs, &mut state, &mut param_used_locs);
                     params.push((p.name.clone(), wgsl_ty, p_attr));
                 }
 
@@ -2399,7 +2420,8 @@ pub fn parse_msl(source: &str) -> Result<ShaderIrModule, ShaderRefusalError> {
                 state.uses_dual = prev_dual || fn_dual;
 
                 let ret_type = map_msl_type_node(&f.return_type);
-                let ret_attr = lower_param_attrs(&f.return_attrs, &mut state);
+                let mut ret_used_locs = HashSet::new();
+                let ret_attr = lower_param_attrs(&f.return_attrs, &mut state, &mut ret_used_locs);
                 let early = f.pre_attrs.iter().any(|a| a.name == "early_fragment_tests");
                 let wg_size = extract_workgroup_size(&f.pre_attrs);
 

@@ -526,6 +526,17 @@ export function parseXmlDom(xml: string, filePath = 'Main.storyboard'): XmlEleme
   return root;
 }
 
+function parseOptionalFiniteNumber(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const parsed = Number(raw.trim());
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseFiniteNumber(raw: string | undefined, fallback: number): number {
+  const parsed = parseOptionalFiniteNumber(raw);
+  return parsed !== undefined ? parsed : fallback;
+}
+
 function parseNumericExpr(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw === '') return fallback;
   const trimmed = raw.trim();
@@ -580,10 +591,10 @@ function parseViewNode(elem: XmlElement): IbViewNode {
   const rectEl = elem.children.find((c) => c.tag === 'rect');
   const rect: IbRect | undefined = rectEl
     ? {
-        x: Number(rectEl.attrs.x ?? 0),
-        y: Number(rectEl.attrs.y ?? 0),
-        width: Number(rectEl.attrs.width ?? 0),
-        height: Number(rectEl.attrs.height ?? 0),
+        x: parseFiniteNumber(rectEl.attrs.x, 0),
+        y: parseFiniteNumber(rectEl.attrs.y, 0),
+        width: parseFiniteNumber(rectEl.attrs.width, 0),
+        height: parseFiniteNumber(rectEl.attrs.height, 0),
       }
     : undefined;
 
@@ -592,10 +603,10 @@ function parseViewNode(elem: XmlElement): IbViewNode {
     .map((c) => ({
       key: c.attrs.key ?? 'backgroundColor',
       systemColor: c.attrs.systemColor,
-      red: c.attrs.red !== undefined ? Number(c.attrs.red) : undefined,
-      green: c.attrs.green !== undefined ? Number(c.attrs.green) : undefined,
-      blue: c.attrs.blue !== undefined ? Number(c.attrs.blue) : undefined,
-      alpha: c.attrs.alpha !== undefined ? Number(c.attrs.alpha) : undefined,
+      red: parseOptionalFiniteNumber(c.attrs.red),
+      green: parseOptionalFiniteNumber(c.attrs.green),
+      blue: parseOptionalFiniteNumber(c.attrs.blue),
+      alpha: parseOptionalFiniteNumber(c.attrs.alpha),
     }));
 
   const fontEl = elem.children.find((c) => c.tag === 'fontDescription');
@@ -614,7 +625,9 @@ function parseViewNode(elem: XmlElement): IbViewNode {
       secondAttribute: c.attrs.secondAttribute,
       constant: parseNumericExpr(c.attrs.constant, 0),
       multiplier: parseNumericExpr(c.attrs.multiplier, 1),
-      ...(c.attrs.priority !== undefined ? { priority: Number(c.attrs.priority) } : {}),
+      ...(parseOptionalFiniteNumber(c.attrs.priority) !== undefined
+        ? { priority: parseOptionalFiniteNumber(c.attrs.priority) }
+        : {}),
     }));
 
   const connWrap = elem.children.find((c) => c.tag === 'connections');
@@ -654,6 +667,11 @@ function parseViewNode(elem: XmlElement): IbViewNode {
   const subviews = [...directSubviews, ...nestedCellViews];
   const traitVariations = parseTraitVariations(elem);
 
+  const parsedSpacing = parseOptionalFiniteNumber(elem.attrs.spacing);
+  const parsedNumberOfPages = parseOptionalFiniteNumber(elem.attrs.numberOfPages);
+  const parsedCurrentPage = parseOptionalFiniteNumber(elem.attrs.currentPage);
+  const parsedFontSize = parseOptionalFiniteNumber(fontEl?.attrs.pointSize);
+
   return {
     id: elem.attrs.id ?? `ib-${elem.tag}`,
     tag: elem.tag,
@@ -664,13 +682,13 @@ function parseViewNode(elem: XmlElement): IbViewNode {
     placeholder: elem.attrs.placeholder,
     image: elem.attrs.image,
     axis: elem.attrs.axis === 'horizontal' ? 'horizontal' : elem.attrs.axis === 'vertical' ? 'vertical' : undefined,
-    spacing: elem.attrs.spacing !== undefined ? Number(elem.attrs.spacing) : undefined,
-    ...(elem.attrs.numberOfPages !== undefined ? { numberOfPages: Number(elem.attrs.numberOfPages) } : {}),
-    ...(elem.attrs.currentPage !== undefined ? { currentPage: Number(elem.attrs.currentPage) } : {}),
+    spacing: parsedSpacing,
+    ...(parsedNumberOfPages !== undefined ? { numberOfPages: parsedNumberOfPages } : {}),
+    ...(parsedCurrentPage !== undefined ? { currentPage: parsedCurrentPage } : {}),
     ...(elem.attrs.datePickerMode ? { datePickerMode: elem.attrs.datePickerMode } : {}),
     rect,
     colors,
-    fontSize: fontEl?.attrs.pointSize !== undefined ? Number(fontEl.attrs.pointSize) : undefined,
+    fontSize: parsedFontSize,
     fontWeight: fontEl?.attrs.weight ?? (fontEl?.attrs.type === 'boldSystem' ? 'bold' : undefined),
     ...(safeAreaGuide?.attrs.id ? { safeAreaLayoutGuideId: safeAreaGuide.attrs.id } : {}),
     constraints,
@@ -790,10 +808,10 @@ function swiftColorExpr(color: IbColor): string {
     };
     return map[color.systemColor] ?? 'UIColor.systemBackground';
   }
-  const r = color.red ?? 0;
-  const g = color.green ?? 0;
-  const b = color.blue ?? 0;
-  const a = color.alpha ?? 1;
+  const r = color.red !== undefined && Number.isFinite(color.red) ? color.red : 0;
+  const g = color.green !== undefined && Number.isFinite(color.green) ? color.green : 0;
+  const b = color.blue !== undefined && Number.isFinite(color.blue) ? color.blue : 0;
+  const a = color.alpha !== undefined && Number.isFinite(color.alpha) ? color.alpha : 1;
   return `UIColor(red: ${r}, green: ${g}, blue: ${b}, alpha: ${a})`;
 }
 
@@ -851,7 +869,7 @@ function emitSwiftViewTree(
   }
   const cls = uikitClassForTag(node);
   const frameExpr = node.rect
-    ? `CGRect(x: ${node.rect.x}, y: ${node.rect.y}, width: ${node.rect.width}, height: ${node.rect.height})`
+    ? `CGRect(x: ${Number.isFinite(node.rect.x) ? node.rect.x : 0}, y: ${Number.isFinite(node.rect.y) ? node.rect.y : 0}, width: ${Number.isFinite(node.rect.width) ? node.rect.width : 0}, height: ${Number.isFinite(node.rect.height) ? node.rect.height : 0})`
     : '.zero';
   if (cls === 'UICollectionView' && !node.customClass) {
     lines.push(`${indent}let ${varName} = UICollectionView(frame: ${frameExpr}, collectionViewLayout: UICollectionViewFlowLayout())`);
@@ -869,7 +887,7 @@ function emitSwiftViewTree(
   if (node.placeholder !== undefined && node.tag === 'textField') {
     lines.push(`${indent}${varName}.placeholder = ${JSON.stringify(node.placeholder)}`);
   }
-  if (node.fontSize !== undefined && (node.tag === 'label' || node.tag === 'textField')) {
+  if (node.fontSize !== undefined && Number.isFinite(node.fontSize) && node.fontSize > 0 && (node.tag === 'label' || node.tag === 'textField')) {
     const weightExpr = node.fontWeight === 'bold' ? ', weight: .bold' : '';
     lines.push(`${indent}${varName}.font = UIFont.systemFont(ofSize: ${node.fontSize}${weightExpr})`);
   }

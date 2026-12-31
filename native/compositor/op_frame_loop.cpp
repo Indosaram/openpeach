@@ -117,10 +117,21 @@ void appendUtf8Codepoint(std::string& out, uint32_t cp) {
 void popLastUtf8Codepoint(std::string& buf) {
   if (buf.empty()) return;
   size_t i = buf.size() - 1;
-  while (i > 0 && (static_cast<uint8_t>(buf[i]) & 0xC0u) == 0x80u) {
+  size_t steps = 0;
+  while (i > 0 && steps < 3 && (static_cast<uint8_t>(buf[i]) & 0xC0u) == 0x80u) {
     --i;
+    ++steps;
   }
   buf.resize(i);
+}
+
+size_t clampUtf8PrefixLen(const std::string& src, size_t max_bytes) {
+  const size_t len = src.size();
+  size_t n = std::min(len, max_bytes);
+  while (n > 0 && n < len && (static_cast<uint8_t>(src[n]) & 0xC0u) == 0x80u) {
+    --n;
+  }
+  return n;
 }
 
 uint32_t countUtf8Codepoints(const std::string& s) {
@@ -521,6 +532,13 @@ OP_COMP_API void op_frame_loop_destroy(op_frame_loop_handle_t handle) {
   delete handle;
 }
 
+OP_COMP_API int32_t op_frame_loop_detach_compositor(op_frame_loop_handle_t handle) {
+  if (!handle) return OP_COMP_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lock(handle->state_mu);
+  handle->compositor = nullptr;
+  return OP_COMP_OK;
+}
+
 OP_COMP_API int32_t op_frame_loop_set_layout_nodes(
     op_frame_loop_handle_t handle,
     const op_flex_node_input_t* nodes,
@@ -646,7 +664,9 @@ OP_COMP_API int32_t op_frame_loop_push_touch(
     float x,
     float y,
     double timestamp_ms) {
-  if (!handle) return OP_COMP_ERR_INVALID_ARG;
+  if (!handle || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(timestamp_ms)) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
   std::lock_guard<std::mutex> lock(handle->input_mu);
   handle->pending_touches.push_back(TouchEvent{phase, x, y, timestamp_ms});
   return OP_COMP_OK;
@@ -668,7 +688,7 @@ OP_COMP_API int32_t op_frame_loop_push_utf8(
     size_t len) {
   if (!handle || (len > 0 && !utf8)) return OP_COMP_ERR_INVALID_ARG;
   std::lock_guard<std::mutex> lock(handle->input_mu);
-  handle->pending_utf8_inserts.push_back(TextInsertEvent{std::string(utf8, len), false});
+  handle->pending_utf8_inserts.push_back(TextInsertEvent{std::string(utf8 ? utf8 : "", len), false});
   return OP_COMP_OK;
 }
 
@@ -704,7 +724,7 @@ OP_COMP_API int32_t op_frame_loop_get_ime_marked_text(
   const size_t len = handle->ime_marked_text.size();
   if (out_len) *out_len = len;
   if (out_buf && out_cap > 0) {
-    const size_t n = std::min(len, out_cap - 1);
+    const size_t n = clampUtf8PrefixLen(handle->ime_marked_text, out_cap - 1);
     if (n > 0) std::memcpy(out_buf, handle->ime_marked_text.data(), n);
     out_buf[n] = '\0';
   }
@@ -944,7 +964,9 @@ OP_COMP_API int32_t op_frame_loop_run_batch(
     double start_timestamp_ms,
     double frame_interval_ms,
     op_frame_batch_summary_t* out_summary) {
-  if (!handle || frame_count == 0 || !(frame_interval_ms > 0.0)) {
+  if (!handle || frame_count == 0 || frame_count > 1000000u ||
+      !std::isfinite(start_timestamp_ms) || !std::isfinite(frame_interval_ms) ||
+      !(frame_interval_ms > 0.0)) {
     return OP_COMP_ERR_INVALID_ARG;
   }
 
@@ -1025,8 +1047,8 @@ OP_COMP_API int32_t op_frame_loop_get_text(
   const size_t len = handle->text_buffer.size();
   if (out_len != nullptr) *out_len = len;
   if (out_buf != nullptr && out_cap > 0) {
-    const size_t n = std::min(len, out_cap - 1);
-    std::memcpy(out_buf, handle->text_buffer.data(), n);
+    const size_t n = clampUtf8PrefixLen(handle->text_buffer, out_cap - 1);
+    if (n > 0) std::memcpy(out_buf, handle->text_buffer.data(), n);
     out_buf[n] = '\0';
   }
   return OP_COMP_OK;

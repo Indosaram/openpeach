@@ -1206,11 +1206,18 @@ function resolveConfinedPath(
   return candidateReal;
 }
 
+const MAX_SANDBOX_VALUE_DEPTH = 32;
+
 function toSandboxSafeValue(
   val: unknown,
   makeVmArray: () => unknown[],
-  seen = new WeakMap<object, unknown>()
+  seen = new WeakMap<object, unknown>(),
+  depth = 0,
+  maxDepth = MAX_SANDBOX_VALUE_DEPTH
 ): unknown {
+  if (depth > maxDepth) {
+    throw new Error(`Maestro sandbox value exceeded maximum nesting depth (${maxDepth})`);
+  }
   if (val === null || typeof val !== 'object') {
     return typeof val === 'function' ? undefined : val;
   }
@@ -1219,7 +1226,7 @@ function toSandboxSafeValue(
     const arr = makeVmArray();
     seen.set(val as object, arr);
     for (let i = 0; i < val.length; i++) {
-      arr.push(toSandboxSafeValue(val[i], makeVmArray, seen));
+      arr.push(toSandboxSafeValue(val[i], makeVmArray, seen, depth + 1, maxDepth));
     }
     return arr;
   }
@@ -1227,15 +1234,20 @@ function toSandboxSafeValue(
   seen.set(val as object, safeObj);
   for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    safeObj[k] = toSandboxSafeValue(v, makeVmArray, seen);
+    safeObj[k] = toSandboxSafeValue(v, makeVmArray, seen, depth + 1, maxDepth);
   }
   return safeObj;
 }
 
 function fromSandboxValue(
   val: unknown,
-  seen = new WeakMap<object, unknown>()
+  seen = new WeakMap<object, unknown>(),
+  depth = 0,
+  maxDepth = MAX_SANDBOX_VALUE_DEPTH
 ): unknown {
+  if (depth > maxDepth) {
+    throw new Error(`Maestro sandbox value exceeded maximum nesting depth (${maxDepth})`);
+  }
   if (val === null || typeof val !== 'object') {
     return typeof val === 'function' ? undefined : val;
   }
@@ -1244,7 +1256,7 @@ function fromSandboxValue(
     const arr: unknown[] = [];
     seen.set(val as object, arr);
     for (let i = 0; i < val.length; i++) {
-      arr.push(fromSandboxValue(val[i], seen));
+      arr.push(fromSandboxValue(val[i], seen, depth + 1, maxDepth));
     }
     return arr;
   }
@@ -1252,7 +1264,7 @@ function fromSandboxValue(
   seen.set(val as object, plain);
   for (const k of Object.keys(val as Record<string, unknown>)) {
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    plain[k] = fromSandboxValue((val as Record<string, unknown>)[k], seen);
+    plain[k] = fromSandboxValue((val as Record<string, unknown>)[k], seen, depth + 1, maxDepth);
   }
   return plain;
 }
@@ -1279,14 +1291,32 @@ function createNetworkTapeHttpHandler(tape: NetworkReplayTape): MaestroSandboxHt
       if (!recorded) {
         throw new Error(`Maestro http.${method.toLowerCase()} miss: unrecorded request ${method.toUpperCase()} ${url}`);
       }
+      const safeHeaders = Object.create(null) as Record<string, string>;
+      if (recorded.headers && typeof recorded.headers === 'object') {
+        for (const [k, v] of Object.entries(recorded.headers)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          if (v !== undefined) safeHeaders[k] = String(v);
+        }
+      }
       return {
         ok: recorded.status >= 200 && recorded.status < 300,
         status: recorded.status,
-        headers: { ...recorded.headers },
+        headers: safeHeaders,
         body: recorded.body,
       };
     },
   };
+}
+
+function safeHostErrorMessage(err: unknown, fallback: string): string {
+  try {
+    if (err instanceof Error && typeof err.message === 'string') {
+      return err.message;
+    }
+    return String(err);
+  } catch {
+    return fallback;
+  }
 }
 
 function runInMaestroSandbox(
@@ -1316,49 +1346,69 @@ function runInMaestroSandbox(
     { timeout: MAESTRO_VM_TIMEOUT_MS }
   ) as () => unknown[];
 
-  // Tape-routed synchronous http client bridged into the VM realm without leaking host prototypes
+  // Tape-routed synchronous http client bridged into the VM realm without leaking host prototypes or host Errors
   const dispatchHttp = (
-    method: string,
+    rawMethod: unknown,
     rawUrl: unknown,
     rawOpts?: unknown
   ): unknown => {
-    const url = String(rawUrl ?? '');
-    if (!httpHandler) {
-      throw new Error(
-        `Maestro http.${method.toLowerCase()}("${url}") requires a NetworkReplayTape (pass --network-tape or MaestroRunnerOptions.networkTape)`
-      );
-    }
-    const optsObj =
-      rawOpts && typeof rawOpts === 'object' && !Array.isArray(rawOpts)
-        ? (rawOpts as Record<string, unknown>)
-        : undefined;
-    const headers: Record<string, string> = {};
-    if (optsObj?.headers && typeof optsObj.headers === 'object') {
-      for (const [k, v] of Object.entries(optsObj.headers as Record<string, unknown>)) {
-        if (v !== undefined) headers[k] = String(v);
+    try {
+      const method = String(rawMethod ?? 'GET');
+      const url = String(rawUrl ?? '');
+      if (!httpHandler) {
+        return Object.assign(Object.create(null), {
+          ok: false,
+          error: `Maestro http.${method.toLowerCase()}("${url}") requires a NetworkReplayTape (pass --network-tape or MaestroRunnerOptions.networkTape)`,
+        });
       }
+      const optsObj =
+        rawOpts && typeof rawOpts === 'object' && !Array.isArray(rawOpts)
+          ? (rawOpts as Record<string, unknown>)
+          : undefined;
+      const headers = Object.create(null) as Record<string, string>;
+      if (optsObj?.headers && typeof optsObj.headers === 'object') {
+        for (const k of Object.keys(optsObj.headers as Record<string, unknown>)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          const v = (optsObj.headers as Record<string, unknown>)[k];
+          if (v !== undefined) headers[k] = String(v);
+        }
+      }
+      const body =
+        optsObj?.body === undefined || optsObj?.body === null
+          ? undefined
+          : typeof optsObj.body === 'string'
+            ? optsObj.body
+            : JSON.stringify(fromSandboxValue(optsObj.body));
+      const res = httpHandler.request(method, url, { headers, body });
+      const value = toSandboxSafeValue(res, makeVmArray);
+      return Object.assign(Object.create(null), { ok: true, value });
+    } catch (err) {
+      return Object.assign(Object.create(null), {
+        ok: false,
+        error: safeHostErrorMessage(err, 'HTTP request failed'),
+      });
     }
-    const body =
-      optsObj?.body === undefined || optsObj?.body === null
-        ? undefined
-        : typeof optsObj.body === 'string'
-          ? optsObj.body
-          : JSON.stringify(fromSandboxValue(optsObj.body));
-    const res = httpHandler.request(method, url, { headers, body });
-    return toSandboxSafeValue(res, makeVmArray);
   };
+  Object.setPrototypeOf(dispatchHttp, null);
 
   sandbox.__opHttpBridge = dispatchHttp;
   vm.runInContext(
     `const http = (function(bridge) {
+      function invoke(method, url, opts) {
+        var res = bridge(method, url, opts);
+        if (!res || !res.ok) {
+          throw new Error(res && res.error ? res.error : 'HTTP request failed');
+        }
+        return res.value;
+      }
       return Object.freeze({
-        get: function(url, opts) { return bridge('GET', url, opts); },
-        post: function(url, opts) { return bridge('POST', url, opts); },
-        put: function(url, opts) { return bridge('PUT', url, opts); },
-        delete: function(url, opts) { return bridge('DELETE', url, opts); },
+        get: function(url, opts) { return invoke('GET', url, opts); },
+        post: function(url, opts) { return invoke('POST', url, opts); },
+        put: function(url, opts) { return invoke('PUT', url, opts); },
+        delete: function(url, opts) { return invoke('DELETE', url, opts); },
         request: function(url, opts) {
           var m = (opts && opts.method) ? String(opts.method) : 'GET';
-          return bridge(m, url, opts);
+          return invoke(m, url, opts);
         }
       });
     })(__opHttpBridge);`,

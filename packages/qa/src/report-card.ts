@@ -1008,15 +1008,19 @@ function renderReportCardHtml(
     })
     .join('\n');
 
+  const isSelfCheckOnly = doc.mode === 'self-check-only';
   const testRows =
     doc.tests.length === 0
       ? '<tr><td colspan="5" class="empty">No paired test results</td></tr>'
       : doc.tests
           .map((t) => {
-            const both = t.iosPassed && t.openpeachPassed;
-            return `<tr class="${both ? 'row-pass' : 'row-fail'}">
+            const rowPassed = isSelfCheckOnly
+              ? t.openpeachPassed
+              : t.iosPassed && t.openpeachPassed;
+            const iosCell = isSelfCheckOnly ? '—' : t.iosPassed ? 'PASS' : 'FAIL';
+            return `<tr class="${rowPassed ? 'row-pass' : 'row-fail'}">
               <td>${escapeHtml(t.name)}</td>
-              <td>${t.iosPassed ? 'PASS' : 'FAIL'}</td>
+              <td>${iosCell}</td>
               <td>${t.openpeachPassed ? 'PASS' : 'FAIL'}</td>
               <td>${t.iosDurationMs !== undefined ? `${t.iosDurationMs}ms` : '—'}</td>
               <td>${t.openpeachDurationMs !== undefined ? `${t.openpeachDurationMs}ms` : '—'}</td>

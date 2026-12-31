@@ -32,7 +32,7 @@ export interface SwiftDataSortSpec {
 }
 
 export interface SwiftDataExecRequest {
-  op: 'init_schema' | 'upsert' | 'delete' | 'clear';
+  op: 'init_schema' | 'schema' | 'upsert' | 'delete' | 'clear';
   entity?: string;
   id?: string;
   properties?: Record<string, unknown>;
@@ -585,6 +585,7 @@ export class SwiftDataHostStore {
     try {
       switch (req.op) {
         case 'init_schema':
+        case 'schema':
           return { ok: true, affected: 0 };
 
         case 'upsert': {

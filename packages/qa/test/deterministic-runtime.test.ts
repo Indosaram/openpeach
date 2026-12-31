@@ -171,4 +171,33 @@ describe('Deterministic Runtime Sandbox (deterministic-runtime.ts)', () => {
     expect(Intl.NumberFormat).toBe(origNf);
     expect(process.env.TZ).toBe(origTz);
   });
+
+  test('forwards unknown timer IDs to host clearTimeout/clearInterval when virtualTimers is active', async () => {
+    let hostFired = false;
+    const hostTimerId = setTimeout(() => {
+      hostFired = true;
+    }, 30);
+
+    const handle = installDeterministicRuntime({
+      freezeTimeIso: '2026-01-01T00:00:00.000Z',
+      virtualTimers: true,
+    });
+    activeHandles.push(handle);
+
+    // Schedule a virtual timer first so virtual ID 1 exists, then clear the pre-existing host timer
+    let virtualFired = false;
+    setTimeout(() => {
+      virtualFired = true;
+    }, 10);
+    clearTimeout(hostTimerId);
+
+    handle.advanceClockMs(20);
+    expect(virtualFired).toBe(true);
+
+    handle.restore();
+
+    // Give host event loop > 45ms to confirm the cleared host timer never fires
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(hostFired).toBe(false);
+  });
 });

@@ -83,22 +83,24 @@ impl<'a> LlvmBitstreamReader<'a> {
         if width <= 1 {
             return 0;
         }
+        let w = width.min(64);
+        let payload_bits = w - 1;
+        let cont = 1u64 << payload_bits;
+        let mask = cont - 1;
         let mut result = 0u64;
         let mut shift = 0u32;
-        let mask = (1u64 << (width - 1)) - 1;
-        let cont = 1u64 << (width - 1);
         for _ in 0..12 {
             if self.bit_pos >= self.total_bits {
                 break;
             }
-            let chunk = self.read_bits(width);
+            let chunk = self.read_bits(w);
             if shift < 64 {
-                result |= (chunk & mask) << shift;
+                result |= (chunk & mask).wrapping_shl(shift);
             }
             if (chunk & cont) == 0 {
                 break;
             }
-            shift = shift.saturating_add(width - 1);
+            shift = shift.saturating_add(payload_bits);
         }
         result
     }
@@ -113,9 +115,9 @@ impl<'a> LlvmBitstreamReader<'a> {
     fn read_blob(&mut self, len: usize) -> Vec<u8> {
         self.align32();
         let start = self.bit_pos >> 3;
-        let end = (start + len).min(self.bytes.len());
+        let end = start.saturating_add(len).min(self.bytes.len());
         let data = self.bytes[start..end].to_vec();
-        self.bit_pos = (end * 8).min(self.total_bits);
+        self.bit_pos = end.saturating_mul(8).min(self.total_bits);
         self.align32();
         data
     }
@@ -178,7 +180,7 @@ struct BlockFrame {
 }
 
 fn read_abbrev_def(reader: &mut LlvmBitstreamReader) -> Vec<AbbrevOp> {
-    let num_ops = reader.read_vbr(5) as usize;
+    let num_ops = (reader.read_vbr(5) as usize).min(256);
     let mut ops = Vec::with_capacity(num_ops);
     for _ in 0..num_ops {
         if reader.bits_remaining() == 0 {
@@ -219,11 +221,12 @@ fn read_abbrev_record(
             AbbrevOp::Array => {
                 let elem = abbrev.get(i + 1).cloned();
                 i += 1;
-                let count = reader.read_vbr(6) as usize;
+                let count = (reader.read_vbr(6) as usize).min(65536);
                 for _ in 0..count {
                     if reader.bits_remaining() == 0 {
                         break;
                     }
+                    let before_pos = reader.bit_pos;
                     match elem {
                         Some(AbbrevOp::Fixed(w)) => vals.push(reader.read_bits(w)),
                         Some(AbbrevOp::Vbr(w)) => vals.push(reader.read_vbr(w)),
@@ -232,6 +235,9 @@ fn read_abbrev_record(
                             vals.push(*CHAR6_ALPHABET.get(idx).unwrap_or(&b' ') as u64);
                         }
                         _ => break,
+                    }
+                    if reader.bit_pos == before_pos {
+                        break;
                     }
                 }
             }
@@ -275,7 +281,7 @@ fn decode_llvm_bitcode(raw: &[u8]) -> (Vec<DecodedBitcodeFn>, bool) {
     let mut func_decls: Vec<ModuleFuncDecl> = Vec::new();
     let mut value_names: HashMap<usize, String> = HashMap::new();
     let mut metadata_strings: Vec<String> = Vec::new();
-    let mut strtab = String::new();
+    let mut strtab: Vec<u8> = Vec::new();
     let mut has_insts = false;
     let mut decoded_fns = Vec::new();
     let mut defined_cursor = 0usize;
@@ -427,7 +433,7 @@ fn decode_llvm_bitcode(raw: &[u8]) -> (Vec<DecodedBitcodeFn>, bool) {
 
         let (code, ops, blob) = if entry_id == BITC_UNABBREV_RECORD {
             let c = reader.read_vbr(6) as u32;
-            let n = reader.read_vbr(6) as usize;
+            let n = (reader.read_vbr(6) as usize).min(65536);
             let mut v = Vec::with_capacity(n.min(256));
             for _ in 0..n {
                 if reader.bits_remaining() == 0 {
@@ -460,7 +466,7 @@ fn decode_llvm_bitcode(raw: &[u8]) -> (Vec<DecodedBitcodeFn>, bool) {
             BLOCKID_STRTAB => {
                 if code == 1 {
                     if let Some(b) = blob {
-                        strtab = String::from_utf8_lossy(&b).to_string();
+                        strtab = b;
                     }
                 }
             }
@@ -514,10 +520,12 @@ fn decode_llvm_bitcode(raw: &[u8]) -> (Vec<DecodedBitcodeFn>, bool) {
                     if !strtab.is_empty() && ops.len() >= 5 {
                         let off = ops[0] as usize;
                         let sz = ops[1] as usize;
-                        if off.saturating_add(sz) <= strtab.len() {
-                            name = strtab[off..off + sz].to_string();
-                            type_idx = ops[2] as usize;
-                            is_proto = ops[4] != 0;
+                        if let Some(end) = off.checked_add(sz) {
+                            if end <= strtab.len() {
+                                name = String::from_utf8_lossy(&strtab[off..end]).into_owned();
+                                type_idx = ops[2] as usize;
+                                is_proto = ops[4] != 0;
+                            }
                         }
                     }
                     func_decls.push(ModuleFuncDecl {

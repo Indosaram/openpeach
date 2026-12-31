@@ -1264,16 +1264,36 @@ function decodeOpcmSemanticsBytes(bytes: Uint8Array): DecodedOpcmSemantics | nul
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const r = new BinarySliceReader(bytes, view, 0, bytes.byteLength);
   const version = r.readU32();
+  if (version !== OP_SEMANTICS_VERSION) {
+    throw new OpcmDecodeError(
+      `Unsupported OPCM semantics payload version ${version} (expected ${OP_SEMANTICS_VERSION})`
+    );
+  }
   const role = r.readU32();
+  if (role > 24) {
+    throw new OpcmDecodeError(`Invalid OPCM semantics role ${role} (max 24)`);
+  }
   const flags = r.readU32();
-  if (version !== OP_SEMANTICS_VERSION) return null;
-  if (flags & 1) r.readU32(); // boolValue
+  if ((flags & ~0xff) !== 0) {
+    throw new OpcmDecodeError(`Unknown OPCM semantics flags 0x${flags.toString(16)}`);
+  }
+  if (flags & 1) {
+    const boolValue = r.readU32();
+    if (boolValue > 1) {
+      throw new OpcmDecodeError(`Invalid OPCM semantics boolValue ${boolValue}`);
+    }
+  }
   if (flags & 2) r.readF64(); // numberValue
   const textValue = flags & 4 ? r.readString() : undefined;
   const title = flags & 8 ? r.readString() : undefined;
   const imageName = flags & 16 ? r.readString() : undefined;
   if (flags & 32) r.readString(); // systemImage
   if (flags & 64) r.readString(); // actionTarget
+  if (r.remaining !== 0) {
+    throw new OpcmDecodeError(
+      `Unexpected trailing bytes (${r.remaining}) in OPCM semantics payload`
+    );
+  }
   return { version, role, flags, imageName, title, textValue };
 }
 

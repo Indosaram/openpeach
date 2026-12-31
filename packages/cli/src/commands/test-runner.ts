@@ -629,56 +629,57 @@ export async function runExtendedTestCommand(
       ? Math.floor(Number(retriesRaw))
       : 0;
 
-  let deterministicHandle: DeterministicRuntimeHandle | null = null;
-  if (deterministicFlag || freezeTimeFlag !== undefined || parsedSeed !== undefined) {
-    deterministicHandle = installDeterministicRuntime({
-      freezeTimeIso: freezeTimeFlag ?? (deterministicFlag ? '2026-01-01T00:00:00.000Z' : undefined),
-      seed: parsedSeed,
-      locale: deterministicFlag ? 'en-US' : undefined,
-      timeZone: deterministicFlag ? 'UTC' : undefined,
-    });
-  }
-
-  // Network replay tape (--network-tape <path> / --record-network <path>)
   const networkTapePath = getFlag(args, '--network-tape');
   const recordNetworkPath = getFlag(args, '--record-network');
+  let deterministicHandle: DeterministicRuntimeHandle | null = null;
   let networkTape: NetworkReplayTape | undefined;
   let restoreNetwork: (() => void) | null = null;
-
-  if (networkTapePath) {
-    networkTape = NetworkReplayTape.loadFromFile(path.resolve(cwd, networkTapePath));
-    restoreNetwork = networkTape.installGlobalNetwork({ strict: true });
-  } else if (recordNetworkPath) {
-    const origFetch = globalThis.fetch;
-    networkTape = new NetworkReplayTape();
-    restoreNetwork = networkTape.installGlobalNetwork({
-      fallbackFetch: origFetch,
-      recordOnMiss: true,
-      strict: false,
-    });
-  }
-
-  await installSkiaTextMeasurer();
-  const projectFlag = getFlag(args, '--project');
-  const session = await createAgentSession({
-    target: getFlag(args, '--target'),
-    projectDir: projectFlag ? path.resolve(cwd, projectFlag) : undefined,
-    device: devicePreset.id,
-  });
+  let session: AgentSession | null = null;
 
   try {
+    if (deterministicFlag || freezeTimeFlag !== undefined || parsedSeed !== undefined) {
+      deterministicHandle = installDeterministicRuntime({
+        freezeTimeIso: freezeTimeFlag ?? (deterministicFlag ? '2026-01-01T00:00:00.000Z' : undefined),
+        seed: parsedSeed,
+        locale: deterministicFlag ? 'en-US' : undefined,
+        timeZone: deterministicFlag ? 'UTC' : undefined,
+      });
+    }
+
+    // Network replay tape (--network-tape <path> / --record-network <path>)
+    if (networkTapePath) {
+      networkTape = NetworkReplayTape.loadFromFile(path.resolve(cwd, networkTapePath));
+      restoreNetwork = networkTape.installGlobalNetwork({ strict: true });
+    } else if (recordNetworkPath) {
+      const origFetch = globalThis.fetch;
+      networkTape = new NetworkReplayTape();
+      restoreNetwork = networkTape.installGlobalNetwork({
+        fallbackFetch: origFetch,
+        recordOnMiss: true,
+        strict: false,
+      });
+    }
+
+    await installSkiaTextMeasurer();
+    const projectFlag = getFlag(args, '--project');
+    session = await createAgentSession({
+      target: getFlag(args, '--target'),
+      projectDir: projectFlag ? path.resolve(cwd, projectFlag) : undefined,
+      device: devicePreset.id,
+    });
+    const activeSession = session;
     const outDir = getFlag(args, '--out', '--test-output-dir')
       ? path.resolve(cwd, getFlag(args, '--out', '--test-output-dir')!)
       : undefined;
 
     const screenshotsCaptured: Array<{ name: string; png: Uint8Array }> = [];
     const renderShot = async (): Promise<Uint8Array | null> => {
-      if (!session.loop.scene) return null;
-      const rendered = await renderSceneWithSkia(session.loop.scene, {
-        device: session.device.id,
-        width: session.device.width,
-        height: session.device.height,
-        scale: session.device.scale,
+      if (!activeSession.loop.scene) return null;
+      const rendered = await renderSceneWithSkia(activeSession.loop.scene, {
+        device: activeSession.device.id,
+        width: activeSession.device.width,
+        height: activeSession.device.height,
+        scale: activeSession.device.scale,
       });
       return rendered.png;
     };
@@ -692,7 +693,7 @@ export async function runExtendedTestCommand(
       travelWaypoints: [] as Array<{ lat: number; lon: number }>,
       mediaFiles: [] as string[],
       permissions: {} as Record<string, string>,
-      orientation: (session.device.width > session.device.height
+      orientation: (activeSession.device.width > activeSession.device.height
         ? 'landscape'
         : 'portrait') as MaestroOrientation,
       airplaneMode: false,
@@ -702,32 +703,32 @@ export async function runExtendedTestCommand(
       consoleLogs: [] as string[],
     };
 
-    const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
-      platform: session.device.os === 'android' ? 'android' : 'ios',
+    const driver = createLocalMaestroDriver(createSessionQaProxy(activeSession), {
+      platform: activeSession.device.os === 'android' ? 'android' : 'ios',
       consoleLogs: maestroState.consoleLogs,
-      getRuntimeErrors: () => (session.getErrors?.() ?? []).map((e) => `${e.kind}: ${e.message}`),
+      getRuntimeErrors: () => (activeSession.getErrors?.() ?? []).map((e) => `${e.kind}: ${e.message}`),
       onLaunchApp: async (opts) => {
         maestroState.running = true;
         maestroState.killed = false;
         if (opts?.permissions) {
           Object.assign(maestroState.permissions, opts.permissions);
         }
-        await session.reset();
+        await activeSession.reset();
       },
       onStopApp: async (appId) => {
         maestroState.running = false;
-        maestroState.consoleLogs.push(`[maestro] stopApp ${appId ?? session.appName}`);
+        maestroState.consoleLogs.push(`[maestro] stopApp ${appId ?? activeSession.appName}`);
       },
       onKillApp: async (appId) => {
         maestroState.running = false;
         maestroState.killed = true;
-        maestroState.consoleLogs.push(`[maestro] killApp ${appId ?? session.appName}`);
+        maestroState.consoleLogs.push(`[maestro] killApp ${appId ?? activeSession.appName}`);
       },
       onOpenLink: async (url) => {
         maestroState.lastLink = url;
         maestroState.consoleLogs.push(`[maestro] openLink ${url}`);
-        await session.openURL?.(url);
-        await session.flushAsync?.();
+        await activeSession.openURL?.(url);
+        await activeSession.flushAsync?.();
       },
       onSetLocation: async (lat, lon) => {
         maestroState.location = { lat, lon };
@@ -744,8 +745,8 @@ export async function runExtendedTestCommand(
       },
       onClearState: async (appId) => {
         maestroState.clearStateCount += 1;
-        maestroState.consoleLogs.push(`[maestro] clearState ${appId ?? session.appName}`);
-        await session.reset();
+        maestroState.consoleLogs.push(`[maestro] clearState ${appId ?? activeSession.appName}`);
+        await activeSession.reset();
       },
       onClearKeychain: async () => {
         maestroState.clearKeychainCount += 1;
@@ -757,9 +758,9 @@ export async function runExtendedTestCommand(
       },
       onBack: async () => {
         maestroState.backCount += 1;
-        session.loop.enqueueInput({ type: 'key', key: 'Escape' });
-        session.loop.step();
-        await session.flushAsync?.();
+        activeSession.loop.enqueueInput({ type: 'key', key: 'Escape' });
+        activeSession.loop.step();
+        await activeSession.flushAsync?.();
       },
       onSetPermissions: async (permissions) => {
         Object.assign(maestroState.permissions, permissions);
@@ -774,7 +775,7 @@ export async function runExtendedTestCommand(
         maestroState.consoleLogs.push(`[maestro] setAirplaneMode ${enabled}`);
       },
       onScreenshot: async (name: string) => {
-        await session.flushAsync?.();
+        await activeSession.flushAsync?.();
         const png = await renderShot();
         if (!png) return '';
         screenshotsCaptured.push({ name, png });
@@ -842,11 +843,11 @@ export async function runExtendedTestCommand(
       const ignoreBottomPxRaw = getFlag(args, '--ignore-bottom-px');
       const ignoreBottomPx = ignoreBottomPxRaw ? Number(ignoreBottomPxRaw) : 0;
       const reportOutDir = outDir ?? path.join(cwd, 'openpeach-report-card');
-      const finalTree = describeScene(session).tree;
+      const finalTree = describeScene(activeSession).tree;
 
       // Optional WCAG 2.1 audit over final rendered frame
       let wcagAudit: ReturnType<typeof auditSceneAccessibility> | undefined;
-      if (session.loop.scene) {
+      if (activeSession.loop.scene) {
         try {
           const lastPng =
             screenshotsCaptured.length > 0
@@ -855,12 +856,12 @@ export async function runExtendedTestCommand(
           if (lastPng) {
             const decoded = await decodePngToRgba(lastPng);
             wcagAudit = auditSceneAccessibility(
-              session.loop.scene,
+              activeSession.loop.scene,
               decoded.rgba,
               decoded.width,
               decoded.height,
-              session.device.scale,
-              { platform: session.device.os === 'android' ? 'android' : 'ios' }
+              activeSession.device.scale,
+              { platform: activeSession.device.os === 'android' ? 'android' : 'ios' }
             );
           }
         } catch {
@@ -941,12 +942,15 @@ export async function runExtendedTestCommand(
 
     return suiteResult.passed ? 0 : 1;
   } finally {
-    if (recordNetworkPath && networkTape) {
-      networkTape.saveToFile(path.resolve(cwd, recordNetworkPath));
+    try {
+      if (recordNetworkPath && networkTape) {
+        networkTape.saveToFile(path.resolve(cwd, recordNetworkPath));
+      }
+    } finally {
+      restoreNetwork?.();
+      deterministicHandle?.restore();
+      await session?.dispose?.();
     }
-    restoreNetwork?.();
-    deterministicHandle?.restore();
-    await session.dispose?.();
   }
 }
 
@@ -1005,14 +1009,18 @@ export async function runMediaRecordCommand(
       projectDir: getFlag(args, '--project'),
       device: devicePreset.id,
     });
-    const snapshotScene = (scene: unknown) => JSON.parse(JSON.stringify(scene));
-    const frames = [];
-    if (session.loop.scene) frames.push(snapshotScene(session.loop.scene));
-    for (let i = 0; i < 4; i++) {
-      session.loop.step();
+    try {
+      const snapshotScene = (scene: unknown) => JSON.parse(JSON.stringify(scene));
+      const frames = [];
       if (session.loop.scene) frames.push(snapshotScene(session.loop.scene));
+      for (let i = 0; i < 4; i++) {
+        session.loop.step();
+        if (session.loop.scene) frames.push(snapshotScene(session.loop.scene));
+      }
+      source = frames;
+    } finally {
+      await session.dispose?.();
     }
-    source = frames;
   }
 
   const res = await exportOprecToMedia(source, {
@@ -1075,81 +1083,85 @@ export async function runAdvancedScreenshotCommand(
     projectDir: getFlag(args, '--project'),
     device: devicePreset.id,
   });
-  if (!session.loop.scene) {
-    console.error('Cannot capture screenshot: active scene is empty.');
-    return 1;
-  }
-
-  if (sub === 'layers') {
-    const rawIds = getFlag(args, '--ids');
-    if (!rawIds) {
-      console.error('Usage: openpeach screenshot layers --ids <testID,testID,...> [--out-dir <dir>]');
-      return 2;
+  try {
+    if (!session.loop.scene) {
+      console.error('Cannot capture screenshot: active scene is empty.');
+      return 1;
     }
-    const ids = rawIds
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const outDir = path.resolve(
+
+    if (sub === 'layers') {
+      const rawIds = getFlag(args, '--ids');
+      if (!rawIds) {
+        console.error('Usage: openpeach screenshot layers --ids <testID,testID,...> [--out-dir <dir>]');
+        return 2;
+      }
+      const ids = rawIds
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const outDir = path.resolve(
+        cwd,
+        getFlag(args, '--out-dir', '--out') ?? path.join(os.tmpdir(), 'openpeach-layers')
+      );
+      const res = await captureIsolatedLayers(session.loop.scene, ids, {
+        outDir,
+        device: session.device.id,
+      });
+      if (args.includes('--json')) {
+        console.log(JSON.stringify(res.manifest, null, 2));
+      } else {
+        console.log(
+          `Captured ${res.manifest.layers.length} isolated layer(s) -> ${path.join(outDir, 'manifest.json')}`
+        );
+      }
+      return 0;
+    }
+
+    const areaRaw = getFlag(args, '--area', '--rect', '--crop');
+    const nodeId = getFlag(args, '--id', '--testid');
+    const nodeText = getFlag(args, '--text');
+    const outPath = path.resolve(
       cwd,
-      getFlag(args, '--out-dir', '--out') ?? path.join(os.tmpdir(), 'openpeach-layers')
+      getFlag(args, '--output', '--out', '-o', '--file', '--path') ??
+        path.join(os.tmpdir(), 'openpeach-screenshot.png')
     );
-    const res = await captureIsolatedLayers(session.loop.scene, ids, {
-      outDir,
+
+    const shot = await captureCroppedScreenshot(session.loop.scene, {
       device: session.device.id,
+      area: areaRaw ? parseCropArea(areaRaw) : undefined,
+      id: nodeId,
+      text: nodeText,
+      noShell: args.includes('--no-shell'),
+      shellOnly: args.includes('--shell-only'),
+      outPath,
     });
-    if (args.includes('--json')) {
-      console.log(JSON.stringify(res.manifest, null, 2));
+
+    if (args.includes('--base64')) {
+      console.log(Buffer.from(shot.png).toString('base64'));
+    } else if (args.includes('--json')) {
+      console.log(
+        JSON.stringify(
+          {
+            path: shot.outputPath ?? outPath,
+            width: shot.width,
+            height: shot.height,
+            scale: shot.scale,
+            bytes: shot.png.byteLength,
+            cropLogicalRect: shot.logicalRect,
+          },
+          null,
+          2
+        )
+      );
     } else {
       console.log(
-        `Captured ${res.manifest.layers.length} isolated layer(s) -> ${path.join(outDir, 'manifest.json')}`
+        `SAVED ${shot.outputPath ?? outPath} (${shot.width}x${shot.height}@${shot.scale}x, ${shot.png.byteLength} bytes)`
       );
     }
     return 0;
+  } finally {
+    await session.dispose?.();
   }
-
-  const areaRaw = getFlag(args, '--area', '--rect', '--crop');
-  const nodeId = getFlag(args, '--id', '--testid');
-  const nodeText = getFlag(args, '--text');
-  const outPath = path.resolve(
-    cwd,
-    getFlag(args, '--output', '--out', '-o', '--file', '--path') ??
-      path.join(os.tmpdir(), 'openpeach-screenshot.png')
-  );
-
-  const shot = await captureCroppedScreenshot(session.loop.scene, {
-    device: session.device.id,
-    area: areaRaw ? parseCropArea(areaRaw) : undefined,
-    id: nodeId,
-    text: nodeText,
-    noShell: args.includes('--no-shell'),
-    shellOnly: args.includes('--shell-only'),
-    outPath,
-  });
-
-  if (args.includes('--base64')) {
-    console.log(Buffer.from(shot.png).toString('base64'));
-  } else if (args.includes('--json')) {
-    console.log(
-      JSON.stringify(
-        {
-          path: shot.outputPath ?? outPath,
-          width: shot.width,
-          height: shot.height,
-          scale: shot.scale,
-          bytes: shot.png.byteLength,
-          cropLogicalRect: shot.logicalRect,
-        },
-        null,
-        2
-      )
-    );
-  } else {
-    console.log(
-      `SAVED ${shot.outputPath ?? outPath} (${shot.width}x${shot.height}@${shot.scale}x, ${shot.png.byteLength} bytes)`
-    );
-  }
-  return 0;
 }
 
 export async function runMetroOpenCommand(

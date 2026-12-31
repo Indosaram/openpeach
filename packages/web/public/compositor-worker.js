@@ -942,15 +942,16 @@ function computeLocalContentKey(node, r, isRoot, vecKey) {
 // Skia drops a recorded picture whose bounds miss the clip. A subtree made only of such pictures can be skipped
 // before any canvas call when all of its bounds miss the painted region; the margin covers Skia's rounding.
 const SKIP_MARGIN = 4;
-function isOutsideFramePaint(node) {
+function isOutsideFramePaint(node, offsetX = 0) {
   const frameKey = framePaintRegion && frameContentKeys.get(node);
   const reach = frameKey && frameKey.reach;
   if (!reach) return false;
   const region = framePaintRegion;
+  const rx = reach.x + offsetX;
   return (
-    reach.x > region.x + region.width + SKIP_MARGIN ||
+    rx > region.x + region.width + SKIP_MARGIN ||
     reach.y > region.y + region.height + SKIP_MARGIN ||
-    reach.x + reach.width < region.x - SKIP_MARGIN ||
+    rx + reach.width < region.x - SKIP_MARGIN ||
     reach.y + reach.height < region.y - SKIP_MARGIN
   );
 }
@@ -2107,7 +2108,8 @@ function rasterize3DDescriptorWorker(desc, width, height) {
   const nodes = Array.isArray(desc.nodes) ? desc.nodes : Array.isArray(desc.entities) ? desc.entities : [];
   const cam = desc.camera || {};
   const eye = Array.isArray(cam.eye) && cam.eye.length >= 3 ? cam.eye : [0, 1.5, 4.0];
-  const fovDeg = typeof cam.fovDeg === 'number' && Number.isFinite(cam.fovDeg) ? cam.fovDeg : 55;
+  const rawFovDeg = typeof cam.fovDeg === 'number' && Number.isFinite(cam.fovDeg) ? cam.fovDeg : 45;
+  const fovDeg = Math.max(10, Math.min(150, rawFovDeg));
   const focal = (0.5 * h) / Math.tan(((fovDeg * Math.PI) / 180) * 0.5);
   const lx = 0.5, ly = 0.75, lz = 0.43;
 
@@ -5399,10 +5401,11 @@ function paintNodeSkia(
   plainMatrix = true,
   textSurface = null,
   inheritedDir = 'ltr',
-  inheritedLocale = undefined
+  inheritedLocale = undefined,
+  paintOffsetX = 0
 ) {
   if (!node || (node.style && node.style.hidden === true)) return;
-  if (isOutsideFramePaint(node)) return;
+  if (isOutsideFramePaint(node, paintOffsetX)) return;
   const r = node.presentationRect || node.modelRect;
   if (!r) return;
 
@@ -5515,16 +5518,19 @@ function paintNodeSkia(
       if (children.length > 0) {
         let surface = textSurfaceAfter(node, textSurface);
         const paintChild = (ch, idx) => {
-          if (!ch || isOutsideFramePaint(ch)) return;
+          if (!ch) return;
           if (mirrorRtlRow && (ch.presentationRect || ch.modelRect)) {
             const cr = ch.presentationRect || ch.modelRect;
             const mirroredDx = r.x + r.width - (cr.x - r.x) - cr.width - cr.x;
+            const childOffsetX = paintOffsetX + mirroredDx;
+            if (isOutsideFramePaint(ch, childOffsetX)) return;
             skCanvas.save();
             skCanvas.translate(mirroredDx, 0);
-            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale);
+            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale, childOffsetX);
             skCanvas.restore();
           } else {
-            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale);
+            if (isOutsideFramePaint(ch, paintOffsetX)) return;
+            paintNodeSkia(ck, skCanvas, ch, false, `${path}.${idx}`, dt, nextPlain, surface, effectiveDir, effectiveLocale, paintOffsetX);
           }
         };
         if (isolateRoundedClip) {

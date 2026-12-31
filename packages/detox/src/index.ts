@@ -2182,10 +2182,58 @@ function deserializeWireValue(raw: unknown): unknown {
   return raw;
 }
 
+const MAX_DETOX_MATCHER_DEPTH = 32;
+
+const VALID_DETOX_EXPECT_ASSERTIONS = new Set<string>([
+  'toBeVisible',
+  'toExist',
+  'toBeFocused',
+  'toHaveText',
+  'toHaveLabel',
+  'toHaveId',
+  'toHaveValue',
+  'toHaveToggleValue',
+  'toHaveSliderPosition',
+  'toBeNotVisible',
+  'toNotExist',
+  'toNotHaveText',
+  'toNotHaveId',
+  'toNotHaveLabel',
+  'toNotHaveValue',
+  'toBeNotFocused',
+  'toHaveAccessibilityRole',
+  'toBeEnabled',
+]);
+
+const VALID_DETOX_WAITFOR_ASSERTIONS = new Set<string>([
+  'toBeVisible',
+  'toExist',
+  'toBeFocused',
+  'toHaveText',
+  'toHaveLabel',
+  'toHaveId',
+  'toHaveValue',
+  'toBeNotVisible',
+  'toNotExist',
+  'toNotHaveText',
+  'toNotHaveId',
+  'toNotHaveLabel',
+  'toNotHaveValue',
+  'toBeNotFocused',
+]);
+
 /**
  * Reconstructs a live `DetoxMatcher` from a JSON-serialized RPC matcher descriptor.
  */
-export function deserializeDetoxMatcher(driver: DetoxDriver, raw: unknown): DetoxMatcher {
+export function deserializeDetoxMatcher(
+  driver: DetoxDriver,
+  raw: unknown,
+  depth = 0,
+  maxDepth = MAX_DETOX_MATCHER_DEPTH
+): DetoxMatcher {
+  if (depth > maxDepth) {
+    throw new Error(`Detox RPC: matcher nesting depth exceeded maximum (${maxDepth})`);
+  }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Detox RPC: invalid matcher payload');
   }
@@ -2204,16 +2252,16 @@ export function deserializeDetoxMatcher(driver: DetoxDriver, raw: unknown): Deto
     case 'traits':
       return driver.by.traits(Array.isArray(spec.value) ? spec.value.map(String) : [String(spec.value ?? '')]);
     case 'and':
-      return deserializeDetoxMatcher(driver, spec.left).and(
-        deserializeDetoxMatcher(driver, spec.right)
+      return deserializeDetoxMatcher(driver, spec.left, depth + 1, maxDepth).and(
+        deserializeDetoxMatcher(driver, spec.right, depth + 1, maxDepth)
       );
     case 'withAncestor':
-      return deserializeDetoxMatcher(driver, spec.base).withAncestor(
-        deserializeDetoxMatcher(driver, spec.ancestor)
+      return deserializeDetoxMatcher(driver, spec.base, depth + 1, maxDepth).withAncestor(
+        deserializeDetoxMatcher(driver, spec.ancestor, depth + 1, maxDepth)
       );
     case 'withDescendant':
-      return deserializeDetoxMatcher(driver, spec.base).withDescendant(
-        deserializeDetoxMatcher(driver, spec.descendant)
+      return deserializeDetoxMatcher(driver, spec.base, depth + 1, maxDepth).withDescendant(
+        deserializeDetoxMatcher(driver, spec.descendant, depth + 1, maxDepth)
       );
     default:
       throw new Error(`Detox RPC: unknown matcher kind "${String(spec.kind)}"`);
@@ -2338,7 +2386,10 @@ export async function dispatchDetoxRpc(
         : [];
       const baseExp = driver.expect(el);
       const targetExp = payload.negated ? baseExp.not : baseExp;
-      const fn = (targetExp as unknown as Record<string, unknown>)[assertion];
+      const fn =
+        VALID_DETOX_EXPECT_ASSERTIONS.has(assertion) && Object.hasOwn(targetExp, assertion)
+          ? (targetExp as unknown as Record<string, unknown>)[assertion]
+          : undefined;
       if (typeof fn !== 'function') {
         throw new Error(`Detox RPC: unknown expect assertion "${assertion}"`);
       }
@@ -2355,7 +2406,10 @@ export async function dispatchDetoxRpc(
         : [];
       const baseWait = driver.waitFor(el);
       const targetWait = payload.negated ? baseWait.not : baseWait;
-      const fn = (targetWait as unknown as Record<string, unknown>)[assertion];
+      const fn =
+        VALID_DETOX_WAITFOR_ASSERTIONS.has(assertion) && Object.hasOwn(targetWait, assertion)
+          ? (targetWait as unknown as Record<string, unknown>)[assertion]
+          : undefined;
       if (typeof fn !== 'function') {
         throw new Error(`Detox RPC: unknown waitFor assertion "${assertion}"`);
       }
@@ -2372,7 +2426,10 @@ export async function dispatchDetoxRpc(
       const scrollMatcher = deserializeDetoxMatcher(driver, payload.scrollMatcher);
       const baseWait = driver.waitFor(el);
       const targetWait = payload.negated ? baseWait.not : baseWait;
-      const fn = (targetWait as unknown as Record<string, unknown>)[assertion];
+      const fn =
+        VALID_DETOX_WAITFOR_ASSERTIONS.has(assertion) && Object.hasOwn(targetWait, assertion)
+          ? (targetWait as unknown as Record<string, unknown>)[assertion]
+          : undefined;
       if (typeof fn !== 'function') {
         throw new Error(`Detox RPC: unknown waitFor assertion "${assertion}"`);
       }

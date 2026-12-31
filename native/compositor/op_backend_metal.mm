@@ -7,9 +7,11 @@
 
 #include "include/core/SkBlendMode.h"
 #include "include/core/SkCanvas.h"
+#include "include/core/SkColor.h"
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkPaint.h"
+#include "include/core/SkRect.h"
 #include "include/core/SkSamplingOptions.h"
 #include "include/gpu/GpuTypes.h"
 #include "include/gpu/ganesh/GrBackendSurface.h"
@@ -68,6 +70,7 @@ class MetalBackend final : public CompositorBackend {
   const char* name() const override { return "metal"; }
 
   sk_sp<SkSurface> createSurface(uint32_t width, uint32_t height) override {
+    std::lock_guard<std::mutex> lock(g_metal_backend_mu);
     if (!d_context_ || width == 0 || height == 0) {
       return nullptr;
     }
@@ -90,6 +93,7 @@ class MetalBackend final : public CompositorBackend {
   }
 
   void flush(SkSurface* surface) override {
+    std::lock_guard<std::mutex> lock(g_metal_backend_mu);
     if (!d_context_) return;
     if (surface) {
       // Zero-copy GPU-backed snapshot of the Metal offscreen SkSurface
@@ -136,14 +140,25 @@ class MetalBackend final : public CompositorBackend {
       return OP_COMP_ERR_RENDER_FAILED;
     }
 
+    SkCanvas* canvas = dst->getCanvas();
+    canvas->clear(SK_ColorTRANSPARENT);
     SkPaint copyPaint;
     copyPaint.setBlendMode(SkBlendMode::kSrc);
-    dst->getCanvas()->drawImage(
-        last_gpu_snapshot_.get(),
-        0.0f,
-        0.0f,
-        SkSamplingOptions(SkFilterMode::kNearest),
-        &copyPaint);
+    if (static_cast<uint32_t>(last_gpu_snapshot_->width()) == width &&
+        static_cast<uint32_t>(last_gpu_snapshot_->height()) == height) {
+      canvas->drawImage(
+          last_gpu_snapshot_.get(),
+          0.0f,
+          0.0f,
+          SkSamplingOptions(SkFilterMode::kNearest),
+          &copyPaint);
+    } else {
+      canvas->drawImageRect(
+          last_gpu_snapshot_.get(),
+          SkRect::MakeWH(static_cast<SkScalar>(width), static_cast<SkScalar>(height)),
+          SkSamplingOptions(SkFilterMode::kLinear),
+          &copyPaint);
+    }
     d_context_->flushAndSubmit(GrSyncCpu::kNo);
     return OP_COMP_OK;
   }

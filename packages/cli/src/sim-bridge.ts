@@ -981,6 +981,7 @@ export class SimBridgeManager {
   private readonly nowFn: () => number;
   private readonly env: Record<string, string | undefined>;
   private readonly sims = new Map<string, ManagedSimInstance>();
+  private readonly simCloseListeners = new Set<(closedIds: string[]) => void>();
   private currentSimId: string | null = null;
   private nextHexCounter = 0xa1;
   private skiaInitialized = false;
@@ -1129,6 +1130,25 @@ export class SimBridgeManager {
 
   getSimDevice(simId?: string): DevicePreset {
     return this.resolveSim(simId).device;
+  }
+
+  onSimClosed(listener: (closedIds: string[]) => void): () => void {
+    this.simCloseListeners.add(listener);
+    return () => {
+      this.simCloseListeners.delete(listener);
+    };
+  }
+
+  private notifySimsClosed(closedIds: string[]): void {
+    if (closedIds.length === 0) return;
+    for (const listener of Array.from(this.simCloseListeners)) {
+      listener(closedIds);
+    }
+  }
+
+  assertWriteLease(simId?: string, identity?: string, force?: boolean): void {
+    const sim = this.resolveSim(simId);
+    this.enforceWriteLease(sim, identity, force);
   }
 
   // --------------------------------------------------------------------------
@@ -1373,6 +1393,7 @@ export class SimBridgeManager {
       const remaining = Array.from(this.sims.keys());
       this.currentSimId = remaining.length > 0 ? remaining[remaining.length - 1]! : null;
     }
+    this.notifySimsClosed([sim.id]);
     this.persistState();
     return { closed: [sim.id], currentSimId: this.currentSimId };
   }
@@ -1392,6 +1413,7 @@ export class SimBridgeManager {
       closed.push(id);
     }
     this.currentSimId = keepSim.id;
+    this.notifySimsClosed(closed);
     this.persistState();
     return { closed, currentSimId: this.currentSimId };
   }
@@ -1403,6 +1425,7 @@ export class SimBridgeManager {
     }
     this.sims.clear();
     this.currentSimId = null;
+    this.notifySimsClosed(closed);
     this.persistState();
     return { closed, currentSimId: null };
   }
@@ -4194,23 +4217,69 @@ function createDetoxDriverForAgentSession(
   });
 }
 
+const MAX_BRIDGE_REQUEST_BODY_BYTES = 1 * 1024 * 1024;
+
+const DETOX_READ_ONLY_OPS = new Set<string>([
+  'expect',
+  'waitFor.withTimeout',
+  'element.getAttributes',
+  'element.takeScreenshot',
+  'device.takeScreenshot',
+  'device.takeScreenshotFast',
+  'device.getPlatform',
+  'device.getState',
+]);
+
 function createDetoxDriverForManagedSim(
   manager: SimBridgeManager,
   simId?: string,
+  getIdentity?: () => string | undefined,
   screenshotsDir?: string
 ): DetoxDriver {
-  const loop = manager.getSimLoop(simId);
   const device = manager.getSimDevice(simId);
-  const qa = new QARunner(loop);
+  let cachedLoop: FrameLoop | null = null;
+  let cachedQa: QARunner | null = null;
+
+  const getQa = (): QARunner => {
+    const curLoop = manager.getSimLoop(simId);
+    if (cachedLoop !== curLoop || !cachedQa) {
+      cachedLoop = curLoop;
+      cachedQa = new QARunner(curLoop);
+    }
+    return cachedQa;
+  };
+
+  const qaProxy: QARunnerLike = {
+    get loop() {
+      return manager.getSimLoop(simId) as unknown as QARunnerLike['loop'];
+    },
+    get trace() {
+      return getQa().trace;
+    },
+    tap(target) {
+      return getQa().tap(target);
+    },
+    typeText(testID, value) {
+      return getQa().typeText(testID, value);
+    },
+    scroll(testID, deltaY) {
+      return getQa().scroll(testID, deltaY);
+    },
+    advanceFrames(count) {
+      return getQa().advanceFrames(count);
+    },
+  };
+
   const outDir = screenshotsDir ?? path.join(manager.evidenceDir, 'detox-screenshots');
 
-  return createDetoxDriver(qa as unknown as QARunnerLike, {
+  return createDetoxDriver(qaProxy, {
     platform: device.os === 'android' ? 'android' : 'ios',
     screenshotsDir: outDir,
     deterministicWait: true,
     onLaunchApp: async (opts) => {
+      const identity = getIdentity?.();
       if (opts?.newInstance || opts?.delete) {
-        await manager.resetSim(simId, { full: Boolean(opts.delete) });
+        await manager.resetSim(simId, { full: Boolean(opts.delete), identity });
       }
       if (opts?.permissions) {
         for (const [k, v] of Object.entries(opts.permissions)) {
@@ -4221,45 +4290,59 @@ function createDetoxDriverForManagedSim(
                 : v === 'NO' || v === 'deny'
                   ? 'denied'
                   : 'not-determined';
-            manager.setPermission(simId, k as PermissionKind, mappedStatus);
+            manager.setPermission(simId, k as PermissionKind, mappedStatus, { identity });
           }
         }
       }
     },
     onReloadReactNative: async () => {
-      await manager.resetSim(simId);
+      await manager.resetSim(simId, { identity: getIdentity?.() });
     },
     onOpenURL: async (url) => {
-      manager.patchSettings(simId, { extra: { lastOpenURL: url } });
+      manager.patchSettings(simId, { extra: { lastOpenURL: url } }, getIdentity?.());
     },
     onSetLocation: async (lat, lon) => {
-      manager.setLocation(simId, { lat, lon });
+      manager.setLocation(simId, { lat, lon }, getIdentity?.());
     },
     onSendToHome: async () => {
-      manager.runShellAction(simId, 'home');
+      manager.runShellAction(simId, 'home', undefined, getIdentity?.());
     },
     onShake: async () => {
-      manager.runShellAction(simId, 'shake');
+      manager.runShellAction(simId, 'shake', undefined, getIdentity?.());
     },
     onSetStatusBar: async (flags) => {
       const time = typeof flags.time === 'string' ? flags.time : undefined;
-      manager.patchSettings(simId, {
-        ...(time ? { statusBarTime: time } : {}),
-        extra: { statusBar: flags },
-      });
+      manager.patchSettings(
+        simId,
+        {
+          ...(time ? { statusBarTime: time } : {}),
+          extra: { statusBar: flags },
+        },
+        getIdentity?.()
+      );
     },
     onResetStatusBar: async () => {
-      manager.patchSettings(simId, { statusBarTime: '9:41', extra: { statusBar: null } });
+      manager.patchSettings(
+        simId,
+        { statusBarTime: '9:41', extra: { statusBar: null } },
+        getIdentity?.()
+      );
     },
     onSetBiometricEnrollment: async (enrolled) => {
-      manager.setPermission(simId, 'face-id', enrolled ? 'authorized' : 'denied');
+      manager.setPermission(simId, 'face-id', enrolled ? 'authorized' : 'denied', {
+        identity: getIdentity?.(),
+      });
     },
     onSendUserNotification: async (params) => {
-      manager.sendPush(simId, {
-        title: typeof params.title === 'string' ? params.title : undefined,
-        body: typeof params.body === 'string' ? params.body : undefined,
-        rawPayload: params,
-      });
+      manager.sendPush(
+        simId,
+        {
+          title: typeof params.title === 'string' ? params.title : undefined,
+          body: typeof params.body === 'string' ? params.body : undefined,
+          rawPayload: params,
+        },
+        getIdentity?.()
+      );
     },
     onScreenshot: async ({ name }) => {
       const curLoop = manager.getSimLoop(simId);
@@ -4299,6 +4382,7 @@ export function startDetoxRpcServer(
   const server = Bun.serve({
     hostname: DEFAULT_BRIDGE_HOST,
     port: requestedPort,
+    maxRequestBodySize: MAX_BRIDGE_REQUEST_BODY_BYTES,
     async fetch(req): Promise<Response> {
       const securityError = validateLoopbackRequest(req);
       if (securityError) {
@@ -4443,7 +4527,19 @@ export function startSimBridgeServer(options: {
   const agentSessions = options.agentSessionManager ?? new AgentSessionManager();
   const port = options.port ?? resolveBridgePort();
   let boundPort = port;
-  const detoxDriversBySim = new Map<string, DetoxDriver>();
+  const detoxDriversBySim = new Map<
+    string,
+    {
+      driver: DetoxDriver;
+      getIdentity: () => string | undefined;
+      setIdentity: (id: string | undefined) => void;
+    }
+  >();
+  const unsubSimClosed = manager.onSimClosed((closedIds) => {
+    for (const id of closedIds) {
+      detoxDriversBySim.delete(id);
+    }
+  });
   const attachedSessionDriver = options.agentSession
     ? createDetoxDriverForAgentSession(options.agentSession)
     : null;
@@ -4451,6 +4547,7 @@ export function startSimBridgeServer(options: {
   const server = Bun.serve({
     hostname: DEFAULT_BRIDGE_HOST,
     port,
+    maxRequestBodySize: MAX_BRIDGE_REQUEST_BODY_BYTES,
     async fetch(req): Promise<Response> {
       const securityError = validateLoopbackRequest(req);
       if (securityError) {
@@ -4666,6 +4763,7 @@ export function startSimBridgeServer(options: {
             op?: string;
             payload?: Record<string, unknown>;
             simId?: string;
+            identity?: string;
           };
           if (!body.op || typeof body.op !== 'string') {
             return Response.json(
@@ -4673,20 +4771,56 @@ export function startSimBridgeServer(options: {
               { status: 400 }
             );
           }
+          const effectiveIdentity =
+            identity ?? (typeof body.identity === 'string' ? body.identity : undefined);
+          const isReadOnlyOp = DETOX_READ_ONLY_OPS.has(body.op);
           let activeDriver = attachedSessionDriver;
+          let managedEntry:
+            | {
+                driver: DetoxDriver;
+                getIdentity: () => string | undefined;
+                setIdentity: (id: string | undefined) => void;
+              }
+            | null = null;
           if (!activeDriver) {
-            let targetSimId = body.simId ?? manager.getCurrentSimId() ?? undefined;
-            if (!targetSimId) {
-              const opened = await manager.openSim({ target: 'demo', identity });
-              targetSimId = opened.id;
+            const targetSimId = body.simId ?? manager.getCurrentSimId() ?? undefined;
+            // Verify target simulator still exists (throws SimNotFoundError -> 404 if closed or missing)
+            manager.getSimLoop(targetSimId);
+            const resolvedSimId = targetSimId!;
+            if (!isReadOnlyOp) {
+              manager.assertWriteLease(resolvedSimId, effectiveIdentity);
             }
-            activeDriver = detoxDriversBySim.get(targetSimId) ?? null;
-            if (!activeDriver) {
-              activeDriver = createDetoxDriverForManagedSim(manager, targetSimId);
-              detoxDriversBySim.set(targetSimId, activeDriver);
+            managedEntry = detoxDriversBySim.get(resolvedSimId) ?? null;
+            if (!managedEntry) {
+              let currentIdentity: string | undefined;
+              const driver = createDetoxDriverForManagedSim(
+                manager,
+                resolvedSimId,
+                () => currentIdentity
+              );
+              managedEntry = {
+                driver,
+                getIdentity: () => currentIdentity,
+                setIdentity: (id) => {
+                  currentIdentity = id;
+                },
+              };
+              detoxDriversBySim.set(resolvedSimId, managedEntry);
             }
+            activeDriver = managedEntry.driver;
           }
-          const result = await dispatchDetoxRpc(activeDriver, body.op, body.payload ?? {});
+          let result: unknown;
+          if (managedEntry && !isReadOnlyOp) {
+            const prevIdentity = managedEntry.getIdentity();
+            managedEntry.setIdentity(effectiveIdentity);
+            try {
+              result = await dispatchDetoxRpc(activeDriver, body.op, body.payload ?? {});
+            } finally {
+              managedEntry.setIdentity(prevIdentity);
+            }
+          } else {
+            result = await dispatchDetoxRpc(activeDriver, body.op, body.payload ?? {});
+          }
           if (options.agentSession) {
             await options.agentSession.flushAsync?.();
           }
@@ -4781,6 +4915,8 @@ export function startSimBridgeServer(options: {
     url: baseUrl,
     manager,
     stop() {
+      unsubSimClosed();
+      detoxDriversBySim.clear();
       server.stop(true);
       if (shouldWriteRecord) {
         try {

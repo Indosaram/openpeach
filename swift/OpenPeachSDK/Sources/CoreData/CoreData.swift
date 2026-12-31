@@ -543,7 +543,7 @@ public final class NSPersistentStoreCoordinator: @unchecked Sendable {
             let initRes = CoreDataHostBridge.callHost(
                 isQuery: false,
                 payload: [
-                    "op": "schema",
+                    "op": "init_schema",
                     "store": description.url?.path ?? "coredata.sqlite",
                     "entities": entitiesPayload
                 ]
@@ -649,6 +649,7 @@ public final class NSPersistentStoreCoordinator: @unchecked Sendable {
     ) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
+        let previousEntities = Set(rowsByEntity.keys).union(managedObjectModel.entities.map(\.name))
         var migrated: [String: [String: [String: Any]]] = [:]
         var rowCount = 0
         for (entityName, byId) in rowsByEntity {
@@ -662,7 +663,35 @@ public final class NSPersistentStoreCoordinator: @unchecked Sendable {
         }
         rowsByEntity = migrated
         managedObjectModel = newModel
-        if !isUsingHostSQLiteBridge {
+        if isUsingHostSQLiteBridge {
+            let storePath = storeDescriptions.first?.url?.path ?? "coredata.sqlite"
+            let affectedEntities = previousEntities.union(migrated.keys).sorted()
+            for entityName in affectedEntities {
+                _ = CoreDataHostBridge.callHost(
+                    isQuery: false,
+                    payload: [
+                        "op": "clear",
+                        "store": storePath,
+                        "entity": entityName
+                    ]
+                )
+            }
+            for entityName in migrated.keys.sorted() {
+                guard let byId = migrated[entityName] else { continue }
+                for (rowId, storage) in byId {
+                    _ = CoreDataHostBridge.callHost(
+                        isQuery: false,
+                        payload: [
+                            "op": "upsert",
+                            "store": storePath,
+                            "entity": entityName,
+                            "id": rowId,
+                            "properties": encodePropertiesForBridge(storage)
+                        ]
+                    )
+                }
+            }
+        } else {
             try persistToDiskLocked()
         }
         return rowCount

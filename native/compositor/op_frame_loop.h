@@ -103,6 +103,12 @@ OP_COMP_API op_frame_loop_handle_t op_frame_loop_create(
 
 OP_COMP_API void op_frame_loop_destroy(op_frame_loop_handle_t handle);
 
+/**
+ * Detaches any associated compositor pointer under lock so the compositor may be destroyed
+ * safely before the frame loop is destroyed.
+ */
+OP_COMP_API int32_t op_frame_loop_detach_compositor(op_frame_loop_handle_t handle);
+
 OP_COMP_API int32_t op_frame_loop_set_layout_nodes(
     op_frame_loop_handle_t handle,
     const op_flex_node_input_t* nodes,

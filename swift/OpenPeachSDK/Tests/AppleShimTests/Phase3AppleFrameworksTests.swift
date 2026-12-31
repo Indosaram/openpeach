@@ -112,9 +112,11 @@ final class Phase3AppleFrameworksTests: XCTestCase {
 
         // 2. SQLite host bridge hooks
         var bridgeOps: [String] = []
+        var bridgePayloads: [[String: Any]] = []
         CoreDataHostBridge.customTransport = { isQuery, payload in
             let op = (payload["op"] as? String) ?? (isQuery ? "query" : "exec")
             bridgeOps.append(op)
+            bridgePayloads.append(payload)
             if isQuery {
                 return (["ok": true, "rows": []], true)
             }
@@ -128,7 +130,7 @@ final class Phase3AppleFrameworksTests: XCTestCase {
         container.persistentStoreDescriptions = [sqliteDesc]
         container.loadPersistentStores { _, err in XCTAssertNil(err) }
         XCTAssertTrue(container.persistentStoreCoordinator.isUsingHostSQLiteBridge)
-        XCTAssertTrue(bridgeOps.contains("schema"))
+        XCTAssertTrue(bridgeOps.contains("init_schema"))
 
         // 3. NSFetchedResultsController sections + live delegate notifications
         let ctx = container.viewContext
@@ -171,11 +173,27 @@ final class Phase3AppleFrameworksTests: XCTestCase {
         </model>
         """
         let modelV2 = NSManagedObjectModel.parseXCDataModelXML(v2Xml)
+        let opsBeforeMigration = bridgePayloads.count
         let migrator = NSMigrationManager(sourceModel: modelV1, destinationModel: modelV2)
         let report = try migrator.migrateCoordinator(container.persistentStoreCoordinator)
         XCTAssertEqual(report.removedEntities, ["Project"])
         XCTAssertEqual(report.addedAttributes["Task"], ["priority"])
         XCTAssertEqual(report.migratedRowCount, 2)
+
+        // Migration must flush clears + migrated upserts to the host SQLite bridge
+        let migrationPayloads = Array(bridgePayloads.dropFirst(opsBeforeMigration))
+        let clearedEntities = migrationPayloads
+            .filter { ($0["op"] as? String) == "clear" }
+            .compactMap { $0["entity"] as? String }
+        XCTAssertTrue(clearedEntities.contains("Project"))
+        XCTAssertTrue(clearedEntities.contains("Task"))
+        let migratedUpserts = migrationPayloads.filter {
+            ($0["op"] as? String) == "upsert" && ($0["entity"] as? String) == "Task"
+        }
+        XCTAssertEqual(migratedUpserts.count, 2)
+        XCTAssertTrue(migratedUpserts.allSatisfy {
+            (($0["properties"] as? [String: Any])?["priority"] as? Int) == 10
+        })
 
         let freshCtx = container.newBackgroundContext()
         let migratedTasks = try freshCtx.fetch(NSFetchRequest<NSManagedObject>(entityName: "Task"))
@@ -284,5 +302,36 @@ final class Phase3AppleFrameworksTests: XCTestCase {
         let scnSems = collect3DSemantics(scnHost.layer)
         XCTAssertFalse(scnSems.isEmpty)
         XCTAssertTrue(scnSems.first?.textValue?.contains("Planet") == true)
+    }
+
+    func testCoreImageNonFiniteBoundsAndFiltersDoNotTrap() {
+        let infImg = CIImage(color: .red, extent: .infinite)
+        XCTAssertGreaterThan(infImg.pixelWidth, 0)
+        XCTAssertGreaterThan(infImg.pixelHeight, 0)
+
+        let nullInitImg = CIImage(color: .blue, extent: .null)
+        XCTAssertGreaterThan(nullInitImg.pixelWidth, 0)
+
+        let finiteImg = CIImage(color: .green, extent: CGRect(x: 0, y: 0, width: 8, height: 8))
+        let nullCropped = finiteImg.cropped(to: .null)
+        XCTAssertEqual(nullCropped.pixelWidth, 0)
+        XCTAssertEqual(nullCropped.pixelHeight, 0)
+
+        let nanCropped = finiteImg.cropped(to: CGRect(x: CGFloat.nan, y: 0, width: 4, height: 4))
+        XCTAssertEqual(nanCropped.pixelWidth, 0)
+
+        let infCropped = finiteImg.cropped(to: .infinite)
+        XCTAssertEqual(infCropped.pixelWidth, 8)
+        XCTAssertEqual(infCropped.pixelHeight, 8)
+
+        let nanTx = finiteImg.transformed(by: CGAffineTransform(a: CGFloat.nan, b: 0, c: 0, d: CGFloat.infinity, tx: 0, ty: 0))
+        XCTAssertEqual(nanTx.pixelWidth, 8)
+
+        let blur = CIFilter(name: "CIGaussianBlur")!
+        blur.setValue(finiteImg, forKey: kCIInputImageKey)
+        blur.setValue(Double.nan, forKey: kCIInputRadiusKey)
+        XCTAssertEqual(blur.outputImage?.pixelWidth, 8)
+        blur.setValue(Double.infinity, forKey: kCIInputRadiusKey)
+        XCTAssertEqual(blur.outputImage?.pixelWidth, 8)
     }
 }

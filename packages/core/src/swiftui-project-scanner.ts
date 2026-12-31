@@ -2570,6 +2570,13 @@ export function scanSwiftUIProject(
       cocoapods !== undefined ||
       compiledInterfaceBuilder.length > 0
   );
+  const hashFileContent = (filePath: string): string => {
+    try {
+      return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    } catch {
+      return 'missing';
+    }
+  };
   const sourceSha256 = hasExplicitSelection
     ? createHash('sha256')
         .update(baseSourceSha256)
@@ -2582,12 +2589,21 @@ export function scanSwiftUIProject(
             rustCrates: rustDiscovery.crates.map((c) => `${c.libraryName}:${c.hasCargoLock}`),
             ...(cocoapods
               ? {
-                  cocoapods: cocoapods.pods.map((p) => `${p.name}@${p.version ?? ''}:${p.swiftSources.length}:${p.objcSources.length}`),
+                  cocoapods: cocoapods.pods.map((p) => ({
+                    name: p.name,
+                    version: p.version ?? '',
+                    swift: p.swiftSources.map((f) => `${toPosixRelative(rootDir, f)}:${hashFileContent(f)}`),
+                    objc: p.objcSources.map((f) => `${toPosixRelative(rootDir, f)}:${hashFileContent(f)}`),
+                    cCpp: p.cCppSources.map((f) => `${toPosixRelative(rootDir, f)}:${hashFileContent(f)}`),
+                  })),
                 }
               : {}),
             ...(compiledInterfaceBuilder.length > 0
               ? {
-                  interfaceBuilder: compiledInterfaceBuilder.map((ib) => `${toPosixRelative(rootDir, ib.filePath)}:${ib.swiftSource.length}`),
+                  interfaceBuilder: compiledInterfaceBuilder.map(
+                    (ib) =>
+                      `${toPosixRelative(rootDir, ib.filePath)}:${createHash('sha256').update(ib.swiftSource, 'utf8').digest('hex')}`
+                  ),
                 }
               : {}),
           })

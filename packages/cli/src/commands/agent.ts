@@ -36,6 +36,7 @@ import { createCounterApp } from '../../../../examples/counter-app/app.ts';
 import { createReactNativeApp } from '../../../../examples/rn-app/app.ts';
 import { runReactNativeApp } from '../../../react-native/src/rn-runner.ts';
 import { resolveReactNativeProject } from '../../../react-native/src/project-resolver.ts';
+import { Linking, triggerMockDeepLink } from '../../../react-native/src/index.ts';
 import type { FabricRoot } from '../../../react-native/src/fabric-renderer.ts';
 import {
   getSwiftUIProjectScene,
@@ -576,8 +577,9 @@ function wrapLiveFabricTree(
     if (!fn && reactTag === undefined) return;
 
     wrapped[handlerName] = (...args: unknown[]) => {
+      if (root.isUnmounted()) return undefined;
       try {
-        return root.flushSync(() => {
+        const res = root.flushSync(() => {
           if (typeof fn === 'function') {
             return fn(...args);
           }
@@ -586,6 +588,18 @@ function wrapLiveFabricTree(
           }
           return undefined;
         });
+        if (res && typeof (res as { then?: unknown }).then === 'function') {
+          if (typeof (res as { catch?: unknown }).catch === 'function') {
+            (res as Promise<unknown>).catch((err) => {
+              recordCapturedError(errors, 'unhandledRejection', err, handlerName);
+            });
+          } else {
+            Promise.resolve(res).catch((err) => {
+              recordCapturedError(errors, 'unhandledRejection', err, handlerName);
+            });
+          }
+        }
+        return res;
       } catch (err) {
         recordCapturedError(errors, 'callback', err, handlerName);
         return undefined;
@@ -653,18 +667,47 @@ function createLiveFabricAdapter(
     return wrapLiveFabricTree(live ?? fallbackScene, root, errors);
   };
 
+  const handleOpenURL = async (url: string): Promise<boolean> => {
+    if (root.isUnmounted() || typeof url !== 'string' || url.trim().length === 0) {
+      return false;
+    }
+    try {
+      const supported = await Linking.canOpenURL(url);
+      if (!supported) return false;
+      root.flushSync(() => {
+        triggerMockDeepLink(url);
+      });
+      await flushMicrotasksAndFrames(errors, () => {
+        if (!root.isUnmounted()) {
+          root.flushSync(() => {});
+        }
+        harvestFabricErrors();
+      });
+      return true;
+    } catch (err) {
+      recordCapturedError(errors, 'callback', err, 'openURL');
+      return false;
+    }
+  };
+
   return {
     target: 'rn',
     appName,
     render: () => readLiveTree(),
     async onEvent(event: AgentDispatchEvent): Promise<boolean> {
+      if (root.isUnmounted()) return false;
+      if (event.type === 'openURL' && event.url) {
+        return handleOpenURL(event.url);
+      }
       const tree = readLiveTree();
       const target = findSceneNodeByIdOrPoint(tree, event.targetId, event.x, event.y);
       if (!target) return false;
       if (event.type === 'press' && typeof target.onPress === 'function') {
         target.onPress({ x: event.x ?? 0, y: event.y ?? 0 });
         await flushMicrotasksAndFrames(errors, () => {
-          root.flushSync(() => {});
+          if (!root.isUnmounted()) {
+            root.flushSync(() => {});
+          }
           harvestFabricErrors();
         });
         return true;
@@ -672,7 +715,9 @@ function createLiveFabricAdapter(
       if (event.type === 'longPress' && typeof target.onLongPress === 'function') {
         target.onLongPress({ x: event.x ?? 0, y: event.y ?? 0 });
         await flushMicrotasksAndFrames(errors, () => {
-          root.flushSync(() => {});
+          if (!root.isUnmounted()) {
+            root.flushSync(() => {});
+          }
           harvestFabricErrors();
         });
         return true;
@@ -680,7 +725,9 @@ function createLiveFabricAdapter(
       if (event.type === 'changeText' && typeof target.onChangeText === 'function') {
         target.onChangeText(event.text ?? '');
         await flushMicrotasksAndFrames(errors, () => {
-          root.flushSync(() => {});
+          if (!root.isUnmounted()) {
+            root.flushSync(() => {});
+          }
           harvestFabricErrors();
         });
         return true;
@@ -688,7 +735,9 @@ function createLiveFabricAdapter(
       if (event.type === 'submitEditing' && typeof target.onSubmitEditing === 'function') {
         target.onSubmitEditing(event.text ?? target.text ?? '');
         await flushMicrotasksAndFrames(errors, () => {
-          root.flushSync(() => {});
+          if (!root.isUnmounted()) {
+            root.flushSync(() => {});
+          }
           harvestFabricErrors();
         });
         return true;
@@ -696,13 +745,16 @@ function createLiveFabricAdapter(
       if (event.type === 'scroll' && typeof target.onScroll === 'function') {
         target.onScroll(event.deltaY ?? 0);
         await flushMicrotasksAndFrames(errors, () => {
-          root.flushSync(() => {});
+          if (!root.isUnmounted()) {
+            root.flushSync(() => {});
+          }
           harvestFabricErrors();
         });
         return true;
       }
       return false;
     },
+    openURL: handleOpenURL,
     async flushAsync(): Promise<void> {
       await flushMicrotasksAndFrames(errors, () => {
         if (!root.isUnmounted()) {
@@ -1469,9 +1521,13 @@ export async function runDescribeCommand(args: string[]): Promise<number> {
     projectDir: getFlagValue(args, '--project'),
     device: getFlagValue(args, '--device'),
   });
-  const result = describeScene(session);
-  console.log(asJson ? JSON.stringify(result, null, 2) : formatDescribeCompact(result));
-  return 0;
+  try {
+    const result = describeScene(session);
+    console.log(asJson ? JSON.stringify(result, null, 2) : formatDescribeCompact(result));
+    return 0;
+  } finally {
+    await session.dispose?.();
+  }
 }
 
 export async function runDoCommand(args: string[]): Promise<number> {
@@ -1499,13 +1555,17 @@ export async function runDoCommand(args: string[]): Promise<number> {
     projectDir: getFlagValue(args, '--project'),
     device: getFlagValue(args, '--device'),
   });
-  const result = await executeAgentAction(session, {
-    action: rawAction,
-    target: actionTarget,
-    value,
-  });
-  console.log(asJson ? JSON.stringify(result, null, 2) : formatActionResult(result));
-  return 0;
+  try {
+    const result = await executeAgentAction(session, {
+      action: rawAction,
+      target: actionTarget,
+      value,
+    });
+    console.log(asJson ? JSON.stringify(result, null, 2) : formatActionResult(result));
+    return 0;
+  } finally {
+    await session.dispose?.();
+  }
 }
 
 export async function runScreenshotCommand(args: string[]): Promise<number> {
@@ -1521,13 +1581,17 @@ export async function runScreenshotCommand(args: string[]): Promise<number> {
     projectDir: getFlagValue(args, '--project'),
     device: getFlagValue(args, '--device'),
   });
-  const shot = await captureAgentScreenshot(session, { outPath: outArg ?? defaultOut });
-  if (asBase64) {
-    console.log(Buffer.from(shot.png).toString('base64'));
-  } else {
-    console.log(
-      `SAVED ${shot.path} (${shot.width}x${shot.height}@${shot.scale}x, ${shot.byteLength} bytes, backend=${shot.backend}, hash=${shot.sceneHash})`
-    );
+  try {
+    const shot = await captureAgentScreenshot(session, { outPath: outArg ?? defaultOut });
+    if (asBase64) {
+      console.log(Buffer.from(shot.png).toString('base64'));
+    } else {
+      console.log(
+        `SAVED ${shot.path} (${shot.width}x${shot.height}@${shot.scale}x, ${shot.byteLength} bytes, backend=${shot.backend}, hash=${shot.sceneHash})`
+      );
+    }
+    return 0;
+  } finally {
+    await session.dispose?.();
   }
-  return 0;
 }

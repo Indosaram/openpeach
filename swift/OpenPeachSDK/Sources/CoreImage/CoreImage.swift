@@ -2,6 +2,25 @@ import CoreGraphics
 import Foundation
 import OpenPeachFoundation
 
+private let _openPeachMaxCIImageDimension = 8192
+
+private func _safeBoundedInt(_ value: Double, min minVal: Int, max maxVal: Int, fallback: Int) -> Int {
+    guard value.isFinite else { return fallback }
+    let rounded = value.rounded()
+    guard rounded.isFinite else { return fallback }
+    if rounded <= Double(minVal) { return minVal }
+    if rounded >= Double(maxVal) { return maxVal }
+    return Int(rounded)
+}
+
+private func _safeBoundedInt(_ value: CGFloat, min minVal: Int, max maxVal: Int, fallback: Int) -> Int {
+    _safeBoundedInt(Double(value), min: minVal, max: maxVal, fallback: fallback)
+}
+
+private func _clampByte(_ value: Double) -> UInt8 {
+    UInt8(_safeBoundedInt(value, min: 0, max: 255, fallback: 0))
+}
+
 public struct CIColor: Equatable, Sendable {
     public let red: CGFloat
     public let green: CGFloat
@@ -73,12 +92,25 @@ public final class CIImage: @unchecked Sendable {
     }
 
     public convenience init(color: CIColor, extent: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) {
-        let w = max(1, Int(extent.size.width.rounded()))
-        let h = max(1, Int(extent.size.height.rounded()))
-        let r = UInt8(max(0, min(255, Int((color.red * 255).rounded()))))
-        let g = UInt8(max(0, min(255, Int((color.green * 255).rounded()))))
-        let b = UInt8(max(0, min(255, Int((color.blue * 255).rounded()))))
-        let a = UInt8(max(0, min(255, Int((color.alpha * 255).rounded()))))
+        let isUnboundedOrInvalid =
+            extent.isNull ||
+            extent.isInfinite ||
+            !extent.origin.x.isFinite ||
+            !extent.origin.y.isFinite ||
+            !extent.size.width.isFinite ||
+            !extent.size.height.isFinite
+        let w = isUnboundedOrInvalid
+            ? 1
+            : _safeBoundedInt(extent.size.width, min: 1, max: _openPeachMaxCIImageDimension, fallback: 1)
+        let h = isUnboundedOrInvalid
+            ? 1
+            : _safeBoundedInt(extent.size.height, min: 1, max: _openPeachMaxCIImageDimension, fallback: 1)
+        let ox: CGFloat = isUnboundedOrInvalid ? 0 : extent.origin.x
+        let oy: CGFloat = isUnboundedOrInvalid ? 0 : extent.origin.y
+        let r = _clampByte(Double(color.red) * 255.0)
+        let g = _clampByte(Double(color.green) * 255.0)
+        let b = _clampByte(Double(color.blue) * 255.0)
+        let a = _clampByte(Double(color.alpha) * 255.0)
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
         for i in stride(from: 0, to: pixels.count, by: 4) {
             pixels[i] = r
@@ -86,14 +118,46 @@ public final class CIImage: @unchecked Sendable {
             pixels[i + 2] = b
             pixels[i + 3] = a
         }
-        self.init(extent: CGRect(x: extent.origin.x, y: extent.origin.y, width: CGFloat(w), height: CGFloat(h)), pixelWidth: w, pixelHeight: h, rgbaPixels: pixels)
+        self.init(extent: CGRect(x: ox, y: oy, width: CGFloat(w), height: CGFloat(h)), pixelWidth: w, pixelHeight: h, rgbaPixels: pixels)
     }
 
     public func cropped(to rect: CGRect) -> CIImage {
-        let minX = max(0, Int(rect.origin.x.rounded()))
-        let minY = max(0, Int(rect.origin.y.rounded()))
-        let maxX = min(pixelWidth, Int((rect.origin.x + rect.size.width).rounded()))
-        let maxY = min(pixelHeight, Int((rect.origin.y + rect.size.height).rounded()))
+        if rect.isNull ||
+            !rect.origin.x.isFinite ||
+            !rect.origin.y.isFinite ||
+            !rect.size.width.isFinite ||
+            !rect.size.height.isFinite
+        {
+            return CIImage(
+                extent: .zero,
+                pixelWidth: 0,
+                pixelHeight: 0,
+                rgbaPixels: [],
+                appliedFilters: appliedFilters + ["CICrop"]
+            )
+        }
+        let minX: Int
+        let minY: Int
+        let maxX: Int
+        let maxY: Int
+        if rect.isInfinite {
+            minX = 0
+            minY = 0
+            maxX = pixelWidth
+            maxY = pixelHeight
+        } else {
+            let std = rect.standardized
+            minX = _safeBoundedInt(std.origin.x, min: 0, max: pixelWidth, fallback: 0)
+            minY = _safeBoundedInt(std.origin.y, min: 0, max: pixelHeight, fallback: 0)
+            let rawMaxX = std.origin.x + std.size.width
+            let rawMaxY = std.origin.y + std.size.height
+            maxX = rawMaxX.isFinite
+                ? _safeBoundedInt(rawMaxX, min: 0, max: pixelWidth, fallback: pixelWidth)
+                : (rawMaxX > 0 ? pixelWidth : 0)
+            maxY = rawMaxY.isFinite
+                ? _safeBoundedInt(rawMaxY, min: 0, max: pixelHeight, fallback: pixelHeight)
+                : (rawMaxY > 0 ? pixelHeight : 0)
+        }
         let rw = max(0, maxX - minX)
         let rh = max(0, maxY - minY)
         var out = [UInt8](repeating: 0, count: rw * rh * 4)
@@ -116,8 +180,16 @@ public final class CIImage: @unchecked Sendable {
     }
 
     public func transformed(by transform: CGAffineTransform) -> CIImage {
-        let newW = max(1, Int((CGFloat(pixelWidth) * abs(transform.a)).rounded()))
-        let newH = max(1, Int((CGFloat(pixelHeight) * abs(transform.d)).rounded()))
+        guard pixelWidth > 0, pixelHeight > 0,
+              transform.a.isFinite, transform.d.isFinite,
+              transform.tx.isFinite, transform.ty.isFinite
+        else {
+            return self
+        }
+        let rawW = Double(pixelWidth) * abs(Double(transform.a))
+        let rawH = Double(pixelHeight) * abs(Double(transform.d))
+        let newW = _safeBoundedInt(rawW, min: 1, max: _openPeachMaxCIImageDimension, fallback: max(1, pixelWidth))
+        let newH = _safeBoundedInt(rawH, min: 1, max: _openPeachMaxCIImageDimension, fallback: max(1, pixelHeight))
         var out = [UInt8](repeating: 0, count: newW * newH * 4)
         for y in 0..<newH {
             let sy = min(max(0, Int(CGFloat(y) * CGFloat(pixelHeight) / CGFloat(newH))), max(0, pixelHeight - 1))
@@ -133,8 +205,10 @@ public final class CIImage: @unchecked Sendable {
                 }
             }
         }
+        let nextX = (extent.origin.x + transform.tx).isFinite ? (extent.origin.x + transform.tx) : 0
+        let nextY = (extent.origin.y + transform.ty).isFinite ? (extent.origin.y + transform.ty) : 0
         return CIImage(
-            extent: CGRect(x: extent.origin.x + transform.tx, y: extent.origin.y + transform.ty, width: CGFloat(newW), height: CGFloat(newH)),
+            extent: CGRect(x: nextX, y: nextY, width: CGFloat(newW), height: CGFloat(newH)),
             pixelWidth: newW,
             pixelHeight: newH,
             rgbaPixels: out,
@@ -601,31 +675,36 @@ public final class CIFilter: @unchecked Sendable {
             return compositeSourceOver(src: src, dst: bg)
         case "CIGaussianBlur":
             guard let img = parameters[kCIInputImageKey] as? CIImage else { return nil }
-            let radius = Int(max(1, min(12, ((parameters[kCIInputRadiusKey] as? Double) ?? 3.0).rounded())))
+            let rawRadius = (parameters[kCIInputRadiusKey] as? Double) ?? 3.0
+            let radius = _safeBoundedInt(rawRadius, min: 1, max: 12, fallback: 3)
             return applyBoxBlur(img, radius: radius)
         case "CIColorInvert":
             guard let img = parameters[kCIInputImageKey] as? CIImage else { return nil }
             return mapPixels(img, tag: name) { r, g, b, a in (255 - r, 255 - g, 255 - b, a) }
         case "CISepiaTone":
             guard let img = parameters[kCIInputImageKey] as? CIImage else { return nil }
-            let intensity = max(0.0, min(1.0, (parameters[kCIInputIntensityKey] as? Double) ?? 1.0))
+            let rawIntensity = (parameters[kCIInputIntensityKey] as? Double) ?? 1.0
+            let intensity = rawIntensity.isFinite ? max(0.0, min(1.0, rawIntensity)) : 1.0
             return mapPixels(img, tag: name) { r, g, b, a in
                 let rf = Double(r), gf = Double(g), bf = Double(b)
                 let sr = min(255.0, rf * 0.393 + gf * 0.769 + bf * 0.189)
                 let sg = min(255.0, rf * 0.349 + gf * 0.686 + bf * 0.168)
                 let sb = min(255.0, rf * 0.272 + gf * 0.534 + bf * 0.131)
                 return (
-                    UInt8((rf * (1 - intensity) + sr * intensity).rounded()),
-                    UInt8((gf * (1 - intensity) + sg * intensity).rounded()),
-                    UInt8((bf * (1 - intensity) + sb * intensity).rounded()),
+                    _clampByte(rf * (1 - intensity) + sr * intensity),
+                    _clampByte(gf * (1 - intensity) + sg * intensity),
+                    _clampByte(bf * (1 - intensity) + sb * intensity),
                     a
                 )
             }
         case "CIColorControls":
             guard let img = parameters[kCIInputImageKey] as? CIImage else { return nil }
-            let brightness = (parameters[kCIInputBrightnessKey] as? Double) ?? 0.0
-            let contrast = (parameters[kCIInputContrastKey] as? Double) ?? 1.0
-            let saturation = (parameters[kCIInputSaturationKey] as? Double) ?? 1.0
+            let rawBrightness = (parameters[kCIInputBrightnessKey] as? Double) ?? 0.0
+            let rawContrast = (parameters[kCIInputContrastKey] as? Double) ?? 1.0
+            let rawSaturation = (parameters[kCIInputSaturationKey] as? Double) ?? 1.0
+            let brightness = rawBrightness.isFinite ? rawBrightness : 0.0
+            let contrast = rawContrast.isFinite ? rawContrast : 1.0
+            let saturation = rawSaturation.isFinite ? rawSaturation : 1.0
             return mapPixels(img, tag: name) { r, g, b, a in
                 var rf = Double(r) / 255.0
                 var gf = Double(g) / 255.0
@@ -635,9 +714,9 @@ public final class CIFilter: @unchecked Sendable {
                 gf = ((luma + (gf - luma) * saturation) - 0.5) * contrast + 0.5 + brightness
                 bf = ((luma + (bf - luma) * saturation) - 0.5) * contrast + 0.5 + brightness
                 return (
-                    UInt8(max(0, min(255, Int((rf * 255).rounded())))),
-                    UInt8(max(0, min(255, Int((gf * 255).rounded())))),
-                    UInt8(max(0, min(255, Int((bf * 255).rounded())))),
+                    _clampByte(rf * 255.0),
+                    _clampByte(gf * 255.0),
+                    _clampByte(bf * 255.0),
                     a
                 )
             }
@@ -655,10 +734,10 @@ public final class CIFilter: @unchecked Sendable {
                 let nb = rf * bVec.x + gf * bVec.y + bf * bVec.z + af * bVec.w + bias.z
                 let na = rf * aVec.x + gf * aVec.y + bf * aVec.z + af * aVec.w + bias.w
                 return (
-                    UInt8(max(0, min(255, Int((nr * 255).rounded())))),
-                    UInt8(max(0, min(255, Int((ng * 255).rounded())))),
-                    UInt8(max(0, min(255, Int((nb * 255).rounded())))),
-                    UInt8(max(0, min(255, Int((na * 255).rounded()))))
+                    _clampByte(Double(nr) * 255.0),
+                    _clampByte(Double(ng) * 255.0),
+                    _clampByte(Double(nb) * 255.0),
+                    _clampByte(Double(na) * 255.0)
                 )
             }
         default:

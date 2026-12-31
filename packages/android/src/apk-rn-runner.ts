@@ -555,13 +555,16 @@ function createSandboxRuntime(
     }
     const out: unknown[] = [];
     const len = items.length;
+    if (len > Math.max(0, MAX_NODE_COUNT - budget.count)) {
+      throw new Error(`Maximum children count (${MAX_NODE_COUNT}) exceeded`);
+    }
     for (let i = 0; i < len; i++) {
-      const item = items[i];
-      if (item === null || item === undefined || typeof item === 'boolean') continue;
       budget.count += 1;
       if (budget.count > MAX_NODE_COUNT) {
         throw new Error(`Maximum children count (${MAX_NODE_COUNT}) exceeded`);
       }
+      const item = items[i];
+      if (item === null || item === undefined || typeof item === 'boolean') continue;
       if (Array.isArray(item)) {
         const nested = flattenChildren(item, depth + 1, budget);
         for (let j = 0; j < nested.length; j++) {
@@ -755,14 +758,18 @@ function createSandboxRuntime(
     depth = 0,
     budget: { count: number } = { count: 0 }
   ): Record<string, unknown> {
-    if (!style || depth > MAX_FLATTEN_DEPTH) return Object.create(null);
+    if (depth > MAX_FLATTEN_DEPTH) return Object.create(null);
     budget.count += 1;
     if (budget.count > MAX_NODE_COUNT) {
       throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
     }
+    if (!style) return Object.create(null);
     if (Array.isArray(style)) {
       const acc: Record<string, unknown> = Object.create(null);
       const len = style.length;
+      if (len > Math.max(0, MAX_NODE_COUNT - budget.count)) {
+        throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+      }
       for (let i = 0; i < len; i++) {
         Object.assign(acc, flattenStyleInternal(style[i], depth + 1, budget));
       }
@@ -771,10 +778,25 @@ function createSandboxRuntime(
     if (typeof style === 'object') {
       const raw = sanitizePlainRecord(style);
       const out: Record<string, unknown> = Object.create(null);
-      for (const key of Object.keys(raw)) {
+      const keys = Object.keys(raw);
+      if (keys.length > Math.max(0, MAX_NODE_COUNT - budget.count)) {
+        throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+      }
+      for (const key of keys) {
+        budget.count += 1;
+        if (budget.count > MAX_NODE_COUNT) {
+          throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+        }
         const val = raw[key];
         if (key === 'transform' && Array.isArray(val)) {
+          if (val.length > Math.max(0, MAX_NODE_COUNT - budget.count)) {
+            throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+          }
           for (let t = 0; t < val.length; t++) {
+            budget.count += 1;
+            if (budget.count > MAX_NODE_COUNT) {
+              throw new Error(`Maximum style entries (${MAX_NODE_COUNT}) exceeded`);
+            }
             const entry = val[t];
             if (!entry || typeof entry !== 'object') continue;
             const rec = sanitizePlainRecord(entry);
@@ -1230,20 +1252,32 @@ function createSandboxRuntime(
     return toSceneNodeInput(slot, slotPath, scrollOffsets, textOverrides, depth + 1, counter);
   }
 
-  function collectTextChildren(children: readonly unknown[], depth = 0): string {
+  function collectTextChildren(
+    children: readonly unknown[],
+    depth = 0,
+    counter: { count: number } = { count: 0 }
+  ): string {
     if (depth > MAX_FLATTEN_DEPTH) return '';
+    const len = children.length;
+    if (len > Math.max(0, MAX_NODE_COUNT - counter.count)) {
+      throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+    }
     const parts: string[] = [];
-    for (let i = 0; i < children.length; i++) {
+    for (let i = 0; i < len; i++) {
+      counter.count += 1;
+      if (counter.count > MAX_NODE_COUNT) {
+        throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+      }
       const ch = children[i];
       if (typeof ch === 'string' || typeof ch === 'number') {
         parts.push(String(ch));
       } else if (Array.isArray(ch)) {
-        parts.push(collectTextChildren(ch, depth + 1));
+        parts.push(collectTextChildren(ch, depth + 1, counter));
       } else if (ch && typeof ch === 'object' && validElements.has(ch)) {
         const el = ch as SandboxElement;
         if (el.type === 'Text') {
           const nested = elementHostChildren.get(ch) ?? [];
-          parts.push(collectTextChildren(nested, depth + 1));
+          parts.push(collectTextChildren(nested, depth + 1, counter));
         }
       }
     }
@@ -1272,7 +1306,6 @@ function createSandboxRuntime(
     depth = 0,
     counter: { count: number } = { count: 0 }
   ): SceneNodeInput | null {
-    if (node === null || node === undefined || typeof node === 'boolean') return null;
     if (depth > MAX_TREE_DEPTH) {
       throw new Error(`RN scene tree exceeded maximum depth (${MAX_TREE_DEPTH})`);
     }
@@ -1280,6 +1313,7 @@ function createSandboxRuntime(
     if (counter.count > MAX_NODE_COUNT) {
       throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
     }
+    if (node === null || node === undefined || typeof node === 'boolean') return null;
 
     if (typeof node === 'string' || typeof node === 'number') {
       return {
@@ -1292,6 +1326,9 @@ function createSandboxRuntime(
     if (Array.isArray(node)) {
       const children: SceneNodeInput[] = [];
       const len = node.length;
+      if (len > Math.max(0, MAX_NODE_COUNT - counter.count)) {
+        throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+      }
       for (let idx = 0; idx < len; idx++) {
         const mapped = toSceneNodeInput(
           node[idx],
@@ -1488,7 +1525,7 @@ function createSandboxRuntime(
       return {
         type: 'Image',
         testID,
-        imagePath: apkEntry ? apkEntry.name : sourceRef || undefined,
+        imagePath: apkEntry ? apkEntry.name : undefined,
         imageBytes: apkEntry ? apkEntry.data : undefined,
         imageBase64: apkEntry ? Buffer.from(apkEntry.data).toString('base64') : undefined,
         contentMode,
@@ -1547,7 +1584,7 @@ function createSandboxRuntime(
       if (typeof props.text === 'string') {
         textParts.push(props.text);
       }
-      const nested = collectTextChildren(rawChildren);
+      const nested = collectTextChildren(rawChildren, 0, counter);
       if (nested) textParts.push(nested);
       const textVal = textParts.join('');
       return {
@@ -1596,8 +1633,16 @@ function createSandboxRuntime(
         );
         if (empty) listChildren.push(empty);
       } else if (renderItem) {
-        const itemCount = Math.min(data.length, MAX_NODE_COUNT);
+        const remaining = Math.max(0, MAX_NODE_COUNT - counter.count);
+        if (data.length > remaining) {
+          throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+        }
+        const itemCount = Math.min(data.length, remaining);
         for (let i = 0; i < itemCount; i++) {
+          counter.count += 1;
+          if (counter.count > MAX_NODE_COUNT) {
+            throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+          }
           if (i > 0 && props.ItemSeparatorComponent) {
             const sep = renderOptionalComponentSlot(
               props.ItemSeparatorComponent,
@@ -1690,8 +1735,16 @@ function createSandboxRuntime(
         );
         if (empty) listChildren.push(empty);
       } else {
-        const secLimit = Math.min(sections.length, MAX_NODE_COUNT);
+        const secRemaining = Math.max(0, MAX_NODE_COUNT - counter.count);
+        if (sections.length > secRemaining) {
+          throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+        }
+        const secLimit = Math.min(sections.length, secRemaining);
         for (let s = 0; s < secLimit; s++) {
+          counter.count += 1;
+          if (counter.count > MAX_NODE_COUNT) {
+            throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+          }
           const sec = sections[s];
           if (!sec || typeof sec !== 'object') continue;
           const secObj = sanitizePlainRecord(sec);
@@ -1713,8 +1766,16 @@ function createSandboxRuntime(
               ? (secObj.renderItem as (info: Record<string, unknown>) => unknown)
               : defaultRenderItem;
           if (itemFn) {
-            const itemLimit = Math.min(secData.length, MAX_NODE_COUNT);
+            const itemRemaining = Math.max(0, MAX_NODE_COUNT - counter.count);
+            if (secData.length > itemRemaining) {
+              throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+            }
+            const itemLimit = Math.min(secData.length, itemRemaining);
             for (let i = 0; i < itemLimit; i++) {
+              counter.count += 1;
+              if (counter.count > MAX_NODE_COUNT) {
+                throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+              }
               const itemEl = itemFn(nullProto({ item: secData[i], index: i, section: secObj }));
               const mappedItem = toSceneNodeInput(
                 itemEl,
@@ -1780,6 +1841,9 @@ function createSandboxRuntime(
         : rawChildren;
 
     const mappedChildren: SceneNodeInput[] = [];
+    if (effectiveRawChildren.length > Math.max(0, MAX_NODE_COUNT - counter.count)) {
+      throw new Error(`RN scene tree exceeded maximum node count (${MAX_NODE_COUNT})`);
+    }
     for (let idx = 0; idx < effectiveRawChildren.length; idx++) {
       const mapped = toSceneNodeInput(
         effectiveRawChildren[idx],

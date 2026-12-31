@@ -9,8 +9,99 @@
 
 import { Database, type Statement } from 'bun:sqlite';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import React, { createContext, useContext, useMemo, type ReactNode } from 'react';
+
+const DEFAULT_SQLITE_SANDBOX_ROOT = path.join(
+  os.tmpdir(),
+  'openpeach-sqlite-sandbox',
+  `proc-${process.pid}`,
+);
+let sqliteSandboxRoot = DEFAULT_SQLITE_SANDBOX_ROOT;
+
+export function getSQLiteSandboxRoot(): string {
+  return sqliteSandboxRoot;
+}
+
+export function setSQLiteSandboxRoot(rootDir: string | null | undefined): void {
+  if (!rootDir || !rootDir.trim()) {
+    sqliteSandboxRoot = DEFAULT_SQLITE_SANDBOX_ROOT;
+    return;
+  }
+  if (rootDir.includes('\0')) {
+    throw new Error('expo-sqlite: sandbox root must not contain null bytes.');
+  }
+  sqliteSandboxRoot = path.resolve(rootDir);
+}
+
+function isAbsoluteOrDrivePath(value: string): boolean {
+  return (
+    path.isAbsolute(value) ||
+    value.startsWith('/') ||
+    value.startsWith('\\') ||
+    /^[A-Za-z]:[\\/]/.test(value)
+  );
+}
+
+function hasTraversalSegment(value: string): boolean {
+  return value.split(/[\\/]+/).some((seg) => seg === '..');
+}
+
+function resolveRealPathPreservingMissing(targetPath: string, depth = 0): string {
+  if (depth > 16) {
+    throw new Error(`expo-sqlite: too many symlink levels resolving "${targetPath}".`);
+  }
+  const abs = path.resolve(targetPath);
+  const trailing: string[] = [];
+  let cursor = abs;
+
+  while (true) {
+    try {
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(cursor);
+        const resolvedLink = path.resolve(path.dirname(cursor), linkTarget);
+        const nextPath = trailing.length > 0 ? path.join(resolvedLink, ...trailing) : resolvedLink;
+        return resolveRealPathPreservingMissing(nextPath, depth + 1);
+      }
+      const realBase = fs.realpathSync(cursor);
+      return trailing.length > 0 ? path.join(realBase, ...trailing) : realBase;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return abs;
+      }
+      trailing.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function assertPathInsideSandboxRoot(candidatePath: string, label: string): string {
+  const rootReal = resolveRealPathPreservingMissing(path.resolve(sqliteSandboxRoot));
+  const candidateReal = resolveRealPathPreservingMissing(candidatePath);
+  const rel = path.relative(rootReal, candidateReal);
+  if (rel === '' || rel === '.' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(
+      `expo-sqlite: ${label} resolves outside the SQLite sandbox root ("${sqliteSandboxRoot}").`,
+    );
+  }
+  return candidateReal;
+}
+
+function assertSafeSqlStatement(source: string): void {
+  const stripped = String(source)
+    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
+    .replace(/--[^\r\n]*/g, ' ');
+  if (/\bATTACH\b/i.test(stripped)) {
+    throw new Error('expo-sqlite: SQL ATTACH statements are blocked for security reasons.');
+  }
+}
 
 export interface SQLiteRunResult {
   changes: number;
@@ -52,23 +143,50 @@ function normalizeBindParams(
   return { mode: 'positional', values: params as SQLiteBindValue[] };
 }
 
-function resolveDatabaseLocation(name: string): string {
-  const trimmed = (name || 'default.db').trim();
-  if (trimmed === ':memory:' || trimmed === '') {
+function resolveDatabaseLocation(databaseName: string, directory?: string): string {
+  if (typeof databaseName === 'string' && databaseName.includes('\0')) {
+    throw new Error('expo-sqlite: database name must not contain null bytes.');
+  }
+  if (typeof directory === 'string' && directory.includes('\0')) {
+    throw new Error('expo-sqlite: database directory must not contain null bytes.');
+  }
+
+  const trimmedName = (databaseName ?? '').trim();
+  const dirTrimmed = directory !== undefined ? directory.trim() : '';
+
+  if (dirTrimmed.length > 0) {
+    if (/^file:/i.test(dirTrimmed)) {
+      throw new Error(`expo-sqlite: file:// URLs are not allowed in directory ("${directory}").`);
+    }
+    if (isAbsoluteOrDrivePath(dirTrimmed)) {
+      throw new Error(`expo-sqlite: absolute directory paths are not allowed ("${directory}").`);
+    }
+    if (hasTraversalSegment(dirTrimmed)) {
+      throw new Error(`expo-sqlite: path traversal ("..") is not allowed in directory ("${directory}").`);
+    }
+  }
+
+  if (trimmedName === ':memory:') {
     return ':memory:';
   }
-  if (trimmed.startsWith('file://')) {
-    const fsPath = trimmed.slice('file://'.length);
-    fs.mkdirSync(path.dirname(fsPath), { recursive: true });
-    return fsPath;
+
+  const effectiveName = trimmedName === '' ? 'default.db' : trimmedName;
+
+  if (/^file:/i.test(effectiveName)) {
+    throw new Error(`expo-sqlite: file:// URLs are not allowed ("${databaseName}").`);
   }
-  if (path.isAbsolute(trimmed) || trimmed.startsWith('./') || trimmed.startsWith('../')) {
-    const resolved = path.resolve(trimmed);
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    return resolved;
+  if (isAbsoluteOrDrivePath(effectiveName)) {
+    throw new Error(`expo-sqlite: absolute database paths are not allowed ("${databaseName}").`);
   }
-  // Named logical DBs (e.g. 'app.db') use an isolated in-memory bun:sqlite Database cached by name
-  return ':memory:';
+  if (hasTraversalSegment(effectiveName)) {
+    throw new Error(`expo-sqlite: path traversal ("..") is not allowed ("${databaseName}").`);
+  }
+
+  const rootReal = resolveRealPathPreservingMissing(path.resolve(sqliteSandboxRoot));
+  const candidateResolved = dirTrimmed
+    ? path.resolve(rootReal, dirTrimmed, effectiveName)
+    : path.resolve(rootReal, effectiveName);
+  return assertPathInsideSandboxRoot(candidateResolved, `database "${databaseName}"`);
 }
 
 export interface SQLiteExecuteSyncResult<T = Record<string, unknown>> {
@@ -95,6 +213,7 @@ export class SQLiteStatement {
   private finalized = false;
 
   constructor(db: Database, source: string) {
+    assertSafeSqlStatement(source);
     this.source = source;
     this.stmt = db.query(source);
   }
@@ -199,7 +318,17 @@ export class SQLiteDatabase {
 
   constructor(databaseName: string, location?: string) {
     this.databaseName = databaseName;
-    this.nativeDatabase = new Database(location ?? resolveDatabaseLocation(databaseName));
+    const resolvedLocation =
+      location === undefined
+        ? resolveDatabaseLocation(databaseName)
+        : location === ':memory:'
+          ? ':memory:'
+          : assertPathInsideSandboxRoot(location, `database "${databaseName}"`);
+    if (resolvedLocation !== ':memory:') {
+      fs.mkdirSync(path.dirname(resolvedLocation), { recursive: true });
+      assertPathInsideSandboxRoot(resolvedLocation, `database "${databaseName}"`);
+    }
+    this.nativeDatabase = new Database(resolvedLocation);
   }
 
   private ensureOpen(): void {
@@ -210,6 +339,7 @@ export class SQLiteDatabase {
 
   execSync(source: string): void {
     this.ensureOpen();
+    assertSafeSqlStatement(source);
     this.nativeDatabase.exec(source);
   }
 
@@ -219,6 +349,7 @@ export class SQLiteDatabase {
 
   runSync(source: string, ...params: unknown[]): SQLiteRunResult {
     this.ensureOpen();
+    assertSafeSqlStatement(source);
     const stmt = this.nativeDatabase.query(source);
     const normalized = normalizeBindParams(params);
     const res =
@@ -239,6 +370,7 @@ export class SQLiteDatabase {
 
   getAllSync<T = Record<string, unknown>>(source: string, ...params: unknown[]): T[] {
     this.ensureOpen();
+    assertSafeSqlStatement(source);
     const stmt = this.nativeDatabase.query(source);
     const normalized = normalizeBindParams(params);
     const rows =
@@ -259,6 +391,7 @@ export class SQLiteDatabase {
 
   getFirstSync<T = Record<string, unknown>>(source: string, ...params: unknown[]): T | null {
     this.ensureOpen();
+    assertSafeSqlStatement(source);
     const stmt = this.nativeDatabase.query(source);
     const normalized = normalizeBindParams(params);
     const row =
@@ -299,6 +432,7 @@ export class SQLiteDatabase {
 
   prepareSync(source: string): SQLiteStatement {
     this.ensureOpen();
+    assertSafeSqlStatement(source);
     return new SQLiteStatement(this.nativeDatabase, source);
   }
 
@@ -402,7 +536,8 @@ export function openDatabaseSync(
   options?: SQLiteOpenOptions,
   directory?: string,
 ): SQLiteDatabase {
-  const key = directory ? path.join(directory, databaseName) : databaseName || 'default.db';
+  const location = resolveDatabaseLocation(databaseName, directory);
+  const key = location === ':memory:' ? ':memory:' : location;
   if (!options?.useNewConnection && key !== ':memory:' && openDatabases.has(key)) {
     const existing = openDatabases.get(key)!;
     try {
@@ -412,11 +547,9 @@ export function openDatabaseSync(
       openDatabases.delete(key);
     }
   }
-  const location = directory
-    ? path.resolve(directory, databaseName)
-    : resolveDatabaseLocation(databaseName);
   if (location !== ':memory:') {
     fs.mkdirSync(path.dirname(location), { recursive: true });
+    assertPathInsideSandboxRoot(location, `database "${databaseName}"`);
   }
   const db = new SQLiteDatabase(databaseName || 'default.db', location);
   if (key !== ':memory:') {
@@ -434,16 +567,15 @@ export async function openDatabaseAsync(
 }
 
 export function deleteDatabaseSync(databaseName: string, directory?: string): void {
-  const key = directory ? path.join(directory, databaseName) : databaseName || 'default.db';
-  const existing = openDatabases.get(key);
+  const location = resolveDatabaseLocation(databaseName, directory);
+  const key = location === ':memory:' ? ':memory:' : location;
+  const existing = key !== ':memory:' ? openDatabases.get(key) : undefined;
   if (existing) {
     existing.closeSync();
     openDatabases.delete(key);
   }
-  const location = directory
-    ? path.resolve(directory, databaseName)
-    : resolveDatabaseLocation(databaseName);
   if (location !== ':memory:' && fs.existsSync(location)) {
+    assertPathInsideSandboxRoot(location, `database "${databaseName}"`);
     fs.rmSync(location, { force: true });
   }
 }

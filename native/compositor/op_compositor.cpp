@@ -705,6 +705,7 @@ class BinaryReader {
   bool readPath(SkPath& out) {
     uint32_t elem_count = 0;
     if (!readU32(elem_count)) return false;
+    if (static_cast<size_t>(elem_count) > remaining() / 4u) return false;
     SkPathBuilder builder;
     for (uint32_t i = 0; i < elem_count; ++i) {
       uint32_t verb = 0;
@@ -755,6 +756,7 @@ class BinaryReader {
     }
     uint32_t dash_count = 0;
     if (!readU32(dash_count)) return false;
+    if (static_cast<size_t>(dash_count) > remaining() / 8u) return false;
     out.dashes.resize(dash_count);
     for (uint32_t i = 0; i < dash_count; ++i) {
       if (!readF64(out.dashes[i])) return false;
@@ -775,6 +777,7 @@ class BinaryReader {
         !readF64(out.max_line_height) || !readF64(out.line_height_multiple)) {
       return false;
     }
+    if (static_cast<size_t>(run_count) > remaining() / 84u) return false;
     out.runs.clear();
     out.runs.reserve(run_count);
     for (uint32_t i = 0; i < run_count; ++i) {
@@ -832,6 +835,7 @@ class BinaryReader {
             !readU32(dash_count)) {
           return false;
         }
+        if (static_cast<size_t>(dash_count) > remaining() / 8u) return false;
         out.dashes.resize(dash_count);
         for (uint32_t i = 0; i < dash_count; ++i) {
           if (!readF64(out.dashes[i])) return false;
@@ -858,6 +862,8 @@ class BinaryReader {
         }
         uint32_t stop_count = 0;
         if (!readU32(out.fill_rule) || !readU32(stop_count)) return false;
+        if (static_cast<size_t>(stop_count) > remaining() / 40u) return false;
+        out.gradient_stops.reserve(stop_count);
         for (uint32_t i = 0; i < stop_count; ++i) {
           std::pair<double, Rgba> stop;
           if (!readF64(stop.first) || !readColor(stop.second)) return false;
@@ -1580,11 +1586,13 @@ bool readAnimationRecord(BinaryReader& r, uint32_t& out_layer_id, LayerAnimation
   if (out.kind == OP_ANIM_KEYFRAME) {
     uint32_t count = 0;
     if (!r.readU32(count)) return false;
+    if (static_cast<size_t>(count) > r.remaining() / 4u) return false;
     out.kf_values.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
       if (!readTypedAnimValue(r, out.kf_values[i])) return false;
     }
     if (raw_flags & OP_ANIM_FLAG_HAS_KEY_TIMES) {
+      if (static_cast<size_t>(count) > r.remaining() / 8u) return false;
       out.kf_times.resize(count);
       for (uint32_t i = 0; i < count; ++i) {
         if (!r.readF64(out.kf_times[i])) return false;
@@ -1592,6 +1600,7 @@ bool readAnimationRecord(BinaryReader& r, uint32_t& out_layer_id, LayerAnimation
     }
     uint32_t timings_count = 0;
     if (!r.readU32(timings_count)) return false;
+    if (static_cast<size_t>(timings_count) > r.remaining() / 32u) return false;
     out.kf_timings.resize(timings_count);
     for (uint32_t i = 0; i < timings_count; ++i) {
       for (size_t j = 0; j < 4; ++j) {
@@ -2884,6 +2893,9 @@ struct op_compositor {
           } else if (content_kind == OP_CONTENT_VECTOR) {
             uint32_t count = 0;
             if (!rec.readU32(count)) return OP_COMP_ERR_INVALID_COMMIT;
+            if (static_cast<size_t>(count) > rec.remaining() / 124u) {
+              return OP_COMP_ERR_INVALID_COMMIT;
+            }
             node.shapes.reserve(count);
             for (uint32_t s = 0; s < count; ++s) {
               openpeach::ShapeData shape;
@@ -2893,6 +2905,9 @@ struct op_compositor {
           } else if (content_kind == OP_CONTENT_CANVAS) {
             uint32_t count = 0;
             if (!rec.readU32(count)) return OP_COMP_ERR_INVALID_COMMIT;
+            if (static_cast<size_t>(count) > rec.remaining() / 4u) {
+              return OP_COMP_ERR_INVALID_COMMIT;
+            }
             node.canvas_commands.reserve(count);
             for (uint32_t c = 0; c < count; ++c) {
               openpeach::CanvasCommand cmd;
@@ -3423,7 +3438,7 @@ struct op_compositor {
   }
 
   static uint64_t hashBiDiLocale(bool is_rtl, const std::string& locale) {
-    uint64_t h = is_rtl ? 0x9E3779B97F4A7C15ULL : 0x517CC1B727220A95ULL;
+    uint64_t h = is_rtl ? 0xD1B54A32D192ED03ULL : 0x94D049BB133111EBULL;
     for (unsigned char c : locale) {
       h ^= static_cast<uint64_t>(c);
       h *= 1099511628211ULL;
@@ -3441,9 +3456,10 @@ struct op_compositor {
     const SkScalar max_width =
         node.bounds_w > 0.0 ? static_cast<SkScalar>(node.bounds_w) : static_cast<SkScalar>(width);
     const uint64_t glyph_key =
-        openpeach::hashTextData(node.text_content, max_width) ^
-        (font_generation * 0x9E3779B97F4A7C15ULL) ^
-        hashBiDiLocale(is_rtl, locale);
+        (openpeach::hashTextData(node.text_content, max_width) ^
+         (font_generation * 0x9E3779B97F4A7C15ULL) ^
+         hashBiDiLocale(is_rtl, locale)) |
+        openpeach::kGlyphCacheNamespaceBit;
     SkScalar cached_y_shift = 0.0f;
     auto cached_para = lru_cache.getParagraph(glyph_key, &cached_y_shift);
     if (cached_para) {

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -32,6 +33,8 @@ namespace {
 static constexpr NSUInteger kUploadRingCount = 3;
 static constexpr uint32_t kOpcmMagic = 0x4D43504Fu;  // 'OPCM'
 static constexpr size_t kOpcmHeaderBytes = 24u;
+static constexpr size_t kMaxOpcmBytes = 64u * 1024u * 1024u;
+static constexpr size_t kMaxQueuedOpcmFrames = 128u;
 
 /**
  * Splits a raw byte stream into individual OPCM commit packets.
@@ -70,7 +73,7 @@ static std::vector<std::vector<uint8_t>> LoadOpcmFile(const std::string& path) {
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
   if (!ifs.is_open()) return {};
   const std::streamsize sz = ifs.tellg();
-  if (sz <= 0) return {};
+  if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxOpcmBytes) return {};
   std::vector<uint8_t> raw(static_cast<size_t>(sz));
   ifs.seekg(0, std::ios::beg);
   if (!ifs.read(reinterpret_cast<char*>(raw.data()), sz)) return {};
@@ -80,32 +83,39 @@ static std::vector<std::vector<uint8_t>> LoadOpcmFile(const std::string& path) {
 class OpcmIpcQueue {
  public:
   void enqueue(std::vector<uint8_t> frame) {
-    std::lock_guard<std::mutex> lock(mu_);
-    queue_.push_back(std::move(frame));
+    enqueueTo(*state_, std::move(frame));
   }
 
   void enqueueAll(std::vector<std::vector<uint8_t>> frames) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(state_->mu);
     for (auto& f : frames) {
-      queue_.push_back(std::move(f));
+      if (state_->queue.size() >= kMaxQueuedOpcmFrames) {
+        state_->queue.pop_front();
+      }
+      state_->queue.push_back(std::move(f));
     }
   }
 
   bool pop(std::vector<uint8_t>& out) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (queue_.empty()) return false;
-    out = std::move(queue_.front());
-    queue_.pop_front();
+    std::lock_guard<std::mutex> lock(state_->mu);
+    if (state_->queue.empty()) return false;
+    out = std::move(state_->queue.front());
+    state_->queue.pop_front();
     return true;
   }
 
   void startStdinReader() {
-    running_.store(true);
-    reader_thread_ = std::thread([this]() {
+    bool expected = false;
+    if (!started_.compare_exchange_strong(expected, true)) {
+      return;
+    }
+    auto state = state_;
+    state->running.store(true);
+    std::thread([state]() {
       std::vector<uint8_t> header(4);
-      while (running_.load()) {
+      while (state->running.load()) {
         const size_t n = std::fread(header.data(), 1, 4, stdin);
-        if (n < 4) break;
+        if (n < 4 || !state->running.load()) break;
         uint32_t word = 0;
         std::memcpy(&word, header.data(), 4);
         if (word == kOpcmMagic) {
@@ -113,7 +123,7 @@ class OpcmIpcQueue {
           if (std::fread(rest_hdr.data(), 1, rest_hdr.size(), stdin) < rest_hdr.size()) break;
           uint32_t byte_len = 0;
           std::memcpy(&byte_len, rest_hdr.data() + 8, 4);
-          if (byte_len < kOpcmHeaderBytes || byte_len > 64u * 1024u * 1024u) break;
+          if (byte_len < kOpcmHeaderBytes || byte_len > kMaxOpcmBytes) break;
           std::vector<uint8_t> packet(byte_len);
           std::memcpy(packet.data(), header.data(), 4);
           std::memcpy(packet.data() + 4, rest_hdr.data(), rest_hdr.size());
@@ -121,26 +131,39 @@ class OpcmIpcQueue {
           if (body_len > 0 && std::fread(packet.data() + kOpcmHeaderBytes, 1, body_len, stdin) < body_len) {
             break;
           }
-          enqueue(std::move(packet));
-        } else if (word >= kOpcmHeaderBytes && word <= 64u * 1024u * 1024u) {
+          if (!state->running.load()) break;
+          enqueueTo(*state, std::move(packet));
+        } else if (word >= kOpcmHeaderBytes && word <= kMaxOpcmBytes) {
           std::vector<uint8_t> packet(word);
           if (std::fread(packet.data(), 1, word, stdin) < word) break;
-          enqueue(std::move(packet));
+          if (!state->running.load()) break;
+          enqueueTo(*state, std::move(packet));
         } else {
           break;
         }
       }
-    });
-    reader_thread_.detach();
+    }).detach();
   }
 
-  void stop() { running_.store(false); }
+  void stop() { state_->running.store(false); }
 
  private:
-  std::mutex mu_;
-  std::deque<std::vector<uint8_t>> queue_;
-  std::atomic<bool> running_{false};
-  std::thread reader_thread_;
+  struct State {
+    std::mutex mu;
+    std::deque<std::vector<uint8_t>> queue;
+    std::atomic<bool> running{false};
+  };
+
+  static void enqueueTo(State& s, std::vector<uint8_t> frame) {
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.queue.size() >= kMaxQueuedOpcmFrames) {
+      s.queue.pop_front();
+    }
+    s.queue.push_back(std::move(frame));
+  }
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+  std::atomic<bool> started_{false};
 };
 
 static int RunHeadlessTrace(uint32_t frame_count, const std::string& opcm_file, bool read_stdin) {
@@ -166,6 +189,11 @@ static int RunHeadlessTrace(uint32_t frame_count, const std::string& opcm_file, 
     uint8_t chunk[4096];
     size_t got = 0;
     while ((got = std::fread(chunk, 1, sizeof(chunk), stdin)) > 0) {
+      if (raw.size() + got > kMaxOpcmBytes) {
+        std::fprintf(stderr, "[openpeach_mac_host] --opcm-stdin exceeded %zu byte limit\n", kMaxOpcmBytes);
+        raw.clear();
+        break;
+      }
       raw.insert(raw.end(), chunk, chunk + got);
     }
     for (const auto& f : ParseOpcmStreamBuffer(raw)) {
@@ -500,10 +528,11 @@ static CVReturn DisplayLinkCallback(
 
   // Fast path: Zero-copy direct CAMetalDrawable Skia Metal presentation
   // Eliminates per-frame CPU op_comp_read_pixels and RGBA->BGRA swizzle!
+  id<CAMetalDrawable> drawable = nil;
   if (op_backend_metal_is_active()) {
-    id<CAMetalDrawable> directDrawable = [_metalLayer nextDrawable];
-    if (directDrawable &&
-        op_backend_metal_present_drawable((__bridge void*)directDrawable) == OP_COMP_OK) {
+    drawable = [_metalLayer nextDrawable];
+    if (drawable &&
+        op_backend_metal_present_drawable((__bridge void*)drawable) == OP_COMP_OK) {
       return;
     }
   }
@@ -534,7 +563,9 @@ static CVReturn DisplayLinkCallback(
                      withBytes:_pixelBuffer.data()
                    bytesPerRow:static_cast<NSUInteger>(_physWidth) * 4u];
 
-  id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
+  if (!drawable) {
+    drawable = [_metalLayer nextDrawable];
+  }
   if (!drawable || !drawable.texture) {
     dispatch_semaphore_signal(_inFlightSemaphore);
     return;

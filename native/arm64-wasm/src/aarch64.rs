@@ -12,7 +12,7 @@ pub enum AArch64Inst {
     AddReg { rd: u8, rn: u8, rm: u8, shift_kind: u8, shift_amt: u8, is64: bool },
     SubReg { rd: u8, rn: u8, rm: u8, shift_kind: u8, shift_amt: u8, is64: bool, set_flags: bool },
     AddExt { rd: u8, rn: u8, rm: u8, option: u8, shift_amt: u8, is64: bool, is_sub: bool, set_flags: bool },
-    Mul { rd: u8, rn: u8, rm: u8, ra: u8, sub: bool, is64: bool },
+    Mul { rd: u8, rn: u8, rm: u8, ra: u8, sub: bool, is64: bool, widen_signed: Option<bool> },
     Mulh { rd: u8, rn: u8, rm: u8, signed: bool },
     Div { rd: u8, rn: u8, rm: u8, signed: bool, is64: bool },
     AndReg { rd: u8, rn: u8, rm: u8, shift_kind: u8, shift_amt: u8, is64: bool },
@@ -36,7 +36,7 @@ pub enum AArch64Inst {
     StrImm { rt: u8, rn: u8, offset: i32, bytes: u8, mode: AddrMode },
     LdrReg { rt: u8, rn: u8, rm: u8, shift: u8, bytes: u8, signed: bool },
     StrReg { rt: u8, rn: u8, rm: u8, shift: u8, bytes: u8 },
-    Ldp { rt: u8, rt2: u8, rn: u8, offset: i32, stride: u8, mode: AddrMode },
+    Ldp { rt: u8, rt2: u8, rn: u8, offset: i32, stride: u8, signed: bool, mode: AddrMode },
     Stp { rt: u8, rt2: u8, rn: u8, offset: i32, stride: u8, mode: AddrMode },
     B { offset_insns: i32, tail_call_func_idx: Option<u32>, tail_call_is_import: bool },
     Bl { offset_insns: i32, target_func_idx: Option<u32>, target_is_import: bool },
@@ -163,11 +163,12 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
         if let Some(mode) = mode {
             if opc == 0 || opc == 2 || (opc == 1 && is_load) {
                 let stride: u8 = if opc == 2 { 8 } else { 4 };
+                let signed = opc == 1 && is_load;
                 let imm7 = sign_extend((word >> 15) & 0x7F, 7);
                 let rt2 = ((word >> 10) & 0x1F) as u8;
                 let offset = imm7 * (stride as i32);
                 return if is_load {
-                    AArch64Inst::Ldp { rt: rd, rt2, rn, offset, stride, mode }
+                    AArch64Inst::Ldp { rt: rd, rt2, rn, offset, stride, signed, mode }
                 } else {
                     AArch64Inst::Stp { rt: rd, rt2, rn, offset, stride, mode }
                 };
@@ -357,14 +358,21 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
             set_flags: ((word >> 29) & 1) != 0,
         };
     }
-    // MADD / MSUB / UMADDL / SMADDL
-    if (word & 0x7FE0_0000) == 0x1B00_0000
-        || (word & 0xFFE0_0000) == 0x9BA0_0000
-        || (word & 0xFFE0_0000) == 0x9B20_0000
-    {
+    // MADD / MSUB / SMADDL / SMSUBL / UMADDL / UMSUBL
+    if (word & 0x7FE0_0000) == 0x1B00_0000 {
         let ra = ((word >> 10) & 0x1F) as u8;
         let sub = ((word >> 15) & 1) != 0;
-        return AArch64Inst::Mul { rd, rn, rm, ra, sub, is64 };
+        return AArch64Inst::Mul { rd, rn, rm, ra, sub, is64, widen_signed: None };
+    }
+    if (word & 0xFFE0_0000) == 0x9B20_0000 {
+        let ra = ((word >> 10) & 0x1F) as u8;
+        let sub = ((word >> 15) & 1) != 0;
+        return AArch64Inst::Mul { rd, rn, rm, ra, sub, is64: true, widen_signed: Some(true) };
+    }
+    if (word & 0xFFE0_0000) == 0x9BA0_0000 {
+        let ra = ((word >> 10) & 0x1F) as u8;
+        let sub = ((word >> 15) & 1) != 0;
+        return AArch64Inst::Mul { rd, rn, rm, ra, sub, is64: true, widen_signed: Some(false) };
     }
     // UMULH / SMULH
     if (word & 0xFFE0_FC00) == 0x9BC0_7C00 {
@@ -420,25 +428,33 @@ pub fn decode_aarch64(word: u32) -> AArch64Inst {
     }
     // UBFM (LSL / LSR / UXTB / UXTH)
     if (word & 0x7F80_0000) == 0x5300_0000 {
+        let n_bit = ((word >> 22) & 1) != 0;
         let immr = ((word >> 16) & 0x3F) as u8;
         let imms = ((word >> 10) & 0x3F) as u8;
         let max_s = if is64 { 63 } else { 31 };
+        if n_bit != is64 || immr > max_s || imms > max_s {
+            return AArch64Inst::Unsupported(word);
+        }
         if imms == max_s {
             return AArch64Inst::LsrImm { rd, rn, shift: immr, is64 };
         }
         if imms + 1 == immr {
-            let shift = (if is64 { 64 - immr } else { 32 - immr }) & max_s;
+            let shift = ((max_s + 1) - immr) & max_s;
             return AArch64Inst::LslImm { rd, rn, shift, is64 };
         }
-        if immr == 0 && matches!(imms, 7 | 15 | 31) {
+        if immr == 0 && matches!(imms, 7 | 15 | 31) && (is64 || imms < 31) {
             return AArch64Inst::Extend { rd, rn, from_bits: imms + 1, signed: false, is64 };
         }
     }
     // SBFM (ASR / SXTB / SXTH / SXTW)
     if (word & 0x7F80_0000) == 0x1300_0000 {
+        let n_bit = ((word >> 22) & 1) != 0;
         let immr = ((word >> 16) & 0x3F) as u8;
         let imms = ((word >> 10) & 0x3F) as u8;
         let max_s = if is64 { 63 } else { 31 };
+        if n_bit != is64 || immr > max_s || imms > max_s {
+            return AArch64Inst::Unsupported(word);
+        }
         if imms == max_s {
             return AArch64Inst::AsrImm { rd, rn, shift: immr, is64 };
         }

@@ -1741,7 +1741,11 @@ export async function captureRef(
   options: CaptureOptions = {},
 ): Promise<string> {
   const { width, height } = await resolveNodeCaptureBounds(viewRef, options);
-  const format = options.format ?? 'png';
+  const rawFormat = typeof options.format === 'string' ? options.format.toLowerCase() : 'png';
+  const format: 'png' | 'jpg' | 'webm' | 'raw' =
+    rawFormat === 'png' || rawFormat === 'jpg' || rawFormat === 'webm' || rawFormat === 'raw'
+      ? rawFormat
+      : 'png';
   const resultMode = options.result ?? 'tmpfile';
   const pngBytes = synthesizeDeterministicPng(width, height);
   const b64 = Buffer.from(pngBytes).toString('base64');
@@ -1754,10 +1758,19 @@ export async function captureRef(
   }
 
   viewShotSeq += 1;
-  const baseName = options.fileName
-    ? `${options.fileName}.${format}`
-    : `openpeach-viewshot-${Math.round(width)}x${Math.round(height)}-${viewShotSeq}.${format}`;
-  const outPath = path.join(os.tmpdir(), baseName);
+  const defaultStem = `openpeach-viewshot-${Math.round(width)}x${Math.round(height)}-${viewShotSeq}`;
+  const rawSanitized =
+    options.fileName !== undefined && options.fileName !== null
+      ? path.basename(String(options.fileName).replace(/\\/g, '/')).replace(/[^a-zA-Z0-9._-]/g, '_')
+      : '';
+  const safeStem = !rawSanitized || rawSanitized.startsWith('.') ? defaultStem : rawSanitized;
+  const baseName = `${safeStem}.${format}`;
+  const tmpRoot = path.resolve(os.tmpdir());
+  const tmpPrefix = tmpRoot.endsWith(path.sep) ? tmpRoot : `${tmpRoot}${path.sep}`;
+  const outPath = path.resolve(tmpRoot, baseName);
+  if (!outPath.startsWith(tmpPrefix)) {
+    throw new Error(`captureRef: output path "${outPath}" escapes temp directory`);
+  }
   try {
     fs.writeFileSync(outPath, pngBytes);
   } catch {

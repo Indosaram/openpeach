@@ -46,7 +46,7 @@ export interface CModuleBridgeOptions {
   exports: () => WebAssembly.Exports;
   /** Runs after a callback from one of the library's threads reached the app. */
   onPosted: () => void;
-  /** Maximum number of live 1-byte opaque handle slots before LRU eviction frees stale handles (default 4096). */
+  /** Soft warning threshold for live 1-byte opaque handle slots (default 4096); live handles are never destructively evicted. */
   maxHandles?: number;
 }
 
@@ -94,9 +94,11 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
 
   // The numbers the host gives out for pointers have 64 bits, so the app gets an address of its own
   // for each: never null, and never the address of anything else.
-  // Maintain LRU order + explicit release / bounded cleanup so 1-byte malloc handles never leak unboundedly.
+  // Keep all live guest handles valid until explicitly freed (single-handle destructor, manual release,
+  // or teardown) — never auto-free live guest handles while the app may still hold pointers to them.
   const appHandles = new Map<bigint, number>();
   const libraryHandles = new Map<number, bigint>();
+  let warnedMaxHandles = false;
   const releaseAppHandle = (handle: number): boolean => {
     if (handle === 0) return false;
     const pointer = libraryHandles.get(handle);
@@ -134,13 +136,11 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
       appHandles.set(pointer, handle);
       return handle;
     }
-    if (appHandles.size >= maxHandles) {
-      const oldest = appHandles.entries().next().value as [bigint, number] | undefined;
-      if (oldest) {
-        appHandles.delete(oldest[0]);
-        libraryHandles.delete(oldest[1]);
-        release(oldest[1]);
-      }
+    if (appHandles.size >= maxHandles && !warnedMaxHandles) {
+      warnedMaxHandles = true;
+      console.warn(
+        `[openpeach] C module bridge live handle count reached ${maxHandles}; keeping live handles valid until explicitly released.`
+      );
     }
     handle = allocate(1);
     appHandles.set(pointer, handle);
@@ -209,6 +209,11 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
       case 'handle': {
         const handle = pointer === 0 ? 0n : libraryHandles.get(pointer);
         if (handle === undefined) throw new Error(`${name} got a pointer that its library didn't return`);
+        if (pointer !== 0) {
+          // Refresh LRU recency when a live handle is actively passed back into the library.
+          appHandles.delete(handle);
+          appHandles.set(handle, pointer);
+        }
         frame.integer(handle);
         return;
       }
@@ -323,36 +328,50 @@ export function createCModuleImports(options: CModuleBridgeOptions): Record<stri
     /(?:^|_)(?:free|destroy|close|release|dispose|delete|shutdown|unref)$/i.test(name);
 
   const importsObj: Record<string, (...args: WasmScalar[]) => WasmScalar | undefined> = Object.fromEntries(
-    module.functions.map((fn, index) => [
-      fn.name,
-      (...args: WasmScalar[]): WasmScalar | undefined => {
-        if ('unsupported' in fn) throw new Error(`OpenPeach can't call ${fn.name}: it ${fn.unsupported}`);
-        const request = new CFrameWriter();
-        request.integer(C_FRAME.call);
-        request.integer(index);
-        const slots = (at: number): WasmScalar => args[at]!;
-        fn.params.forEach((_, at) => writeValue(request, fn.params, slots, at, fn.name));
+    module.functions.map((fn, index) => {
+      const handleParamIndices =
+        'unsupported' in fn
+          ? []
+          : fn.params.reduce<number[]>((acc, value, at) => {
+              if (value.kind === 'handle') acc.push(at);
+              return acc;
+            }, []);
+      // Only auto-release unambiguously owned handles when a destructor takes exactly one handle parameter.
+      const autoReleaseParamIndex =
+        handleParamIndices.length === 1 && isDestructorFn(fn.name)
+          ? handleParamIndices[0]!
+          : -1;
+      return [
+        fn.name,
+        (...args: WasmScalar[]): WasmScalar | undefined => {
+          if ('unsupported' in fn) throw new Error(`OpenPeach can't call ${fn.name}: it ${fn.unsupported}`);
+          const request = new CFrameWriter();
+          request.integer(C_FRAME.call);
+          request.integer(index);
+          const slots = (at: number): WasmScalar => args[at]!;
+          fn.params.forEach((_, at) => writeValue(request, fn.params, slots, at, fn.name));
 
-        let answer = new CFrameReader(transport.exchange(request.finish()));
-        while (Number(answer.integer()) === C_FRAME.callback) {
-          answer = new CFrameReader(transport.exchange(runCallback(answer)));
-        }
-        const result = readResult(answer, fn.result);
-        fn.params.forEach((value, at) => {
-          const pointer = Number(args[at]) >>> 0;
-          if (value.kind === 'inout') {
-            const written = readScalar(answer, value.scalar);
-            if (pointer !== 0) storeScalar(memory(), pointer, value.scalar, written);
-          } else if (value.kind === 'array' && value.writable) {
-            const written = answer.data();
-            if (written) bytesAt(pointer, written.length).set(written);
-          } else if (value.kind === 'handle' && pointer !== 0 && isDestructorFn(fn.name)) {
-            releaseAppHandle(pointer);
+          let answer = new CFrameReader(transport.exchange(request.finish()));
+          while (Number(answer.integer()) === C_FRAME.callback) {
+            answer = new CFrameReader(transport.exchange(runCallback(answer)));
           }
-        });
-        return result;
-      },
-    ])
+          const result = readResult(answer, fn.result);
+          fn.params.forEach((value, at) => {
+            const pointer = Number(args[at]) >>> 0;
+            if (value.kind === 'inout') {
+              const written = readScalar(answer, value.scalar);
+              if (pointer !== 0) storeScalar(memory(), pointer, value.scalar, written);
+            } else if (value.kind === 'array' && value.writable) {
+              const written = answer.data();
+              if (written) bytesAt(pointer, written.length).set(written);
+            } else if (value.kind === 'handle' && pointer !== 0 && at === autoReleaseParamIndex) {
+              releaseAppHandle(pointer);
+            }
+          });
+          return result;
+        },
+      ];
+    })
   );
 
   handleControllers.set(importsObj, {

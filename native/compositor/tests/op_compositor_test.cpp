@@ -1,5 +1,7 @@
 #include "op_compositor.h"
 #include "op_commit.h"
+#include "op_3d_renderer.h"
+#include "op_frame_loop.h"
 
 #include <cmath>
 #include <cstdint>
@@ -7,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -934,6 +937,108 @@ void testRoundedClipAAIsolationAndNegativeLeadingBaseline() {
         "Negative-leading baseline pins baseline to lineHeight - descent instead of halfLeading downward shift");
 }
 
+void testAdversarialR2SafetyRegressions() {
+  // 1. B8: 3D renderer handles NaN/Inf vertices, translucent NaN centroids, and NaN UVs safely
+  {
+    op_3d_renderer_t* r = op_3d_create(64, 64);
+    CHECK(r != nullptr, "op_3d_create succeeds");
+    if (r) {
+      const float nan = std::numeric_limits<float>::quiet_NaN();
+      const float inf = std::numeric_limits<float>::infinity();
+      const uint8_t tex[16] = {
+          255, 0, 0, 128, 0, 255, 0, 128,
+          0, 0, 255, 128, 255, 255, 255, 128,
+      };
+      const op_3d_vertex_t bad_verts[6] = {
+          {nan, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, nan, inf},
+          {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+          {0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+          {-0.5f, -0.5f, 0.0f, 0.0f, 0.0f, 1.0f, nan, nan},
+          {0.5f, -0.5f, 0.0f, 0.0f, 0.0f, 1.0f, inf, 0.0f},
+          {0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 0.5f, nan},
+      };
+      const uint32_t added = op_3d_add_mesh_rgba(
+          r, bad_verts, 6, nullptr, 0, nullptr,
+          1.0f, 0.5f, 0.25f, 0.5f, 0.1f, 0.5f,
+          tex, 2, 2);
+      CHECK(added == 2, "3D mesh accepts triangles and safely skips/clamps NaN during render");
+      std::vector<uint8_t> rgba(64u * 64u * 4u, 0);
+      (void)op_3d_render_rgba(r, rgba.data(), static_cast<uint32_t>(rgba.size()));
+      op_3d_destroy(r);
+    }
+  }
+
+  // 2. M4: Frame loop null push_utf8, NaN touch rejection, UTF-8 safe truncation, batch cap, and detach
+  {
+    int32_t st = 0;
+    op_comp_handle_t comp = op_comp_create(64, 64, 1.0f, OP_COMP_BACKEND_CPU, &st);
+    CHECK(st == OP_COMP_OK && comp != nullptr, "Frame loop safety test compositor create");
+    op_frame_loop_handle_t loop = op_frame_loop_create(comp, 393.0f, 852.0f);
+    CHECK(loop != nullptr, "Frame loop safety test loop create");
+    if (loop) {
+      const float nanf = std::numeric_limits<float>::quiet_NaN();
+      const double inff = std::numeric_limits<double>::infinity();
+      CHECK(op_frame_loop_push_utf8(loop, nullptr, 0) == OP_COMP_OK,
+            "push_utf8(nullptr, 0) must succeed without UB");
+      CHECK(op_frame_loop_push_touch(loop, OP_TOUCH_BEGAN, nanf, 10.0f, 0.0) == OP_COMP_ERR_INVALID_ARG,
+            "NaN touch x must be rejected");
+      CHECK(op_frame_loop_push_touch(loop, OP_TOUCH_BEGAN, 10.0f, 10.0f, inff) == OP_COMP_ERR_INVALID_ARG,
+            "Inf touch timestamp must be rejected");
+
+      op_frame_batch_summary_t sum{};
+      CHECK(op_frame_loop_run_batch(loop, 1000001u, 0.0, 8.33, &sum) == OP_COMP_ERR_INVALID_ARG,
+            "run_batch must reject frame_count > 1000000");
+
+      // Push 3-byte UTF-8 ('한') + 4-byte UTF-8 ('🍑') = 7 bytes; truncate into 6-byte buffer (max 5 bytes)
+      // Must back off to 3 bytes ("한\0") instead of splitting '🍑'!
+      const char* utf8 = "\xED\x95\x9C\xF0\x9F\x8D\x91";
+      CHECK(op_frame_loop_push_utf8(loop, utf8, 7) == OP_COMP_OK, "push_utf8 multi-byte");
+      op_frame_telemetry_t tel{};
+      CHECK(op_frame_loop_step(loop, 1, 16.0, &tel) == OP_COMP_OK, "step drains UTF-8");
+
+      char small_buf[6] = {0};
+      size_t full_len = 0;
+      CHECK(op_frame_loop_get_text(loop, small_buf, sizeof(small_buf), &full_len) == OP_COMP_OK,
+            "get_text truncated");
+      CHECK(full_len == 7, "get_text reports full byte length");
+      CHECK(std::strlen(small_buf) == 3 && std::memcmp(small_buf, "\xED\x95\x9C", 3) == 0,
+            "get_text truncation must not split multi-byte UTF-8 codepoint");
+
+      // Detach compositor before destroying it, then step frame loop safely
+      CHECK(op_frame_loop_detach_compositor(loop) == OP_COMP_OK, "detach_compositor succeeds");
+      op_comp_destroy(comp);
+      comp = nullptr;
+      CHECK(op_frame_loop_step(loop, 2, 32.0, &tel) == OP_COMP_OK,
+            "frame loop steps safely after compositor detached & destroyed");
+      op_frame_loop_destroy(loop);
+    }
+    if (comp) op_comp_destroy(comp);
+  }
+
+  // 3. R1-m3: Malformed OPCM with absurd vector/canvas/text counts must fail cleanly without bad_alloc
+  {
+    int32_t st = 0;
+    op_comp_handle_t comp = op_comp_create(64, 64, 1.0f, OP_COMP_BACKEND_CPU, &st);
+    CHECK(st == OP_COMP_OK && comp != nullptr, "OPCM bounds test compositor create");
+    if (comp) {
+      CommitBuilder cb(1);
+      cb.addCreate(1, OP_KIND_ROOT);
+      cb.addCreate(2, OP_KIND_LAYER);
+      cb.addInsert(1, 2, 0);
+      cb.beginRecord(OP_CODE_SET_CONTENT);
+      cb.appendU32(2);
+      cb.appendU32(OP_CONTENT_CANVAS);
+      cb.appendU32(0x7FFFFFFFu);  // Huge bogus command count
+      cb.endRecord();
+      auto buf = cb.finish();
+      CHECK(op_comp_commit_and_render(comp, buf.data(), buf.size(), 0.0, OP_COMP_FLAG_NONE) ==
+                OP_COMP_ERR_INVALID_COMMIT,
+            "Malformed OPCM canvas command count must return INVALID_COMMIT without bad_alloc");
+      op_comp_destroy(comp);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -945,6 +1050,7 @@ int main() {
   testTypographyWeightsTrackingEllipsis();
   testSemanticsRoundTripAndVersionMismatch();
   testRoundedClipAAIsolationAndNegativeLeadingBaseline();
+  testAdversarialR2SafetyRegressions();
   if (g_failures != 0) {
     std::cerr << "op_compositor_tests FAILED with " << g_failures << " failure(s)\n";
     return 1;

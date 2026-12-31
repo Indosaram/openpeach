@@ -2197,4 +2197,71 @@ describe('Phase 5 Shader Compiler Conformance Suite (>= 100 MSL + LLVM/AIR Bitco
       }
     }
   });
+
+  test('adversarial R2 regressions: cross-group binding collisions, malformed zero-bit AIR array, and distinct non-struct [[user]] params', () => {
+    // 1. B6: Colliding uniform name `u` across vertex @group(0) and fragment @group(1),
+    //    plus a second fragment entry point binding the same @group(1) @binding(0) under `u2`,
+    //    and a struct member `.u` that must NOT be rewritten.
+    const msl = `
+      struct U { float4 color; float scale; };
+      struct VOut { float4 pos [[position]]; float u [[user(u_val)]]; };
+      vertex VOut vs_main(constant U& u [[buffer(0)]], uint vid [[vertex_id]]) {
+        VOut o;
+        o.pos = float4(float(vid), u.scale, 0.0, 1.0);
+        o.u = u.scale;
+        return o;
+      }
+      fragment float4 fs_main(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+        return u.color * in.u;
+      }
+      fragment float4 fs_alt(VOut in [[stage_in]], constant U& u2 [[buffer(0)]]) {
+        return u2.color * in.u;
+      }
+    `;
+    const compiled = compileMslToWgsl(msl);
+    validateGeneratedWgsl(compiled.wgsl, 'r2_cross_group_binding_collision');
+    expect(compiled.wgsl).toContain('@group(0) @binding(0) var<uniform> u: U;');
+    expect(compiled.wgsl).toContain('@group(1) @binding(0) var<uniform> u_g1_b0: U;');
+    // Ensure distinct module-scope var names (never duplicate `var<uniform> u:`)
+    expect(compiled.wgsl.match(/\bvar<uniform>\s+u\s*:/g)?.length).toBe(1);
+    expect(compiled.wgsl).toContain('return u_g1_b0.color * in.u;');
+    // Member access `.u` must be preserved intact in both vertex and fragment bodies
+    expect(compiled.wgsl).toContain('o.u = u.scale;');
+    expect(compiled.wgsl).not.toContain('in.u_g1_b0');
+    // Both fragment entry points reference `u_g1_b0`
+    expect(compiled.wgsl.match(/return u_g1_b0\.color \* in\.u;/g)?.length).toBe(2);
+
+    // 2. Minor #1: Two non-struct [[user(...)]] params on one function get distinct @location(0) and @location(1)
+    const nonStructUserMsl = `
+      fragment float4 fs_users(
+        float2 a [[user(alpha)]],
+        float3 b [[user(beta)]]
+      ) {
+        return float4(a, b.x, 1.0);
+      }
+    `;
+    const userRes = compileMslToWgsl(nonStructUserMsl);
+    validateGeneratedWgsl(userRes.wgsl, 'r2_non_struct_user_locations');
+    expect(userRes.wgsl).toContain('@location(0) a: vec2<f32>');
+    expect(userRes.wgsl).toContain('@location(1) b: vec3<f32>');
+
+    // 3. B7: Malformed zero-bit AIR array abbrev (`array` + `fixed(0)` with large count) terminates cleanly
+    const bw = new LlvmBitWriter();
+    const modLen = bw.enterSubblock(2, 8, 3);
+    // Define abbrev ID 4: literal code=1, array (enc=3), fixed(0) (enc=1, width=0)
+    bw.writeBits(2, 3); // BITC_DEFINE_ABBREV
+    bw.writeVbr(3, 5); // 3 ops
+    bw.writeBits(1, 1); bw.writeVbr(1, 8); // literal(1)
+    bw.writeBits(0, 1); bw.writeBits(3, 3); // array
+    bw.writeBits(0, 1); bw.writeBits(1, 3); bw.writeVbr(0, 5); // fixed(0)
+    // Emit abbreviated record ID 4 with huge array count (100000)
+    bw.writeBits(4, 3);
+    bw.writeVbr(100000, 6);
+    bw.endBlock(3, modLen);
+    const badAir = bw.toBitcodeBytes();
+    const startMs = Date.now();
+    const airRes = compileMetallibAirToWgsl(badAir);
+    expect(Date.now() - startMs).toBeLessThan(1000);
+    expect(airRes.wgsl.length).toBeGreaterThan(0);
+  });
 });

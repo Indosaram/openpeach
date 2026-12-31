@@ -174,174 +174,6 @@ export function installDeterministicRuntime(
     : OriginalDate.now();
   const freezeClock = hasFreezeTime || virtualTimers;
 
-  // 1. Frozen / virtual Date
-  if (freezeClock) {
-    const MockDate: DateConstructor = new Proxy(OriginalDate, {
-      construct(target, args, newTarget) {
-        const effectiveNewTarget = newTarget === MockDate ? target : newTarget;
-        if (args.length === 0) {
-          return Reflect.construct(target, [currentTimeMs], effectiveNewTarget);
-        }
-        return Reflect.construct(target, args, effectiveNewTarget);
-      },
-      apply(target) {
-        return new target(currentTimeMs).toString();
-      },
-      get(target, prop, receiver) {
-        if (prop === 'now') {
-          return () => currentTimeMs;
-        }
-        return Reflect.get(target, prop, receiver);
-      },
-    });
-
-    globalThis.Date = MockDate;
-    restorers.push(() => {
-      if (globalThis.Date === MockDate) {
-        globalThis.Date = OriginalDate;
-      }
-    });
-  }
-
-  // 2. Seeded Math.random & crypto.getRandomValues (Mulberry32)
-  if (seed !== null) {
-    const mathPrng = createMulberry32(seed);
-    const cryptoPrng = createMulberry32((seed ^ 0x9e3779b9) >>> 0);
-
-    const origRandom = Math.random;
-    Math.random = () => mathPrng.next();
-    restorers.push(() => {
-      Math.random = origRandom;
-    });
-
-    const cryptoObj = globalThis.crypto;
-    if (cryptoObj) {
-      const ownDesc = Object.getOwnPropertyDescriptor(cryptoObj, 'getRandomValues');
-      const origGetRandomValues = cryptoObj.getRandomValues?.bind(cryptoObj);
-      const seededGetRandomValues = <T extends ArrayBufferView | null>(array: T): T => {
-        if (array === null) return array;
-        const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
-        let i = 0;
-        while (i < bytes.length) {
-          const word = cryptoPrng.nextUint32();
-          bytes[i++] = word & 0xff;
-          if (i < bytes.length) bytes[i++] = (word >>> 8) & 0xff;
-          if (i < bytes.length) bytes[i++] = (word >>> 16) & 0xff;
-          if (i < bytes.length) bytes[i++] = (word >>> 24) & 0xff;
-        }
-        return array;
-      };
-
-      try {
-        Object.defineProperty(cryptoObj, 'getRandomValues', {
-          configurable: true,
-          writable: true,
-          value: seededGetRandomValues,
-        });
-        restorers.push(() => {
-          if (ownDesc) {
-            Object.defineProperty(cryptoObj, 'getRandomValues', ownDesc);
-          } else {
-            try {
-              delete (cryptoObj as unknown as Record<string, unknown>).getRandomValues;
-            } catch {
-              if (origGetRandomValues) {
-                Object.defineProperty(cryptoObj, 'getRandomValues', {
-                  configurable: true,
-                  writable: true,
-                  value: origGetRandomValues,
-                });
-              }
-            }
-          }
-        });
-      } catch {
-        // Fallback if host Crypto object is frozen: replace globalThis.crypto descriptor
-        const cryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
-        const proxyCrypto = new Proxy(cryptoObj, {
-          get(target, prop, receiver) {
-            if (prop === 'getRandomValues') return seededGetRandomValues;
-            const val = Reflect.get(target, prop, receiver);
-            return typeof val === 'function' ? val.bind(target) : val;
-          },
-        });
-        Object.defineProperty(globalThis, 'crypto', {
-          configurable: true,
-          writable: true,
-          value: proxyCrypto,
-        });
-        restorers.push(() => {
-          if (cryptoDesc) {
-            Object.defineProperty(globalThis, 'crypto', cryptoDesc);
-          }
-        });
-      }
-    }
-  }
-
-  // 3. Intl default locale / timeZone propagation + process.env.TZ
-  if (locale || timeZone) {
-    if (timeZone && typeof process !== 'undefined' && process.env) {
-      const hadTz = Object.prototype.hasOwnProperty.call(process.env, 'TZ');
-      const prevTz = process.env.TZ;
-      process.env.TZ = timeZone;
-      restorers.push(() => {
-        if (hadTz && prevTz !== undefined) {
-          process.env.TZ = prevTz;
-        } else {
-          delete process.env.TZ;
-        }
-      });
-    }
-
-    const OrigDateTimeFormat = Intl.DateTimeFormat;
-    const WrappedDateTimeFormat = wrapIntlConstructor(
-      OrigDateTimeFormat,
-      locale,
-      timeZone,
-      true
-    );
-    Intl.DateTimeFormat = WrappedDateTimeFormat;
-    restorers.push(() => {
-      if (Intl.DateTimeFormat === WrappedDateTimeFormat) {
-        Intl.DateTimeFormat = OrigDateTimeFormat;
-      }
-    });
-
-    if (locale) {
-      const OrigNumberFormat = Intl.NumberFormat;
-      const WrappedNumberFormat = wrapIntlConstructor(OrigNumberFormat, locale, null, false);
-      Intl.NumberFormat = WrappedNumberFormat;
-      restorers.push(() => {
-        if (Intl.NumberFormat === WrappedNumberFormat) {
-          Intl.NumberFormat = OrigNumberFormat;
-        }
-      });
-
-      const OrigCollator = Intl.Collator;
-      const WrappedCollator = wrapIntlConstructor(OrigCollator, locale, null, false);
-      Intl.Collator = WrappedCollator;
-      restorers.push(() => {
-        if (Intl.Collator === WrappedCollator) {
-          Intl.Collator = OrigCollator;
-        }
-      });
-
-      if (typeof Intl.RelativeTimeFormat === 'function') {
-        const intlMutable = Intl as unknown as Record<string, unknown>;
-        const OrigRtf = Intl.RelativeTimeFormat;
-        const WrappedRtf = wrapIntlConstructor(OrigRtf, locale, null, false);
-        intlMutable.RelativeTimeFormat = WrappedRtf;
-        restorers.push(() => {
-          if (intlMutable.RelativeTimeFormat === WrappedRtf) {
-            intlMutable.RelativeTimeFormat = OrigRtf;
-          }
-        });
-      }
-    }
-  }
-
-  // 4. Optional Virtual Timer Queue
   let nextTimerId = 1;
   const tasks = new Map<number, VirtualTimerTask>();
 
@@ -365,81 +197,271 @@ export function installDeterministicRuntime(
     return id;
   };
 
-  const cancelTask = (id: unknown): void => {
-    const numId = typeof id === 'number' ? id : Number(id);
-    const task = tasks.get(numId);
+  const cancelTask = (id: unknown): boolean => {
+    if (typeof id !== 'number') return false;
+    const task = tasks.get(id);
     if (task) {
       task.cancelled = true;
-      tasks.delete(numId);
+      tasks.delete(id);
+      return true;
     }
+    return false;
   };
 
-  if (virtualTimers) {
-    const origSetTimeout = globalThis.setTimeout;
-    const origClearTimeout = globalThis.clearTimeout;
-    const origSetInterval = globalThis.setInterval;
-    const origClearInterval = globalThis.clearInterval;
-    const hadRaf = Object.prototype.hasOwnProperty.call(globalThis, 'requestAnimationFrame');
-    const origRaf = g.requestAnimationFrame;
-    const hadCancelRaf = Object.prototype.hasOwnProperty.call(globalThis, 'cancelAnimationFrame');
-    const origCancelRaf = g.cancelAnimationFrame;
+  try {
+    // 1. Frozen / virtual Date
+    if (freezeClock) {
+      const MockDate: DateConstructor = new Proxy(OriginalDate, {
+        construct(target, args, newTarget) {
+          const effectiveNewTarget = newTarget === MockDate ? target : newTarget;
+          if (args.length === 0) {
+            return Reflect.construct(target, [currentTimeMs], effectiveNewTarget);
+          }
+          return Reflect.construct(target, args, effectiveNewTarget);
+        },
+        apply(target) {
+          return new target(currentTimeMs).toString();
+        },
+        get(target, prop, receiver) {
+          if (prop === 'now') {
+            return () => currentTimeMs;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
 
-    const virtualSetTimeout = ((
-      cb: (...args: unknown[]) => unknown,
-      delay = 0,
-      ...args: unknown[]
-    ): number => {
-      const fn = typeof cb === 'function' ? cb : () => {};
-      return scheduleTask('timeout', Number(delay), fn, args);
-    }) as unknown as typeof setTimeout;
+      globalThis.Date = MockDate;
+      restorers.push(() => {
+        if (globalThis.Date === MockDate) {
+          globalThis.Date = OriginalDate;
+        }
+      });
+    }
 
-    const virtualClearTimeout = ((id?: unknown): void => {
-      cancelTask(id);
-    }) as typeof clearTimeout;
+    // 2. Seeded Math.random & crypto.getRandomValues (Mulberry32)
+    if (seed !== null) {
+      const mathPrng = createMulberry32(seed);
+      const cryptoPrng = createMulberry32((seed ^ 0x9e3779b9) >>> 0);
 
-    const virtualSetInterval = ((
-      cb: (...args: unknown[]) => unknown,
-      delay = 0,
-      ...args: unknown[]
-    ): number => {
-      const fn = typeof cb === 'function' ? cb : () => {};
-      return scheduleTask('interval', Math.max(1, Number(delay)), fn, args);
-    }) as unknown as typeof setInterval;
+      const origRandom = Math.random;
+      const seededRandom = () => mathPrng.next();
+      Math.random = seededRandom;
+      restorers.push(() => {
+        if (Math.random === seededRandom) {
+          Math.random = origRandom;
+        }
+      });
 
-    const virtualClearInterval = ((id?: unknown): void => {
-      cancelTask(id);
-    }) as typeof clearInterval;
+      const cryptoObj = globalThis.crypto;
+      if (cryptoObj) {
+        const ownDesc = Object.getOwnPropertyDescriptor(cryptoObj, 'getRandomValues');
+        const origGetRandomValues = cryptoObj.getRandomValues?.bind(cryptoObj);
+        const seededGetRandomValues = <T extends ArrayBufferView | null>(array: T): T => {
+          if (array === null) return array;
+          const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+          let i = 0;
+          while (i < bytes.length) {
+            const word = cryptoPrng.nextUint32();
+            bytes[i++] = word & 0xff;
+            if (i < bytes.length) bytes[i++] = (word >>> 8) & 0xff;
+            if (i < bytes.length) bytes[i++] = (word >>> 16) & 0xff;
+            if (i < bytes.length) bytes[i++] = (word >>> 24) & 0xff;
+          }
+          return array;
+        };
 
-    const virtualRaf = (cb: (timestamp: number) => void): number => {
-      return scheduleTask('raf', rafIntervalMs, (ts) => cb(Number(ts)), []);
-    };
-
-    const virtualCancelRaf = (id: number): void => {
-      cancelTask(id);
-    };
-
-    globalThis.setTimeout = virtualSetTimeout;
-    globalThis.clearTimeout = virtualClearTimeout;
-    globalThis.setInterval = virtualSetInterval;
-    globalThis.clearInterval = virtualClearInterval;
-    g.requestAnimationFrame = virtualRaf;
-    g.cancelAnimationFrame = virtualCancelRaf;
-
-    restorers.push(() => {
-      if (globalThis.setTimeout === virtualSetTimeout) globalThis.setTimeout = origSetTimeout;
-      if (globalThis.clearTimeout === virtualClearTimeout) globalThis.clearTimeout = origClearTimeout;
-      if (globalThis.setInterval === virtualSetInterval) globalThis.setInterval = origSetInterval;
-      if (globalThis.clearInterval === virtualClearInterval) globalThis.clearInterval = origClearInterval;
-      if (g.requestAnimationFrame === virtualRaf) {
-        if (hadRaf) g.requestAnimationFrame = origRaf;
-        else delete g.requestAnimationFrame;
+        try {
+          Object.defineProperty(cryptoObj, 'getRandomValues', {
+            configurable: true,
+            writable: true,
+            value: seededGetRandomValues,
+          });
+          restorers.push(() => {
+            if (cryptoObj.getRandomValues === seededGetRandomValues) {
+              if (ownDesc) {
+                Object.defineProperty(cryptoObj, 'getRandomValues', ownDesc);
+              } else {
+                try {
+                  delete (cryptoObj as unknown as Record<string, unknown>).getRandomValues;
+                } catch {
+                  if (origGetRandomValues) {
+                    Object.defineProperty(cryptoObj, 'getRandomValues', {
+                      configurable: true,
+                      writable: true,
+                      value: origGetRandomValues,
+                    });
+                  }
+                }
+              }
+            }
+          });
+        } catch {
+          // Fallback if host Crypto object is frozen: replace globalThis.crypto descriptor
+          const cryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+          const proxyCrypto = new Proxy(cryptoObj, {
+            get(target, prop, receiver) {
+              if (prop === 'getRandomValues') return seededGetRandomValues;
+              const val = Reflect.get(target, prop, receiver);
+              return typeof val === 'function' ? val.bind(target) : val;
+            },
+          });
+          Object.defineProperty(globalThis, 'crypto', {
+            configurable: true,
+            writable: true,
+            value: proxyCrypto,
+          });
+          restorers.push(() => {
+            if (globalThis.crypto === proxyCrypto) {
+              if (cryptoDesc) {
+                Object.defineProperty(globalThis, 'crypto', cryptoDesc);
+              } else {
+                delete (globalThis as unknown as Record<string, unknown>).crypto;
+              }
+            }
+          });
+        }
       }
-      if (g.cancelAnimationFrame === virtualCancelRaf) {
-        if (hadCancelRaf) g.cancelAnimationFrame = origCancelRaf;
-        else delete g.cancelAnimationFrame;
+    }
+
+    // 3. Intl default locale / timeZone propagation + process.env.TZ
+    if (locale || timeZone) {
+      if (timeZone && typeof process !== 'undefined' && process.env) {
+        const hadTz = Object.prototype.hasOwnProperty.call(process.env, 'TZ');
+        const prevTz = process.env.TZ;
+        process.env.TZ = timeZone;
+        restorers.push(() => {
+          if (hadTz && prevTz !== undefined) {
+            process.env.TZ = prevTz;
+          } else {
+            delete process.env.TZ;
+          }
+        });
       }
-      tasks.clear();
-    });
+
+      const OrigDateTimeFormat = Intl.DateTimeFormat;
+      const WrappedDateTimeFormat = wrapIntlConstructor(
+        OrigDateTimeFormat,
+        locale,
+        timeZone,
+        true
+      );
+      Intl.DateTimeFormat = WrappedDateTimeFormat;
+      restorers.push(() => {
+        if (Intl.DateTimeFormat === WrappedDateTimeFormat) {
+          Intl.DateTimeFormat = OrigDateTimeFormat;
+        }
+      });
+
+      if (locale) {
+        const OrigNumberFormat = Intl.NumberFormat;
+        const WrappedNumberFormat = wrapIntlConstructor(OrigNumberFormat, locale, null, false);
+        Intl.NumberFormat = WrappedNumberFormat;
+        restorers.push(() => {
+          if (Intl.NumberFormat === WrappedNumberFormat) {
+            Intl.NumberFormat = OrigNumberFormat;
+          }
+        });
+
+        const OrigCollator = Intl.Collator;
+        const WrappedCollator = wrapIntlConstructor(OrigCollator, locale, null, false);
+        Intl.Collator = WrappedCollator;
+        restorers.push(() => {
+          if (Intl.Collator === WrappedCollator) {
+            Intl.Collator = OrigCollator;
+          }
+        });
+
+        if (typeof Intl.RelativeTimeFormat === 'function') {
+          const intlMutable = Intl as unknown as Record<string, unknown>;
+          const OrigRtf = Intl.RelativeTimeFormat;
+          const WrappedRtf = wrapIntlConstructor(OrigRtf, locale, null, false);
+          intlMutable.RelativeTimeFormat = WrappedRtf;
+          restorers.push(() => {
+            if (intlMutable.RelativeTimeFormat === WrappedRtf) {
+              intlMutable.RelativeTimeFormat = OrigRtf;
+            }
+          });
+        }
+      }
+    }
+
+    // 4. Optional Virtual Timer Queue
+    if (virtualTimers) {
+      const origSetTimeout = globalThis.setTimeout;
+      const origClearTimeout = globalThis.clearTimeout;
+      const origSetInterval = globalThis.setInterval;
+      const origClearInterval = globalThis.clearInterval;
+      const hadRaf = Object.prototype.hasOwnProperty.call(globalThis, 'requestAnimationFrame');
+      const origRaf = g.requestAnimationFrame;
+      const hadCancelRaf = Object.prototype.hasOwnProperty.call(globalThis, 'cancelAnimationFrame');
+      const origCancelRaf = g.cancelAnimationFrame;
+
+      const virtualSetTimeout = ((
+        cb: (...args: unknown[]) => unknown,
+        delay = 0,
+        ...args: unknown[]
+      ): number => {
+        const fn = typeof cb === 'function' ? cb : () => {};
+        return scheduleTask('timeout', Number(delay), fn, args);
+      }) as unknown as typeof setTimeout;
+
+      const virtualClearTimeout = ((id?: unknown): void => {
+        if (!cancelTask(id)) {
+          origClearTimeout(id as Parameters<typeof clearTimeout>[0]);
+        }
+      }) as typeof clearTimeout;
+
+      const virtualSetInterval = ((
+        cb: (...args: unknown[]) => unknown,
+        delay = 0,
+        ...args: unknown[]
+      ): number => {
+        const fn = typeof cb === 'function' ? cb : () => {};
+        return scheduleTask('interval', Math.max(1, Number(delay)), fn, args);
+      }) as unknown as typeof setInterval;
+
+      const virtualClearInterval = ((id?: unknown): void => {
+        if (!cancelTask(id)) {
+          origClearInterval(id as Parameters<typeof clearInterval>[0]);
+        }
+      }) as typeof clearInterval;
+
+      const virtualRaf = (cb: (timestamp: number) => void): number => {
+        return scheduleTask('raf', rafIntervalMs, (ts) => cb(Number(ts)), []);
+      };
+
+      const virtualCancelRaf = (id: number): void => {
+        cancelTask(id);
+      };
+
+      globalThis.setTimeout = virtualSetTimeout;
+      globalThis.clearTimeout = virtualClearTimeout;
+      globalThis.setInterval = virtualSetInterval;
+      globalThis.clearInterval = virtualClearInterval;
+      g.requestAnimationFrame = virtualRaf;
+      g.cancelAnimationFrame = virtualCancelRaf;
+
+      restorers.push(() => {
+        if (globalThis.setTimeout === virtualSetTimeout) globalThis.setTimeout = origSetTimeout;
+        if (globalThis.clearTimeout === virtualClearTimeout) globalThis.clearTimeout = origClearTimeout;
+        if (globalThis.setInterval === virtualSetInterval) globalThis.setInterval = origSetInterval;
+        if (globalThis.clearInterval === virtualClearInterval) globalThis.clearInterval = origClearInterval;
+        if (g.requestAnimationFrame === virtualRaf) {
+          if (hadRaf) g.requestAnimationFrame = origRaf;
+          else delete g.requestAnimationFrame;
+        }
+        if (g.cancelAnimationFrame === virtualCancelRaf) {
+          if (hadCancelRaf) g.cancelAnimationFrame = origCancelRaf;
+          else delete g.cancelAnimationFrame;
+        }
+        tasks.clear();
+      });
+    }
+  } catch (err) {
+    for (let i = restorers.length - 1; i >= 0; i--) {
+      restorers[i]!();
+    }
+    throw err;
   }
 
   const pickNextDueTask = (targetTimeMs: number): VirtualTimerTask | null => {

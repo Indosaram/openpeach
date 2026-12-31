@@ -408,6 +408,20 @@ if (import.meta.main) {
       }
     );
     if (proc.exitCode === 0) {
+      const builtJs = [
+        path.join(status.cacheDir, 'bin', 'canvaskit.js'),
+        path.join(status.cacheDir, 'canvaskit.js'),
+      ].find((p) => fs.existsSync(p));
+      const builtWasm = [
+        path.join(status.cacheDir, 'bin', 'canvaskit.wasm'),
+        path.join(status.cacheDir, 'canvaskit.wasm'),
+      ].find((p) => fs.existsSync(p));
+      if (builtJs && path.resolve(builtJs) !== path.resolve(status.jsPath)) {
+        fs.copyFileSync(builtJs, status.jsPath);
+      }
+      if (builtWasm && path.resolve(builtWasm) !== path.resolve(status.wasmPath)) {
+        fs.copyFileSync(builtWasm, status.wasmPath);
+      }
       const manifest = generateWebGpuPipelinePrecompileManifest();
       fs.writeFileSync(status.manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
     }
