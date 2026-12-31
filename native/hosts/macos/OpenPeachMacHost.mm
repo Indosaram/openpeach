@@ -4,9 +4,11 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "op_compositor.h"
 #include "op_frame_loop.h"
@@ -73,6 +75,8 @@ static int RunHeadlessTrace(uint32_t frame_count) {
 
 @interface OpenPeachMetalView : NSView
 @property (nonatomic, strong) CAMetalLayer* metalLayer;
+@property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
+@property (nonatomic, strong) id<MTLTexture> uploadTexture;
 @property (nonatomic, assign) op_comp_handle_t compositor;
 @property (nonatomic, assign) op_frame_loop_handle_t frameLoop;
 @property (nonatomic, assign) uint64_t frameNumber;
@@ -117,26 +121,46 @@ static CVReturn DisplayLinkCallback(
   return kCVReturnSuccess;
 }
 
-@implementation OpenPeachMetalView
+@implementation OpenPeachMetalView {
+  std::vector<uint8_t> _pixelBuffer;
+  uint32_t _physWidth;
+  uint32_t _physHeight;
+}
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
   self = [super initWithFrame:frameRect];
   if (self) {
     self.wantsLayer = YES;
     _metalLayer = [CAMetalLayer layer];
-    _metalLayer.device = MTLCreateSystemDefaultDevice();
-    _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    _metalLayer.device = device;
+    _metalLayer.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    _metalLayer.framebufferOnly = NO;
     const CGFloat scale = NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 2.0;
     _metalLayer.contentsScale = scale;
     self.layer = _metalLayer;
 
-    const uint32_t physW = static_cast<uint32_t>(std::max(1.0, frameRect.size.width * scale));
-    const uint32_t physH = static_cast<uint32_t>(std::max(1.0, frameRect.size.height * scale));
+    _physWidth = static_cast<uint32_t>(std::max(1.0, frameRect.size.width * scale));
+    _physHeight = static_cast<uint32_t>(std::max(1.0, frameRect.size.height * scale));
+    _metalLayer.drawableSize = CGSizeMake(_physWidth, _physHeight);
+    _pixelBuffer.assign(static_cast<size_t>(_physWidth) * static_cast<size_t>(_physHeight) * 4u, 0);
+
+    if (device) {
+      _commandQueue = [device newCommandQueue];
+      MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:_physWidth
+                                                                                     height:_physHeight
+                                                                                  mipmapped:NO];
+      desc.usage = MTLTextureUsageShaderRead;
+      desc.storageMode = MTLStorageModeShared;
+      _uploadTexture = [device newTextureWithDescriptor:desc];
+    }
+
     int32_t status = OP_COMP_OK;
-    _compositor = op_comp_create(physW, physH, static_cast<float>(scale), OP_COMP_BACKEND_METAL, &status);
+    _compositor = op_comp_create(_physWidth, _physHeight, static_cast<float>(scale), OP_COMP_BACKEND_METAL, &status);
     if (!_compositor || status != OP_COMP_OK) {
       if (_compositor) op_comp_destroy(_compositor);
-      _compositor = op_comp_create(physW, physH, static_cast<float>(scale), OP_COMP_BACKEND_CPU, &status);
+      _compositor = op_comp_create(_physWidth, _physHeight, static_cast<float>(scale), OP_COMP_BACKEND_CPU, &status);
     }
     _frameLoop = op_frame_loop_create(
         _compositor,
@@ -161,12 +185,102 @@ static CVReturn DisplayLinkCallback(
   return self;
 }
 
+- (BOOL)acceptsFirstResponder {
+  return YES;
+}
+
+- (NSPoint)flippedLocationForEvent:(NSEvent*)event {
+  const NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+  const CGFloat flippedY = self.bounds.size.height - pt.y;
+  return NSMakePoint(pt.x, flippedY);
+}
+
+- (void)mouseDown:(NSEvent*)event {
+  if (!_frameLoop) return;
+  const NSPoint p = [self flippedLocationForEvent:event];
+  op_frame_loop_push_touch(_frameLoop, OP_TOUCH_BEGAN, static_cast<float>(p.x), static_cast<float>(p.y), event.timestamp * 1000.0);
+}
+
+- (void)mouseDragged:(NSEvent*)event {
+  if (!_frameLoop) return;
+  const NSPoint p = [self flippedLocationForEvent:event];
+  op_frame_loop_push_touch(_frameLoop, OP_TOUCH_MOVED, static_cast<float>(p.x), static_cast<float>(p.y), event.timestamp * 1000.0);
+}
+
+- (void)mouseUp:(NSEvent*)event {
+  if (!_frameLoop) return;
+  const NSPoint p = [self flippedLocationForEvent:event];
+  op_frame_loop_push_touch(_frameLoop, OP_TOUCH_ENDED, static_cast<float>(p.x), static_cast<float>(p.y), event.timestamp * 1000.0);
+}
+
+- (void)keyDown:(NSEvent*)event {
+  if (!_frameLoop) return;
+  if (event.keyCode == 51) {
+    op_frame_loop_push_key(_frameLoop, 0x7Fu, 1u);
+    return;
+  }
+  NSString* chars = event.characters;
+  if (!chars || chars.length == 0) return;
+
+  NSData* utf32Data = [chars dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+  if (!utf32Data || utf32Data.length < sizeof(uint32_t)) return;
+
+  const uint32_t* codepoints = static_cast<const uint32_t*>(utf32Data.bytes);
+  const size_t count = utf32Data.length / sizeof(uint32_t);
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t cp = codepoints[i];
+    if (cp == 0x7Fu || cp == 0x08u) {
+      op_frame_loop_push_key(_frameLoop, 0x7Fu, 1u);
+    } else if (cp >= 0x20u || cp == '\n' || cp == '\t') {
+      op_frame_loop_push_key(_frameLoop, cp, 0u);
+    }
+  }
+}
+
 - (void)stepOnMainThreadWithTimestampMs:(double)tsMs {
   if (!_frameLoop) return;
   _frameNumber += 1;
   const double effectiveTs = tsMs > 0.0 ? tsMs : static_cast<double>(_frameNumber) * (1000.0 / 120.0);
   op_frame_telemetry_t telemetry{};
   op_frame_loop_step(_frameLoop, _frameNumber, effectiveTs, &telemetry);
+
+  if (!_compositor || !_commandQueue || !_uploadTexture || _pixelBuffer.empty()) {
+    return;
+  }
+  if (op_comp_read_pixels(_compositor, _pixelBuffer.data(), _pixelBuffer.size()) != OP_COMP_OK) {
+    return;
+  }
+
+  [_uploadTexture replaceRegion:MTLRegionMake2D(0, 0, _physWidth, _physHeight)
+                    mipmapLevel:0
+                      withBytes:_pixelBuffer.data()
+                    bytesPerRow:static_cast<NSUInteger>(_physWidth) * 4u];
+
+  id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
+  if (!drawable || !drawable.texture) {
+    return;
+  }
+
+  id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
+  id<MTLBlitCommandEncoder> blitEncoder = [commandBuffer blitCommandEncoder];
+  if (blitEncoder) {
+    const NSUInteger copyW = std::min<NSUInteger>(_uploadTexture.width, drawable.texture.width);
+    const NSUInteger copyH = std::min<NSUInteger>(_uploadTexture.height, drawable.texture.height);
+    if (copyW > 0 && copyH > 0) {
+      [blitEncoder copyFromTexture:_uploadTexture
+                       sourceSlice:0
+                       sourceLevel:0
+                      sourceOrigin:MTLOriginMake(0, 0, 0)
+                        sourceSize:MTLSizeMake(copyW, copyH, 1)
+                         toTexture:drawable.texture
+                  destinationSlice:0
+                  destinationLevel:0
+                 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
+    [blitEncoder endEncoding];
+  }
+  [commandBuffer presentDrawable:drawable];
+  [commandBuffer commit];
 }
 
 - (void)stopDisplayLinks {
@@ -228,6 +342,7 @@ int main(int argc, const char* argv[]) {
     window.title = @"OpenPeach Native 120Hz Host (Metal)";
     OpenPeachMetalView* view = [[OpenPeachMetalView alloc] initWithFrame:frame];
     window.contentView = view;
+    [window makeFirstResponder:view];
     [window center];
     [window makeKeyAndOrderFront:nil];
     [NSApp run];

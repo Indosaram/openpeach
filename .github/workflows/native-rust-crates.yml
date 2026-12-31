@@ -1,0 +1,81 @@
+name: Native Rust Crates CI
+
+on:
+  pull_request:
+    paths:
+      - 'native/shader-compiler/**'
+      - 'native/arm64-wasm/**'
+      - '.github/workflows/native-rust-crates.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'native/shader-compiler/**'
+      - 'native/arm64-wasm/**'
+      - '.github/workflows/native-rust-crates.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: openpeach-native-rust-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Rust Crates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/shader-compiler/target
+            native/arm64-wasm/target
+          key: ${{ runner.os }}-native-rust-${{ hashFiles('native/shader-compiler/Cargo.toml', 'native/arm64-wasm/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-native-rust-
+
+      - name: Test native/shader-compiler
+        working-directory: native/shader-compiler
+        run: cargo test --verbose
+
+      - name: Test native/arm64-wasm
+        working-directory: native/arm64-wasm
+        run: cargo test --verbose
+
+      - name: Build release native/shader-compiler
+        working-directory: native/shader-compiler
+        run: cargo build --release --verbose
+
+      - name: Build release native/arm64-wasm
+        working-directory: native/arm64-wasm
+        run: cargo build --release --verbose
+
+      - name: Stage release artifacts
+        shell: bash
+        run: |
+          mkdir -p dist-rust-crates
+          cp native/shader-compiler/target/release/libopenpeach_shader_compiler.* dist-rust-crates/
+          cp native/arm64-wasm/target/release/libopenpeach_arm64_wasm.* dist-rust-crates/
+          ls -la dist-rust-crates
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openpeach-native-rust-${{ matrix.os }}
+          path: dist-rust-crates/*
+          if-no-files-found: error

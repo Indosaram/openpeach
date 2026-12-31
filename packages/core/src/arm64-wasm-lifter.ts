@@ -27,10 +27,13 @@ export interface ParsedArm64MachO {
   readonly textBytes: Uint8Array;
   readonly textVmAddr: number;
   readonly symbols: MachOSymbol[];
+  readonly branchRelocs: ReadonlyMap<number, string>;
   readonly objcClassCount: number;
   readonly objcSelRefCount: number;
   readonly hasSwiftAbiSections: boolean;
 }
+
+export type Arm64AddrMode = 'offset' | 'pre' | 'post';
 
 export type DecodedAArch64Inst =
   | { op: 'add_imm'; rd: number; rn: number; imm: number; setFlags: boolean }
@@ -48,7 +51,14 @@ export type DecodedAArch64Inst =
   | { op: 'movz'; rd: number; imm: number }
   | { op: 'movn'; rd: number; imm: number }
   | { op: 'movk'; rd: number; imm16: number; shift: number }
-  | { op: 'b'; offsetInsns: number }
+  | { op: 'ldr_imm'; rt: number; rn: number; offset: number; bytes: 1 | 2 | 4 | 8; signed: boolean; mode: Arm64AddrMode }
+  | { op: 'str_imm'; rt: number; rn: number; offset: number; bytes: 1 | 2 | 4 | 8; mode: Arm64AddrMode }
+  | { op: 'ldr_reg'; rt: number; rn: number; rm: number; shift: number; bytes: 1 | 2 | 4 | 8; signed: boolean }
+  | { op: 'str_reg'; rt: number; rn: number; rm: number; shift: number; bytes: 1 | 2 | 4 | 8 }
+  | { op: 'ldp'; rt: number; rt2: number; rn: number; offset: number; stride: 4 | 8; mode: Arm64AddrMode }
+  | { op: 'stp'; rt: number; rt2: number; rn: number; offset: number; stride: 4 | 8; mode: Arm64AddrMode }
+  | { op: 'b'; offsetInsns: number; tailCallFuncIdx?: number }
+  | { op: 'bl'; offsetInsns: number; targetFuncIdx?: number }
   | { op: 'b_cond'; cond: number; offsetInsns: number }
   | { op: 'cbz'; rt: number; offsetInsns: number; nonZero: boolean }
   | { op: 'tbz'; rt: number; bit: number; offsetInsns: number; nonZero: boolean }
@@ -113,6 +123,81 @@ export function decodeAArch64Instruction(word: number): DecodedAArch64Inst {
   // B imm26
   if ((u >>> 26) === 0b000101) {
     return { op: 'b', offsetInsns: signExtend(u & 0x03ffffff, 26) };
+  }
+  // BL imm26
+  if ((u >>> 26) === 0b100101) {
+    return { op: 'bl', offsetInsns: signExtend(u & 0x03ffffff, 26) };
+  }
+  // LDP / STP (signed offset, pre-index, post-index)
+  if (((u >>> 26) & 0xf) === 0b1010) {
+    const opc = (u >>> 30) & 3;
+    const modeBits = (u >>> 23) & 7;
+    const isLoad = ((u >>> 22) & 1) !== 0;
+    const mode: Arm64AddrMode | null =
+      modeBits === 0b001 ? 'post' : modeBits === 0b010 ? 'offset' : modeBits === 0b011 ? 'pre' : null;
+    if (mode !== null && (opc === 0 || opc === 2 || (opc === 1 && isLoad))) {
+      const stride: 4 | 8 = opc === 2 ? 8 : 4;
+      const imm7 = signExtend((u >>> 15) & 0x7f, 7);
+      const rt2 = (u >>> 10) & 0x1f;
+      return isLoad
+        ? { op: 'ldp', rt: rd, rt2, rn, offset: imm7 * stride, stride, mode }
+        : { op: 'stp', rt: rd, rt2, rn, offset: imm7 * stride, stride, mode };
+    }
+  }
+  // LDR / STR unsigned offset (8/16/32/64-bit, including LDRSW/LDRSB/LDRSH)
+  if (((u >>> 24) & 0x3f) === 0b111001) {
+    const size = (u >>> 30) & 3;
+    const opc = (u >>> 22) & 3;
+    const imm12 = (u >>> 10) & 0xfff;
+    const bytes = (1 << size) as 1 | 2 | 4 | 8;
+    const offset = imm12 * bytes;
+    if (opc === 0) {
+      return { op: 'str_imm', rt: rd, rn, offset, bytes, mode: 'offset' };
+    }
+    if (opc === 1) {
+      return { op: 'ldr_imm', rt: rd, rn, offset, bytes, signed: false, mode: 'offset' };
+    }
+    if (opc === 2 || (opc === 3 && size < 2)) {
+      return { op: 'ldr_imm', rt: rd, rn, offset, bytes, signed: true, mode: 'offset' };
+    }
+  }
+  // LDR / STR unscaled (LDUR/STUR), post-index, and pre-index
+  if (((u >>> 24) & 0x3f) === 0b111000 && ((u >>> 21) & 1) === 0) {
+    const modeBits = (u >>> 10) & 3;
+    const mode: Arm64AddrMode | null =
+      modeBits === 0b00 ? 'offset' : modeBits === 0b01 ? 'post' : modeBits === 0b11 ? 'pre' : null;
+    if (mode !== null) {
+      const size = (u >>> 30) & 3;
+      const opc = (u >>> 22) & 3;
+      const imm9 = signExtend((u >>> 12) & 0x1ff, 9);
+      const bytes = (1 << size) as 1 | 2 | 4 | 8;
+      if (opc === 0) {
+        return { op: 'str_imm', rt: rd, rn, offset: imm9, bytes, mode };
+      }
+      if (opc === 1) {
+        return { op: 'ldr_imm', rt: rd, rn, offset: imm9, bytes, signed: false, mode };
+      }
+      if (opc === 2 || (opc === 3 && size < 2)) {
+        return { op: 'ldr_imm', rt: rd, rn, offset: imm9, bytes, signed: true, mode };
+      }
+    }
+  }
+  // LDR / STR register offset ([Xn, Xm, lsl #shift])
+  if (((u >>> 24) & 0x3f) === 0b111000 && ((u >>> 21) & 1) === 1 && ((u >>> 10) & 3) === 0b10) {
+    const size = (u >>> 30) & 3;
+    const opc = (u >>> 22) & 3;
+    const sBit = (u >>> 12) & 1;
+    const bytes = (1 << size) as 1 | 2 | 4 | 8;
+    const shift = sBit !== 0 ? size : 0;
+    if (opc === 0) {
+      return { op: 'str_reg', rt: rd, rn, rm, shift, bytes };
+    }
+    if (opc === 1) {
+      return { op: 'ldr_reg', rt: rd, rn, rm, shift, bytes, signed: false };
+    }
+    if (opc === 2 || (opc === 3 && size < 2)) {
+      return { op: 'ldr_reg', rt: rd, rn, rm, shift, bytes, signed: true };
+    }
   }
   // B.cond imm19
   if ((u & 0xff000010) >>> 0 === 0x54000000) {
@@ -301,6 +386,8 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
   let textBytes: Uint8Array = new Uint8Array(0);
   let textVmAddr = 0;
   let textSectIdx = 0;
+  let textReloff = 0;
+  let textNreloc = 0;
   let sectCounter = 0;
   let objcClassCount = 0;
   let objcSelRefCount = 0;
@@ -330,6 +417,8 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
           textBytes = bytes.subarray(fileOff, fileOff + size);
           textVmAddr = addr;
           textSectIdx = sectCounter;
+          textReloff = view.getUint32(sOff + 56, true);
+          textNreloc = view.getUint32(sOff + 60, true);
         } else if (sectName === '__objc_classlist') {
           objcClassCount += Math.floor(size / 8);
         } else if (sectName === '__objc_selrefs') {
@@ -349,6 +438,7 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
   }
 
   const symbols: MachOSymbol[] = [];
+  const symIndexToName = new Map<number, string>();
   if (nsyms > 0 && symoff + nsyms * 16 <= bytes.byteLength && stroff + strsize <= bytes.byteLength) {
     for (let i = 0; i < nsyms; i++) {
       const entry = symoff + i * 16;
@@ -356,30 +446,59 @@ export function parseArm64MachO(rawBytes: Uint8Array): ParsedArm64MachO {
       const nType = bytes[entry + 4]!;
       const nSect = bytes[entry + 5]!;
       const nValue = Number(view.getBigUint64(entry + 8, true));
-      if (nSect === textSectIdx && textSectIdx > 0 && (nType & 0x0e) === 0x0e) {
-        const sStart = stroff + strx;
-        if (sStart < stroff + strsize) {
-          let sEnd = sStart;
-          while (sEnd < stroff + strsize && bytes[sEnd] !== 0) sEnd += 1;
-          const rawName = decoder.decode(bytes.subarray(sStart, sEnd));
-          const clean = rawName.startsWith('_') ? rawName.slice(1) : rawName;
-          if (clean && !clean.startsWith('ltmp') && !clean.startsWith('L') && nValue >= textVmAddr) {
-            symbols.push({
-              name: clean,
-              offsetInText: nValue - textVmAddr,
-              sectionIndex: nSect,
-            });
-          }
+      const sStart = stroff + strx;
+      if (sStart < stroff + strsize) {
+        let sEnd = sStart;
+        while (sEnd < stroff + strsize && bytes[sEnd] !== 0) sEnd += 1;
+        const rawName = decoder.decode(bytes.subarray(sStart, sEnd));
+        const clean = rawName.startsWith('_') ? rawName.slice(1) : rawName;
+        if (clean) {
+          symIndexToName.set(i, clean);
+        }
+        if (
+          nSect === textSectIdx &&
+          textSectIdx > 0 &&
+          (nType & 0x0e) === 0x0e &&
+          clean &&
+          !clean.startsWith('ltmp') &&
+          !clean.startsWith('L') &&
+          nValue >= textVmAddr
+        ) {
+          symbols.push({
+            name: clean,
+            offsetInText: nValue - textVmAddr,
+            sectionIndex: nSect,
+          });
         }
       }
     }
   }
   symbols.sort((a, b) => a.offsetInText - b.offsetInText);
 
+  const branchRelocs = new Map<number, string>();
+  if (textNreloc > 0 && textReloff + textNreloc * 8 <= bytes.byteLength) {
+    for (let r = 0; r < textNreloc; r++) {
+      const rOff = textReloff + r * 8;
+      const rAddr = view.getInt32(rOff, true);
+      const rInfo = view.getUint32(rOff + 4, true);
+      const rSymNum = rInfo & 0x00ffffff;
+      const rExtern = (rInfo >>> 27) & 1;
+      const rType = (rInfo >>> 28) & 0xf;
+      // ARM64_RELOC_BRANCH26 == 2
+      if (rType === 2 && rExtern === 1 && rAddr >= 0) {
+        const target = symIndexToName.get(rSymNum);
+        if (target) {
+          branchRelocs.set(rAddr, target);
+        }
+      }
+    }
+  }
+
   return {
     textBytes,
     textVmAddr,
     symbols,
+    branchRelocs,
     objcClassCount,
     objcSelRefCount,
     hasSwiftAbiSections,
@@ -421,6 +540,9 @@ function wrapSection(id: number, body: number[]): number[] {
 const LOCAL_PC = 32;
 const LOCAL_LHS = 33;
 const LOCAL_RHS = 34;
+const LOCAL_SP = 35;
+const LOCAL_TMP = 36;
+const INITIAL_STACK_POINTER = 65536 - 16;
 
 function emitGetReg(b: number[], reg: number): void {
   if (reg === 31) {
@@ -438,6 +560,36 @@ function emitSetReg(b: number[], reg: number): void {
   } else {
     b.push(0x21);
     pushUleb(b, reg);
+  }
+}
+
+function emitGetRegOrSp(b: number[], reg: number): void {
+  b.push(0x20);
+  pushUleb(b, reg === 31 ? LOCAL_SP : reg);
+}
+
+function emitSetRegOrSp(b: number[], reg: number): void {
+  b.push(0x21);
+  pushUleb(b, reg === 31 ? LOCAL_SP : reg);
+}
+
+function emitWasmLoad(b: number[], bytes: 1 | 2 | 4 | 8, signed: boolean): void {
+  if (bytes === 1) {
+    b.push(signed ? 0x2c : 0x2d, 0x00, 0x00); // i32.load8_s / i32.load8_u
+  } else if (bytes === 2) {
+    b.push(signed ? 0x2e : 0x2f, 0x00, 0x00); // i32.load16_s / i32.load16_u
+  } else {
+    b.push(0x28, 0x00, 0x00); // i32.load (align=0, offset=0)
+  }
+}
+
+function emitWasmStore(b: number[], bytes: 1 | 2 | 4 | 8): void {
+  if (bytes === 1) {
+    b.push(0x3a, 0x00, 0x00); // i32.store8
+  } else if (bytes === 2) {
+    b.push(0x3b, 0x00, 0x00); // i32.store16
+  } else {
+    b.push(0x36, 0x00, 0x00); // i32.store (align=0, offset=0)
   }
 }
 
@@ -497,27 +649,33 @@ function emitSingleInstWasm(b: number[], inst: DecodedAArch64Inst, pc: number): 
       setNextPc(pc + 1);
       break;
     case 'add_imm':
-      emitGetReg(b, inst.rn);
+      emitGetRegOrSp(b, inst.rn);
       if (inst.setFlags) b.push(0x22, LOCAL_LHS);
       b.push(0x41);
       pushSleb(b, inst.imm);
       b.push(0x6a);
-      emitSetReg(b, inst.rd);
       if (inst.setFlags) {
+        emitSetReg(b, inst.rd);
         b.push(0x41);
         pushSleb(b, (-inst.imm) | 0);
         b.push(0x21, LOCAL_RHS);
+      } else {
+        emitSetRegOrSp(b, inst.rd);
       }
       setNextPc(pc + 1);
       break;
     case 'sub_imm':
-      emitGetReg(b, inst.rn);
+      emitGetRegOrSp(b, inst.rn);
       if (inst.setFlags) b.push(0x22, LOCAL_LHS);
       b.push(0x41);
       pushSleb(b, inst.imm);
       if (inst.setFlags) b.push(0x22, LOCAL_RHS);
       b.push(0x6b);
-      emitSetReg(b, inst.rd);
+      if (inst.setFlags) {
+        emitSetReg(b, inst.rd);
+      } else {
+        emitSetRegOrSp(b, inst.rd);
+      }
       setNextPc(pc + 1);
       break;
     case 'add_reg':
@@ -619,7 +777,192 @@ function emitSingleInstWasm(b: number[], inst: DecodedAArch64Inst, pc: number): 
       setNextPc(pc + 1);
       break;
     case 'b':
-      setNextPc(pc + inst.offsetInsns);
+      if (inst.tailCallFuncIdx !== undefined) {
+        b.push(0x20, LOCAL_SP, 0x24, 0x00);
+        b.push(0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3);
+        b.push(0x10);
+        pushUleb(b, inst.tailCallFuncIdx);
+        b.push(0x0f); // return callee result directly (tail call)
+      } else {
+        setNextPc(pc + inst.offsetInsns);
+      }
+      break;
+    case 'bl':
+      if (inst.targetFuncIdx === undefined) {
+        b.push(0x00); // unreachable trap
+      } else {
+        // Persist current SP to global 0 for callee stack frame isolation
+        b.push(0x20, LOCAL_SP, 0x24, 0x00);
+        // Pass x0..x3 to callee
+        b.push(0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3);
+        b.push(0x10);
+        pushUleb(b, inst.targetFuncIdx);
+        // Store return value into x0
+        b.push(0x21, 0);
+        // Restore global 0 to caller SP
+        b.push(0x20, LOCAL_SP, 0x24, 0x00);
+        setNextPc(pc + 1);
+      }
+      break;
+    case 'ldr_imm':
+      if (inst.mode === 'offset') {
+        emitGetRegOrSp(b, inst.rn);
+        if (inst.offset !== 0) {
+          b.push(0x41);
+          pushSleb(b, inst.offset);
+          b.push(0x6a);
+        }
+        emitWasmLoad(b, inst.bytes, inst.signed);
+        emitSetReg(b, inst.rt);
+      } else if (inst.mode === 'pre') {
+        emitGetRegOrSp(b, inst.rn);
+        b.push(0x41);
+        pushSleb(b, inst.offset);
+        b.push(0x6a, 0x22, LOCAL_TMP); // local.tee LOCAL_TMP
+        emitSetRegOrSp(b, inst.rn);
+        b.push(0x20, LOCAL_TMP);
+        emitWasmLoad(b, inst.bytes, inst.signed);
+        emitSetReg(b, inst.rt);
+      } else {
+        // post-index: load at [rn], then rn += offset
+        emitGetRegOrSp(b, inst.rn);
+        b.push(0x22, LOCAL_TMP);
+        emitWasmLoad(b, inst.bytes, inst.signed);
+        emitSetReg(b, inst.rt);
+        b.push(0x20, LOCAL_TMP, 0x41);
+        pushSleb(b, inst.offset);
+        b.push(0x6a);
+        emitSetRegOrSp(b, inst.rn);
+      }
+      setNextPc(pc + 1);
+      break;
+    case 'str_imm':
+      if (inst.mode === 'offset') {
+        emitGetRegOrSp(b, inst.rn);
+        if (inst.offset !== 0) {
+          b.push(0x41);
+          pushSleb(b, inst.offset);
+          b.push(0x6a);
+        }
+        emitGetReg(b, inst.rt);
+        emitWasmStore(b, inst.bytes);
+      } else if (inst.mode === 'pre') {
+        emitGetRegOrSp(b, inst.rn);
+        b.push(0x41);
+        pushSleb(b, inst.offset);
+        b.push(0x6a, 0x22, LOCAL_TMP);
+        emitSetRegOrSp(b, inst.rn);
+        b.push(0x20, LOCAL_TMP);
+        emitGetReg(b, inst.rt);
+        emitWasmStore(b, inst.bytes);
+      } else {
+        // post-index: store at [rn], then rn += offset
+        emitGetRegOrSp(b, inst.rn);
+        b.push(0x22, LOCAL_TMP);
+        emitGetReg(b, inst.rt);
+        emitWasmStore(b, inst.bytes);
+        b.push(0x20, LOCAL_TMP, 0x41);
+        pushSleb(b, inst.offset);
+        b.push(0x6a);
+        emitSetRegOrSp(b, inst.rn);
+      }
+      setNextPc(pc + 1);
+      break;
+    case 'ldr_reg':
+      emitGetRegOrSp(b, inst.rn);
+      emitGetReg(b, inst.rm);
+      if (inst.shift > 0) {
+        b.push(0x41);
+        pushSleb(b, inst.shift);
+        b.push(0x74); // i32.shl
+      }
+      b.push(0x6a); // i32.add
+      emitWasmLoad(b, inst.bytes, inst.signed);
+      emitSetReg(b, inst.rt);
+      setNextPc(pc + 1);
+      break;
+    case 'str_reg':
+      emitGetRegOrSp(b, inst.rn);
+      emitGetReg(b, inst.rm);
+      if (inst.shift > 0) {
+        b.push(0x41);
+        pushSleb(b, inst.shift);
+        b.push(0x74); // i32.shl
+      }
+      b.push(0x6a); // i32.add
+      emitGetReg(b, inst.rt);
+      emitWasmStore(b, inst.bytes);
+      setNextPc(pc + 1);
+      break;
+    case 'ldp':
+      if (inst.mode === 'offset') {
+        emitGetRegOrSp(b, inst.rn);
+        if (inst.offset !== 0) {
+          b.push(0x41);
+          pushSleb(b, inst.offset);
+          b.push(0x6a);
+        }
+        b.push(0x21, LOCAL_TMP);
+      } else if (inst.mode === 'pre') {
+        emitGetRegOrSp(b, inst.rn);
+        b.push(0x41);
+        pushSleb(b, inst.offset);
+        b.push(0x6a, 0x22, LOCAL_TMP);
+        emitSetRegOrSp(b, inst.rn);
+      } else {
+        emitGetRegOrSp(b, inst.rn);
+        b.push(0x21, LOCAL_TMP);
+      }
+      b.push(0x20, LOCAL_TMP);
+      emitWasmLoad(b, inst.stride, false);
+      emitSetReg(b, inst.rt);
+      b.push(0x20, LOCAL_TMP, 0x41);
+      pushSleb(b, inst.stride);
+      b.push(0x6a);
+      emitWasmLoad(b, inst.stride, false);
+      emitSetReg(b, inst.rt2);
+      if (inst.mode === 'post') {
+        b.push(0x20, LOCAL_TMP, 0x41);
+        pushSleb(b, inst.offset);
+        b.push(0x6a);
+        emitSetRegOrSp(b, inst.rn);
+      }
+      setNextPc(pc + 1);
+      break;
+    case 'stp':
+      if (inst.mode === 'offset') {
+        emitGetRegOrSp(b, inst.rn);
+        if (inst.offset !== 0) {
+          b.push(0x41);
+          pushSleb(b, inst.offset);
+          b.push(0x6a);
+        }
+        b.push(0x21, LOCAL_TMP);
+      } else if (inst.mode === 'pre') {
+        emitGetRegOrSp(b, inst.rn);
+        b.push(0x41);
+        pushSleb(b, inst.offset);
+        b.push(0x6a, 0x22, LOCAL_TMP);
+        emitSetRegOrSp(b, inst.rn);
+      } else {
+        emitGetRegOrSp(b, inst.rn);
+        b.push(0x21, LOCAL_TMP);
+      }
+      b.push(0x20, LOCAL_TMP);
+      emitGetReg(b, inst.rt);
+      emitWasmStore(b, inst.stride);
+      b.push(0x20, LOCAL_TMP, 0x41);
+      pushSleb(b, inst.stride);
+      b.push(0x6a);
+      emitGetReg(b, inst.rt2);
+      emitWasmStore(b, inst.stride);
+      if (inst.mode === 'post') {
+        b.push(0x20, LOCAL_TMP, 0x41);
+        pushSleb(b, inst.offset);
+        b.push(0x6a);
+        emitSetRegOrSp(b, inst.rn);
+      }
+      setNextPc(pc + 1);
       break;
     case 'b_cond':
       b.push(0x41); pushSleb(b, pc + inst.offsetInsns);
@@ -664,8 +1007,14 @@ function buildLiftedWasmBinary(funcs: Array<{ name: string; insts: DecodedAArch6
   for (let i = 0; i < funcs.length; i++) fnSec.push(0);
   wasm.push(...wrapSection(3, fnSec));
 
-  // Memory section
+  // Memory section (1 page = 64 KiB linear stack/heap)
   wasm.push(...wrapSection(5, [1, 0x00, 1]));
+
+  // Global section: mutable i32 stack pointer (global 0) initialized to 65536 - 16
+  const globalSec: number[] = [1, 0x7f, 0x01, 0x41];
+  pushSleb(globalSec, INITIAL_STACK_POINTER);
+  globalSec.push(0x0b);
+  wasm.push(...wrapSection(6, globalSec));
 
   // Export section
   const expSec: number[] = [];
@@ -684,12 +1033,14 @@ function buildLiftedWasmBinary(funcs: Array<{ name: string; insts: DecodedAArch6
   pushUleb(codeSec, funcs.length);
   for (const f of funcs) {
     const body: number[] = [1]; // 1 local group
-    pushUleb(body, 32); // locals 4..35
+    pushUleb(body, 33); // locals 4..36 (x4..x30, x31, pc, lhs, rhs, sp, tmp)
     body.push(0x7f);
 
     if (f.trapOnly) {
       body.push(0x00, 0x0b); // unreachable; end
     } else {
+      // sp = global[0] (65536 - 16 at top-level entry; caller SP on BL)
+      body.push(0x23, 0x00, 0x21, LOCAL_SP);
       // pc = 0
       body.push(0x41, 0, 0x21, LOCAL_PC);
       // loop (blocktype empty = 0x40)
@@ -734,15 +1085,31 @@ export function liftArm64BinaryToWasm(
   const archiveMembers = unpackBsdArchive(bytes);
   const objects = archiveMembers.length > 0 ? archiveMembers.map((m) => m.data) : [bytes];
 
-  const allFuncs: Array<{ name: string; insts: DecodedAArch64Inst[]; trapOnly?: boolean }> = [];
+  interface CandidateFunc {
+    readonly exportName: string;
+    readonly rawSymbolName: string;
+    readonly funcIdx: number;
+    readonly objIdx: number;
+    readonly startOffsetInText: number;
+    readonly insts: DecodedAArch64Inst[];
+    readonly words: number[];
+    readonly hasSwiftAbiSections: boolean;
+  }
+
+  const parsedObjects: ParsedArm64MachO[] = [];
+  const candidates: CandidateFunc[] = [];
   const usedExportNames = new Set<string>(['memory']);
-  const liftedSymbols: string[] = [];
-  const fallbackSymbols: Array<{ name: string; reason: string }> = [];
+  const nameToFuncIdx = new Map<string, number>();
+  const objOffsetToFuncIdx: Array<Map<number, number>> = [];
   let objcClassCount = 0;
   let objcSelRefCount = 0;
 
-  for (const objBytes of objects) {
-    const parsed = parseArm64MachO(objBytes);
+  // Pass 1: parse all Mach-O objects, decode instructions, and assign Wasm function indices
+  for (let objIdx = 0; objIdx < objects.length; objIdx++) {
+    const parsed = parseArm64MachO(objects[objIdx]!);
+    parsedObjects.push(parsed);
+    const offsetMap = new Map<number, number>();
+    objOffsetToFuncIdx.push(offsetMap);
     objcClassCount += parsed.objcClassCount;
     objcSelRefCount += parsed.objcSelRefCount;
 
@@ -773,31 +1140,104 @@ export function liftArm64BinaryToWasm(
       }
       usedExportNames.add(exportName);
 
+      const funcIdx = candidates.length;
+      if (!nameToFuncIdx.has(sym.name)) {
+        nameToFuncIdx.set(sym.name, funcIdx);
+      }
+      nameToFuncIdx.set(exportName, funcIdx);
+      offsetMap.set(start, funcIdx);
+
       const insts: DecodedAArch64Inst[] = [];
-      let badWord: number | null = null;
+      const words: number[] = [];
       for (let p = start; p + 4 <= end; p += 4) {
         const word = view.getUint32(p, true);
-        const decoded = decodeAArch64Instruction(word);
-        if (
-          (decoded.op === 'unsupported' ||
-            ((decoded.op === 'b_cond' || decoded.op === 'csel') && !isSupportedCondCode(decoded.cond))) &&
-          badWord === null
-        ) {
-          badWord = word;
-        }
-        insts.push(decoded);
+        words.push(word);
+        insts.push(decodeAArch64Instruction(word));
       }
 
-      if (badWord !== null || parsed.hasSwiftAbiSections) {
-        const reason = parsed.hasSwiftAbiSections
-          ? 'Private Swift ABI metadata slice; emitted stand-in trap'
-          : `Unsupported AArch64 opcode 0x${badWord!.toString(16)}`;
-        fallbackSymbols.push({ name: exportName, reason });
-        allFuncs.push({ name: exportName, insts: [], trapOnly: true });
-      } else {
-        liftedSymbols.push(exportName);
-        allFuncs.push({ name: exportName, insts });
+      candidates.push({
+        exportName,
+        rawSymbolName: sym.name,
+        funcIdx,
+        objIdx,
+        startOffsetInText: start,
+        insts,
+        words,
+        hasSwiftAbiSections: parsed.hasSwiftAbiSections,
+      });
+    }
+  }
+
+  // Pass 2: resolve BL targets (via Mach-O ARM64_RELOC_BRANCH26 or direct PC-relative offset)
+  const allFuncs: Array<{ name: string; insts: DecodedAArch64Inst[]; trapOnly?: boolean }> = [];
+  const liftedSymbols: string[] = [];
+  const fallbackSymbols: Array<{ name: string; reason: string }> = [];
+
+  for (const cand of candidates) {
+    const parsed = parsedObjects[cand.objIdx]!;
+    const offsetMap = objOffsetToFuncIdx[cand.objIdx]!;
+    let badReason: string | null = null;
+
+    for (let k = 0; k < cand.insts.length; k++) {
+      const decoded = cand.insts[k]!;
+      const word = cand.words[k]!;
+      if (decoded.op === 'bl') {
+        const instByteOffset = cand.startOffsetInText + k * 4;
+        const relocSym = parsed.branchRelocs.get(instByteOffset);
+        let targetIdx: number | undefined;
+        if (relocSym !== undefined) {
+          targetIdx = nameToFuncIdx.get(relocSym);
+        } else {
+          const targetByteOffset = instByteOffset + decoded.offsetInsns * 4;
+          targetIdx = offsetMap.get(targetByteOffset);
+        }
+        if (targetIdx !== undefined) {
+          decoded.targetFuncIdx = targetIdx;
+        } else if (badReason === null) {
+          badReason = relocSym
+            ? `Unresolved BL target symbol ${relocSym}`
+            : `Unresolved BL target offset 0x${(instByteOffset + decoded.offsetInsns * 4).toString(16)}`;
+        }
+      } else if (decoded.op === 'b') {
+        const instByteOffset = cand.startOffsetInText + k * 4;
+        const relocSym = parsed.branchRelocs.get(instByteOffset);
+        if (relocSym !== undefined) {
+          const targetIdx = nameToFuncIdx.get(relocSym);
+          if (targetIdx !== undefined) {
+            decoded.tailCallFuncIdx = targetIdx;
+          } else if (badReason === null) {
+            badReason = `Unresolved B tail-call target symbol ${relocSym}`;
+          }
+        } else {
+          const targetPc = k + decoded.offsetInsns;
+          if (targetPc < 0 || targetPc >= cand.insts.length) {
+            const targetByteOffset = instByteOffset + decoded.offsetInsns * 4;
+            const targetIdx = offsetMap.get(targetByteOffset);
+            if (targetIdx !== undefined) {
+              decoded.tailCallFuncIdx = targetIdx;
+            } else if (badReason === null) {
+              badReason = `Unresolved out-of-function B target offset 0x${targetByteOffset.toString(16)}`;
+            }
+          }
+        }
+      } else if (
+        (decoded.op === 'unsupported' ||
+          ((decoded.op === 'b_cond' || decoded.op === 'csel') && !isSupportedCondCode(decoded.cond))) &&
+        badReason === null
+      ) {
+        badReason = `Unsupported AArch64 opcode 0x${word.toString(16)}`;
       }
+    }
+
+    if (badReason !== null || cand.hasSwiftAbiSections) {
+      const reason = cand.hasSwiftAbiSections
+        ? 'Private Swift ABI metadata slice; emitted stand-in trap'
+        : badReason!;
+      fallbackSymbols.push({ name: cand.exportName, reason });
+      allFuncs.push({ name: cand.exportName, insts: [], trapOnly: true });
+    } else {
+      liftedSymbols.push(cand.exportName);
+      allFuncs.push({ name: cand.exportName, insts: cand.insts });
     }
   }
 

@@ -59,12 +59,11 @@ pub fn lift_arm64_macho_to_wasm(bytes: &[u8]) -> Result<Arm64LiftReport, String>
             let supported_in_emitter = match decoded {
                 AArch64Inst::Unsupported(_)
                 | AArch64Inst::B { .. }
+                | AArch64Inst::Bl { .. }
                 | AArch64Inst::BCond { .. }
                 | AArch64Inst::Cbz { .. } => false,
                 AArch64Inst::Movz { shift, .. } | AArch64Inst::Movk { shift, .. } => shift < 32,
                 AArch64Inst::AddReg { shift_kind, shift_amt, .. } => shift_amt == 0 || shift_kind == 0,
-                AArch64Inst::AddImm { rd, rn, .. } => rd != 31 && rn != 31,
-                AArch64Inst::SubImm { rd, rn, set_flags, .. } => set_flags || (rd != 31 && rn != 31),
                 _ => true,
             };
             if !supported_in_emitter {
