@@ -222,8 +222,11 @@ export interface InspectorStyleMetadata {
 export interface HitTestNodeResult {
   id: string;
   type: string;
+  testID?: string | null;
   text: string | null;
   label: string | null;
+  aria?: Record<string, unknown>;
+  props?: Record<string, unknown>;
   frame: { x: number; y: number; width: number; height: number };
   padding: BoxEdges;
   margin: BoxEdges;
@@ -416,12 +419,28 @@ export function hitTestSceneTree(
     ancestorPath[pathStack.length] = formatAncestorSegment(node);
 
     const resolvedStyle = style ?? {};
+    const aria: Record<string, unknown> = {};
+    if (typeof node.accessibilityRole === 'string') aria.role = node.accessibilityRole;
+    if (typeof node.accessibilityLabel === 'string') aria.label = node.accessibilityLabel;
+    if (typeof node.accessibilityHint === 'string') aria.hint = node.accessibilityHint;
+    if (node.accessibilityState && typeof node.accessibilityState === 'object') {
+      aria.state = node.accessibilityState;
+    }
+    const props: Record<string, unknown> = {};
+    if (typeof node.placeholder === 'string') props.placeholder = node.placeholder;
+    if (typeof node.value === 'string' || typeof node.value === 'number' || typeof node.value === 'boolean') {
+      props.value = node.value;
+    }
+    if (typeof node.disabled === 'boolean') props.disabled = node.disabled;
+    if (typeof node.source === 'string') props.source = node.source;
+
     return {
       id:
         (typeof node.id === 'string' && node.id) ||
         (typeof node.testID === 'string' && node.testID) ||
         `node-${depth}`,
       type: typeof node.type === 'string' && node.type ? node.type : 'Node',
+      testID: typeof node.testID === 'string' && node.testID ? node.testID : null,
       text: typeof node.text === 'string' ? node.text : null,
       label:
         typeof node.accessibilityLabel === 'string'
@@ -429,6 +448,8 @@ export function hitTestSceneTree(
           : typeof node.label === 'string'
             ? node.label
             : null,
+      aria,
+      props,
       frame: { x: fx, y: fy, width: fw, height: fh },
       padding: extractEdges(resolvedStyle, 'padding'),
       margin: extractEdges(resolvedStyle, 'margin'),

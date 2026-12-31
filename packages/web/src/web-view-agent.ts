@@ -1467,5 +1467,137 @@ export function webViewAgent(config: AgentConfig, rewriteScript: (source: string
     },
     true
   );
+  // MARK: iOS WKWebView Floating Edit Menu (Cut / Copy / Paste / Select All)
+  (() => {
+    let pasteboard = '';
+    let menu: HTMLDivElement | null = null;
+    const isEditable = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement | HTMLElement => {
+      if (!el) return false;
+      const tag = el.tagName?.toUpperCase();
+      if (tag === 'TEXTAREA') return !(el as HTMLTextAreaElement).readOnly && !(el as HTMLTextAreaElement).disabled;
+      if (tag === 'INPUT') {
+        const inp = el as HTMLInputElement;
+        return /^(?:text|search|url|tel|email|password|number)$/i.test(inp.type || 'text') && !inp.readOnly && !inp.disabled;
+      }
+      return (el as HTMLElement).isContentEditable === true;
+    };
+    const hideMenu = () => { if (menu) menu.style.display = 'none'; };
+    const getSelText = (el: Element | null): string => {
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+        const f = el as HTMLInputElement | HTMLTextAreaElement;
+        const s = f.selectionStart ?? 0;
+        const e = f.selectionEnd ?? s;
+        return e > s ? f.value.slice(s, e) : '';
+      }
+      return window.getSelection?.()?.toString() ?? '';
+    };
+    const runAction = async (kind: 'cut' | 'copy' | 'paste' | 'selectAll') => {
+      const active = document.activeElement;
+      const isField = Boolean(active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA'));
+      if (kind === 'copy' || kind === 'cut') {
+        const txt = getSelText(active);
+        if (!txt) return;
+        pasteboard = txt;
+        try { await navigator.clipboard?.writeText?.(txt); } catch { try { document.execCommand('copy'); } catch {} }
+        if (kind === 'cut' && isEditable(active)) {
+          if (isField) {
+            const f = active as HTMLInputElement | HTMLTextAreaElement;
+            const s = f.selectionStart ?? 0;
+            const e = f.selectionEnd ?? s;
+            f.value = f.value.slice(0, s) + f.value.slice(e);
+            f.setSelectionRange?.(s, s);
+            f.dispatchEvent(new Event('input', { bubbles: true }));
+          } else {
+            const sel = window.getSelection?.();
+            if (sel && sel.rangeCount > 0) sel.getRangeAt(0).deleteContents();
+          }
+        }
+        hideMenu();
+      } else if (kind === 'paste' && isEditable(active)) {
+        let txt = pasteboard;
+        try { const c = await navigator.clipboard?.readText?.(); if (c) txt = c; } catch {}
+        if (!txt) return;
+        if (isField) {
+          const f = active as HTMLInputElement | HTMLTextAreaElement;
+          const s = f.selectionStart ?? f.value.length;
+          const e = f.selectionEnd ?? s;
+          f.value = f.value.slice(0, s) + txt + f.value.slice(e);
+          f.setSelectionRange?.(s + txt.length, s + txt.length);
+          f.dispatchEvent(new Event('input', { bubbles: true }));
+        } else {
+          const sel = window.getSelection?.();
+          if (sel && sel.rangeCount > 0) {
+            const r = sel.getRangeAt(0);
+            r.deleteContents();
+            const n = document.createTextNode(txt);
+            r.insertNode(n);
+            r.setStartAfter(n);
+            r.collapse(true);
+          }
+        }
+        hideMenu();
+      } else if (kind === 'selectAll') {
+        if (isField) {
+          const f = active as HTMLInputElement | HTMLTextAreaElement;
+          f.setSelectionRange?.(0, f.value.length);
+        } else if (document.body) {
+          const r = document.createRange();
+          r.selectNodeContents(isEditable(active) ? active : document.body);
+          const sel = window.getSelection?.();
+          sel?.removeAllRanges();
+          sel?.addRange(r);
+        }
+      }
+    };
+    const showMenu = (x: number, y: number) => {
+      const active = document.activeElement;
+      const txt = getSelText(active);
+      const editable = isEditable(active);
+      const actions: Array<['cut' | 'copy' | 'paste' | 'selectAll', string]> = [];
+      if (txt && editable) actions.push(['cut', 'Cut']);
+      if (txt) actions.push(['copy', 'Copy']);
+      if (editable) actions.push(['paste', 'Paste']);
+      actions.push(['selectAll', 'Select All']);
+      if (!txt && !editable) { hideMenu(); return; }
+      if (!menu && document.body) {
+        menu = document.createElement('div');
+        menu.setAttribute('data-openpeach-edit-menu', 'true');
+        menu.setAttribute('role', 'menu');
+        menu.style.cssText = 'position:fixed;z-index:2147483647;display:none;align-items:center;gap:1px;padding:2px;border-radius:10px;background:rgba(28,28,30,0.94);box-shadow:0 8px 24px rgba(0,0,0,0.28);font:500 13px -apple-system,sans-serif;user-select:none';
+        document.body.appendChild(menu);
+      }
+      if (!menu) return;
+      menu.textContent = '';
+      for (const [id, label] of actions) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.style.cssText = 'border:none;background:transparent;color:#fff;padding:6px 10px;cursor:pointer;font:inherit';
+        b.addEventListener('mousedown', (ev) => ev.preventDefault());
+        b.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); void runAction(id); });
+        menu.appendChild(b);
+      }
+      menu.style.left = `${Math.max(8, Math.round(x - 70))}px`;
+      menu.style.top = `${Math.max(8, Math.round(y - 42))}px`;
+      menu.style.display = 'inline-flex';
+    };
+    document.addEventListener('selectionchange', () => {
+      const sel = window.getSelection?.();
+      const txt = getSelText(document.activeElement);
+      if (!txt) { hideMenu(); return; }
+      const rect = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).getBoundingClientRect() : document.activeElement?.getBoundingClientRect();
+      if (rect) showMenu(rect.x + rect.width / 2, rect.y);
+    });
+    document.addEventListener('contextmenu', (ev) => {
+      if (getSelText(document.activeElement) || isEditable(document.activeElement)) {
+        ev.preventDefault();
+        showMenu(ev.clientX, ev.clientY);
+      }
+    });
+    document.addEventListener('pointerdown', (ev) => {
+      if (menu && menu.style.display !== 'none' && !menu.contains(ev.target as Node)) hideMenu();
+    }, true);
+  })();
+
   document.currentScript?.remove();
 }

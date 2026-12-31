@@ -120,12 +120,21 @@ foreach(_extra IN ITEMS
   unset(_extra_path CACHE)
 endforeach()
 
+option(OPENPEACH_USE_GRAPHITE_DAWN "Build optional Skia Graphite + Dawn WebGPU backend" OFF)
+
 set(OP_COMPOSITOR_SOURCES
   op_compositor.h
   op_backdrop_materials.h
   op_backend.h
+  op_3d_renderer.h
+  op_gles3.h
+  op_frame_loop.h
   op_compositor.cpp
   op_backend_cpu.cpp
+  op_backend_dawn.cpp
+  op_3d_renderer.cpp
+  op_gles3.cpp
+  op_frame_loop.cpp
 )
 
 if(APPLE)
@@ -158,6 +167,7 @@ target_compile_definitions(openpeach_compositor PRIVATE
   SK_GANESH
   SK_SHAPER_HARFBUZZ_AVAILABLE
   SK_UNICODE_ICU_IMPLEMENTATION
+  $<$<BOOL:${OPENPEACH_USE_GRAPHITE_DAWN}>:OPENPEACH_GRAPHITE_DAWN=1>
   $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
   $<$<NOT:$<CONFIG:Debug>>:SK_RELEASE>
 )

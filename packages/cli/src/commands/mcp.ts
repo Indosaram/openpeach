@@ -42,7 +42,10 @@ import {
 } from '../studio-client.ts';
 import { SimBridgeManager, connectRunningBridge } from '../sim-bridge.ts';
 import { runSimCommand } from './sim-commands.ts';
-import { scanProjectCompat, formatCompatReport } from './doctor.ts';
+import { scanProjectCompat, formatCompatReport, runDoctorCommand, runCompatCommand } from './doctor.ts';
+import { runProjectReportCommand } from './project-report.ts';
+import { runCleanupCommand } from './cleanup.ts';
+import { runConfigCommand } from './config.ts';
 import {
   MaestroRunner,
   createLocalMaestroDriver,
@@ -56,13 +59,18 @@ export const MCP_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', 
 const STUDIO_CHANGE_WAIT_MS = 45_000;
 
 export const MCP_USAGE = `Usage:
-  openpeach mcp [--studio <url>] [--target demo|rn|swift|kotlin] [--project <rn-dir>] [--device <preset>]
+  openpeach mcp [--studio <url>] [--target demo|rn|swift|kotlin] [--project <rn-dir>] [--device <preset>] [--legacy-tools-only]
+  openpeach mcp --emit-mcpb [out-dir]
 
-  --studio <url>    Studio the openpeach_studio_* tools talk to (default: the one that is running)
-  --project <dir>   React Native / Expo project for the headless tools (target rn)`;
+  --studio <url>        Studio the openpeach_studio_* tools talk to (default: the one that is running)
+  --project <dir>       React Native / Expo project for the headless tools (target rn)
+  --legacy-tools-only   Expose only the 14 openpeach_* tools (omit 1:1 CLI mirror tools)
+  --emit-mcpb [dir]     Write a Claude Desktop .mcpb manifest.json pointing at the local openpeach CLI`;
 
 export interface McpServerOptions extends AgentSessionOptions {
   studioUrl?: string;
+  /** Expose 1:1 MCP tools matching every non-interactive CLI verb (default: true). */
+  exposeCliTools?: boolean;
 }
 
 interface JsonRpcRequest {
@@ -149,7 +157,7 @@ function findSchemaError(value: unknown, schema: JsonSchema, at: string): string
   return null;
 }
 
-export const MCP_TOOLS: readonly McpToolDefinition[] = [
+export const MCP_CORE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'openpeach_list_targets',
     description:
@@ -419,6 +427,98 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
+const CLI_MIRROR_SIM_DESCRIPTIONS: ReadonlyArray<readonly [string, string]> = [
+  ['open', 'Run/open a simulator target, Metro port, URL, bundle, or project (same as `openpeach open <args>`).'],
+  ['describe', 'Curated human-readable UI summary for the active simulator (`openpeach describe <args>`).'],
+  ['find', 'Locate UI nodes by text, testID, role, type, or predicate (`openpeach find <args>`).'],
+  ['assert', 'Run a read verb and convert its output into an exit status (`openpeach assert <args>`).'],
+  ['wait', 'Block deterministically until the runtime reaches a known state (`openpeach wait <args>`).'],
+  ['get', 'Read runtime state: tree, a11y, layout, node, count, errors, requests, url (`openpeach get <args>`).'],
+  ['do', 'Drive the app (tap, tap-text, type, scroll, swipe, drag, pinch, --then) (`openpeach do <args>`).'],
+  ['screenshot', 'Capture a PNG screenshot of the active simulator and return the image inline (`openpeach screenshot <args>`).'],
+  ['list', 'List connected simulator sessions (`openpeach list <args>`).'],
+  ['use', 'Select the active connected simulator by id (`openpeach use <args>`).'],
+  ['claim', 'Take an exclusive write lease on a simulator (`openpeach claim <args>`).'],
+  ['close', 'Close a connected simulator session (`openpeach close <args>`).'],
+  ['what-happened', 'Show recent semantic events: toasts, keyboards, screens, alerts, fetches, errors.'],
+  ['timeline', 'Inspect or configure the semantic event timeline (`openpeach timeline <args>`).'],
+  ['logs', 'Inspect live console output from the running app (`openpeach logs <args>`).'],
+  ['network', 'Inspect live network traffic from the running app (`openpeach network <args>`).'],
+  ['permissions', 'Inspect or change simulated OS permissions (`openpeach permissions <args>`).'],
+  ['location', 'Control simulated GPS location (`openpeach location <args>`).'],
+  ['push', 'Deliver a simulated APNs push notification payload (`openpeach push <args>`).'],
+  ['defaults', 'Read or write UserDefaults values into the running app (`openpeach defaults <args>`).'],
+  ['camera', 'Control the simulator camera source (`openpeach camera <args>`).'],
+  ['storage', 'Manage guest app storage and launch profiles (`openpeach storage <args>`).'],
+  ['device', 'Inspect or change the live device preset (`openpeach device <args>`).'],
+  ['settings', 'Read or change simulated device settings (`openpeach settings <args>`).'],
+  ['shell', 'Drive shell state and simulator chrome (`openpeach shell <args>`).'],
+  ['mode', 'Toggle screenshot, show-touches, agent-indicator, motion, and 3D display modes (`openpeach mode <args>`).'],
+  ['reset', 'Clear guest app state and relaunch (`openpeach reset <args>`).'],
+  ['state', 'Capture current app state in one call (`openpeach state <args>`).'],
+  ['perf', 'Inspect frame rates, hitches, and busy work (`openpeach perf <args>`).'],
+  ['debug', 'Take snapshots, diffs, and traces (`openpeach debug <args>`).'],
+  ['agent', 'Inspect agent messages, attached projects, and reply to simulator notes (`openpeach agent <args>`).'],
+  ['compat', 'Check package & native API compatibility for a project (`openpeach compat <args>`).'],
+  ['doctor', 'Check local OpenPeach environment readiness (`openpeach doctor <args>`).'],
+  ['project-report', 'Print local project and toolchain metadata (`openpeach project-report <args>`).'],
+  ['cleanup', 'Inspect or reclaim local OpenPeach cache disk usage (`openpeach cleanup <args>`).'],
+  ['config', 'Read or update local OpenPeach CLI preferences (`openpeach config <args>`).'],
+];
+
+const CLI_MIRROR_SIM_VERBS = new Set(
+  CLI_MIRROR_SIM_DESCRIPTIONS.map(([name]) => name).filter(
+    (name) => !['screenshot', 'compat', 'doctor', 'project-report', 'cleanup', 'config'].includes(name)
+  )
+);
+
+export const CLI_MIRROR_MCP_TOOLS: readonly McpToolDefinition[] = CLI_MIRROR_SIM_DESCRIPTIONS.map(
+  ([name, description]) => ({
+    name,
+    description,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        args: {
+          type: 'array',
+          description: `Command-line arguments passed to \`openpeach ${name}\` (e.g. ["--json"]).`,
+          items: { type: 'string' },
+        },
+      },
+      additionalProperties: false,
+    },
+  })
+);
+
+export const MCP_TOOLS: readonly McpToolDefinition[] = [...MCP_CORE_TOOLS, ...CLI_MIRROR_MCP_TOOLS];
+
+export function buildMcpbManifest(options: {
+  command?: string;
+  version?: string;
+} = {}): Record<string, unknown> {
+  const version = options.version ?? readServerVersion();
+  const command = options.command ?? (Bun.which('openpeach') ?? 'bunx');
+  const args = command === 'bunx' ? ['@openpeach/cli', 'mcp'] : ['mcp'];
+  return {
+    dxt_version: '0.1',
+    name: 'openpeach',
+    display_name: 'OpenPeach Simulator',
+    version,
+    description:
+      'Clean-room MIT mobile UI simulator for iOS (SwiftUI/UIKit), React Native/Expo, Android Compose, Flutter & Capacitor.',
+    author: { name: 'OpenPeach' },
+    server: {
+      type: 'binary',
+      entry_point: command,
+      mcp_config: {
+        command,
+        args,
+      },
+    },
+    tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
+  };
+}
+
 function readServerVersion(): string {
   try {
     const pkgPath = path.join(resolvePackageRoot(), 'package.json');
@@ -487,7 +587,8 @@ function firstPositionalArg(args: string[], valueFlags: ReadonlySet<string>): st
 }
 
 export function createMcpServerController(initialOptions: McpServerOptions = {}): McpServerController {
-  const { studioUrl, ...initialSession } = initialOptions;
+  const { studioUrl, exposeCliTools = true, ...initialSession } = initialOptions;
+  const exposedTools: readonly McpToolDefinition[] = exposeCliTools ? MCP_TOOLS : MCP_CORE_TOOLS;
   let sessionOptions: AgentSessionOptions = initialSession;
   let activeSession: AgentSession | null = null;
   const serverVersion = readServerVersion();
@@ -539,36 +640,92 @@ export function createMcpServerController(initialOptions: McpServerOptions = {})
     }
   }
 
+  async function runBridgeCliMirror(command: string, cmdArgs: string[]): Promise<McpToolResult> {
+    const run = async (): Promise<McpToolResult> => {
+      const stdoutLines: string[] = [];
+      const stderrLines: string[] = [];
+      const remoteClient = await connectRunningBridge(undefined, {
+        identity: 'mcp-agent',
+        isAgent: true,
+      });
+      const exitCode = await runSimCommand(command, cmdArgs, {
+        ...(remoteClient ? { client: remoteClient } : { manager: getBridgeManager() }),
+        identity: 'mcp-agent',
+        isAgent: true,
+        stdout: (line) => stdoutLines.push(line),
+        stderr: (line) => stderrLines.push(line),
+      });
+      const output = [...stdoutLines, ...stderrLines].join('\n').trim();
+      if (exitCode !== 0) {
+        return errorResult(output || `${command} exited with code ${exitCode}`);
+      }
+      return textResult(output || 'OK');
+    };
+    const isAgentListen =
+      command === 'agent' &&
+      firstPositionalArg(cmdArgs, new Set(['--sim', '--timeout', '--author']))?.toLowerCase() ===
+        'listen';
+    return isAgentListen ? run() : bridgeQueue(run);
+  }
+
   function callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
     if (name.startsWith('openpeach_studio_')) return handleStudioTool(name, args);
     if (name === 'openpeach_sim_command') {
       const command = String(args.command);
       const cmdArgs = Array.isArray(args.args) ? args.args.map(String) : [];
-      const run = async (): Promise<McpToolResult> => {
+      return runBridgeCliMirror(command, cmdArgs);
+    }
+    if (CLI_MIRROR_SIM_VERBS.has(name)) {
+      const cmdArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+      return runBridgeCliMirror(name, cmdArgs);
+    }
+    if (name === 'screenshot') {
+      const cmdArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+      const outPath = getFlagValue(cmdArgs, '--out');
+      return sessionQueue(() => handleSessionTool('openpeach_screenshot', outPath ? { out: outPath } : {}));
+    }
+    if (name === 'compat' || name === 'doctor' || name === 'project-report' || name === 'cleanup' || name === 'config') {
+      const cmdArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+      return Promise.resolve().then(async () => {
         const stdoutLines: string[] = [];
         const stderrLines: string[] = [];
-        const remoteClient = await connectRunningBridge(undefined, {
-          identity: 'mcp-agent',
-          isAgent: true,
-        });
-        const exitCode = await runSimCommand(command, cmdArgs, {
-          ...(remoteClient ? { client: remoteClient } : { manager: getBridgeManager() }),
-          identity: 'mcp-agent',
-          isAgent: true,
-          stdout: (line) => stdoutLines.push(line),
-          stderr: (line) => stderrLines.push(line),
-        });
-        const output = [...stdoutLines, ...stderrLines].join('\n').trim();
-        if (exitCode !== 0) {
-          return errorResult(output || `${command} exited with code ${exitCode}`);
+        const captureIo = {
+          stdout: (line: string) => stdoutLines.push(line),
+          stderr: (line: string) => stderrLines.push(line),
+        };
+        let exitCode = 0;
+        if (name === 'config') {
+          exitCode = await runConfigCommand(cmdArgs, captureIo);
+        } else if (name === 'cleanup') {
+          exitCode = await runCleanupCommand(cmdArgs, captureIo);
+        } else if (name === 'project-report') {
+          exitCode = await runProjectReportCommand(cmdArgs, captureIo);
+        } else if (name === 'doctor') {
+          const origLog = console.log;
+          const origErr = console.error;
+          console.log = (...parts: unknown[]) => stdoutLines.push(parts.map(String).join(' '));
+          console.error = (...parts: unknown[]) => stderrLines.push(parts.map(String).join(' '));
+          try {
+            exitCode = await runDoctorCommand(cmdArgs);
+          } finally {
+            console.log = origLog;
+            console.error = origErr;
+          }
+        } else {
+          const origLog = console.log;
+          const origErr = console.error;
+          console.log = (...parts: unknown[]) => stdoutLines.push(parts.map(String).join(' '));
+          console.error = (...parts: unknown[]) => stderrLines.push(parts.map(String).join(' '));
+          try {
+            exitCode = await runCompatCommand(cmdArgs);
+          } finally {
+            console.log = origLog;
+            console.error = origErr;
+          }
         }
-        return textResult(output || 'OK');
-      };
-      const isAgentListen =
-        command === 'agent' &&
-        firstPositionalArg(cmdArgs, new Set(['--sim', '--timeout', '--author']))?.toLowerCase() ===
-          'listen';
-      return isAgentListen ? run() : bridgeQueue(run);
+        const output = [...stdoutLines, ...stderrLines].join('\n').trim();
+        return exitCode === 0 ? textResult(output || 'OK') : errorResult(output || `${name} exited with code ${exitCode}`);
+      });
     }
     if (name === 'openpeach_compat') {
       return Promise.resolve().then(() => {
@@ -705,9 +862,9 @@ export function createMcpServerController(initialOptions: McpServerOptions = {})
       case 'ping':
         return reply({});
       case 'tools/list':
-        return reply({ tools: MCP_TOOLS });
+        return reply({ tools: exposedTools });
       case 'tools/call': {
-        const tool = MCP_TOOLS.find((known) => known.name === params?.name);
+        const tool = exposedTools.find((known) => known.name === params?.name);
         if (!tool) return fail(-32602, `Unknown tool: ${String(params?.name)}`);
         const args = params?.arguments ?? {};
         const invalid = findSchemaError(args, tool.inputSchema, 'arguments');
@@ -920,11 +1077,23 @@ export async function runMcpCommand(args: string[]): Promise<number> {
     return 0;
   }
 
+  if (args.includes('--emit-mcpb') || args.some((a) => a.startsWith('--emit-mcpb='))) {
+    const rawOut = getFlagValue(args, '--emit-mcpb') ?? process.cwd();
+    const outDir = path.resolve(rawOut);
+    fs.mkdirSync(outDir, { recursive: true });
+    const manifestPath = path.join(outDir, 'manifest.json');
+    const manifest = buildMcpbManifest();
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    console.log(`EMITTED ${manifestPath}`);
+    return 0;
+  }
+
   const controller = createMcpServerController({
     target: getFlagValue(args, '--target'),
     projectDir: getFlagValue(args, '--project'),
     device: getFlagValue(args, '--device'),
     studioUrl: getFlagValue(args, '--studio'),
+    exposeCliTools: !args.includes('--legacy-tools-only'),
   });
   const writeOut = reserveStdout();
 

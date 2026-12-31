@@ -37,6 +37,12 @@ import {
 import { createCounterApp } from '../../../examples/counter-app/app.ts';
 import { createReactNativeApp } from '../../../examples/rn-app/app.ts';
 import { isLoopbackHost } from './studio-access.ts';
+import { AgentSessionManager } from './agent-session-manager.ts';
+import type {
+  AgentProviderId,
+  ApprovalDecision,
+  InspectedNodeContext,
+} from '../../web/src/agent-devtool-panel.ts';
 
 // ============================================================================
 // Constants & Environment Detection
@@ -4173,6 +4179,7 @@ export function readBridgeRecord(stateDir?: string): BridgeRecord | null {
 export function startSimBridgeServer(options: {
   port?: number;
   manager?: SimBridgeManager;
+  agentSessionManager?: AgentSessionManager;
   stateDir?: string;
   writeRecord?: boolean;
 } = {}): SimBridgeServerHandle {
@@ -4181,6 +4188,7 @@ export function startSimBridgeServer(options: {
     new SimBridgeManager({
       stateDir: options.stateDir,
     });
+  const agentSessions = options.agentSessionManager ?? new AgentSessionManager();
   const port = options.port ?? resolveBridgePort();
   let boundPort = port;
 
@@ -4218,11 +4226,134 @@ export function startSimBridgeServer(options: {
           return Response.json({ ok: true, result: manager.listSims() });
         }
 
-        const simAgentMatch = /^\/sims\/([a-f0-9]+)\/agent\/(messages|reply|info)$/.exec(
+        if (req.method === 'GET' && url.pathname === '/agent-sessions') {
+          return Response.json({ ok: true, result: agentSessions.listSessions() });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/agent-sessions') {
+          if (!isBridgeJsonContentType(req)) {
+            return Response.json(
+              { ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', error: 'Content-Type must be application/json.' },
+              { status: 415 }
+            );
+          }
+          const body = (await req.json()) as {
+            projectDir?: string;
+            provider?: AgentProviderId;
+            simId?: string | null;
+          };
+          const provider: AgentProviderId =
+            body.provider === 'codex' || body.provider === 'gemini' || body.provider === 'custom'
+              ? body.provider
+              : 'claude';
+          const session = agentSessions.getOrCreateSession({
+            projectDir: body.projectDir ?? process.cwd(),
+            provider,
+            simId: body.simId ?? manager.getCurrentSimId(),
+          });
+          return Response.json({ ok: true, result: session });
+        }
+
+        const agentTurnMatch = /^\/agent-sessions\/([^/]+)\/turns$/.exec(url.pathname);
+        if (agentTurnMatch && req.method === 'POST') {
+          if (!isBridgeJsonContentType(req)) {
+            return Response.json(
+              { ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', error: 'Content-Type must be application/json.' },
+              { status: 415 }
+            );
+          }
+          const sessionId = decodeURIComponent(agentTurnMatch[1]!);
+          const body = (await req.json()) as {
+            prompt?: string;
+            attachments?: InspectedNodeContext[];
+          };
+          if (!body.prompt || typeof body.prompt !== 'string' || !body.prompt.trim()) {
+            return Response.json(
+              { ok: false, code: 'BAD_REQUEST', error: 'Missing non-empty "prompt".' },
+              { status: 400 }
+            );
+          }
+          const wantsStream = (req.headers.get('accept') ?? '').includes('application/x-ndjson');
+          if (wantsStream) {
+            const encoder = new TextEncoder();
+            const stream = new ReadableStream<Uint8Array>({
+              async start(controller) {
+                try {
+                  await agentSessions.runTurn(
+                    { sessionId, prompt: body.prompt!, attachments: body.attachments },
+                    (evt) => {
+                      controller.enqueue(encoder.encode(`${JSON.stringify(evt)}\n`));
+                    }
+                  );
+                } catch (err) {
+                  const message = err instanceof Error ? err.message : String(err);
+                  controller.enqueue(
+                    encoder.encode(
+                      `${JSON.stringify({ id: 'evt-err', kind: 'error', message, timestamp: Date.now() })}\n`
+                    )
+                  );
+                } finally {
+                  controller.close();
+                }
+              },
+            });
+            return new Response(stream, {
+              headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+            });
+          }
+          const result = await agentSessions.runTurn({
+            sessionId,
+            prompt: body.prompt,
+            attachments: body.attachments,
+          });
+          return Response.json({ ok: true, result });
+        }
+
+        const agentApprovalMatch = /^\/agent-sessions\/([^/]+)\/approvals\/([^/]+)$/.exec(
+          url.pathname
+        );
+        if (agentApprovalMatch && req.method === 'POST') {
+          if (!isBridgeJsonContentType(req)) {
+            return Response.json(
+              { ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', error: 'Content-Type must be application/json.' },
+              { status: 415 }
+            );
+          }
+          const sessionId = decodeURIComponent(agentApprovalMatch[1]!);
+          const approvalId = decodeURIComponent(agentApprovalMatch[2]!);
+          const body = (await req.json()) as { decision?: ApprovalDecision };
+          const decision: ApprovalDecision = body.decision === 'denied' ? 'denied' : 'approved';
+          const resolved = agentSessions.resolveApproval(sessionId, approvalId, decision);
+          if (!resolved) {
+            return Response.json(
+              { ok: false, code: 'NOT_FOUND', error: `Pending approval "${approvalId}" not found.` },
+              { status: 404 }
+            );
+          }
+          return Response.json({ ok: true, result: { sessionId, approvalId, decision } });
+        }
+
+        const simDevtoolMatch = /^\/sims\/([a-f0-9]+|active)\/devtool\/snapshot$/.exec(url.pathname);
+        if (simDevtoolMatch && req.method === 'GET') {
+          const targetId = simDevtoolMatch[1] === 'active' ? undefined : simDevtoolMatch[1];
+          return Response.json({
+            ok: true,
+            result: {
+              logs: manager.getLogs(targetId),
+              network: manager.getNetworkRequests(targetId),
+              agentMessages: manager.getAgentMessages(targetId),
+              sessions: agentSessions.listSessions(),
+            },
+          });
+        }
+
+        const simAgentMatch = /^\/sims\/([a-f0-9]+|active)\/agent\/(messages|reply|info)$/.exec(
           url.pathname
         );
         if (simAgentMatch) {
-          const [, simId, sub] = simAgentMatch;
+          const rawSimId = simAgentMatch[1]!;
+          const simId = rawSimId === 'active' ? undefined : rawSimId;
+          const sub = simAgentMatch[2]!;
           if (sub === 'info' && req.method === 'GET') {
             return Response.json({ ok: true, result: manager.getAgentInfo(simId) });
           }

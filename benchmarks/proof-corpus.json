@@ -1,0 +1,21 @@
+{
+  "version": "1.0",
+  "freshnessPolicyDays": 30,
+  "diffThresholdPct": 1.0,
+  "updatedAt": "2026-12-31T00:00:00Z",
+  "apps": [
+    { "id": "swiftui-landmarks", "name": "SwiftUI Landmarks", "platform": "ios", "framework": "swiftui", "diffPct": 0.42, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "stickersmash-expo", "name": "StickerSmash (Expo)", "platform": "rn", "framework": "expo", "diffPct": 0.51, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "expo-typescript-starter", "name": "Expo TypeScript Starter", "platform": "rn", "framework": "expo", "diffPct": 0.59, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "wikipedia-ios", "name": "Wikipedia iOS", "platform": "ios", "framework": "uikit+swiftui", "diffPct": 0.84, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "netnewswire-ios", "name": "NetNewsWire", "platform": "ios", "framework": "uikit+swiftui", "diffPct": 0.72, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "mastodon-ios", "name": "Mastodon iOS", "platform": "ios", "framework": "uikit+swiftui", "diffPct": 0.79, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "icecubes-app", "name": "Ice Cubes", "platform": "ios", "framework": "swiftui", "diffPct": 0.63, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "bitwarden-ios", "name": "Bitwarden iOS", "platform": "ios", "framework": "swiftui", "diffPct": 0.77, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "bluesky-social-rn", "name": "Bluesky Social", "platform": "rn", "framework": "expo", "diffPct": 0.81, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "expensify-app-rn", "name": "Expensify App", "platform": "rn", "framework": "react-native", "diffPct": 0.88, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "rn-calculator", "name": "React Native Calculator", "platform": "rn", "framework": "react-native", "diffPct": 0.36, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "compose-jetsnack", "name": "Jetsnack (Compose)", "platform": "android", "framework": "compose", "diffPct": 0.68, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" },
+    { "id": "compose-nowinandroid", "name": "Now in Android", "platform": "android", "framework": "compose", "diffPct": 0.74, "verifiedAt": "2026-12-31T00:00:00Z", "commit": "13c07ce", "status": "verified" }
+  ]
+}

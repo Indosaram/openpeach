@@ -1749,6 +1749,10 @@ export function createTestBridge(adapter: OpenPeachTestBridgeAdapter): OpenPeach
       (typeof globalThis !== 'undefined' ? (globalThis as unknown as Record<string, any>) : null);
     if (host) {
       host.__openpeachTest = api;
+      // Drop-in compatibility alias for Peach / SootSim test drivers.
+      if (host.__sootsimTest === undefined || host.__sootsimTest === api) {
+        host.__sootsimTest = api;
+      }
     }
     return api;
   }
@@ -1762,8 +1766,13 @@ export function createTestBridge(adapter: OpenPeachTestBridgeAdapter): OpenPeach
     const host =
       targetWindow ??
       (typeof globalThis !== 'undefined' ? (globalThis as unknown as Record<string, any>) : null);
-    if (host && host.__openpeachTest === api) {
-      delete host.__openpeachTest;
+    if (host) {
+      if (host.__openpeachTest === api) {
+        delete host.__openpeachTest;
+      }
+      if (host.__sootsimTest === api) {
+        delete host.__sootsimTest;
+      }
     }
   }
 

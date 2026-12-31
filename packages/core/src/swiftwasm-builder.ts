@@ -18,6 +18,7 @@ import path from 'node:path';
 import {
   scanAssetCatalog,
   scanSwiftUIProject,
+  type ScanSwiftProjectOptions,
   type ScannedAssetColorset,
   type ScannedAssetImageset,
   type ScannedSwiftPackageDependency,
@@ -25,6 +26,13 @@ import {
   type SwiftPackageDiagnostic,
   type SwiftPipeline,
 } from './swiftui-project-scanner.ts';
+import {
+  aggregateSwiftMissingApis,
+  buildRustFfiCrateToWasm,
+  probeSwiftWasm64Support,
+  type SwiftMissingApiReport,
+  type SwiftWasm64ProbeResult,
+} from './xcode-workspace.ts';
 import {
   appendWasmAppEntrySection,
   appendWasmCustomSection,
@@ -174,6 +182,7 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'VideoToolbox',
   'ImageIO',
   'Security',
+  'OpenPeachSecurity',
   'SafariServices',
   'GameController',
   'BackgroundTasks',
@@ -183,6 +192,16 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'Accelerate',
   'CryptoKit',
   'ExpoModulesCore',
+  'CoreData',
+  'CoreImage',
+  'Contacts',
+  'simd',
+  'SceneKit',
+  'RealityKit',
+  'GLKit',
+  'ModelIO',
+  'USDKit',
+  'MetalPerformanceShaders',
 ] as const;
 
 export const DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS = [
@@ -321,6 +340,10 @@ export class SwiftWasmBuildError extends Error {
   readonly command: string;
   readonly projectDir: string;
   readonly cacheDir: string;
+  /** Structured missing-module and missing-API summary parsed from Swift compiler stderr. */
+  readonly missingApiReport?: SwiftMissingApiReport;
+  /** Persisted full compile log file path under `~/.openpeach/logs/`, when writable. */
+  readonly compileLogPath?: string;
 
   constructor(params: {
     message: string;
@@ -331,6 +354,8 @@ export class SwiftWasmBuildError extends Error {
     command: string;
     projectDir: string;
     cacheDir: string;
+    missingApiReport?: SwiftMissingApiReport;
+    compileLogPath?: string;
   }) {
     super(params.message);
     this.name = 'SwiftWasmBuildError';
@@ -341,6 +366,41 @@ export class SwiftWasmBuildError extends Error {
     this.command = params.command;
     this.projectDir = params.projectDir;
     this.cacheDir = params.cacheDir;
+    this.missingApiReport = params.missingApiReport;
+    this.compileLogPath = params.compileLogPath;
+  }
+}
+
+function persistSwiftCompileLog(
+  appLabel: string,
+  command: string,
+  stdout: string,
+  stderr: string,
+  env: Record<string, string | undefined> = process.env
+): string | undefined {
+  try {
+    const baseHome = env.OPENPEACH_HOME?.trim() || path.join(os.homedir(), '.openpeach');
+    const logsDir = path.join(baseHome, 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const safeApp = (appLabel || 'app').replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 48);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const logPath = path.join(logsDir, `swift-compile-${safeApp}-${stamp}-${process.pid}.log`);
+    const body = [
+      `# OpenPeach SwiftWasm Compile Log`,
+      `# Command: ${command}`,
+      `# Timestamp: ${new Date().toISOString()}`,
+      '',
+      '=== STDERR ===',
+      stderr || '(empty)',
+      '',
+      '=== STDOUT ===',
+      stdout || '(empty)',
+      '',
+    ].join('\n');
+    fs.writeFileSync(logPath, body, 'utf8');
+    return logPath;
+  } catch {
+    return undefined;
   }
 }
 
@@ -401,6 +461,14 @@ export interface BuildSwiftWasmOptions {
   pipeline?: SwiftPipeline;
   /** Optional environment map passed to scanner. */
   env?: Record<string, string | undefined>;
+  /** Optional Xcode scheme name (`.xcscheme`) to select project/target/configuration. */
+  scheme?: string;
+  /** Optional explicit Xcode native target name override. */
+  target?: string;
+  /** Optional Xcode build configuration override (e.g. `Debug`, `Release`). */
+  configuration?: string;
+  /** Prefer `wasm64-unknown-wasip1` when a wasm64 Swift SDK is installed (Epic 3.2). */
+  preferWasm64?: boolean;
   /** Optional extra compiler flags included in both `swift build` and the content hash. */
   compilerFlags?: string[];
   /** Post-link `wasm-opt -Oz` optimization policy (`'auto'` runs on cold/full builds, skips on warm 1-file incremental rebuilds; `'oz'`/true always runs; `'off'`/false disables). */
@@ -4079,8 +4147,310 @@ interface PreparedProject {
 
 type PrepareProjectOptions = Pick<
   BuildSwiftWasmOptions,
-  'workspaceRoot' | 'cacheRoot' | 'swiftSdk' | 'cLibraries' | 'env' | 'pipeline'
+  'workspaceRoot' | 'cacheRoot' | 'swiftSdk' | 'cLibraries' | 'env' | 'pipeline' | 'scheme' | 'target' | 'configuration'
 >;
+
+export interface ResolvedSwiftWasmTarget {
+  targetTriple: 'wasm64-unknown-wasip1' | 'wasm32-unknown-wasip1';
+  pointerBits: 32 | 64;
+  swiftSdk: string;
+  probe: SwiftWasm64ProbeResult;
+}
+
+/**
+ * Resolves whether to target `wasm64-unknown-wasip1` or `wasm32-unknown-wasip1`
+ * using `probeSwiftWasm64Support()`.
+ */
+export function resolveSwiftWasmTarget(
+  options: { preferWasm64?: boolean; swiftSdk?: string; env?: Record<string, string | undefined> } = {}
+): ResolvedSwiftWasmTarget {
+  const probe = probeSwiftWasm64Support({ env: options.env });
+  if (options.preferWasm64 && probe.supported && probe.sdkId) {
+    return {
+      targetTriple: 'wasm64-unknown-wasip1',
+      pointerBits: 64,
+      swiftSdk: options.swiftSdk ?? probe.sdkId,
+      probe,
+    };
+  }
+  return {
+    targetTriple: 'wasm32-unknown-wasip1',
+    pointerBits: 32,
+    swiftSdk: options.swiftSdk ?? DEFAULT_SWIFT_SDK,
+    probe,
+  };
+}
+
+export const OBJC_DEAD_STRIP_PRESERVE_SYMBOLS: readonly string[] = [
+  'objc_msgSend',
+  'objc_msg_lookup',
+  'objc_getClass',
+  'objc_lookUpClass',
+  'objc_allocateClassPair',
+  'objc_registerClassPair',
+  'objc_retain',
+  'objc_release',
+  'objc_autorelease',
+  'objc_storeWeak',
+  'objc_loadWeakRetained',
+  'sel_registerName',
+  '__objc_exec_class',
+  '_Block_copy',
+  '_Block_release',
+];
+
+export interface UnifiedNativeObjCPlan {
+  targetTriple: 'wasm32-unknown-wasip1' | 'wasm64-unknown-wasip1';
+  objcFiles: string[];
+  cFiles: string[];
+  cppFiles: string[];
+  objcRuntimeSource: string;
+  objcRuntimeIncludeDir: string;
+  compileInvocations: Array<{ source: string; args: string[] }>;
+  linkerPreserveFlags: string[];
+}
+
+/**
+ * Discovers `.m`, `.mm`, `.c`, `.cc`, `.cpp` sources in a mixed Swift+ObjC+C++ project
+ * and builds the Clang GNUstep 1.9 (`-fobjc-runtime=gnustep-1.9 -fobjc-arc -fblocks`)
+ * compilation + dynamic-symbol-preserving dead-strip link plan for single-Wasm linking.
+ */
+export function buildUnifiedNativeObjCPlan(
+  projectDir: string,
+  options: {
+    workspaceRoot?: string;
+    targetTriple?: 'wasm32-unknown-wasip1' | 'wasm64-unknown-wasip1';
+    headerSearchPaths?: readonly string[];
+    extraSources?: readonly string[];
+  } = {}
+): UnifiedNativeObjCPlan {
+  const root = path.resolve(projectDir);
+  const workspaceRoot = path.resolve(options.workspaceRoot ?? path.resolve(import.meta.dir, '../../..'));
+  const targetTriple = options.targetTriple ?? 'wasm32-unknown-wasip1';
+  const objcRuntimeDir = path.join(workspaceRoot, 'swift', 'OpenPeachSDK', 'Sources', 'ObjCRuntime');
+  const objcRuntimeSource = path.join(objcRuntimeDir, 'objc_runtime.c');
+  const objcRuntimeIncludeDir = path.join(objcRuntimeDir, 'include');
+
+  const objcFiles: string[] = [];
+  const cFiles: string[] = [];
+  const cppFiles: string[] = [];
+  const seen = new Set<string>();
+
+  const walk = (dir: string) => {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name.startsWith('.') || ent.name === 'node_modules' || ent.name === 'build' || ent.name === 'DerivedData') {
+        continue;
+      }
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else {
+        addFile(full);
+      }
+    }
+  };
+
+  const addFile = (abs: string) => {
+    if (seen.has(abs)) return;
+    seen.add(abs);
+    const ext = path.extname(abs).toLowerCase();
+    if (ext === '.m' || ext === '.mm') objcFiles.push(abs);
+    else if (ext === '.c') cFiles.push(abs);
+    else if (ext === '.cpp' || ext === '.cc' || ext === '.cxx') cppFiles.push(abs);
+  };
+
+  walk(root);
+  for (const extra of options.extraSources ?? []) {
+    if (fs.existsSync(extra)) addFile(path.resolve(extra));
+  }
+
+  const includeFlags = [
+    `-I${objcRuntimeIncludeDir}`,
+    `-I${root}`,
+    ...(options.headerSearchPaths ?? []).map((p) => `-I${path.resolve(p)}`),
+  ];
+
+  const compileInvocations: UnifiedNativeObjCPlan['compileInvocations'] = [];
+  let objSeq = 0;
+  const makeObjName = (src: string) => `${path.basename(src, path.extname(src))}_${objSeq++}.o`;
+
+  objcFiles.forEach((src) => {
+    const isObjCpp = src.toLowerCase().endsWith('.mm');
+    compileInvocations.push({
+      source: src,
+      args: [
+        isObjCpp ? 'clang++' : 'clang',
+        `--target=${targetTriple}`,
+        '-fobjc-runtime=gnustep-1.9',
+        '-fobjc-arc',
+        '-fblocks',
+        '-fno-exceptions',
+        '-ffunction-sections',
+        '-fdata-sections',
+        ...includeFlags,
+        '-c',
+        src,
+        '-o',
+        makeObjName(src),
+      ],
+    });
+  });
+
+  cFiles.forEach((src) => {
+    compileInvocations.push({
+      source: src,
+      args: [
+        'clang',
+        `--target=${targetTriple}`,
+        '-ffunction-sections',
+        '-fdata-sections',
+        ...includeFlags,
+        '-c',
+        src,
+        '-o',
+        makeObjName(src),
+      ],
+    });
+  });
+
+  cppFiles.forEach((src) => {
+    compileInvocations.push({
+      source: src,
+      args: [
+        'clang++',
+        `--target=${targetTriple}`,
+        '-std=c++20',
+        '-fno-exceptions',
+        '-ffunction-sections',
+        '-fdata-sections',
+        ...includeFlags,
+        '-c',
+        src,
+        '-o',
+        makeObjName(src),
+      ],
+    });
+  });
+
+  if (objcFiles.length > 0 && fs.existsSync(objcRuntimeSource)) {
+    compileInvocations.push({
+      source: objcRuntimeSource,
+      args: [
+        'clang',
+        `--target=${targetTriple}`,
+        '-ffunction-sections',
+        '-fdata-sections',
+        `-I${objcRuntimeIncludeDir}`,
+        '-c',
+        objcRuntimeSource,
+        '-o',
+        'openpeach_objc_runtime.o',
+      ],
+    });
+  }
+
+  const linkerPreserveFlags = [
+    '-Xlinker',
+    '--gc-sections',
+    ...(objcFiles.length > 0
+      ? OBJC_DEAD_STRIP_PRESERVE_SYMBOLS.flatMap((sym) => ['-Xlinker', `--undefined=${sym}`])
+      : []),
+  ];
+
+  return {
+    targetTriple,
+    objcFiles,
+    cFiles,
+    cppFiles,
+    objcRuntimeSource,
+    objcRuntimeIncludeDir,
+    compileInvocations,
+    linkerPreserveFlags,
+  };
+}
+
+function scanOptionsFrom(options: Pick<BuildSwiftWasmOptions, 'env' | 'scheme' | 'target' | 'configuration'>): ScanSwiftProjectOptions {
+  return {
+    env: options.env,
+    ...(options.scheme ? { scheme: options.scheme } : {}),
+    ...(options.target ? { target: options.target } : {}),
+    ...(options.configuration ? { configuration: options.configuration } : {}),
+  };
+}
+
+/**
+ * Merges Swift bridging headers (`SWIFT_OBJC_BRIDGING_HEADER`) and Rust FFI staticlib crates
+ * discovered via `xcode-workspace.ts` into the prepared C-module linker/swiftc inputs when they
+ * are not already supplied by a Clang module map.
+ */
+function mergeBridgingAndRustFfi(
+  scan: ScannedSwiftUIProject,
+  existing: PreparedCModules | undefined,
+  options: PrepareProjectOptions
+): PreparedCModules | undefined {
+  const bridgingHeader = scan.bridgingHeaderPath ?? null;
+  const rustCrates = scan.rustFfiCrates ?? [];
+  if (!bridgingHeader && rustCrates.length === 0) return existing;
+
+  const alreadyBuilt = new Set((existing?.libraries ?? []).map((l) => l.name));
+  const extraSwiftcFlags: string[] = [];
+  const extraLinkerArgs: string[] = [];
+  const extraLibraries: PreparedCModules['libraries'] = [];
+  const extraKeyParts: string[] = [];
+
+  if (bridgingHeader) {
+    extraSwiftcFlags.push('-import-objc-header', bridgingHeader);
+    extraKeyParts.push(`bridging:${bridgingHeader}:${sha256Hex(fs.readFileSync(bridgingHeader, 'utf8'))}`);
+    for (const dir of scan.headerSearchPaths ?? []) {
+      const hasDirFlag =
+        (existing?.swiftcFlags ?? []).some((f, idx, arr) => f === '-I' && arr[idx + 1] === dir) ||
+        extraSwiftcFlags.some((f, idx, arr) => f === '-I' && arr[idx + 1] === dir);
+      if (!hasDirFlag) {
+        extraSwiftcFlags.push('-I', dir);
+      }
+    }
+  }
+
+  for (const crate of rustCrates) {
+    if (alreadyBuilt.has(crate.libraryName)) continue;
+    const built = buildRustFfiCrateToWasm(crate, {
+      target: 'wasm32-wasip1',
+      profile: 'release',
+      preferPrebuilt: true,
+    });
+    if (!built.ok) {
+      throw new SwiftWasmBuildError({
+        message: `Rust FFI build failed for crate "${crate.packageName}" (${built.code}): ${built.error}`,
+        exitCode: 1,
+        stdout: '',
+        stderr: built.stderr ?? built.error,
+        diagnostics: [],
+        command: built.command?.join(' ') ?? `cargo build --locked --manifest-path ${crate.manifestPath} --target wasm32-wasip1 --release`,
+        projectDir: scan.rootDir,
+        cacheDir: resolveProjectCacheDir(scan, options).cacheDir,
+      });
+    }
+    extraLinkerArgs.push(built.archivePath);
+    extraLibraries.push({ name: crate.libraryName, route: 'wasm' });
+    extraKeyParts.push(`rust:${crate.libraryName}:${sha256Hex(fs.readFileSync(built.archivePath))}`);
+  }
+
+  if (extraSwiftcFlags.length === 0 && extraLinkerArgs.length === 0) return existing;
+
+  const mergedSwiftcFlags = [...(existing?.swiftcFlags ?? []), ...extraSwiftcFlags];
+  const mergedLinkerArgs = [...(existing?.linkerArguments ?? []), ...extraLinkerArgs];
+  const mergedLibraries = [...(existing?.libraries ?? []), ...extraLibraries];
+  const key = sha256Hex([existing?.key ?? '', ...extraKeyParts, mergedSwiftcFlags.join('\0')].join('\n'));
+  return {
+    swiftcFlags: mergedSwiftcFlags,
+    linkerArguments: mergedLinkerArgs,
+    key,
+    libraries: mergedLibraries,
+    notBuilt: (existing?.notBuilt ?? []).filter((name) => !extraLibraries.some((l) => l.name === name)),
+    hosted: existing?.hosted ?? null,
+  };
+}
 
 /** Scans the project and builds what its own sources need first: Swift packages and C libraries. */
 function* prepareProject(
@@ -4090,7 +4460,7 @@ function* prepareProject(
 ): Steps<PreparedProject> {
   const sdkInfoBox: { value?: OpenPeachSdkHashInfo } = { value: precomputedSdkInfo };
   const scan = yield* withSwiftPackages(
-    scanSwiftUIProject(projectDir, { env: options.env }),
+    scanSwiftUIProject(projectDir, scanOptionsFrom(options)),
     options,
     sdkInfoBox
   );
@@ -4100,7 +4470,9 @@ function* prepareProject(
 
 function* prepareLibraries(scan: ScannedSwiftUIProject, options: PrepareProjectOptions): Steps<PreparedProject> {
   const input = cModulesInput(scan, options);
-  return { scan, cModules: input ? yield* prepareCModules(input) : undefined };
+  const baseCModules = input ? yield* prepareCModules(input) : undefined;
+  const cModules = mergeBridgingAndRustFfi(scan, baseCModules, options);
+  return { scan, cModules };
 }
 
 function swiftPackagesInput(
@@ -4186,6 +4558,7 @@ function* withSwiftPackages(
   const files = packageTargets.flatMap(({ swiftFiles }) => swiftFiles).map((file) => fs.readFileSync(file, 'utf8'));
   return {
     ...scan,
+    rawSourceSha256: scan.rawSourceSha256 ?? scan.sourceSha256,
     sourceSha256: sha256Hex([scan.sourceSha256, ...preparedPackages.map(({ key }) => key), ...files].join('\0')),
     swiftPackageDependencies: scan.swiftPackageDependencies.filter(({ identity }) => !replaced.has(identity)),
     packageDiagnostics: [...scan.packageDiagnostics, ...diagnostics],
@@ -4207,7 +4580,7 @@ function* rejectFailedPackages(
   error: unknown
 ): Steps<boolean> {
   if (!(error instanceof SwiftWasmBuildError)) return false;
-  const input = swiftPackagesInput(scanSwiftUIProject(projectDir, { env: options.env }), options);
+  const input = swiftPackagesInput(scanSwiftUIProject(projectDir, scanOptionsFrom(options)), options);
   if (!input) return false;
   const errors = error.diagnostics.filter(({ severity }) => severity === 'error');
   return rejectFailedSwiftPackages(input, yield* prepareSwiftPackages(input), errors);
@@ -4236,7 +4609,7 @@ export function prepareEphemeralSwiftWasmPackage(
   options: BuildSwiftWasmOptions = {}
 ): PreparedEphemeralSwiftWasmPackage {
   const { scan, cModules } = runStepsSync(
-    prepareLibraries(scanSwiftUIProject(projectDir, { env: options.env }), options)
+    prepareLibraries(scanSwiftUIProject(projectDir, scanOptionsFrom(options)), options)
   );
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const { workspaceRoot, projectHash, cacheDir } = resolveProjectCacheDir(scan, options);
@@ -4779,9 +5152,15 @@ function planSwiftWasmBuild(
         notBuilt.length > 0
           ? `\nThe app links ${notBuilt.join(', ')}, and no Cargo package near the project builds a library of that name.`
           : '';
+      const missingApiReport = aggregateSwiftMissingApis(combined);
+      const missingHint =
+        missingApiReport.totalDiagnostics > 0 ? `\n${missingApiReport.summary}` : '';
+      const appLabel = scan.primaryTargetName ?? scan.appStructName ?? path.basename(scan.rootDir);
+      const compileLogPath = persistSwiftCompileLog(appLabel, commandStr, stdout, stderr, options.env);
+      const logHint = compileLogPath ? `\nFull compile log: ${compileLogPath}` : '';
 
       throw new SwiftWasmBuildError({
-        message: `SwiftWasm build failed (exit ${proc.exitCode}): ${summary}${hint}`,
+        message: `SwiftWasm build failed (exit ${proc.exitCode}): ${summary}${hint}${missingHint}${logHint}`,
         exitCode: proc.exitCode,
         stdout,
         stderr,
@@ -4789,6 +5168,8 @@ function planSwiftWasmBuild(
         command: commandStr,
         projectDir: scan.rootDir,
         cacheDir,
+        ...(missingApiReport.totalDiagnostics > 0 ? { missingApiReport } : {}),
+        ...(compileLogPath ? { compileLogPath } : {}),
       });
     }
 
@@ -4934,7 +5315,8 @@ function planSwiftWasmBuild(
         : null,
     prepare,
     stagedSourcesAreCurrent: () =>
-      scanSwiftUIProject(scan.rootDir, { env: options.env }).sourceSha256 === scan.sourceSha256,
+      scanSwiftUIProject(scan.rootDir, scanOptionsFrom(options)).sourceSha256 ===
+      ((scan as ScannedSwiftUIProject & { rawSourceSha256?: string }).rawSourceSha256 ?? scan.sourceSha256),
     replan: () => {
       const fresh = runStepsSync(prepareProject(scan.rootDir, options, sdkInfo ?? undefined));
       return planSwiftWasmBuild(fresh.scan, options, fresh.cModules, started, fresh.sdkInfo ?? sdkInfo ?? undefined);
@@ -5077,7 +5459,7 @@ function planEmbeddedSwiftWasmBuild(
     };
   }
 
-  const scan = scanSwiftUIProject(projectDir);
+  const scan = scanSwiftUIProject(projectDir, scanOptionsFrom(options));
   const importedModulesSet = new Set<string>();
   for (const filePath of scan.swiftSources) {
     try {
@@ -5236,10 +5618,11 @@ type EmbeddedBuildOutcome =
 /** The Embedded Swift counterpart of {@link stageUnderLock}. */
 function stageEmbeddedUnderLock(
   initial: EmbeddedBuildPlan,
-  replan: () => EmbeddedPlanAttempt
+  replan: () => EmbeddedPlanAttempt,
+  scanOpts: ScanSwiftProjectOptions = {}
 ): { outcome: EmbeddedBuildOutcome } | { plan: EmbeddedBuildPlan; staged: StagedEmbeddedPackage } {
   const isCurrent = (candidate: EmbeddedBuildPlan) =>
-    scanSwiftUIProject(candidate.scan.rootDir).sourceSha256 === candidate.scan.sourceSha256;
+    scanSwiftUIProject(candidate.scan.rootDir, scanOpts).sourceSha256 === candidate.scan.sourceSha256;
   let plan = initial;
   for (let pass = 0; pass < MAX_STAGING_PASSES; pass++) {
     if (!isCurrent(plan)) {

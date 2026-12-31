@@ -35,6 +35,15 @@ import {
 import { makeInfoPlist } from './info-plist.ts';
 import type { DiscoveredLocalSwiftPackageTarget } from './swiftwasm-builder.ts';
 import { cModuleFiles, discoverCModules, type ScannedCModules } from './c-module-discovery.ts';
+import {
+  discoverRustFfiCrates,
+  discoverXcodeSchemes,
+  parseCartfileResolved,
+  parseXcworkspace,
+  type CartfileResolvedEntry,
+  type DiscoveredRustFfiCrate,
+  type ParsedXcodeScheme,
+} from './xcode-workspace.ts';
 
 export type SwiftProjectType = 'xcodeproj' | 'swiftpm' | 'swift-directory';
 export type SwiftAppFramework = 'swiftui' | 'uikit' | 'mixed' | 'unknown';
@@ -51,6 +60,12 @@ export interface SwiftPipelineCapabilities {
 export interface ScanSwiftProjectOptions {
   /** Optional environment map for scanner resolution (defaults to `process.env`). */
   env?: Record<string, string | undefined>;
+  /** Optional Xcode scheme name to resolve target, configuration, launch args & env vars. */
+  scheme?: string;
+  /** Optional explicit Xcode target name override. */
+  target?: string;
+  /** Optional Xcode build configuration override (e.g. `Debug`, `Release`). */
+  configuration?: string;
 }
 
 /**
@@ -172,7 +187,8 @@ export type SwiftPackageDiagnosticCode =
   | 'APPLE_ONLY_PACKAGE_SHIMMED'
   | 'LOCAL_PACKAGE_OUTSIDE_ROOT'
   | 'UNRESOLVED_PRODUCT_DEPENDENCY'
-  | 'MISSING_PROJECT_FILE';
+  | 'MISSING_PROJECT_FILE'
+  | 'MISSING_RUST_CARGO_LOCK';
 
 export interface SwiftPackageDiagnostic {
   code: SwiftPackageDiagnosticCode;
@@ -233,6 +249,26 @@ export interface ScannedSwiftUIProject {
   declaresAssetSymbols?: boolean;
   /** C modules the primary Xcode/XcodeGen target imports through its header search paths. */
   cModules: ScannedCModules | null;
+  /** Resolved `.xcworkspace` path when opened via or containing a workspace. */
+  workspaceFile?: string | null;
+  /** Resolved Xcode scheme name (`.xcscheme`), when selected or auto-discovered. */
+  schemeName?: string | null;
+  /** Resolved Xcode build configuration name (e.g. `Debug`, `Release`), when explicitly selected. */
+  buildConfiguration?: string | null;
+  /** Enabled launch CLI arguments parsed from the selected `.xcscheme`. */
+  schemeLaunchArguments?: string[];
+  /** Enabled launch environment variables parsed from the selected `.xcscheme`. */
+  schemeEnvironmentVariables?: Record<string, string>;
+  /** Resolved Objective-C/C bridging header path (`SWIFT_OBJC_BRIDGING_HEADER`), when present. */
+  bridgingHeaderPath?: string | null;
+  /** Header search directories from the primary target (`SWIFT_INCLUDE_PATHS` + `HEADER_SEARCH_PATHS`). */
+  headerSearchPaths?: string[];
+  /** Discovered Rust FFI `staticlib` crates referenced via `-l<crate>` in `OTHER_LDFLAGS`. */
+  rustFfiCrates?: DiscoveredRustFfiCrate[];
+  /** Pinned Carthage entries parsed from `Cartfile.resolved`, when present. */
+  carthageEntries?: CartfileResolvedEntry[];
+  /** Pre-package raw source SHA-256 preserved across `withSwiftPackages` mutation. */
+  rawSourceSha256?: string;
   sourceSha256: string;
 }
 
@@ -1942,8 +1978,24 @@ function makeMissingSources(target: ParsedXcodeTarget, rootDir: string): SwiftPa
   });
 }
 
+function resolveContainerProjectFromScheme(
+  scheme: ParsedXcodeScheme,
+  candidates: readonly string[]
+): string | null {
+  const container = scheme.runnableReference?.referencedContainer ?? null;
+  if (!container) return null;
+  const rel = container.replace(/^container:/, '').replace(/\\/g, '/');
+  if (scheme.filePath) {
+    const schemeBaseDir = path.dirname(path.dirname(path.dirname(path.dirname(scheme.filePath))));
+    const direct = path.resolve(schemeBaseDir, rel);
+    if (fs.existsSync(direct) && direct.endsWith('.xcodeproj')) return direct;
+  }
+  const wantedBase = path.basename(rel);
+  return candidates.find((p) => path.basename(p) === wantedBase) ?? null;
+}
+
 /**
- * Scans an Xcode (`.xcodeproj`) or SwiftPM (`Package.swift`) SwiftUI project
+ * Scans an Xcode (`.xcodeproj` / `.xcworkspace`) or SwiftPM (`Package.swift`) SwiftUI project
  * directory and returns a deterministic `ScannedSwiftUIProject` manifest.
  *
  * Throws `SwiftProjectNotFoundError` if `projectDir` does not exist, is not
@@ -1953,12 +2005,106 @@ export function scanSwiftUIProject(
   projectDir: string,
   options: ScanSwiftProjectOptions = {}
 ): ScannedSwiftUIProject {
-  const rootDir = path.resolve(projectDir);
-  if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
-    throw new SwiftProjectNotFoundError(rootDir, 'directory does not exist');
+  const resolvedInput = path.resolve(projectDir);
+  if (!fs.existsSync(resolvedInput) || !fs.statSync(resolvedInput).isDirectory()) {
+    throw new SwiftProjectNotFoundError(resolvedInput, 'directory does not exist');
   }
 
-  const { projectType, projectFile } = detectProjectType(rootDir);
+  let explicitWorkspace: string | null = null;
+  let explicitXcodeproj: string | null = null;
+  let rootDir = resolvedInput;
+  if (resolvedInput.endsWith('.xcworkspace')) {
+    explicitWorkspace = resolvedInput;
+    rootDir = path.dirname(resolvedInput);
+  } else if (resolvedInput.endsWith('.xcodeproj')) {
+    explicitXcodeproj = resolvedInput;
+    rootDir = path.dirname(resolvedInput);
+  }
+
+  let workspaceFile: string | null = explicitWorkspace;
+  if (!workspaceFile && !explicitXcodeproj) {
+    const topWs = fs
+      .readdirSync(rootDir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .find((e) => e.isDirectory() && e.name.endsWith('.xcworkspace'));
+    if (topWs) {
+      workspaceFile = path.join(rootDir, topWs.name);
+    }
+  }
+
+  const workspaceProjects: string[] = [];
+  if (workspaceFile && fs.existsSync(path.join(workspaceFile, 'contents.xcworkspacedata'))) {
+    try {
+      const parsedWs = parseXcworkspace(workspaceFile);
+      for (const proj of parsedWs.projects) {
+        if (fs.existsSync(proj)) workspaceProjects.push(proj);
+      }
+    } catch {
+      // Fall back to regular project detection if workspace XML is malformed
+    }
+  }
+
+  let { projectType, projectFile } = explicitXcodeproj
+    ? { projectType: 'xcodeproj' as SwiftProjectType, projectFile: explicitXcodeproj }
+    : detectProjectType(rootDir);
+
+  if (!projectFile && workspaceProjects.length > 0) {
+    projectType = 'xcodeproj';
+    projectFile = workspaceProjects[0]!;
+  }
+
+  const schemeContainers: string[] = [];
+  if (workspaceFile) schemeContainers.push(workspaceFile);
+  for (const proj of workspaceProjects) {
+    if (!schemeContainers.includes(proj)) schemeContainers.push(proj);
+  }
+  if (projectFile && projectType === 'xcodeproj' && !schemeContainers.includes(projectFile)) {
+    schemeContainers.push(projectFile);
+  }
+
+  let selectedScheme: ParsedXcodeScheme | null = null;
+  if (schemeContainers.length > 0 && (options.scheme || workspaceFile)) {
+    const discoveredSchemes = discoverXcodeSchemes(schemeContainers);
+    if (options.scheme) {
+      selectedScheme =
+        discoveredSchemes.find((s) => s.name === options.scheme) ??
+        discoveredSchemes.find((s) => s.name.toLowerCase() === options.scheme!.toLowerCase()) ??
+        null;
+      if (!selectedScheme) {
+        const available = discoveredSchemes.map((s) => s.name).join(', ') || 'none';
+        throw new SwiftProjectNotFoundError(
+          resolvedInput,
+          `scheme "${options.scheme}" not found (available schemes: ${available})`
+        );
+      }
+    } else if (workspaceFile && discoveredSchemes.length > 0) {
+      selectedScheme =
+        discoveredSchemes.find((s) => s.runnableReference !== null) ??
+        discoveredSchemes[0] ??
+        null;
+    }
+  }
+
+  if (selectedScheme) {
+    const schemeProject = resolveContainerProjectFromScheme(selectedScheme, [
+      ...workspaceProjects,
+      ...(projectFile && projectType === 'xcodeproj' ? [projectFile] : []),
+    ]);
+    if (schemeProject) {
+      projectType = 'xcodeproj';
+      projectFile = schemeProject;
+    }
+  }
+
+  const effectiveTargetName =
+    options.target?.trim() ||
+    selectedScheme?.runnableTarget ||
+    selectedScheme?.runnableReference?.blueprintName ||
+    undefined;
+  const effectiveConfiguration =
+    options.configuration?.trim() ||
+    selectedScheme?.buildConfiguration ||
+    undefined;
 
   let primaryTargetName: string | null = null;
   let excludedTargetNames: string[] = [];
@@ -1981,6 +2127,9 @@ export function scanSwiftUIProject(
     primaryLinkedFiles = parsedTargets.primaryAppTarget.linkedFiles;
   };
 
+  const xcodeprojDir =
+    projectType === 'xcodeproj' && projectFile ? path.dirname(projectFile) : rootDir;
+
   let pbxprojBuffer: Buffer | undefined;
   let pbxprojText: string | undefined;
   if (projectType === 'xcodeproj' && projectFile) {
@@ -1989,7 +2138,12 @@ export function scanSwiftUIProject(
       try {
         pbxprojBuffer = fs.readFileSync(pbxprojPath);
         pbxprojText = pbxprojBuffer.toString('utf8');
-        usePrimaryTarget(parsePbxprojTargets(pbxprojText, rootDir));
+        usePrimaryTarget(
+          parsePbxprojTargets(pbxprojText, xcodeprojDir, {
+            configuration: effectiveConfiguration,
+            target: effectiveTargetName,
+          })
+        );
       } catch {
         // Malformed pbxproj diagnostics are already reported by scanSwiftPackageDependencies
       }
@@ -2146,13 +2300,14 @@ export function scanSwiftUIProject(
   } = scanSwiftPackageDependencies(rootDir, projectType, projectFile, pbxprojText);
 
   const cModules = discoverCModules(primaryBuildSettings, rootDir, swiftSources, options.env, primaryLinkedFiles);
-  const [swiftVersion] = expandBuildSetting(primaryBuildSettings, 'SWIFT_VERSION', rootDir, options.env ?? process.env);
+  const effectiveEnv = options.env ?? process.env;
+  const [swiftVersion] = expandBuildSetting(primaryBuildSettings, 'SWIFT_VERSION', rootDir, effectiveEnv);
 
   const [assetSymbols = 'YES'] = expandBuildSetting(
     primaryBuildSettings,
     'ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS',
     rootDir,
-    options.env ?? process.env
+    effectiveEnv
   );
   const declaresAssetSymbols = !/^(?:no|false|0)$/i.test(assetSymbols);
 
@@ -2160,12 +2315,67 @@ export function scanSwiftUIProject(
     primaryBuildSettings,
     'SWIFT_ACTIVE_COMPILATION_CONDITIONS',
     rootDir,
-    options.env ?? process.env
+    effectiveEnv
   );
 
-  const infoPlist = primaryTarget && makeInfoPlist(primaryTarget, rootDir, options.env ?? process.env);
+  const [rawBridgingHeader] = expandBuildSetting(
+    primaryBuildSettings,
+    'SWIFT_OBJC_BRIDGING_HEADER',
+    xcodeprojDir,
+    effectiveEnv
+  );
+  const resolvedBridgingHeader = rawBridgingHeader
+    ? path.isAbsolute(rawBridgingHeader)
+      ? rawBridgingHeader
+      : path.resolve(xcodeprojDir, rawBridgingHeader)
+    : null;
+  const bridgingHeaderPath =
+    resolvedBridgingHeader && fs.existsSync(resolvedBridgingHeader) ? resolvedBridgingHeader : null;
 
-  const sourceSha256 = computeSourceSha256(
+  const headerSearchPaths = Array.from(
+    new Set(
+      [
+        ...expandBuildSetting(primaryBuildSettings, 'SWIFT_INCLUDE_PATHS', xcodeprojDir, effectiveEnv),
+        ...expandBuildSetting(primaryBuildSettings, 'HEADER_SEARCH_PATHS', xcodeprojDir, effectiveEnv),
+      ]
+        .map((v) => path.resolve(xcodeprojDir, v.endsWith('/**') ? v.slice(0, -3) : v))
+        .filter((d) => fs.existsSync(d) && fs.statSync(d).isDirectory())
+    )
+  );
+
+  const otherLdFlags = expandBuildSetting(primaryBuildSettings, 'OTHER_LDFLAGS', xcodeprojDir, effectiveEnv);
+  const librarySearchPaths = expandBuildSetting(
+    primaryBuildSettings,
+    'LIBRARY_SEARCH_PATHS',
+    xcodeprojDir,
+    effectiveEnv
+  ).map((v) => (path.isAbsolute(v) ? v : path.resolve(xcodeprojDir, v)));
+  const rustDiscovery =
+    otherLdFlags.length > 0 || bridgingHeaderPath
+      ? discoverRustFfiCrates({
+          projectDir: rootDir,
+          otherLdFlags,
+          librarySearchPaths,
+          bridgingHeader: bridgingHeaderPath ?? undefined,
+        })
+      : { crates: [], unmatchedLibraries: [], errors: [] };
+
+  const rustDiagnostics: SwiftPackageDiagnostic[] = rustDiscovery.errors.map((message) => ({
+    code: 'MISSING_RUST_CARGO_LOCK' as const,
+    severity: 'error' as const,
+    message,
+  }));
+
+  const carthageResult = fs.existsSync(path.join(rootDir, 'Cartfile.resolved'))
+    ? parseCartfileResolved(rootDir)
+    : null;
+
+  const schemeLaunchArguments = selectedScheme?.enabledArguments;
+  const schemeEnvironmentVariables = selectedScheme?.enabledEnvironment;
+
+  const infoPlist = primaryTarget && makeInfoPlist(primaryTarget, rootDir, effectiveEnv);
+
+  const baseSourceSha256 = computeSourceSha256(
     rootDir,
     projectType,
     projectFile,
@@ -2180,6 +2390,23 @@ export function scanSwiftUIProject(
     swiftBuffersByPath,
     pbxprojBuffer
   );
+  const hasExplicitSelection = Boolean(
+    options.scheme || options.target || options.configuration || bridgingHeaderPath || rustDiscovery.crates.length > 0
+  );
+  const sourceSha256 = hasExplicitSelection
+    ? createHash('sha256')
+        .update(baseSourceSha256)
+        .update(
+          JSON.stringify({
+            scheme: selectedScheme?.name ?? null,
+            target: primaryTargetName,
+            configuration: effectiveConfiguration ?? null,
+            bridgingHeader: bridgingHeaderPath,
+            rustCrates: rustDiscovery.crates.map((c) => `${c.libraryName}:${c.hasCargoLock}`),
+          })
+        )
+        .digest('hex')
+    : baseSourceSha256;
 
   return {
     projectType,
@@ -2205,8 +2432,21 @@ export function scanSwiftUIProject(
     swiftPackageDependencies,
     resolvedPins,
     packageResolvedPath,
-    packageDiagnostics: [...packageDiagnostics, ...missingFiles],
+    packageDiagnostics: [...packageDiagnostics, ...missingFiles, ...rustDiagnostics],
     cModules,
+    ...(workspaceFile ? { workspaceFile } : {}),
+    ...(selectedScheme ? { schemeName: selectedScheme.name } : {}),
+    ...(effectiveConfiguration ? { buildConfiguration: effectiveConfiguration } : {}),
+    ...(schemeLaunchArguments && schemeLaunchArguments.length > 0 ? { schemeLaunchArguments } : {}),
+    ...(schemeEnvironmentVariables && Object.keys(schemeEnvironmentVariables).length > 0
+      ? { schemeEnvironmentVariables }
+      : {}),
+    ...(bridgingHeaderPath ? { bridgingHeaderPath } : {}),
+    ...(headerSearchPaths.length > 0 ? { headerSearchPaths } : {}),
+    ...(rustDiscovery.crates.length > 0 ? { rustFfiCrates: rustDiscovery.crates } : {}),
+    ...(carthageResult && carthageResult.entries.length > 0
+      ? { carthageEntries: carthageResult.entries }
+      : {}),
     ...(compilationConditions.length > 0 ? { compilationConditions } : {}),
     ...(declaresAssetSymbols ? {} : { declaresAssetSymbols }),
     ...(swiftVersion ? { swiftVersion } : {}),

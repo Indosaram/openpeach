@@ -55,6 +55,16 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
     "CoreML",
     "Accelerate",
     "CryptoKit",
+    "CoreData",
+    "CoreImage",
+    "Contacts",
+    "simd",
+    "SceneKit",
+    "RealityKit",
+    "GLKit",
+    "ModelIO",
+    "USDKit",
+    "MetalPerformanceShaders",
 ]
 
 // The settings of swift-crypto's own manifest.
@@ -141,6 +151,16 @@ let package = Package(
         .library(name: "Accelerate", targets: ["Accelerate"]),
         .library(name: "CryptoKit", targets: ["CryptoKit"]),
         .library(name: "ExpoModulesCore", targets: ["ExpoModulesCore"]),
+        .library(name: "CoreData", targets: ["CoreData"]),
+        .library(name: "CoreImage", targets: ["CoreImage"]),
+        .library(name: "Contacts", targets: ["Contacts"]),
+        .library(name: "simd", targets: ["simd"]),
+        .library(name: "SceneKit", targets: ["SceneKit"]),
+        .library(name: "RealityKit", targets: ["RealityKit"]),
+        .library(name: "GLKit", targets: ["GLKit"]),
+        .library(name: "ModelIO", targets: ["ModelIO"]),
+        .library(name: "USDKit", targets: ["USDKit"]),
+        .library(name: "MetalPerformanceShaders", targets: ["MetalPerformanceShaders"]),
     ],
     targets: [
         // C contract: op codes, field ids, buffer layout, host imports and wasm exports.
@@ -184,7 +204,7 @@ let package = Package(
         .target(name: "AVKit", dependencies: ["AVFoundation", "UIKit", "SwiftUI"]),
         // Headers for C code in an app's packages that includes <mach/mach.h>.
         .target(name: "OpenPeachMach"),
-        .target(name: "Metal"),
+        .target(name: "Metal", dependencies: ["simd"]),
         .target(name: "NaturalLanguage"),
         .target(name: "CoreTransferable", dependencies: ["UniformTypeIdentifiers"]),
         .target(name: "PhotosUI", dependencies: ["CoreTransferable", "UIKit", "SwiftUI", "UniformTypeIdentifiers"]),
@@ -210,10 +230,20 @@ let package = Package(
         .target(name: "SafariServices", dependencies: ["OpenPeachFoundation", "UIKit", "WebKit"]),
         .target(name: "GameController", dependencies: ["OpenPeachFoundation"]),
         .target(name: "BackgroundTasks", dependencies: ["OpenPeachFoundation"]),
-        .target(name: "Vision"),
+        .target(name: "Vision", dependencies: ["CoreGraphics"]),
         .target(name: "VisionKit", dependencies: ["OpenPeachFoundation", "UIKit", "Vision"]),
         .target(name: "CoreML", dependencies: ["OpenPeachFoundation", "CoreVideo"]),
         .target(name: "Accelerate", dependencies: ["OpenPeachFoundation"]),
+        .target(name: "CoreData", dependencies: ["OpenPeachFoundation"]),
+        .target(name: "CoreImage", dependencies: ["OpenPeachFoundation", "CoreGraphics"]),
+        .target(name: "Contacts", dependencies: ["OpenPeachFoundation"]),
+        .target(name: "simd"),
+        .target(name: "SceneKit", dependencies: ["CoreGraphics", "simd", "UIKit", "SwiftUI"]),
+        .target(name: "RealityKit", dependencies: ["simd", "SwiftUI"]),
+        .target(name: "GLKit", dependencies: ["simd", "UIKit"]),
+        .target(name: "ModelIO", dependencies: ["simd"]),
+        .target(name: "USDKit"),
+        .target(name: "MetalPerformanceShaders", dependencies: ["Metal"]),
         // CryptoKit is swift-crypto 5.4.0 (https://github.com/apple/swift-crypto, commit
         // df01f95c89b1e93435419ed15ffd51c9d98293db, Apache License 2.0: Sources/CryptoKitVendor/LICENSE.txt)
         // built under Apple's module name. Only the BoringSSL files its API links are kept. The C
@@ -259,7 +289,7 @@ let package = Package(
             ],
             swiftSettings: cryptoSwiftSettings
         ),
-        .target(name: "AVFoundation", dependencies: ["OpenPeachFoundation", "CoreGraphics", "AVFAudio", "CoreMedia", "CoreVideo"]),
+        .target(name: "AVFoundation", dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "AVFAudio", "CoreMedia", "CoreVideo"]),
         .target(name: "Speech", dependencies: ["OpenPeachFoundation", "AVFoundation"]),
         .target(name: "Network", dependencies: ["OpenPeachFoundation"]),
         .target(name: "WebKit", dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "UIKit", "Network"]),

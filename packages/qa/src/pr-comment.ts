@@ -17,9 +17,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { NativeVerifyReport } from './native-verify-types';
+import type { PrDemoReport } from './pr-demo-runner';
 
 export const OPENPEACH_PR_COMMENT_MARKER = '<!-- openpeach-visual-regression -->';
 export const OPENPEACH_NATIVE_VERIFY_MARKER = '<!-- openpeach-native-verify -->';
+export const OPENPEACH_PR_DEMO_MARKER = '<!-- openpeach-ai-pr-demo -->';
 export const DEFAULT_VISUAL_DIFF_THRESHOLD = 1.0;
 export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 
@@ -618,6 +620,48 @@ export function formatNativeVerifyMarkdown(
   }
 
   return lines.join('\n');
+}
+
+export function formatAiPrDemoMarkdown(
+  demo: PrDemoReport,
+  options: { includeMarker?: boolean } = {}
+): string {
+  const lines: string[] = [];
+  if (options.includeMarker !== false) {
+    lines.push(OPENPEACH_PR_DEMO_MARKER);
+  }
+  const statusLabel = demo.passed ? 'Passed' : 'Failed';
+  const durationSec = (Math.max(0, demo.durationMs) / 1000).toFixed(2);
+  lines.push(`### ${demo.title} — ${statusLabel}`);
+  lines.push('');
+  lines.push(
+    `**${demo.stepCount} step(s)** · **${durationSec}s**` +
+      (demo.inferredScreens.length > 0
+        ? ` · Screens: ${demo.inferredScreens.map((s) => `\`${s}\``).join(', ')}`
+        : '')
+  );
+  lines.push('');
+  lines.push(`> ${demo.rationale.replace(/\r?\n/g, '\n> ')}`);
+  lines.push('');
+
+  if (demo.thumbnails.length > 0) {
+    const cells = demo.thumbnails.map((thumb) => {
+      const img = `![${escapeMarkdownCell(thumb.label)}](${thumb.imageUrl})`;
+      const content = thumb.href ? `[${img}](${thumb.href})` : img;
+      return `<td>${content}<br/><sub>${escapeMarkdownCell(thumb.label)}</sub></td>`;
+    });
+    lines.push(`<table><tr>${cells.join('')}</tr></table>`);
+    lines.push('');
+  }
+
+  const links: string[] = [];
+  if (demo.previewUrl) links.push(`[Open interactive preview](${demo.previewUrl})`);
+  if (demo.flowPath) links.push(`Flow: \`${path.basename(demo.flowPath)}\``);
+  if (demo.recordingPath) links.push(`Recording: \`${path.basename(demo.recordingPath)}\``);
+  if (links.length > 0) {
+    lines.push(links.join(' · '));
+  }
+  return lines.join('\n') + '\n';
 }
 
 /**

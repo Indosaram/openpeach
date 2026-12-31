@@ -87,3 +87,110 @@ export function makeInfoPlist(
 <plist version="1.0"><dict>${entries}</dict></plist>
 `;
 }
+
+export interface LaunchScreenSpec {
+  /** Color asset name or hex string from `UILaunchScreen.UIColorName`. */
+  backgroundColorName?: string;
+  /** Image asset name from `UILaunchScreen.UIImageName`. */
+  imageName?: string;
+  /** Whether launch image respects safe area insets (`UIImageRespectsSafeAreaInsets`). */
+  imageRespectsSafeAreaInsets?: boolean;
+  /** Whether a navigation bar chrome placeholder is shown (`UINavigationBar`). */
+  showNavigationBar?: boolean;
+  /** Whether a tab bar chrome placeholder is shown (`UITabBar`). */
+  showTabBar?: boolean;
+  /** Storyboard name when `UILaunchStoryboardName` is configured instead of `UILaunchScreen`. */
+  storyboardName?: string;
+  /** Resolved app display name (`CFBundleDisplayName` or `CFBundleName`). */
+  appName?: string;
+}
+
+function unescapePlistXml(text: string): string {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function extractPlistString(dictXml: string, key: string): string | undefined {
+  const re = new RegExp(`<key>${key}</key>\\s*<string>([\\s\\S]*?)</string>`);
+  const match = re.exec(dictXml);
+  return match ? unescapePlistXml(match[1]!).trim() : undefined;
+}
+
+function extractPlistBool(dictXml: string, key: string): boolean | undefined {
+  const re = new RegExp(`<key>${key}</key>\\s*<(true|false)\\s*/>`);
+  const match = re.exec(dictXml);
+  if (!match) return undefined;
+  return match[1] === 'true';
+}
+
+function extractPlistDict(dictXml: string, key: string): string | undefined {
+  const keyTag = `<key>${key}</key>`;
+  const keyIdx = dictXml.indexOf(keyTag);
+  if (keyIdx < 0) return undefined;
+  const afterKey = dictXml.slice(keyIdx + keyTag.length).trimStart();
+  if (afterKey.startsWith('<dict/>') || afterKey.startsWith('<dict />')) return '';
+  if (!afterKey.startsWith('<dict>')) return undefined;
+  let depth = 0;
+  let pos = 0;
+  const tagRe = /<\/?dict\s*\/?>/g;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(afterKey)) !== null) {
+    const tag = m[0]!;
+    if (tag === '<dict/>' || tag === '<dict />') continue;
+    if (tag.startsWith('</')) {
+      depth -= 1;
+      if (depth === 0) {
+        return afterKey.slice('<dict>'.length, m.index);
+      }
+    } else {
+      depth += 1;
+    }
+    pos = m.index + tag.length;
+  }
+  void pos;
+  return undefined;
+}
+
+/**
+ * Parses `UILaunchScreen` and `UILaunchStoryboardName` metadata from an XML `Info.plist`
+ * so the simulator can display the app's native iOS launch screen during cold start.
+ */
+export function parseLaunchScreenFromInfoPlist(infoPlistXml: string): LaunchScreenSpec | null {
+  if (!infoPlistXml || !infoPlistXml.includes('<dict')) return null;
+  const stripped = infoPlistXml.replace(/<!--[\s\S]*?-->/g, '');
+  const rootMatch = /<plist[^>]*>\s*<dict>([\s\S]*)<\/dict>\s*<\/plist>/.exec(stripped);
+  const rootDict = rootMatch?.[1] ?? stripped;
+
+  const launchDict = extractPlistDict(rootDict, 'UILaunchScreen');
+  const storyboardName = extractPlistString(rootDict, 'UILaunchStoryboardName');
+  const appName =
+    extractPlistString(rootDict, 'CFBundleDisplayName') ??
+    extractPlistString(rootDict, 'CFBundleName');
+
+  if (launchDict === undefined && !storyboardName) {
+    return null;
+  }
+
+  const spec: LaunchScreenSpec = {};
+  if (appName) spec.appName = appName;
+  if (storyboardName) spec.storyboardName = storyboardName;
+  if (launchDict !== undefined) {
+    const bg = extractPlistString(launchDict, 'UIColorName');
+    const img = extractPlistString(launchDict, 'UIImageName');
+    const respectsSafe = extractPlistBool(launchDict, 'UIImageRespectsSafeAreaInsets');
+    if (bg) spec.backgroundColorName = bg;
+    if (img) spec.imageName = img;
+    if (respectsSafe !== undefined) spec.imageRespectsSafeAreaInsets = respectsSafe;
+    if (extractPlistDict(launchDict, 'UINavigationBar') !== undefined) {
+      spec.showNavigationBar = true;
+    }
+    if (extractPlistDict(launchDict, 'UITabBar') !== undefined) {
+      spec.showTabBar = true;
+    }
+  }
+  return spec;
+}

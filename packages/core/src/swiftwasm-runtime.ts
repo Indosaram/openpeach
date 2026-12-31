@@ -39,6 +39,68 @@ import { createCModuleImports, openCModuleTransport, type CModuleTransport } fro
 import { C_MODULE_INTERFACE_SECTION, type CModuleInterface } from './c-module-interface.ts';
 import { encodedImageSize } from './encoded-image-size.ts';
 import { createTextMeasureImport } from './swift-host-text.ts';
+
+// ============================================================================
+// Epic 3.2: wasm64 Pointer Marshalling (4 GiB Host Window Guard)
+// ============================================================================
+
+export const WASM64_MAX_HOST_PTR = 0xffffffffn;
+
+export class WasmPointerMarshaller {
+  readonly pointerBits: 32 | 64;
+
+  constructor(pointerBits: 32 | 64 = 32) {
+    this.pointerBits = pointerBits;
+  }
+
+  static detectFromExports(exports: WebAssembly.Exports): WasmPointerMarshaller {
+    const ptrBitsExport = exports.openpeach_pointer_bits;
+    if (typeof ptrBitsExport === 'function') {
+      const bits = Number((ptrBitsExport as () => number | bigint)());
+      if (bits === 64) return new WasmPointerMarshaller(64);
+    }
+    const mem = exports.memory;
+    if (mem && typeof (mem as unknown as { addressType?: string }).addressType === 'string') {
+      if ((mem as unknown as { addressType?: string }).addressType === 'i64') {
+        return new WasmPointerMarshaller(64);
+      }
+    }
+    return new WasmPointerMarshaller(32);
+  }
+
+  toHostOffset(ptr: number | bigint): number {
+    if (typeof ptr === 'bigint') {
+      if (ptr < 0n || ptr > WASM64_MAX_HOST_PTR) {
+        throw new RangeError(
+          `wasm64 pointer 0x${ptr.toString(16)} exceeds 4 GiB host marshalling window (0x${WASM64_MAX_HOST_PTR.toString(16)}).`
+        );
+      }
+      return Number(ptr);
+    }
+    if (!Number.isFinite(ptr) || ptr < 0 || ptr > 0xffffffff) {
+      throw new RangeError(`Wasm pointer ${ptr} is outside valid 32-bit host offset range.`);
+    }
+    return ptr >>> 0;
+  }
+
+  fromHostOffset(offset: number): number | bigint {
+    if (!Number.isFinite(offset) || offset < 0 || offset > 0xffffffff) {
+      throw new RangeError(`Host offset ${offset} exceeds 4 GiB wasm marshalling window.`);
+    }
+    const u32 = offset >>> 0;
+    return this.pointerBits === 64 ? BigInt(u32) : u32;
+  }
+
+  readBytes(memory: WebAssembly.Memory, ptr: number | bigint, len: number | bigint): Uint8Array {
+    const offset = this.toHostOffset(ptr);
+    const size = this.toHostOffset(len);
+    return new Uint8Array(memory.buffer, offset, size);
+  }
+
+  readUtf8(memory: WebAssembly.Memory, ptr: number | bigint, len: number | bigint): string {
+    return new TextDecoder().decode(this.readBytes(memory, ptr, len));
+  }
+}
 import {
   createLocationWeatherBridge,
   createMockBusLocationWeatherBridge,

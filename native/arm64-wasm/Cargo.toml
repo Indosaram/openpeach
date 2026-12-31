@@ -1,0 +1,12 @@
+[package]
+name = "openpeach-arm64-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room ARM64 Mach-O XCFramework static binary lifter to WebAssembly"
+
+[lib]
+name = "openpeach_arm64_wasm"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]

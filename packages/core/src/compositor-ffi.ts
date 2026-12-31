@@ -1086,6 +1086,10 @@ export class NativeCompositorSession {
     return this.readPresentationScratch();
   }
 
+  getNativeHandle(): FfiPtr | null {
+    return this.handle;
+  }
+
   destroy(): void {
     if (this.unsubscribeFontListener) {
       this.unsubscribeFontListener();
@@ -1095,6 +1099,464 @@ export class NativeCompositorSession {
       this.syms.op_comp_destroy(this.handle);
       this.handle = null;
       this.attachedSabView = null;
+    }
+  }
+}
+
+// ============================================================================
+// Epic 4.3: Native C++20 Single Frame Loop Bridge (Zero-TS Frame Path)
+// ============================================================================
+
+export const OP_TOUCH_PHASE = {
+  BEGAN: 0,
+  MOVED: 1,
+  ENDED: 2,
+  CANCELLED: 3,
+} as const;
+
+export const OP_GESTURE_STATE = {
+  IDLE: 0,
+  TAP: 1,
+  PAN_SCROLL: 2,
+  EDGE_BACK: 3,
+  MOMENTUM: 4,
+} as const;
+
+export const OP_FLEX_FLAG = {
+  NONE: 0,
+  ROW: 1 << 0,
+  SCROLLABLE: 1 << 1,
+  SHEET: 1 << 2,
+  HIT_TESTABLE: 1 << 3,
+} as const;
+
+export interface NativeFlexNodeInput {
+  nodeId: number;
+  parentId: number;
+  flags?: number;
+  width?: number;
+  height?: number;
+  flexGrow?: number;
+  padding?: number;
+  gap?: number;
+  cornerRadius?: number;
+}
+
+export interface NativeLayoutRect {
+  nodeId: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface NativeFrameTelemetry {
+  structSize: number;
+  tsBoundaryCalls: number;
+  frameNumber: number;
+  displayTimestampMs: number;
+  frameDurationUs: number;
+  scrollOffsetY: number;
+  scrollVelocityY: number;
+  sheetDetentY: number;
+  keyboardHeight: number;
+  activeSprings: number;
+  gestureState: number;
+  caretVisible: boolean;
+  caretPos: number;
+  hitNodeId: number;
+  layoutNodeCount: number;
+  presented: boolean;
+  edgeBackTriggered: boolean;
+}
+
+export interface NativeFrameBatchSummary {
+  structSize: number;
+  framesExecuted: number;
+  framesUnderBudget: number;
+  tsBoundaryCallsTotal: number;
+  avgFrameUs: number;
+  maxFrameUs: number;
+  p99FrameUs: number;
+  finalScrollOffsetY: number;
+  finalSheetDetentY: number;
+  finalKeyboardHeight: number;
+}
+
+interface NativeFrameLoopSymbols {
+  op_frame_loop_create: (compositor: FfiPtr | null, w: number, h: number) => FfiPtr | null;
+  op_frame_loop_destroy: (handle: FfiPtr) => void;
+  op_frame_loop_set_layout_nodes: (handle: FfiPtr, nodesPtr: FfiPtr | null, count: number) => number;
+  op_frame_loop_set_scroll_bounds: (handle: FfiPtr, contentH: number, viewportH: number) => number;
+  op_frame_loop_set_sheet_detent: (handle: FfiPtr, targetY: number) => number;
+  op_frame_loop_set_keyboard_visible: (handle: FfiPtr, visible: number, targetH: number) => number;
+  op_frame_loop_push_touch: (
+    handle: FfiPtr,
+    phase: number,
+    x: number,
+    y: number,
+    tsMs: number
+  ) => number;
+  op_frame_loop_push_key: (handle: FfiPtr, codepoint: number, isBackspace: number) => number;
+  op_frame_loop_step: (
+    handle: FfiPtr,
+    frameNumber: bigint,
+    displayTimestampMs: number,
+    outTelemetry: FfiPtr
+  ) => number;
+  op_frame_loop_run_batch: (
+    handle: FfiPtr,
+    frameCount: number,
+    startTimestampMs: number,
+    frameIntervalMs: number,
+    outSummary: FfiPtr
+  ) => number;
+  op_frame_loop_hit_test: (handle: FfiPtr, x: number, y: number) => number;
+  op_frame_loop_get_layout_rects: (
+    handle: FfiPtr,
+    outRects: FfiPtr,
+    maxCount: number,
+    outActualCount: FfiPtr
+  ) => number;
+  op_frame_loop_get_text: (
+    handle: FfiPtr,
+    outBuf: FfiPtr,
+    outCap: bigint,
+    outLen: FfiPtr
+  ) => number;
+}
+
+let frameLoopSymbols: NativeFrameLoopSymbols | null = null;
+let frameLoopLoadAttempted = false;
+
+function ensureNativeFrameLoopLoaded(): NativeFrameLoopSymbols | null {
+  if (frameLoopSymbols) return frameLoopSymbols;
+  if (frameLoopLoadAttempted) return null;
+  frameLoopLoadAttempted = true;
+
+  if (!ensureBunModules() || !bunFfiModule || !nodeFsModule) return null;
+  const libPath = getNativeCompositorLibraryPath() ?? resolveCandidateLibraryPaths().find((p) => nodeFsModule!.existsSync(p));
+  if (!libPath) return null;
+
+  const { dlopen, FFIType } = bunFfiModule;
+  try {
+    const lib = dlopen(libPath, {
+      op_frame_loop_create: {
+        args: [FFIType.ptr, FFIType.f32, FFIType.f32],
+        returns: FFIType.ptr,
+      },
+      op_frame_loop_destroy: {
+        args: [FFIType.ptr],
+        returns: FFIType.void,
+      },
+      op_frame_loop_set_layout_nodes: {
+        args: [FFIType.ptr, FFIType.ptr, FFIType.u32],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_set_scroll_bounds: {
+        args: [FFIType.ptr, FFIType.f64, FFIType.f64],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_set_sheet_detent: {
+        args: [FFIType.ptr, FFIType.f64],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_set_keyboard_visible: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.f64],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_push_touch: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.f32, FFIType.f32, FFIType.f64],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_push_key: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.u32],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_step: {
+        args: [FFIType.ptr, FFIType.u64, FFIType.f64, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_run_batch: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.f64, FFIType.f64, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_hit_test: {
+        args: [FFIType.ptr, FFIType.f32, FFIType.f32],
+        returns: FFIType.u32,
+      },
+      op_frame_loop_get_layout_rects: {
+        args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      op_frame_loop_get_text: {
+        args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+    });
+    frameLoopSymbols = lib.symbols as unknown as NativeFrameLoopSymbols;
+    return frameLoopSymbols;
+  } catch {
+    frameLoopSymbols = null;
+    return null;
+  }
+}
+
+export function isNativeFrameLoopAvailable(): boolean {
+  return ensureNativeFrameLoopLoaded() !== null;
+}
+
+/**
+ * Typed FFI wrapper for `native/compositor/op_frame_loop.h` (C++20 Zero-TS single frame loop).
+ * Runs input drain, gestures, keyboard/caret, scroll/spring physics, C++ flexbox layout,
+ * presentation hit-testing, and compositor presentation inside a single native C++ call.
+ */
+export class NativeFrameLoopSession {
+  private readonly syms: NativeFrameLoopSymbols;
+  private readonly ffi: BunFfiModule;
+  private readonly compositor: NativeCompositorSession | null;
+  private handle: FfiPtr | null;
+  private readonly telemetryBuf = new ArrayBuffer(96);
+  private readonly telemetryView = new DataView(this.telemetryBuf);
+  private readonly telemetryU8 = new Uint8Array(this.telemetryBuf);
+  private readonly summaryBuf = new ArrayBuffer(64);
+  private readonly summaryView = new DataView(this.summaryBuf);
+  private readonly summaryU8 = new Uint8Array(this.summaryBuf);
+
+  constructor(options: {
+    viewportWidth: number;
+    viewportHeight: number;
+    compositor?: NativeCompositorSession | null;
+  }) {
+    const syms = ensureNativeFrameLoopLoaded();
+    if (!syms || !bunFfiModule) {
+      throw new Error(
+        'Native C++20 frame loop symbols (op_frame_loop_*) unavailable. Run `bun run build:compositor`.'
+      );
+    }
+    this.syms = syms;
+    this.ffi = bunFfiModule;
+    this.compositor = options.compositor ?? null;
+    const compPtr = this.compositor ? this.compositor.getNativeHandle() : null;
+    if (this.compositor && compPtr === null) {
+      throw new Error('Cannot attach NativeFrameLoopSession to a destroyed NativeCompositorSession');
+    }
+    const h = this.syms.op_frame_loop_create(
+      compPtr,
+      options.viewportWidth,
+      options.viewportHeight
+    );
+    if (!h) {
+      throw new Error('op_frame_loop_create failed');
+    }
+    this.handle = h;
+  }
+
+  private requireHandle(): FfiPtr {
+    if (!this.handle) throw new Error('NativeFrameLoopSession has been destroyed');
+    if (this.compositor && this.compositor.getNativeHandle() === null) {
+      throw new Error(
+        'Attached NativeCompositorSession was destroyed before NativeFrameLoopSession; destroy frame loop first'
+      );
+    }
+    return this.handle;
+  }
+
+  setLayoutNodes(nodes: readonly NativeFlexNodeInput[]): void {
+    const h = this.requireHandle();
+    const buf = new ArrayBuffer(Math.max(1, nodes.length) * 40);
+    const dv = new DataView(buf);
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i]!;
+      const off = i * 40;
+      dv.setUint32(off + 0, n.nodeId >>> 0, true);
+      dv.setUint32(off + 4, n.parentId >>> 0, true);
+      dv.setUint32(off + 8, (n.flags ?? 0) >>> 0, true);
+      dv.setUint32(off + 12, 0, true);
+      dv.setFloat32(off + 16, n.width ?? 0, true);
+      dv.setFloat32(off + 20, n.height ?? 0, true);
+      dv.setFloat32(off + 24, n.flexGrow ?? 0, true);
+      dv.setFloat32(off + 28, n.padding ?? 0, true);
+      dv.setFloat32(off + 32, n.gap ?? 0, true);
+      dv.setFloat32(off + 36, n.cornerRadius ?? 0, true);
+    }
+    const u8 = new Uint8Array(buf);
+    const rc = this.syms.op_frame_loop_set_layout_nodes(
+      h,
+      nodes.length > 0 ? this.ffi.ptr(u8) : null,
+      nodes.length
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_set_layout_nodes failed with ${statusName(rc)}`);
+    }
+  }
+
+  setScrollBounds(contentHeight: number, viewportHeight: number): void {
+    const rc = this.syms.op_frame_loop_set_scroll_bounds(
+      this.requireHandle(),
+      contentHeight,
+      viewportHeight
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_set_scroll_bounds failed with ${statusName(rc)}`);
+    }
+  }
+
+  setSheetDetent(targetY: number): void {
+    const rc = this.syms.op_frame_loop_set_sheet_detent(this.requireHandle(), targetY);
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_set_sheet_detent failed with ${statusName(rc)}`);
+    }
+  }
+
+  setKeyboardVisible(visible: boolean, targetHeight = 291): void {
+    const rc = this.syms.op_frame_loop_set_keyboard_visible(
+      this.requireHandle(),
+      visible ? 1 : 0,
+      targetHeight
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_set_keyboard_visible failed with ${statusName(rc)}`);
+    }
+  }
+
+  pushTouch(phase: number, x: number, y: number, timestampMs: number): void {
+    const rc = this.syms.op_frame_loop_push_touch(this.requireHandle(), phase >>> 0, x, y, timestampMs);
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_push_touch failed with ${statusName(rc)}`);
+    }
+  }
+
+  pushKey(codepoint: number, isBackspace = false): void {
+    const rc = this.syms.op_frame_loop_push_key(
+      this.requireHandle(),
+      codepoint >>> 0,
+      isBackspace ? 1 : 0
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_push_key failed with ${statusName(rc)}`);
+    }
+  }
+
+  step(frameNumber: number, displayTimestampMs: number): NativeFrameTelemetry {
+    const rc = this.syms.op_frame_loop_step(
+      this.requireHandle(),
+      BigInt(Math.max(0, Math.trunc(frameNumber))),
+      displayTimestampMs,
+      this.ffi.ptr(this.telemetryU8)
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_step failed with ${statusName(rc)}`);
+    }
+    const dv = this.telemetryView;
+    return {
+      structSize: dv.getUint32(0, true),
+      tsBoundaryCalls: dv.getUint32(4, true),
+      frameNumber: Number(dv.getBigUint64(8, true)),
+      displayTimestampMs: dv.getFloat64(16, true),
+      frameDurationUs: dv.getFloat64(24, true),
+      scrollOffsetY: dv.getFloat64(32, true),
+      scrollVelocityY: dv.getFloat64(40, true),
+      sheetDetentY: dv.getFloat64(48, true),
+      keyboardHeight: dv.getFloat64(56, true),
+      activeSprings: dv.getUint32(64, true),
+      gestureState: dv.getUint32(68, true),
+      caretVisible: dv.getUint32(72, true) !== 0,
+      caretPos: dv.getUint32(76, true),
+      hitNodeId: dv.getUint32(80, true),
+      layoutNodeCount: dv.getUint32(84, true),
+      presented: dv.getUint32(88, true) !== 0,
+      edgeBackTriggered: dv.getUint32(92, true) !== 0,
+    };
+  }
+
+  runBatch(
+    frameCount: number,
+    startTimestampMs = 0,
+    frameIntervalMs = 1000 / 120
+  ): NativeFrameBatchSummary {
+    const rc = this.syms.op_frame_loop_run_batch(
+      this.requireHandle(),
+      frameCount >>> 0,
+      startTimestampMs,
+      frameIntervalMs,
+      this.ffi.ptr(this.summaryU8)
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_run_batch failed with ${statusName(rc)}`);
+    }
+    const dv = this.summaryView;
+    return {
+      structSize: dv.getUint32(0, true),
+      framesExecuted: dv.getUint32(4, true),
+      framesUnderBudget: dv.getUint32(8, true),
+      tsBoundaryCallsTotal: dv.getUint32(12, true),
+      avgFrameUs: dv.getFloat64(16, true),
+      maxFrameUs: dv.getFloat64(24, true),
+      p99FrameUs: dv.getFloat64(32, true),
+      finalScrollOffsetY: dv.getFloat64(40, true),
+      finalSheetDetentY: dv.getFloat64(48, true),
+      finalKeyboardHeight: dv.getFloat64(56, true),
+    };
+  }
+
+  hitTest(x: number, y: number): number {
+    return this.syms.op_frame_loop_hit_test(this.requireHandle(), x, y) >>> 0;
+  }
+
+  getLayoutRects(maxCount = 256): NativeLayoutRect[] {
+    const safeMax = Math.trunc(maxCount);
+    if (safeMax <= 0) return [];
+    const buf = new ArrayBuffer(safeMax * 24);
+    const u8 = new Uint8Array(buf);
+    const actualArr = new Uint32Array(1);
+    const rc = this.syms.op_frame_loop_get_layout_rects(
+      this.requireHandle(),
+      this.ffi.ptr(u8),
+      safeMax >>> 0,
+      this.ffi.ptr(actualArr)
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_get_layout_rects failed with ${statusName(rc)}`);
+    }
+    const count = Math.min(safeMax, actualArr[0] ?? 0);
+    const dv = new DataView(buf);
+    const out: NativeLayoutRect[] = [];
+    for (let i = 0; i < count; i++) {
+      const off = i * 24;
+      out.push({
+        nodeId: dv.getUint32(off + 0, true),
+        x: dv.getFloat32(off + 8, true),
+        y: dv.getFloat32(off + 12, true),
+        width: dv.getFloat32(off + 16, true),
+        height: dv.getFloat32(off + 20, true),
+      });
+    }
+    return out;
+  }
+
+  getText(maxBytes = 4096): string {
+    const safeCap = Math.trunc(maxBytes);
+    if (safeCap <= 1) return '';
+    const buf = new Uint8Array(safeCap);
+    const lenArr = new BigUint64Array(1);
+    const rc = this.syms.op_frame_loop_get_text(
+      this.requireHandle(),
+      this.ffi.ptr(buf),
+      BigInt(safeCap),
+      this.ffi.ptr(lenArr)
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_frame_loop_get_text failed with ${statusName(rc)}`);
+    }
+    const n = Math.min(safeCap - 1, Number(lenArr[0] ?? 0n));
+    return new TextDecoder().decode(buf.subarray(0, n));
+  }
+
+  destroy(): void {
+    if (this.handle !== null) {
+      this.syms.op_frame_loop_destroy(this.handle);
+      this.handle = null;
     }
   }
 }

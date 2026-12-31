@@ -148,15 +148,24 @@ export {
   OP_COMP_FLAG,
   OP_COMP_DEFAULT_CACHE_BUDGET_BYTES,
   OP_COMP_STATS_BYTE_LENGTH,
+  OP_TOUCH_PHASE,
+  OP_GESTURE_STATE,
+  OP_FLEX_FLAG,
   isNativeCompositorAvailable,
+  isNativeFrameLoopAvailable,
   getNativeCompositorLibraryPath,
   NativeCompositorSession,
+  NativeFrameLoopSession,
 } from './compositor-ffi.ts';
 export type {
   OpCompBackendHint,
   NativeCompositorBackendName,
   NativeCompositorStats,
   NativeCompositorCreateOptions,
+  NativeFlexNodeInput,
+  NativeLayoutRect,
+  NativeFrameTelemetry,
+  NativeFrameBatchSummary,
 } from './compositor-ffi.ts';
 export {
   createSkiaTextMeasurer,
@@ -311,6 +320,7 @@ export {
   buildHomeIndicator,
   buildDeviceStatusBar,
   buildDeviceChromeOverlay,
+  buildIOSLaunchScreen,
   IOS_TAB_BAR_HEIGHT,
   ELEMENTS_HEADER_BAR_HEIGHT_PT,
   ELEMENTS_HEADER_LANDSCAPE_BAR_HEIGHT_PT,
@@ -324,6 +334,8 @@ export {
 } from './ios-chrome.ts';
 export type {
   IOSStatusBarOptions,
+  LiveActivityIslandMode,
+  LiveActivityIslandSpec,
   DeviceChromeOptions,
   NavigationHeaderKind,
   NavigationHeaderPresentation,
@@ -336,6 +348,8 @@ export type {
   IOSAlertButtonSpec,
   IOSAlertDialogOptions,
 } from './ios-chrome.ts';
+export { makeInfoPlist, parseLaunchScreenFromInfoPlist } from './info-plist.ts';
+export type { LaunchScreenSpec } from './info-plist.ts';
 
 export {
   OverlayStack,
@@ -529,6 +543,49 @@ export {
   probeSwiftWasm64Support,
   aggregateSwiftMissingApis,
 } from './xcode-workspace.ts';
+export {
+  parsePodfile,
+  parsePodfileLock,
+  parsePodspec,
+  resolveCocoaPodsProject,
+} from './cocoapods-resolver.ts';
+export type {
+  ParsedPodfile,
+  ParsedPodfileLock,
+  ParsedPodspec,
+  ResolvedCocoaPod,
+  ResolvedCocoaPodsProject,
+} from './cocoapods-resolver.ts';
+export {
+  InterfaceBuilderCompileError,
+  parseInterfaceBuilderXml,
+  compileInterfaceBuilderToSwift,
+  compileInterfaceBuilderFile,
+} from './ib-compiler.ts';
+export type {
+  IbViewNode,
+  IbViewController,
+  ParsedInterfaceBuilderDoc,
+} from './ib-compiler.ts';
+export { WasmPointerMarshaller, WASM64_MAX_HOST_PTR } from './swiftwasm-runtime.ts';
+export {
+  OBJC_DEAD_STRIP_PRESERVE_SYMBOLS,
+  resolveSwiftWasmTarget,
+  buildUnifiedNativeObjCPlan,
+} from './swiftwasm-builder.ts';
+export {
+  ShaderRefusalError,
+  compileMslToWgsl,
+  compileMetallibAirToWgsl,
+  runSpirvCrossMslBenchmark,
+} from './shader-compiler.ts';
+export {
+  decodeAArch64Instruction,
+  parseArm64MachO,
+  liftArm64BinaryToWasm,
+  liftXcframeworkArm64ToWasm,
+  generateSwiftInterfaceStandIn,
+} from './arm64-wasm-lifter.ts';
 export type {
   ParsedXcworkspace,
   ParsedXcodeScheme,
@@ -680,6 +737,13 @@ export {
   ensureCjkFontsLoaded,
   clearLoadedCjkFonts,
   discoverProjectFonts,
+  unregisterSkiaFont,
+  registerScopedSkiaFont,
+  getScopedSkiaFonts,
+  releaseScopedSkiaFonts,
+  onCustomFontRegistryChange,
+  EXTENDED_SYSTEM_FONT_ALIASES,
+  resolveExtendedSystemFontAlias,
 } from './font-registry.ts';
 export type {
   SkiaFontProviderTarget,
@@ -690,6 +754,7 @@ export type {
   LoadedDefaultFont,
   LoadDefaultFontsResult,
   CrossPlatformFontCalibration,
+  ExtendedSystemFontAlias,
   CjkScriptId,
   CjkFontSpec,
   CjkScriptDetection,

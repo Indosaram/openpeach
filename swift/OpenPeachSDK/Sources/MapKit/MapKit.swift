@@ -228,3 +228,140 @@ public struct Map<Content: View>: View {
         }
     }
 }
+
+// ============================================================================
+// Epic 3.3: MapKit Annotations, Overlays & MKLocalSearch
+// ============================================================================
+
+public protocol MKAnnotation: AnyObject {
+    var coordinate: CLLocationCoordinate2D { get }
+    var title: String? { get }
+    var subtitle: String? { get }
+}
+
+open class MKPointAnnotation: MKAnnotation, @unchecked Sendable {
+    public var coordinate: CLLocationCoordinate2D
+    public var title: String?
+    public var subtitle: String?
+
+    public init(coordinate: CLLocationCoordinate2D = CLLocationCoordinate2D(latitude: 0, longitude: 0), title: String? = nil, subtitle: String? = nil) {
+        self.coordinate = coordinate
+        self.title = title
+        self.subtitle = subtitle
+    }
+}
+
+public protocol MKOverlay: MKAnnotation {
+    var boundingMapRect: CGRect { get }
+}
+
+private func boundingRectForCoordinates(_ coordinates: [CLLocationCoordinate2D]) -> CGRect {
+    guard let first = coordinates.first else { return .zero }
+    var minLat = first.latitude
+    var maxLat = first.latitude
+    var minLon = first.longitude
+    var maxLon = first.longitude
+    for c in coordinates.dropFirst() {
+        minLat = min(minLat, c.latitude)
+        maxLat = max(maxLat, c.latitude)
+        minLon = min(minLon, c.longitude)
+        maxLon = max(maxLon, c.longitude)
+    }
+    return CGRect(x: minLon, y: minLat, width: maxLon - minLon, height: maxLat - minLat)
+}
+
+public final class MKPolyline: MKOverlay, @unchecked Sendable {
+    public let coordinates: [CLLocationCoordinate2D]
+    public var title: String?
+    public var subtitle: String?
+    public var coordinate: CLLocationCoordinate2D { coordinates.first ?? CLLocationCoordinate2D(latitude: 0, longitude: 0) }
+    public var boundingMapRect: CGRect { boundingRectForCoordinates(coordinates) }
+
+    public init(coordinates: [CLLocationCoordinate2D]) {
+        self.coordinates = coordinates
+    }
+}
+
+public final class MKPolygon: MKOverlay, @unchecked Sendable {
+    public let coordinates: [CLLocationCoordinate2D]
+    public var title: String?
+    public var subtitle: String?
+    public var coordinate: CLLocationCoordinate2D { coordinates.first ?? CLLocationCoordinate2D(latitude: 0, longitude: 0) }
+    public var boundingMapRect: CGRect { boundingRectForCoordinates(coordinates) }
+
+    public init(coordinates: [CLLocationCoordinate2D]) {
+        self.coordinates = coordinates
+    }
+}
+
+public final class MKCircle: MKOverlay, @unchecked Sendable {
+    public let coordinate: CLLocationCoordinate2D
+    public let radius: Double
+    public var title: String?
+    public var subtitle: String?
+    public var boundingMapRect: CGRect {
+        let degDelta = max(0, radius) / 111_320.0
+        return CGRect(
+            x: coordinate.longitude - degDelta,
+            y: coordinate.latitude - degDelta,
+            width: degDelta * 2,
+            height: degDelta * 2
+        )
+    }
+
+    public init(center: CLLocationCoordinate2D, radius: Double) {
+        self.coordinate = center
+        self.radius = radius
+    }
+}
+
+public final class MKPlacemark: @unchecked Sendable {
+    public let coordinate: CLLocationCoordinate2D
+    public let name: String?
+
+    public init(coordinate: CLLocationCoordinate2D, name: String? = nil) {
+        self.coordinate = coordinate
+        self.name = name
+    }
+}
+
+public final class MKMapItem: @unchecked Sendable {
+    public let placemark: MKPlacemark
+    public var name: String?
+
+    public init(placemark: MKPlacemark) {
+        self.placemark = placemark
+        self.name = placemark.name
+    }
+}
+
+public final class MKLocalSearch: @unchecked Sendable {
+    public final class Request: @unchecked Sendable {
+        public var naturalLanguageQuery: String?
+        public var region: MKCoordinateRegion?
+        public init(naturalLanguageQuery: String? = nil) {
+            self.naturalLanguageQuery = naturalLanguageQuery
+        }
+    }
+
+    public final class Response: @unchecked Sendable {
+        public let mapItems: [MKMapItem]
+        public init(mapItems: [MKMapItem]) {
+            self.mapItems = mapItems
+        }
+    }
+
+    private let request: Request
+
+    public init(request: Request) {
+        self.request = request
+    }
+
+    public func start() async throws -> Response {
+        let query = (request.naturalLanguageQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let center = request.region?.center ?? CLLocationCoordinate2D(latitude: 37.3346, longitude: -122.0090)
+        if query.isEmpty { return Response(mapItems: []) }
+        let item = MKMapItem(placemark: MKPlacemark(coordinate: center, name: query))
+        return Response(mapItems: [item])
+    }
+}

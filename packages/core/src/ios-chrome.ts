@@ -28,6 +28,7 @@ import {
   getThemeTokens,
   type ColorScheme,
 } from './theme-tokens.ts';
+import type { LaunchScreenSpec } from './info-plist.ts';
 
 /**
  * Built-in SF Symbols vector SVG path registry for crisp Skia rasterization.
@@ -1511,6 +1512,22 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
 // Multi-Device Chrome Builders (iPhone 17 Pro, iPad Pro 11", Android Pixel 9)
 // ============================================================================
 
+export type LiveActivityIslandMode = 'minimal' | 'compact' | 'expanded';
+
+export interface LiveActivityIslandSpec {
+  id: string;
+  mode: LiveActivityIslandMode;
+  title: string;
+  subtitle?: string;
+  /** SF Symbol name or short glyph for the leading slot / minimal circular badge. */
+  leadingIcon?: string;
+  leadingText?: string;
+  trailingText?: string;
+  accentColor?: string;
+  /** Optional 0..1 progress value rendered in expanded mode. */
+  progress?: number;
+}
+
 export interface DeviceChromeOptions {
   device?: DevicePresetId | DevicePreset;
   width?: number;
@@ -1525,6 +1542,8 @@ export interface DeviceChromeOptions {
   wifiBars?: number;
   includeCutout?: boolean;
   includeHomeIndicator?: boolean;
+  /** Optional active Live Activity rendered inside / beside the Dynamic Island. */
+  liveActivity?: LiveActivityIslandSpec | null;
   zIndex?: number;
 }
 
@@ -1533,29 +1552,444 @@ const ANDROID_SIGNAL_TRIANGLE_PATH = 'M 0 12 L 12 0 L 12 12 Z';
 /**
  * Builds the iPhone 17 Pro Dynamic Island from the preset's measured cutout rect, keeping its
  * offset from the screen centre when the viewport width differs from the preset width.
+ * When `liveActivity` is active, renders iOS 27.2 Minimal, Compact, or Expanded island views.
  */
 export function buildDynamicIsland(options: {
   width?: number;
   zIndex?: number;
+  liveActivity?: LiveActivityIslandSpec | null;
 } = {}): SceneNodeInput {
   const viewportWidth = options.width ?? IPHONE_PRESET.width;
   const cutout = IPHONE_PRESET.cutout;
-  const left = cutout.left + (viewportWidth - IPHONE_PRESET.width) / 2;
+  const centerShift = (viewportWidth - IPHONE_PRESET.width) / 2;
+  const baseLeft = cutout.left + centerShift;
   const zIndex = options.zIndex ?? 950;
+  const activity = options.liveActivity ?? null;
+
+  if (!activity) {
+    return {
+      type: 'View',
+      testID: 'device-dynamic-island',
+      style: {
+        position: 'absolute',
+        left: baseLeft,
+        top: cutout.top,
+        width: cutout.width,
+        height: cutout.height,
+        borderRadius: cutout.borderRadius,
+        backgroundColor: '#000000',
+        zIndex,
+      },
+    };
+  }
+
+  const accent = activity.accentColor ?? '#FF9473';
+  const iconPath = resolveSFSymbolPath(activity.leadingIcon) ?? SF_SYMBOLS['bell.fill'];
+
+  if (activity.mode === 'minimal') {
+    const badgeSize = cutout.height;
+    const gap = 8;
+    const totalWidth = cutout.width + gap + badgeSize;
+    const groupLeft = Math.round(((viewportWidth - totalWidth) / 2) * 100) / 100;
+    return {
+      type: 'View',
+      testID: 'device-dynamic-island',
+      accessibilityLabel: `Live Activity minimal: ${activity.title}`,
+      style: {
+        position: 'absolute',
+        left: groupLeft,
+        top: cutout.top,
+        width: totalWidth,
+        height: cutout.height,
+        backgroundColor: 'transparent',
+        zIndex,
+      },
+      children: [
+        {
+          type: 'View',
+          testID: 'dynamic-island-main-pill',
+          style: {
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            width: cutout.width,
+            height: cutout.height,
+            borderRadius: cutout.borderRadius,
+            cornerCurve: 'continuous',
+            backgroundColor: '#000000',
+          },
+        },
+        {
+          type: 'View',
+          testID: 'dynamic-island-minimal-badge',
+          accessibilityLabel: activity.title,
+          style: {
+            position: 'absolute',
+            left: cutout.width + gap,
+            top: 0,
+            width: badgeSize,
+            height: badgeSize,
+            borderRadius: badgeSize / 2,
+            backgroundColor: '#000000',
+            alignItems: 'center',
+            justifyContent: 'center',
+          },
+          children: [
+            {
+              type: 'View',
+              testID: 'dynamic-island-minimal-icon',
+              svgPath: iconPath,
+              style: {
+                position: 'absolute',
+                left: (badgeSize - 16) / 2,
+                top: (badgeSize - 16) / 2,
+                width: 16,
+                height: 16,
+                color: accent,
+              },
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (activity.mode === 'compact') {
+    const compactWidth = Math.min(viewportWidth - 36, 224);
+    const compactLeft = Math.round(((viewportWidth - compactWidth) / 2) * 100) / 100;
+    const trailing = activity.trailingText ?? activity.subtitle ?? '';
+    return {
+      type: 'View',
+      testID: 'device-dynamic-island',
+      accessibilityLabel: `Live Activity compact: ${activity.title}`,
+      style: {
+        position: 'absolute',
+        left: compactLeft,
+        top: cutout.top,
+        width: compactWidth,
+        height: cutout.height,
+        borderRadius: cutout.borderRadius,
+        cornerCurve: 'continuous',
+        backgroundColor: '#000000',
+        zIndex,
+      },
+      children: [
+        {
+          type: 'View',
+          testID: 'dynamic-island-compact-leading',
+          svgPath: iconPath,
+          style: {
+            position: 'absolute',
+            left: 12,
+            top: (cutout.height - 16) / 2,
+            width: 16,
+            height: 16,
+            color: accent,
+          },
+        },
+        ...(activity.leadingText
+          ? [
+              {
+                type: 'Text' as const,
+                testID: 'dynamic-island-compact-leading-text',
+                text: activity.leadingText,
+                style: {
+                  position: 'absolute' as const,
+                  left: 34,
+                  top: (cutout.height - 15) / 2,
+                  width: 64,
+                  height: 15,
+                  fontFamily: 'SF Pro Text',
+                  fontSize: 12,
+                  fontWeight: '600' as const,
+                  color: '#FFFFFF',
+                },
+              },
+            ]
+          : []),
+        ...(trailing
+          ? [
+              {
+                type: 'Text' as const,
+                testID: 'dynamic-island-compact-trailing',
+                text: trailing,
+                style: {
+                  position: 'absolute' as const,
+                  left: compactWidth - 76,
+                  top: (cutout.height - 15) / 2,
+                  width: 64,
+                  height: 15,
+                  fontFamily: 'SF Pro Text',
+                  fontSize: 12,
+                  fontWeight: '600' as const,
+                  color: accent,
+                  textAlign: 'right' as const,
+                },
+              },
+            ]
+          : []),
+      ],
+    };
+  }
+
+  // Expanded Dynamic Island presentation
+  const expandedWidth = Math.min(viewportWidth - 24, 370);
+  const expandedHeight = activity.progress !== undefined ? 160 : 136;
+  const expandedLeft = Math.round(((viewportWidth - expandedWidth) / 2) * 100) / 100;
+  const progressClamped =
+    activity.progress !== undefined ? Math.max(0, Math.min(1, activity.progress)) : undefined;
+
+  const expandedChildren: SceneNodeInput[] = [
+    {
+      type: 'View',
+      testID: 'dynamic-island-expanded-badge',
+      style: {
+        position: 'absolute',
+        left: 20,
+        top: 24,
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        backgroundColor: 'rgba(255,255,255,0.12)',
+      },
+      children: [
+        {
+          type: 'View',
+          testID: 'dynamic-island-expanded-icon',
+          svgPath: iconPath,
+          style: {
+            position: 'absolute',
+            left: 12,
+            top: 12,
+            width: 20,
+            height: 20,
+            color: accent,
+          },
+        },
+      ],
+    },
+    {
+      type: 'Text',
+      testID: 'dynamic-island-expanded-title',
+      text: activity.title,
+      style: {
+        position: 'absolute',
+        left: 76,
+        top: 26,
+        width: expandedWidth - 176,
+        height: 22,
+        fontFamily: 'SF Pro Display',
+        fontSize: 16,
+        fontWeight: '600',
+        color: '#FFFFFF',
+      },
+    },
+  ];
+
+  if (activity.subtitle) {
+    expandedChildren.push({
+      type: 'Text',
+      testID: 'dynamic-island-expanded-subtitle',
+      text: activity.subtitle,
+      style: {
+        position: 'absolute',
+        left: 76,
+        top: 49,
+        width: expandedWidth - 176,
+        height: 18,
+        fontFamily: 'SF Pro Text',
+        fontSize: 13,
+        fontWeight: '400',
+        color: 'rgba(255,255,255,0.72)',
+      },
+    });
+  }
+
+  if (activity.trailingText) {
+    expandedChildren.push({
+      type: 'Text',
+      testID: 'dynamic-island-expanded-trailing',
+      text: activity.trailingText,
+      style: {
+        position: 'absolute',
+        left: expandedWidth - 96,
+        top: 32,
+        width: 76,
+        height: 22,
+        fontFamily: 'SF Pro Display',
+        fontSize: 16,
+        fontWeight: '600',
+        color: accent,
+        textAlign: 'right',
+      },
+    });
+  }
+
+  if (progressClamped !== undefined) {
+    const barWidth = expandedWidth - 40;
+    expandedChildren.push({
+      type: 'View',
+      testID: 'dynamic-island-expanded-progress-track',
+      style: {
+        position: 'absolute',
+        left: 20,
+        top: expandedHeight - 30,
+        width: barWidth,
+        height: 6,
+        borderRadius: 3,
+        backgroundColor: 'rgba(255,255,255,0.16)',
+      },
+      children: [
+        {
+          type: 'View',
+          testID: 'dynamic-island-expanded-progress-fill',
+          style: {
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            width: Math.round(barWidth * progressClamped),
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: accent,
+          },
+        },
+      ],
+    });
+  }
 
   return {
     type: 'View',
     testID: 'device-dynamic-island',
+    accessibilityLabel: `Live Activity expanded: ${activity.title}`,
     style: {
       position: 'absolute',
-      left,
+      left: expandedLeft,
       top: cutout.top,
-      width: cutout.width,
-      height: cutout.height,
-      borderRadius: cutout.borderRadius,
+      width: expandedWidth,
+      height: expandedHeight,
+      borderRadius: 42,
+      cornerCurve: 'continuous',
       backgroundColor: '#000000',
+      shadowColor: 'rgba(0, 0, 0, 0.44)',
+      shadowRadius: 24,
+      shadowOffsetX: 0,
+      shadowOffsetY: 10,
       zIndex,
     },
+    children: expandedChildren,
+  };
+}
+
+/**
+ * Builds an app's native iOS Launch Screen from `Info.plist` (`UILaunchScreen` /
+ * `UILaunchStoryboardName`) for cold-start display before the first app frame commits.
+ */
+export function buildIOSLaunchScreen(options: {
+  spec: LaunchScreenSpec;
+  device?: DevicePresetId | DevicePreset;
+  width?: number;
+  height?: number;
+  colorScheme?: ColorScheme;
+  resolvedBackgroundColor?: string;
+  resolvedImageSrc?: string;
+  zIndex?: number;
+}): SceneNodeInput {
+  const preset = resolveDevicePreset(options.device);
+  const width = options.width ?? preset.width;
+  const height = options.height ?? preset.height;
+  const scheme = options.colorScheme ?? 'light';
+  const tokens = getThemeTokens(scheme);
+  const bg =
+    options.resolvedBackgroundColor ??
+    (options.spec.backgroundColorName && /^#|^rgb/i.test(options.spec.backgroundColorName)
+      ? options.spec.backgroundColorName
+      : tokens.systemBackground);
+  const zIndex = options.zIndex ?? 900;
+  const safeTop = options.spec.imageRespectsSafeAreaInsets ? preset.safeArea.top : 0;
+  const safeBottom = options.spec.imageRespectsSafeAreaInsets ? preset.safeArea.bottom : 0;
+  const children: SceneNodeInput[] = [];
+
+  if (options.spec.showNavigationBar) {
+    children.push({
+      type: 'View',
+      testID: 'ios-launch-navbar',
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width,
+        height: preset.safeArea.top + 44,
+        backgroundColor: tokens.secondarySystemBackground,
+      },
+    });
+  }
+
+  if (options.resolvedImageSrc) {
+    const imgSize = Math.min(width * 0.42, 160);
+    const contentTop = safeTop;
+    const contentHeight = Math.max(1, height - safeTop - safeBottom);
+    children.push({
+      type: 'Image',
+      testID: 'ios-launch-image',
+      src: options.resolvedImageSrc,
+      style: {
+        position: 'absolute',
+        left: Math.round((width - imgSize) / 2),
+        top: Math.round(contentTop + (contentHeight - imgSize) / 2),
+        width: imgSize,
+        height: imgSize,
+        resizeMode: 'contain',
+      },
+    });
+  } else if (options.spec.appName || options.spec.imageName) {
+    children.push({
+      type: 'Text',
+      testID: 'ios-launch-title',
+      text: options.spec.appName ?? options.spec.imageName ?? '',
+      style: {
+        position: 'absolute',
+        left: 24,
+        top: Math.round((height - 32) / 2),
+        width: width - 48,
+        height: 32,
+        fontFamily: 'SF Pro Display',
+        fontSize: 24,
+        fontWeight: '600',
+        color: tokens.label,
+        textAlign: 'center',
+      },
+    });
+  }
+
+  if (options.spec.showTabBar) {
+    children.push({
+      type: 'View',
+      testID: 'ios-launch-tabbar',
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: height - (preset.safeArea.bottom + 49),
+        width,
+        height: preset.safeArea.bottom + 49,
+        backgroundColor: tokens.secondarySystemBackground,
+      },
+    });
+  }
+
+  return {
+    type: 'View',
+    testID: 'ios-launch-screen',
+    accessibilityLabel: `Launch Screen${options.spec.appName ? `: ${options.spec.appName}` : ''}`,
+    style: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width,
+      height,
+      backgroundColor: bg,
+      zIndex,
+    },
+    children,
   };
 }
 
@@ -1990,7 +2424,13 @@ export function buildDeviceChromeOverlay(options: DeviceChromeOptions = {}): Sce
   const nodes: SceneNodeInput[] = [statusBar];
 
   if (includeCutout && preset.cutout.kind === 'dynamic-island') {
-    nodes.push(buildDynamicIsland({ width, zIndex: zIndex + 10 }));
+    nodes.push(
+      buildDynamicIsland({
+        width,
+        zIndex: zIndex + 10,
+        liveActivity: options.liveActivity,
+      })
+    );
   }
 
   if (includeHomeIndicator && preset.homeIndicator.kind !== 'none') {

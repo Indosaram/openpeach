@@ -1,0 +1,25 @@
+name: OpenPeachIOSHost
+options:
+  bundleIdPrefix: dev.openpeach
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  OpenPeachIOSHost:
+    type: application
+    platform: iOS
+    sources:
+      - path: OpenPeachIOSHost.swift
+      - path: ../../compositor/op_frame_loop.cpp
+    settings:
+      base:
+        INFOPLIST_FILE: Info.plist
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - "$(inherited)"
+          - "OP_FRAME_LOOP_STANDALONE=1"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/../../compositor"
+        OTHER_LDFLAGS:
+          - "-framework Metal"
+          - "-framework MetalKit"
+          - "-framework QuartzCore"

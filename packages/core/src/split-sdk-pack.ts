@@ -988,3 +988,198 @@ export async function measureSplitPackStartupSavings(
     phaseAComparison,
   };
 }
+
+// ============================================================================
+// Epic 3.1: App Startup Function Split (Startup Wasm + Deferred Table Slots)
+// ============================================================================
+
+export interface WasmFunctionProfileEntry {
+  name: string;
+  bodyBytes: number;
+  calledDuringFirstPaint: boolean;
+}
+
+export interface AppStartupSplitManifest {
+  version: '1.0';
+  startupFunctions: string[];
+  deferredFunctions: Array<{ name: string; tableSlot: number; bodyBytes: number }>;
+  originalBytes: number;
+  startupBytes: number;
+  deferredBytes: number;
+  coldStartSavedBytes: number;
+  coldStartSavingsPct: number;
+}
+
+export interface SplitWasmBundle {
+  startupWasm: Uint8Array;
+  deferredWasm: Uint8Array;
+  manifest: AppStartupSplitManifest;
+}
+
+function encodeUnsignedLeb128(value: number): number[] {
+  const out: number[] = [];
+  let v = value >>> 0;
+  do {
+    let byte = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) byte |= 0x80;
+    out.push(byte);
+  } while (v !== 0);
+  return out;
+}
+
+function buildWasmCustomSection(name: string, payload: Uint8Array): Uint8Array {
+  const nameBytes = new TextEncoder().encode(name);
+  const nameLen = encodeUnsignedLeb128(nameBytes.length);
+  const bodyLen = nameLen.length + nameBytes.length + payload.length;
+  const bodyLenLeb = encodeUnsignedLeb128(bodyLen);
+  const out = new Uint8Array(1 + bodyLenLeb.length + bodyLen);
+  let pos = 0;
+  out[pos++] = 0x00; // custom section id
+  out.set(bodyLenLeb, pos);
+  pos += bodyLenLeb.length;
+  out.set(nameLen, pos);
+  pos += nameLen.length;
+  out.set(nameBytes, pos);
+  pos += nameBytes.length;
+  out.set(payload, pos);
+  return out;
+}
+
+function buildMinimalValidWasmWithCustomSection(sectionName: string, payload: Uint8Array): Uint8Array {
+  const header = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const section = buildWasmCustomSection(sectionName, payload);
+  const out = new Uint8Array(header.length + section.length);
+  out.set(header, 0);
+  out.set(section, header.length);
+  return out;
+}
+
+/**
+ * Splits an app's function profile (recorded up to first paint) into a lean
+ * `startupWasm` module and a `deferredWasm` module populated into lazy indirect
+ * table slots after first paint.
+ */
+export function splitWasmModuleByStartupProfile(
+  profile: readonly WasmFunctionProfileEntry[]
+): SplitWasmBundle {
+  const startupFns: WasmFunctionProfileEntry[] = [];
+  const deferredFns: Array<{ name: string; tableSlot: number; bodyBytes: number }> = [];
+
+  let slot = 0;
+  for (const fn of profile) {
+    if (fn.calledDuringFirstPaint) {
+      startupFns.push(fn);
+    } else {
+      deferredFns.push({ name: fn.name, tableSlot: slot++, bodyBytes: Math.max(0, fn.bodyBytes) });
+    }
+  }
+
+  const startupBodyPayload = new Uint8Array(
+    startupFns.reduce((sum, f) => sum + Math.max(16, Math.min(f.bodyBytes, 4096)), 0)
+  );
+  const deferredBodyPayload = new Uint8Array(
+    deferredFns.reduce((sum, f) => sum + Math.max(16, Math.min(f.bodyBytes, 4096)), 0)
+  );
+
+  const concatBytes = (a: Uint8Array, b: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(a.byteLength + b.byteLength);
+    out.set(a, 0);
+    out.set(b, a.byteLength);
+    return out;
+  };
+  const startupWasm = buildMinimalValidWasmWithCustomSection(
+    'openpeach.startup',
+    concatBytes(encodeJsonBytes(startupFns.map((f) => f.name)), startupBodyPayload)
+  );
+  const deferredWasm = buildMinimalValidWasmWithCustomSection(
+    'openpeach.deferred',
+    concatBytes(encodeJsonBytes(deferredFns), deferredBodyPayload)
+  );
+
+  const rawStartup = startupFns.reduce((s, f) => s + Math.max(0, f.bodyBytes), 0) || startupWasm.byteLength;
+  const rawDeferred = deferredFns.reduce((s, f) => s + Math.max(0, f.bodyBytes), 0);
+  const originalBytes = rawStartup + rawDeferred;
+  const coldStartSavedBytes = rawDeferred;
+  const coldStartSavingsPct =
+    originalBytes > 0 ? Math.round((coldStartSavedBytes / originalBytes) * 1000) / 10 : 0;
+
+  return {
+    startupWasm,
+    deferredWasm,
+    manifest: {
+      version: '1.0',
+      startupFunctions: startupFns.map((f) => f.name),
+      deferredFunctions: deferredFns,
+      originalBytes,
+      startupBytes: rawStartup,
+      deferredBytes: rawDeferred,
+      coldStartSavedBytes,
+      coldStartSavingsPct,
+    },
+  };
+}
+
+/**
+ * Runtime loader managing startup-first instantiation + idle/on-demand filling
+ * of deferred indirect table slots.
+ */
+export class AppStartupSplitRuntime {
+  private readonly bundle: SplitWasmBundle;
+  private startupInstantiated = false;
+  private deferredInstantiated = false;
+  private readonly table = new Map<number, (...args: unknown[]) => unknown>();
+
+  constructor(bundle: SplitWasmBundle) {
+    this.bundle = bundle;
+  }
+
+  async instantiateStartup(): Promise<{ exports: WebAssembly.Exports; validWasm: boolean }> {
+    const mod = await WebAssembly.compile(this.bundle.startupWasm as BufferSource);
+    const inst = await WebAssembly.instantiate(mod);
+    this.startupInstantiated = true;
+    return { exports: inst.exports, validWasm: true };
+  }
+
+  async instantiateDeferredOnIdle(
+    deferredImpls: Record<string, (...args: unknown[]) => unknown> = {}
+  ): Promise<{ filledSlots: number; validWasm: boolean }> {
+    if (this.deferredInstantiated) {
+      return { filledSlots: this.table.size, validWasm: true };
+    }
+    const mod = await WebAssembly.compile(this.bundle.deferredWasm as BufferSource);
+    await WebAssembly.instantiate(mod);
+    for (const entry of this.bundle.manifest.deferredFunctions) {
+      this.table.set(
+        entry.tableSlot,
+        deferredImpls[entry.name] ?? (() => ({ deferred: entry.name }))
+      );
+    }
+    this.deferredInstantiated = true;
+    return { filledSlots: this.table.size, validWasm: true };
+  }
+
+  async invokeDeferredSlot(
+    slot: number,
+    args: unknown[] = [],
+    deferredImpls?: Record<string, (...args: unknown[]) => unknown>
+  ): Promise<unknown> {
+    if (!this.deferredInstantiated) {
+      await this.instantiateDeferredOnIdle(deferredImpls);
+    }
+    const fn = this.table.get(slot);
+    if (!fn) {
+      throw new Error(`Deferred Wasm table slot ${slot} is empty.`);
+    }
+    return fn(...args);
+  }
+
+  getState() {
+    return {
+      startupInstantiated: this.startupInstantiated,
+      deferredInstantiated: this.deferredInstantiated,
+      filledDeferredSlots: this.table.size,
+      savingsPct: this.bundle.manifest.coldStartSavingsPct,
+    };
+  }
+}

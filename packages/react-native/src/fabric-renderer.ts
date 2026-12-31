@@ -1553,3 +1553,84 @@ export function renderToFabricSceneTree(
     root.unmount();
   }
 }
+
+// ============================================================================
+// Upstream React Native Direct E2E (`RN$AppRegistry` -> `nativeFabricUIManager`)
+// ============================================================================
+
+export type RNAppComponentProvider = () => React.ComponentType<any>;
+
+export interface UpstreamRNAppRegistry {
+  registerComponent(appKey: string, componentProvider: RNAppComponentProvider): string;
+  registerRunnable(appKey: string, run: (appParameters: Record<string, unknown>) => void): string;
+  runApplication(
+    appKey: string,
+    appParameters?: { rootTag?: number; initialProps?: Record<string, unknown> }
+  ): FabricRoot | null;
+  unmountApplicationComponentAtRootTag(rootTag: number): void;
+  getAppKeys(): string[];
+  getMountedRoot(rootTag: number): FabricRoot | null;
+}
+
+/**
+ * Installs `globalThis.RN$AppRegistry` wired directly to `createFabricRoot` +
+ * `nativeFabricUIManager`, enabling apps loading upstream `node_modules/react-native`
+ * to register and mount surfaces end-to-end.
+ */
+export function installUpstreamRNAppRegistry(
+  defaultOptions: CreateFabricRootOptions = {}
+): UpstreamRNAppRegistry {
+  const components = new Map<string, RNAppComponentProvider>();
+  const runnables = new Map<string, (appParameters: Record<string, unknown>) => void>();
+  const mountedRoots = new Map<number, FabricRoot>();
+  let nextRootTag = 11;
+
+  const registry: UpstreamRNAppRegistry = {
+    registerComponent(appKey, componentProvider) {
+      components.set(appKey, componentProvider);
+      return appKey;
+    },
+    registerRunnable(appKey, run) {
+      runnables.set(appKey, run);
+      return appKey;
+    },
+    runApplication(appKey, appParameters = {}) {
+      const rootTag = appParameters.rootTag ?? nextRootTag++;
+      const provider = components.get(appKey);
+      if (provider) {
+        const existing = mountedRoots.get(rootTag);
+        if (existing) existing.unmount();
+        const Comp = provider();
+        const root = createFabricRoot({
+          ...defaultOptions,
+          rootTag,
+        });
+        root.render(createElement(Comp, appParameters.initialProps ?? {}));
+        mountedRoots.set(rootTag, root);
+        return root;
+      }
+      const runnable = runnables.get(appKey);
+      if (runnable) {
+        runnable({ rootTag, initialProps: appParameters.initialProps ?? {} });
+        return mountedRoots.get(rootTag) ?? null;
+      }
+      throw new Error(`RN$AppRegistry: Application "${appKey}" has not been registered.`);
+    },
+    unmountApplicationComponentAtRootTag(rootTag) {
+      const root = mountedRoots.get(rootTag);
+      if (root) {
+        root.unmount();
+        mountedRoots.delete(rootTag);
+      }
+    },
+    getAppKeys() {
+      return Array.from(new Set([...components.keys(), ...runnables.keys()])).sort();
+    },
+    getMountedRoot(rootTag) {
+      return mountedRoots.get(rootTag) ?? null;
+    },
+  };
+
+  (globalThis as Record<string, unknown>).RN$AppRegistry = registry;
+  return registry;
+}

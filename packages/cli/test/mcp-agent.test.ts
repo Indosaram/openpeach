@@ -158,11 +158,11 @@ describe('MCP stdio server end-to-end', () => {
     // notification (no response expected)
     await client.sendNewline({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
-    // 2. tools/list
+    // 2. tools/list (core openpeach_* tools + 1:1 CLI mirror tools)
     await client.sendNewline({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const listRes = await client.readLineJson();
     const toolNames = listRes.result.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toEqual([
+    expect(toolNames.slice(0, 14)).toEqual([
       'openpeach_list_targets',
       'openpeach_describe',
       'openpeach_do',
@@ -178,6 +178,10 @@ describe('MCP stdio server end-to-end', () => {
       'openpeach_test_maestro',
       'openpeach_compat',
     ]);
+    expect(toolNames).toContain('describe');
+    expect(toolNames).toContain('do');
+    expect(toolNames).toContain('screenshot');
+    expect(toolNames).toContain('config');
 
     // 3. initial describe (Count: 0)
     await client.sendNewline({

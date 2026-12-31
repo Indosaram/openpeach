@@ -100,13 +100,48 @@ import {
   installOpenPeachTestBridge,
 } from './test-bridge.ts';
 import {
+  BUILTIN_WEBGPU_PIPELINE_DESCRIPTORS,
+  LiquidGlassSpringLens,
+  RetainedLayerTexturePool,
+  WebGpuCompositor,
+  evaluateSdfContinuousRoundedRect,
+  resolveBrowserCompositorBackend,
+} from './webgpu-compositor.ts';
+import { GpuPipelinePrecompiler } from './pipeline-precompiler.ts';
+import {
+  SymbolLibraryRegistry,
+  generateSymbolReplacementSnippet,
+} from './symbol-library.ts';
+import {
+  computeDynamicTileFps,
+  mountCanvasBoard,
+} from './canvas-board.ts';
+import {
+  OPENPEACH_SIMULATOR_TAG,
+  buildEmbedIframeSrc,
+  createOpenPeachSimulatorClass,
+  defineOpenPeachSimulatorElement,
+  validateEmbedConfig,
+} from './embed-element.ts';
+import {
+  AgentDevtoolController,
+  captureCroppedNodeScreenshot,
+  createHttpAgentDevtoolTransport,
+  formatInspectedNodeContext,
+  mountAgentDevtoolPanel,
+} from './agent-devtool-panel.ts';
+import {
   AgentCursorController,
   CUPERTINO_SYMBOLS,
   CanvasBoardController,
   MATERIAL_SYMBOLS,
   ThreeDStageController,
+  TouchIndicatorController,
+  applyThreeDStageModePatch,
+  applyThreeDStageToElement,
   renderAgentCursorSvg,
   renderCanvasBoardSvg,
+  renderTouchIndicatorsSvg,
 } from './canvas-controller.ts';
 import {
   WorkerOrchestrator,
@@ -7211,13 +7246,38 @@ if (typeof window !== 'undefined') {
     installGlobalA11yMirrorHandle,
     createTestBridge,
     installOpenPeachTestBridge,
+    BUILTIN_WEBGPU_PIPELINE_DESCRIPTORS,
+    LiquidGlassSpringLens,
+    RetainedLayerTexturePool,
+    WebGpuCompositor,
+    GpuPipelinePrecompiler,
+    evaluateSdfContinuousRoundedRect,
+    resolveBrowserCompositorBackend,
+    SymbolLibraryRegistry,
+    generateSymbolReplacementSnippet,
+    computeDynamicTileFps,
+    mountCanvasBoard,
+    OPENPEACH_SIMULATOR_TAG,
+    buildEmbedIframeSrc,
+    createOpenPeachSimulatorClass,
+    defineOpenPeachSimulatorElement,
+    validateEmbedConfig,
+    AgentDevtoolController,
+    captureCroppedNodeScreenshot,
+    createHttpAgentDevtoolTransport,
+    formatInspectedNodeContext,
+    mountAgentDevtoolPanel,
     CanvasBoardController,
     AgentCursorController,
     ThreeDStageController,
+    TouchIndicatorController,
+    applyThreeDStageModePatch,
+    applyThreeDStageToElement,
     CUPERTINO_SYMBOLS,
     MATERIAL_SYMBOLS,
     renderCanvasBoardSvg,
     renderAgentCursorSvg,
+    renderTouchIndicatorsSvg,
     WorkerOrchestrator,
     detectSharedArrayBufferSupport,
     probeWebGpuGraphiteSupport,

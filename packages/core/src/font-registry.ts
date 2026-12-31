@@ -76,9 +76,11 @@ export const LINUX_FREETYPE_RASTER_CALIBRATION: Readonly<FreeTypeRasterCalibrati
 });
 
 const customSkiaFonts = new Map<string, ArrayBuffer>();
+const scopedSkiaFontFamilies = new Map<string, Set<string>>();
 type CustomFontRegistryListener = (event: {
-  type: 'register' | 'clear';
+  type: 'register' | 'unregister' | 'clear';
   family?: string;
+  scopeId?: string;
   bytes?: ArrayBuffer;
 }) => void;
 const customFontListeners = new Set<CustomFontRegistryListener>();
@@ -513,6 +515,7 @@ export function getRegisteredSkiaFonts(): string[] {
 /** Clears queued custom font registrations (primarily for test isolation). */
 export function clearRegisteredSkiaFonts(): void {
   customSkiaFonts.clear();
+  scopedSkiaFontFamilies.clear();
   customFontLineHeightRatioCache.clear();
   for (const listener of customFontListeners) {
     try {
@@ -521,6 +524,187 @@ export function clearRegisteredSkiaFonts(): void {
       // Never allow listener errors to break cleanup
     }
   }
+}
+
+/**
+ * Unregisters a single custom font family and notifies active font listeners.
+ */
+export function unregisterSkiaFont(family: string, scopeId?: string): boolean {
+  if (!family || !customSkiaFonts.has(family)) return false;
+  customSkiaFonts.delete(family);
+  customFontLineHeightRatioCache.delete(family.trim().toLowerCase());
+  for (const families of scopedSkiaFontFamilies.values()) {
+    families.delete(family);
+  }
+  for (const listener of customFontListeners) {
+    try {
+      listener({ type: 'unregister', family, ...(scopeId ? { scopeId } : {}) });
+    } catch {
+      // Never allow listener errors to break cleanup
+    }
+  }
+  return true;
+}
+
+/**
+ * Registers a private lifetime-scoped font (mirroring iOS private `CGFont` drawable
+ * installation) bound to `scopeId` (e.g. app launch ID), so teardown/reload releases
+ * every font belonging to that launch cleanly without leaking across reloads.
+ */
+export function registerScopedSkiaFont(
+  scopeId: string,
+  family: string,
+  data: ArrayBuffer | Uint8Array
+): boolean {
+  if (!scopeId || !family || data.byteLength === 0) return false;
+  const ok = registerSkiaFont(family, data);
+  if (!ok) return false;
+  let set = scopedSkiaFontFamilies.get(scopeId);
+  if (!set) {
+    set = new Set<string>();
+    scopedSkiaFontFamilies.set(scopeId, set);
+  }
+  set.add(family);
+  return true;
+}
+
+/** Returns custom font families currently owned by `scopeId`. */
+export function getScopedSkiaFonts(scopeId: string): string[] {
+  const set = scopedSkiaFontFamilies.get(scopeId);
+  return set ? Array.from(set) : [];
+}
+
+/** Releases all private lifetime-scoped fonts owned by `scopeId` and returns the count removed. */
+export function releaseScopedSkiaFonts(scopeId: string): number {
+  const set = scopedSkiaFontFamilies.get(scopeId);
+  if (!set || set.size === 0) {
+    scopedSkiaFontFamilies.delete(scopeId);
+    return 0;
+  }
+  const families = Array.from(set);
+  scopedSkiaFontFamilies.delete(scopeId);
+  let removed = 0;
+  for (const family of families) {
+    // Only remove from global registry if no other active scope still retains the same family
+    let stillHeld = false;
+    for (const other of scopedSkiaFontFamilies.values()) {
+      if (other.has(family)) {
+        stillHeld = true;
+        break;
+      }
+    }
+    if (!stillHeld && unregisterSkiaFont(family, scopeId)) {
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+export interface ExtendedSystemFontAlias {
+  canonicalFamily: string;
+  fallbackRole: DefaultFontRole;
+  cssGeneric: 'serif' | 'monospace' | 'cursive' | 'sans-serif';
+  weight?: number;
+  italic?: boolean;
+  calibration: CrossPlatformFontCalibration;
+}
+
+/**
+ * Metric-calibrated aliases for standard iOS named system fonts (`American Typewriter`,
+ * `Noteworthy`, `Times New Roman` regular/bold/italic, `Georgia`, `Courier New`, `Avenir Next`)
+ * mapped to bundled OFL fonts with zero proprietary Apple font redistribution.
+ */
+export const EXTENDED_SYSTEM_FONT_ALIASES: Readonly<Record<string, ExtendedSystemFontAlias>> = Object.freeze({
+  'american typewriter': {
+    canonicalFamily: 'American Typewriter',
+    fallbackRole: 'mono',
+    cssGeneric: 'serif',
+    calibration: { letterSpacingAdjust: -0.01, lineHeightScale: 1.02, widthScale: 0.96 },
+  },
+  'americantypewriter': {
+    canonicalFamily: 'American Typewriter',
+    fallbackRole: 'mono',
+    cssGeneric: 'serif',
+    calibration: { letterSpacingAdjust: -0.01, lineHeightScale: 1.02, widthScale: 0.96 },
+  },
+  'noteworthy': {
+    canonicalFamily: 'Noteworthy',
+    fallbackRole: 'rounded',
+    cssGeneric: 'cursive',
+    calibration: { letterSpacingAdjust: 0.01, lineHeightScale: 1.12, widthScale: 0.95 },
+  },
+  'noteworthy-light': {
+    canonicalFamily: 'Noteworthy',
+    fallbackRole: 'rounded',
+    cssGeneric: 'cursive',
+    weight: 300,
+    calibration: { letterSpacingAdjust: 0.01, lineHeightScale: 1.12, widthScale: 0.95 },
+  },
+  'noteworthy-bold': {
+    canonicalFamily: 'Noteworthy',
+    fallbackRole: 'rounded',
+    cssGeneric: 'cursive',
+    weight: 700,
+    calibration: { letterSpacingAdjust: 0.01, lineHeightScale: 1.12, widthScale: 0.96 },
+  },
+  'times new roman': {
+    canonicalFamily: 'Times New Roman',
+    fallbackRole: 'sans',
+    cssGeneric: 'serif',
+    calibration: { letterSpacingAdjust: -0.02, lineHeightScale: 0.98, widthScale: 0.93 },
+  },
+  'timesnewromanpsmt': {
+    canonicalFamily: 'Times New Roman',
+    fallbackRole: 'sans',
+    cssGeneric: 'serif',
+    calibration: { letterSpacingAdjust: -0.02, lineHeightScale: 0.98, widthScale: 0.93 },
+  },
+  'timesnewromanps-boldmt': {
+    canonicalFamily: 'Times New Roman',
+    fallbackRole: 'sans',
+    cssGeneric: 'serif',
+    weight: 700,
+    calibration: { letterSpacingAdjust: -0.02, lineHeightScale: 0.98, widthScale: 0.94 },
+  },
+  'timesnewromanps-italicmt': {
+    canonicalFamily: 'Times New Roman',
+    fallbackRole: 'sans',
+    cssGeneric: 'serif',
+    italic: true,
+    calibration: { letterSpacingAdjust: -0.02, lineHeightScale: 0.98, widthScale: 0.92 },
+  },
+  'timesnewromanps-bolditalicmt': {
+    canonicalFamily: 'Times New Roman',
+    fallbackRole: 'sans',
+    cssGeneric: 'serif',
+    weight: 700,
+    italic: true,
+    calibration: { letterSpacingAdjust: -0.02, lineHeightScale: 0.98, widthScale: 0.93 },
+  },
+  'georgia': {
+    canonicalFamily: 'Georgia',
+    fallbackRole: 'sans',
+    cssGeneric: 'serif',
+    calibration: { letterSpacingAdjust: -0.01, lineHeightScale: 1.0, widthScale: 0.96 },
+  },
+  'courier new': {
+    canonicalFamily: 'Courier New',
+    fallbackRole: 'mono',
+    cssGeneric: 'monospace',
+    calibration: { letterSpacingAdjust: 0, lineHeightScale: 1.0, widthScale: 0.98 },
+  },
+  'avenir next': {
+    canonicalFamily: 'Avenir Next',
+    fallbackRole: 'sans',
+    cssGeneric: 'sans-serif',
+    calibration: { letterSpacingAdjust: -0.01, lineHeightScale: 1.04, widthScale: 0.99 },
+  },
+});
+
+export function resolveExtendedSystemFontAlias(requestedFamily: string): ExtendedSystemFontAlias | null {
+  if (!requestedFamily) return null;
+  const norm = normalizeFontFamilyName(requestedFamily);
+  return EXTENDED_SYSTEM_FONT_ALIASES[norm] ?? null;
 }
 
 const NEUTRAL_FONT_CALIBRATION: CrossPlatformFontCalibration = {

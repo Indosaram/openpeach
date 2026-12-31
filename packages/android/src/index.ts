@@ -57,3 +57,5 @@ export {
 export * from './manifest-gradle.ts';
 export * from './lifecycle.ts';
 export * from './wasm-compiler.ts';
+export * from './apk-loader.ts';
+export * from './rn-android-gradle.ts';

@@ -31,6 +31,9 @@ class CompositorBackend {
 // Always-available SIMD CPU backend (SkSurfaces::Raster + bounded SkExecutor thread pool).
 std::unique_ptr<CompositorBackend> createCpuBackend();
 
+// Optional Skia Graphite + Dawn GPU backend (enabled when -DOPENPEACH_USE_GRAPHITE_DAWN=ON).
+std::unique_ptr<CompositorBackend> createDawnGraphiteBackend();
+
 #if defined(__APPLE__)
 // macOS Metal backend (GrDirectContexts::MakeMetal + SkSurfaces::RenderTarget).
 std::unique_ptr<CompositorBackend> createMetalBackend();

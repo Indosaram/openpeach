@@ -1,0 +1,12 @@
+[package]
+name = "openpeach-shader-compiler"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room Metal Shading Language (MSL) and Apple AIR/metallib to WebGPU WGSL compiler"
+
+[lib]
+name = "openpeach_shader_compiler"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]

@@ -54,7 +54,8 @@ export type NativePackageConfigKind =
   | 'podspec'
   | 'expo-module'
   | 'swift-package'
-  | 'rn-config';
+  | 'rn-config'
+  | 'nitro-module';
 
 export interface DiscoveredAutolinkedPackage {
   readonly name: string;
@@ -158,6 +159,12 @@ function detectNativePackageKinds(pkgDir: string): {
     entries.includes('react-native.config.ts');
   if (hasRnConfig) {
     kinds.push('rn-config');
+  }
+  if (
+    entries.includes('nitrogen.json') ||
+    fs.existsSync(path.join(pkgDir, 'nitrogen', 'generated'))
+  ) {
+    kinds.push('nitro-module');
   }
   return { kinds, hasRnConfig };
 }

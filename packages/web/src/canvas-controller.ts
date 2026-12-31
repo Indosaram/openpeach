@@ -2194,3 +2194,324 @@ export function renderCanvasBoardSvg(
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="background:#0b1020"><g transform="translate(${camPanX},${camPanY}) scale(${camZoom})">${tileSvg}${pinSvg}</g>${cursorSvg}</svg>`;
 }
+
+// ============================================================================
+// OS Touch Indicator Overlay (mode show-touches)
+// ============================================================================
+
+export interface TouchTrailPoint {
+  x: number;
+  y: number;
+  timestamp: number;
+}
+
+export interface ActiveTouchIndicator {
+  pointerId: number;
+  x: number;
+  y: number;
+  downAt: number;
+  updatedAt: number;
+  releasedAt: number | null;
+  pressed: boolean;
+  trail: TouchTrailPoint[];
+}
+
+export interface TouchIndicatorSample {
+  enabled: boolean;
+  nowMs: number;
+  active: ActiveTouchIndicator[];
+  fading: ActiveTouchIndicator[];
+}
+
+export interface TouchIndicatorOptions {
+  enabled?: boolean;
+  fadeDurationMs?: number;
+  maxTrailPoints?: number;
+}
+
+export class TouchIndicatorController {
+  private enabled: boolean;
+  private readonly fadeDurationMs: number;
+  private readonly maxTrailPoints: number;
+  private readonly touches = new Map<number, ActiveTouchIndicator>();
+
+  constructor(options: TouchIndicatorOptions = {}) {
+    this.enabled = Boolean(options.enabled);
+    this.fadeDurationMs = Math.max(40, safeFiniteNum(options.fadeDurationMs, 280));
+    this.maxTrailPoints = Math.max(2, Math.floor(safeFiniteNum(options.maxTrailPoints, 18)));
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  setEnabled(enabled: boolean): boolean {
+    this.enabled = Boolean(enabled);
+    if (!this.enabled) {
+      this.touches.clear();
+    }
+    return this.enabled;
+  }
+
+  getFadeDurationMs(): number {
+    return this.fadeDurationMs;
+  }
+
+  pointerDown(pointerId: number, x: number, y: number, nowMs = Date.now()): void {
+    if (!this.enabled) return;
+    const sx = round2(safeFiniteNum(x, 0));
+    const sy = round2(safeFiniteNum(y, 0));
+    const ts = safeFiniteNum(nowMs, Date.now());
+    this.touches.set(pointerId, {
+      pointerId,
+      x: sx,
+      y: sy,
+      downAt: ts,
+      updatedAt: ts,
+      releasedAt: null,
+      pressed: true,
+      trail: [{ x: sx, y: sy, timestamp: ts }],
+    });
+  }
+
+  pointerMove(pointerId: number, x: number, y: number, nowMs = Date.now()): void {
+    if (!this.enabled) return;
+    const existing = this.touches.get(pointerId);
+    if (!existing || !existing.pressed) return;
+    const sx = round2(safeFiniteNum(x, existing.x));
+    const sy = round2(safeFiniteNum(y, existing.y));
+    const ts = safeFiniteNum(nowMs, Date.now());
+    existing.x = sx;
+    existing.y = sy;
+    existing.updatedAt = ts;
+    const last = existing.trail[existing.trail.length - 1];
+    if (!last || Math.hypot(sx - last.x, sy - last.y) >= 1.5) {
+      existing.trail.push({ x: sx, y: sy, timestamp: ts });
+      if (existing.trail.length > this.maxTrailPoints) {
+        existing.trail.splice(0, existing.trail.length - this.maxTrailPoints);
+      }
+    }
+  }
+
+  pointerUp(pointerId: number, x?: number, y?: number, nowMs = Date.now()): void {
+    const existing = this.touches.get(pointerId);
+    if (!existing) return;
+    const ts = safeFiniteNum(nowMs, Date.now());
+    if (x !== undefined && Number.isFinite(x)) existing.x = round2(x);
+    if (y !== undefined && Number.isFinite(y)) existing.y = round2(y);
+    existing.pressed = false;
+    existing.updatedAt = ts;
+    existing.releasedAt = ts;
+  }
+
+  pointerCancel(pointerId: number, nowMs = Date.now()): void {
+    this.pointerUp(pointerId, undefined, undefined, nowMs);
+  }
+
+  clear(): void {
+    this.touches.clear();
+  }
+
+  prune(nowMs = Date.now()): void {
+    const ts = safeFiniteNum(nowMs, Date.now());
+    for (const [id, touch] of this.touches.entries()) {
+      if (touch.releasedAt !== null && ts - touch.releasedAt >= this.fadeDurationMs) {
+        this.touches.delete(id);
+      }
+    }
+  }
+
+  hasVisibleTouches(nowMs = Date.now()): boolean {
+    this.prune(nowMs);
+    return this.enabled && this.touches.size > 0;
+  }
+
+  sample(nowMs = Date.now()): TouchIndicatorSample {
+    const ts = safeFiniteNum(nowMs, Date.now());
+    this.prune(ts);
+    const active: ActiveTouchIndicator[] = [];
+    const fading: ActiveTouchIndicator[] = [];
+    if (this.enabled) {
+      for (const touch of this.touches.values()) {
+        const copy: ActiveTouchIndicator = {
+          ...touch,
+          trail: touch.trail.map((pt) => ({ ...pt })),
+        };
+        if (touch.pressed) {
+          active.push(copy);
+        } else {
+          fading.push(copy);
+        }
+      }
+    }
+    return {
+      enabled: this.enabled,
+      nowMs: ts,
+      active,
+      fading,
+    };
+  }
+}
+
+export function renderTouchIndicatorsSvg(
+  sample: TouchIndicatorSample,
+  opts: { width?: number; height?: number; fadeDurationMs?: number; innerOnly?: boolean } = {}
+): string {
+  const width = Math.max(1, safeFiniteNum(opts.width, 402));
+  const height = Math.max(1, safeFiniteNum(opts.height, 874));
+  const fadeDurationMs = Math.max(40, safeFiniteNum(opts.fadeDurationMs, 280));
+  const allTouches = [...sample.fading, ...sample.active];
+
+  const markup = allTouches
+    .map((touch) => {
+      const fadeProgress =
+        touch.releasedAt === null
+          ? 0
+          : clamp((sample.nowMs - touch.releasedAt) / fadeDurationMs, 0, 1);
+      const opacity = round4(1 - fadeProgress);
+      if (opacity <= 0.01) return '';
+      const scale = touch.pressed ? 0.88 : round4(1 + fadeProgress * 0.28);
+      const outerR = round2(22 * scale);
+      const innerR = round2(9.5 * (touch.pressed ? 0.92 : 1));
+      const trailMarkup =
+        touch.trail.length > 1
+          ? `<polyline points="${touch.trail.map((pt) => `${pt.x},${pt.y}`).join(' ')}" fill="none" stroke="rgba(255,255,255,${round4(opacity * 0.52)})" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>`
+          : '';
+      return `<g data-touch-id="${touch.pointerId}" data-pressed="${touch.pressed ? 'true' : 'false'}" opacity="${opacity}">${trailMarkup}<circle cx="${touch.x}" cy="${touch.y}" r="${outerR}" fill="rgba(255,255,255,0.22)" stroke="rgba(15,23,42,0.55)" stroke-width="2"/><circle cx="${touch.x}" cy="${touch.y}" r="${round2(outerR - 1.5)}" fill="none" stroke="rgba(255,255,255,0.92)" stroke-width="2"/><circle cx="${touch.x}" cy="${touch.y}" r="${innerR}" fill="rgba(255,255,255,0.88)" stroke="rgba(15,23,42,0.38)" stroke-width="1"/></g>`;
+    })
+    .join('');
+
+  if (opts.innerOnly) {
+    return markup;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" data-show-touches="${sample.enabled ? 'true' : 'false'}">${markup}</svg>`;
+}
+
+// ============================================================================
+// 3D Stage Mode Patch & Live DOM Application (mode three)
+// ============================================================================
+
+export interface ThreeDStageModePatch {
+  enabled?: boolean;
+  tiltX?: number;
+  tiltY?: number;
+  zoom?: number;
+  environment?: string;
+  shadows?: boolean;
+  script?: StageCameraScript;
+  background?: StageBackground;
+  colorway?: StageColorway;
+}
+
+function mapEnvToStageBackground(env?: string): StageBackground | undefined {
+  if (!env) return undefined;
+  const normalized = env.trim().toLowerCase();
+  if (normalized === 'obsidian' || normalized === 'dark' || normalized === 'studio') return 'obsidian';
+  if (normalized === 'sunset' || normalized === 'gradient-sunset') return 'gradient-sunset';
+  if (normalized === 'ocean' || normalized === 'gradient-ocean') return 'gradient-ocean';
+  if (normalized === 'cyclorama' || normalized === 'light') return 'cyclorama';
+  if (normalized === 'white' || normalized === 'white-backdrop') return 'white-backdrop';
+  if (normalized === 'room') return 'room';
+  return undefined;
+}
+
+export function applyThreeDStageModePatch(
+  controller: ThreeDStageController,
+  patch: ThreeDStageModePatch
+): ThreeDStageSample {
+  const statePatch: Partial<ThreeDStageState> = {};
+  if (patch.enabled !== undefined) statePatch.enabled = Boolean(patch.enabled);
+  if (patch.colorway !== undefined) statePatch.colorway = patch.colorway;
+  if (patch.script !== undefined) statePatch.script = patch.script;
+  const mappedBg = patch.background ?? mapEnvToStageBackground(patch.environment);
+  if (mappedBg !== undefined) statePatch.background = mappedBg;
+  if (patch.environment !== undefined) {
+    statePatch.environment = {
+      ...controller.getState().environment,
+      enabled: patch.environment !== 'none' && patch.environment !== 'off',
+      shape: patch.environment,
+    };
+  }
+  controller.setState(statePatch);
+
+  const hasExplicitPose =
+    patch.tiltX !== undefined || patch.tiltY !== undefined || patch.zoom !== undefined;
+  if (hasExplicitPose && controller.getState().enabled) {
+    const current = controller.sampleAt();
+    const rotateX = patch.tiltX !== undefined && Number.isFinite(patch.tiltX)
+      ? clamp(patch.tiltX, -60, 60)
+      : current.rotateX || 10;
+    const rotateY = patch.tiltY !== undefined && Number.isFinite(patch.tiltY)
+      ? clamp(patch.tiltY, -60, 60)
+      : current.rotateY || -18;
+    const scale = patch.zoom !== undefined && Number.isFinite(patch.zoom)
+      ? clamp(patch.zoom, 0.4, 2.0)
+      : current.scale || 0.94;
+    controller.loadTimeline({
+      durationMs: controller.getState().durationMs,
+      keyframes: [
+        {
+          timeMs: 0,
+          rotateX: round2(rotateX),
+          rotateY: round2(rotateY),
+          rotateZ: round2(clamp(rotateY * 0.08, -8, 8)),
+          translateX: 0,
+          translateY: 0,
+          translateZ: 0,
+          perspective: 1200,
+          scale: round2(scale),
+        },
+      ],
+    });
+  } else if (patch.enabled === false) {
+    controller.resetPose();
+  }
+
+  return controller.sampleAt();
+}
+
+export function applyThreeDStageToElement(
+  bezelEl: HTMLElement | null,
+  stageEl: HTMLElement | null,
+  sample: ThreeDStageSample,
+  opts: { shadows?: boolean } = {}
+): void {
+  const shadowsEnabled = opts.shadows !== false;
+  if (sample.enabled) {
+    if (bezelEl) {
+      bezelEl.dataset.threeD = 'true';
+      bezelEl.style.transform = sample.cssTransform;
+      bezelEl.style.transformStyle = 'preserve-3d';
+      bezelEl.style.borderColor = sample.framePalette.rim;
+      if (shadowsEnabled) {
+        const shadowX = round2(-sample.rotateY * 1.4);
+        const shadowY = round2(26 + Math.abs(sample.rotateX) * 1.2);
+        const edgeX = round2(sample.rotateY >= 0 ? -4 : 4);
+        bezelEl.style.boxShadow =
+          `${edgeX}px 3px 0 0 ${sample.framePalette.rim}, ` +
+          `inset 0 1px 0 0 ${sample.framePalette.highlight}, ` +
+          `${shadowX}px ${shadowY}px 64px -8px ${sample.framePalette.shadow}`;
+      } else {
+        bezelEl.style.boxShadow = `inset 0 1px 0 0 ${sample.framePalette.highlight}`;
+      }
+    }
+    if (stageEl) {
+      stageEl.dataset.threeD = 'true';
+      stageEl.style.perspective = `${sample.perspective}px`;
+      stageEl.style.background = sample.backgroundCss;
+    }
+  } else {
+    if (bezelEl) {
+      delete bezelEl.dataset.threeD;
+      bezelEl.style.transform = '';
+      bezelEl.style.transformStyle = '';
+      bezelEl.style.borderColor = '';
+      bezelEl.style.boxShadow = '';
+    }
+    if (stageEl) {
+      delete stageEl.dataset.threeD;
+      stageEl.style.perspective = '';
+      stageEl.style.background = '';
+    }
+  }
+}

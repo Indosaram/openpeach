@@ -1854,6 +1854,192 @@ export const AnimatedScrollView = createAnimatedComponent('ScrollView');
 export function addWhitelistedUIProps(_props: Record<string, boolean>): void {}
 export function addWhitelistedNativeProps(_props: Record<string, boolean>): void {}
 
+// ============================================================================
+// Reanimated 4 CSS Transitions & Keyframes Evaluator
+// ============================================================================
+
+export type CSSAnimationKeyframes = Record<string, Record<string, unknown>>;
+
+export interface CSSTransitionSpec {
+  transitionProperty?: string | string[];
+  transitionDuration?: number | string;
+  transitionDelay?: number | string;
+  transitionTimingFunction?: string;
+}
+
+export interface CSSAnimationSpec {
+  animationName: CSSAnimationKeyframes;
+  animationDuration?: number | string;
+  animationDelay?: number | string;
+  animationTimingFunction?: string;
+  animationIterationCount?: number | 'infinite';
+  animationDirection?: 'normal' | 'reverse' | 'alternate' | 'alternate-reverse';
+}
+
+export function parseCSSTimeMs(value: number | string | undefined, fallback = 300): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed.endsWith('ms')) {
+      const n = Number(trimmed.slice(0, -2));
+      return Number.isFinite(n) ? Math.max(0, n) : fallback;
+    }
+    if (trimmed.endsWith('s')) {
+      const n = Number(trimmed.slice(0, -1));
+      return Number.isFinite(n) ? Math.max(0, n * 1000) : fallback;
+    }
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return Math.max(0, n);
+  }
+  return fallback;
+}
+
+export function resolveCSSTimingFunction(name?: string): (t: number) => number {
+  const key = (name ?? 'ease').trim().toLowerCase();
+  if (key === 'linear') return (t) => t;
+  if (key === 'ease-in') return (t) => t * t * t;
+  if (key === 'ease-out') return (t) => 1 - Math.pow(1 - t, 3);
+  if (key === 'ease-in-out') return (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+  const cubic = /^cubic-bezier\(\s*([\d.-]+)\s*,\s*([\d.-]+)\s*,\s*([\d.-]+)\s*,\s*([\d.-]+)\s*\)$/.exec(key);
+  if (cubic) {
+    const x1 = Math.min(1, Math.max(0, Number(cubic[1])));
+    const y1 = Number(cubic[2]);
+    const x2 = Math.min(1, Math.max(0, Number(cubic[3])));
+    const y2 = Number(cubic[4]);
+    const sample = (a: number, b: number, u: number) =>
+      ((1 - 3 * b + 3 * a) * u + (3 * b - 6 * a)) * u * u + 3 * a * u;
+    const sampleDeriv = (a: number, b: number, u: number) =>
+      (3 * (1 - 3 * b + 3 * a) * u + 2 * (3 * b - 6 * a)) * u + 3 * a;
+    return (t) => {
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
+      let u = t;
+      for (let i = 0; i < 6; i++) {
+        const err = sample(x1, x2, u) - t;
+        if (Math.abs(err) < 1e-6) break;
+        const d = sampleDeriv(x1, x2, u);
+        if (Math.abs(d) < 1e-6) break;
+        u = Math.min(1, Math.max(0, u - err / d));
+      }
+      let lo = 0;
+      let hi = 1;
+      if (Math.abs(sample(x1, x2, u) - t) > 1e-5) {
+        u = t;
+        for (let i = 0; i < 16; i++) {
+          const x = sample(x1, x2, u);
+          if (Math.abs(x - t) < 1e-6) break;
+          if (x < t) lo = u;
+          else hi = u;
+          u = (lo + hi) * 0.5;
+        }
+      }
+      return sample(y1, y2, u);
+    };
+  }
+  // CSS `ease` approximation
+  return (t) => 1 - Math.pow(1 - t, 2.2);
+}
+
+export function evaluateCSSTransitionStyle(
+  fromStyle: Record<string, unknown>,
+  toStyle: Record<string, unknown>,
+  spec: CSSTransitionSpec,
+  elapsedMs: number
+): Record<string, unknown> {
+  const delayMs = parseCSSTimeMs(spec.transitionDelay, 0);
+  const durationMs = parseCSSTimeMs(spec.transitionDuration, 300);
+  const easing = resolveCSSTimingFunction(spec.transitionTimingFunction);
+  const propList = spec.transitionProperty
+    ? Array.isArray(spec.transitionProperty)
+      ? spec.transitionProperty
+      : spec.transitionProperty.split(',').map((s) => s.trim())
+    : ['all'];
+  const allowAll = propList.includes('all');
+
+  const rawT =
+    durationMs <= 0
+      ? elapsedMs >= delayMs
+        ? 1
+        : 0
+      : Math.min(1, Math.max(0, (elapsedMs - delayMs) / durationMs));
+  const eased = easing(rawT);
+
+  const out: Record<string, unknown> = { ...toStyle };
+  for (const key of Object.keys(toStyle)) {
+    if (!allowAll && !propList.includes(key)) continue;
+    const a = fromStyle[key];
+    const b = toStyle[key];
+    if (typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b)) {
+      out[key] = a + (b - a) * eased;
+    }
+  }
+  return out;
+}
+
+function parseKeyframeOffset(key: string): number {
+  const trimmed = key.trim().toLowerCase();
+  if (trimmed === 'from') return 0;
+  if (trimmed === 'to') return 1;
+  if (trimmed.endsWith('%')) {
+    const n = Number(trimmed.slice(0, -1));
+    if (Number.isFinite(n)) return Math.min(1, Math.max(0, n / 100));
+  }
+  return 0;
+}
+
+export function evaluateCSSKeyframesStyle(
+  spec: CSSAnimationSpec,
+  elapsedMs: number
+): Record<string, unknown> {
+  const delayMs = parseCSSTimeMs(spec.animationDelay, 0);
+  const durationMs = Math.max(1, parseCSSTimeMs(spec.animationDuration, 1000));
+  const easing = resolveCSSTimingFunction(spec.animationTimingFunction);
+  const stops = Object.entries(spec.animationName)
+    .map(([k, style]) => ({ offset: parseKeyframeOffset(k), style }))
+    .sort((a, b) => a.offset - b.offset);
+
+  if (stops.length === 0) return {};
+  if (elapsedMs <= delayMs) return { ...stops[0]!.style };
+
+  const activeMs = elapsedMs - delayMs;
+  const maxIter = spec.animationIterationCount === 'infinite' ? Number.POSITIVE_INFINITY : Math.max(1, spec.animationIterationCount ?? 1);
+  const rawCycle = activeMs / durationMs;
+  const cycleIndex =
+    rawCycle >= maxIter ? Math.max(0, Math.ceil(maxIter) - 1) : Math.floor(rawCycle);
+  let p = rawCycle >= maxIter ? 1 : rawCycle - Math.floor(rawCycle);
+
+  const dir = spec.animationDirection ?? 'normal';
+  if (
+    dir === 'reverse' ||
+    (dir === 'alternate' && cycleIndex % 2 === 1) ||
+    (dir === 'alternate-reverse' && cycleIndex % 2 === 0)
+  ) {
+    p = 1 - p;
+  }
+
+  let prev = stops[0]!;
+  let next = stops[stops.length - 1]!;
+  for (let i = 0; i < stops.length - 1; i++) {
+    if (p >= stops[i]!.offset && p <= stops[i + 1]!.offset) {
+      prev = stops[i]!;
+      next = stops[i + 1]!;
+      break;
+    }
+  }
+  const span = Math.max(1e-6, next.offset - prev.offset);
+  const localT = easing(Math.min(1, Math.max(0, (p - prev.offset) / span)));
+  const out: Record<string, unknown> = { ...prev.style };
+  for (const [k, v] of Object.entries(next.style)) {
+    const a = prev.style[k];
+    if (typeof a === 'number' && typeof v === 'number' && Number.isFinite(a) && Number.isFinite(v)) {
+      out[k] = a + (v - a) * localT;
+    } else if (localT >= 0.5) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export const Animated = {
   View: AnimatedView,
   Text: AnimatedText,

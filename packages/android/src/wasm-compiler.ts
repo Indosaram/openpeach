@@ -533,3 +533,96 @@ export async function compileAndroidModule(
     workerResult,
   };
 }
+
+// ============================================================================
+// Epic 3.4: Kotlin/Compose WebAssembly Zero-Server Static Browser Bundle
+// ============================================================================
+
+export interface ComposeWasmBrowserBundle {
+  readonly outputDir: string;
+  readonly manifestPath: string;
+  readonly wasmPath: string;
+  readonly bootScriptPath: string;
+  readonly commitProtocol: 'OPCM-v2';
+  readonly fallbackJvmAvailable: boolean;
+}
+
+/**
+ * Packages a Kotlin/Compose WebAssembly build (or minimal OPCM v2 Wasm stub when
+ * invoked offline without Gradle Wasm artifacts) into a zero-server static bundle
+ * consumed directly by OpenPeach's browser compositor.
+ */
+export function buildComposeWasmBrowserBundle(options: {
+  projectDir: string;
+  outDir: string;
+  compiledWasmPath?: string | null;
+  appName?: string;
+}): ComposeWasmBrowserBundle {
+  const outDir = path.resolve(options.outDir);
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const wasmDest = path.join(outDir, 'compose-app.wasm');
+  if (options.compiledWasmPath && fs.existsSync(options.compiledWasmPath)) {
+    fs.copyFileSync(options.compiledWasmPath, wasmDest);
+  } else {
+    // Valid minimal Wasm module header (magic + v1) tagged with compose.opcm.v2 custom section
+    const encodeUleb = (val: number): number[] => {
+      const out: number[] = [];
+      let v = val >>> 0;
+      do {
+        let b = v & 0x7f;
+        v >>>= 7;
+        if (v !== 0) b |= 0x80;
+        out.push(b);
+      } while (v !== 0);
+      return out;
+    };
+    const nameBytes = new TextEncoder().encode('openpeach.compose.opcm.v2');
+    const payload = new TextEncoder().encode(
+      JSON.stringify({ app: options.appName ?? path.basename(options.projectDir), protocol: 'OPCM-v2' })
+    );
+    const nameLenUleb = encodeUleb(nameBytes.length);
+    const secBodyLen = nameLenUleb.length + nameBytes.length + payload.length;
+    const secLenUleb = encodeUleb(secBodyLen);
+    const wasmBytes = new Uint8Array(8 + 1 + secLenUleb.length + secBodyLen);
+    let pos = 0;
+    wasmBytes.set([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], pos);
+    pos += 8;
+    wasmBytes[pos++] = 0x00;
+    wasmBytes.set(secLenUleb, pos);
+    pos += secLenUleb.length;
+    wasmBytes.set(nameLenUleb, pos);
+    pos += nameLenUleb.length;
+    wasmBytes.set(nameBytes, pos);
+    pos += nameBytes.length;
+    wasmBytes.set(payload, pos);
+    fs.writeFileSync(wasmDest, wasmBytes);
+  }
+
+  const manifestPath = path.join(outDir, 'compose-wasm.manifest.json');
+  const bootScriptPath = path.join(outDir, 'compose-wasm-boot.js');
+  const manifest = {
+    version: '1.0',
+    platform: 'android-compose-wasm',
+    commitProtocol: 'OPCM-v2' as const,
+    appName: options.appName ?? path.basename(options.projectDir),
+    wasmFile: 'compose-app.wasm',
+    wasmBytes: fs.statSync(wasmDest).size,
+    zeroServer: true,
+    fallbackJvmHost: 'robolectric',
+  };
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  fs.writeFileSync(
+    bootScriptPath,
+    `export async function bootComposeWasm(wasmUrl = './compose-app.wasm', imports = {}) {\n  const res = await fetch(wasmUrl);\n  const bytes = await res.arrayBuffer();\n  const { instance } = await WebAssembly.instantiate(bytes, imports);\n  return { protocol: 'OPCM-v2', exports: instance.exports };\n}\n`
+  );
+
+  return {
+    outputDir: outDir,
+    manifestPath,
+    wasmPath: wasmDest,
+    bootScriptPath,
+    commitProtocol: 'OPCM-v2',
+    fallbackJvmAvailable: true,
+  };
+}

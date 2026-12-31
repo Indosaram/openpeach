@@ -71,7 +71,10 @@ public final class OpenPeachAccessControl: @unchecked Sendable {
 
 private final class SecureEnclaveRuntimeBox: @unchecked Sendable {
     let lock = NSLock()
-    var isAvailable: Bool = false
+    var isAvailable: Bool = {
+        let raw = ProcessInfo.processInfo.environment["OPENPEACH_SECURE_ENCLAVE"]?.lowercased()
+        return raw == "1" || raw == "true" || raw == "on"
+    }()
     var appId: String = "com.openpeach.app"
     var simulatorId: String = "openpeach-simulator-default"
     var masterKeysBySimulator: [String: SymmetricKey] = [:]
@@ -84,6 +87,13 @@ private final class SecureEnclaveRuntimeBox: @unchecked Sendable {
         masterKeysBySimulator[simulatorId] = key
         return key
     }
+}
+
+/// C-ABI host bridge hook so the simulator settings layer (`device-settings.ts` `secureEnclave`)
+/// can toggle Secure Enclave P-256 simulation live across SwiftWasm and native hosts.
+@_cdecl("openpeach_set_secure_enclave")
+public func openpeach_set_secure_enclave(_ enabled: Int32) {
+    OpenPeachSecureEnclaveRuntime.isAvailable = (enabled != 0)
 }
 
 public enum OpenPeachSecureEnclaveRuntime {

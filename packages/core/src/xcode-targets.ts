@@ -262,16 +262,25 @@ function collectSwiftFilesInDir(dirPath: string): string[] {
   return out;
 }
 
+export interface ParsePbxprojOptions {
+  /** Preferred build configuration name (defaults to `'Debug'`). */
+  configuration?: string;
+  /** Preferred native target name to treat as the primary app target. */
+  target?: string;
+}
+
 /**
  * Parses all `PBXNativeTarget` definitions and their Swift source file membership
  * from an Xcode `project.pbxproj` file (strictly read-only).
  */
 export function parsePbxprojTargets(
   pbxprojContent: string,
-  projectRootDir: string
+  projectRootDir: string,
+  options: ParsePbxprojOptions = {}
 ): ParsedXcodeTargetsResult {
   const rootDir = path.resolve(projectRootDir);
   const objects = extractPbxObjects(pbxprojContent);
+  const requestedConfig = options.configuration?.trim() || 'Debug';
 
   // Build child -> parent group map so we can resolve `<group>` relative paths accurately
   const parentGroupById = new Map<string, string>();
@@ -370,14 +379,17 @@ export function parsePbxprojTargets(
     return fileRef ?? undefined;
   };
 
-  const readConfiguration = (config: RawPbxObject): XcodeBuildSettings[] => {
+  const readConfiguration = (config: RawPbxObject, configName: string): XcodeBuildSettings[] => {
     const relativePath = extractPbxStringField(config.body, 'baseConfigurationReferenceRelativePath');
     const anchorDir = syncGroupDirById.get(extractPbxStringField(config.body, 'baseConfigurationReferenceAnchor') ?? '');
     const configFile =
       relativePath && anchorDir
         ? path.join(anchorDir, relativePath)
         : resolveFileRefPath(extractPbxStringField(config.body, 'baseConfigurationReference') ?? '');
-    return [...(configFile ? [readXcconfig(configFile)] : []), parsePbxBuildSettings(config.body)];
+    return [
+      ...(configFile ? [readXcconfig(configFile, [], configName)] : []),
+      parsePbxBuildSettings(config.body, configName),
+    ];
   };
 
   // Map XCConfigurationList ID -> build settings and SDKROOT values from its XCBuildConfiguration children
@@ -395,10 +407,19 @@ export function parsePbxprojTargets(
         if (sdkRoot) sdks.push(sdkRoot);
       }
       sdkRootsByConfigList.set(obj.id, sdks);
-      // Xcode's Run action builds Debug unless the scheme says otherwise.
+      // Select requested build configuration (exact, then case-insensitive), falling back to Debug then first.
       const runConfig =
-        configs.find((cfg) => extractPbxStringField(cfg.body, 'name') === 'Debug') ?? configs[0];
-      if (runConfig) settingsByConfigList.set(obj.id, readConfiguration(runConfig));
+        configs.find((cfg) => extractPbxStringField(cfg.body, 'name') === requestedConfig) ??
+        configs.find(
+          (cfg) =>
+            (extractPbxStringField(cfg.body, 'name') ?? '').toLowerCase() === requestedConfig.toLowerCase()
+        ) ??
+        configs.find((cfg) => extractPbxStringField(cfg.body, 'name') === 'Debug') ??
+        configs[0];
+      if (runConfig) {
+        const resolvedName = extractPbxStringField(runConfig.body, 'name') ?? requestedConfig;
+        settingsByConfigList.set(obj.id, readConfiguration(runConfig, resolvedName));
+      }
     }
   }
 
@@ -460,12 +481,26 @@ export function parsePbxprojTargets(
     });
   }
 
-  return separatePrimaryAppTarget(targets);
+  return separatePrimaryAppTarget(targets, options.target);
 }
 
-function separatePrimaryAppTarget(targets: ParsedXcodeTarget[]): ParsedXcodeTargetsResult {
-  // Pick primary iOS application target (prefer ios-app, then any other application target)
+function separatePrimaryAppTarget(
+  targets: ParsedXcodeTarget[],
+  preferredTargetName?: string
+): ParsedXcodeTargetsResult {
+  const wanted = preferredTargetName?.trim();
+  const explicitTarget = wanted
+    ? targets.find((t) => t.name === wanted || t.productName === wanted) ??
+      targets.find(
+        (t) =>
+          t.name.toLowerCase() === wanted.toLowerCase() ||
+          t.productName.toLowerCase() === wanted.toLowerCase()
+      ) ??
+      null
+    : null;
+  // Pick primary iOS application target (explicit target if requested, else ios-app, then any other application target)
   const primaryAppTarget =
+    explicitTarget ??
     targets.find((t) => t.kind === 'ios-app') ??
     targets.find((t) => t.productType === 'com.apple.product-type.application') ??
     null;
@@ -494,7 +529,7 @@ function separatePrimaryAppTarget(targets: ParsedXcodeTarget[]): ParsedXcodeTarg
 }
 
 /** Reads `buildSettings = { KEY = value; KEY = (a, b); "KEY[sdk=iphoneos*]" = value; }`. */
-function parsePbxBuildSettings(configBody: string): XcodeBuildSettings {
+function parsePbxBuildSettings(configBody: string, configName = 'Debug'): XcodeBuildSettings {
   const start = /\bbuildSettings\s*=\s*\{/.exec(configBody);
   if (!start) return {};
   const open = start.index + start[0].length - 1;
@@ -507,11 +542,15 @@ function parsePbxBuildSettings(configBody: string): XcodeBuildSettings {
       : [raw!];
     entries.push([unquotePbxValue(key!), elements.flatMap((element) => splitBuildSettingList(unquotePbxValue(element)))]);
   }
-  return applyConditions(entries);
+  return applyConditions(entries, configName);
 }
 
 /** Reads `KEY = value` and `#include "other.xcconfig"` lines of a file, which may not exist. */
-function readXcconfig(filePath: string, readers: readonly string[] = []): XcodeBuildSettings {
+function readXcconfig(
+  filePath: string,
+  readers: readonly string[] = [],
+  configName = 'Debug'
+): XcodeBuildSettings {
   if (readers.includes(filePath) || !fs.existsSync(filePath)) return {};
   let included: XcodeBuildSettings = {};
   const entries: Array<[string, string[]]> = [];
@@ -521,26 +560,37 @@ function readXcconfig(filePath: string, readers: readonly string[] = []): XcodeB
     const include = /^#include\??\s*"([^"]+)"/.exec(text)?.[1];
     if (include) {
       const file = path.resolve(path.dirname(filePath), include);
-      included = { ...included, ...readXcconfig(file, [...readers, filePath]) };
+      included = { ...included, ...readXcconfig(file, [...readers, filePath], configName) };
       continue;
     }
     const [, key, value] = /^([A-Za-z_]\w*(?:\[[^\]]*\])*)\s*=\s*(.*?);?$/.exec(text) ?? [];
     if (key) entries.push([key, splitBuildSettingList(value!)]);
   }
-  return mergeBuildSettings(included, applyConditions(entries));
+  return mergeBuildSettings(included, applyConditions(entries, configName));
 }
 
 /** OpenPeach stands in for the simulator that Xcode's Run action uses, with the names Xcode gives it. */
 const RUN_DESTINATION = { sdk: 'iphonesimulator', arch: 'arm64', config: 'Debug' } as const;
 
 /** `KEY[sdk=iphonesimulator*]` replaces `KEY` where the condition holds, and may name it as `$(inherited)`. */
-function applyConditions(entries: ReadonlyArray<readonly [string, string[]]>): XcodeBuildSettings {
+function applyConditions(
+  entries: ReadonlyArray<readonly [string, string[]]>,
+  configName = 'Debug'
+): XcodeBuildSettings {
+  const destination = { sdk: 'iphonesimulator', arch: 'arm64', config: configName };
   const settings: XcodeBuildSettings = {};
   const conditional: XcodeBuildSettings = {};
   for (const [key, values] of entries) {
     const [name, ...conditions] = key.split('[');
     if (conditions.length === 0) settings[name!] = values;
-    else if (conditions.join(',').replace(/\]/g, '').split(',').every(isMetByRunDestination)) conditional[name!] = values;
+    else if (
+      conditions
+        .join(',')
+        .replace(/\]/g, '')
+        .split(',')
+        .every((cond) => isMetByRunDestination(cond, destination))
+    )
+      conditional[name!] = values;
   }
   for (const [name, values] of Object.entries(conditional)) {
     settings[name] = values.flatMap((value) => (isInherited(value) ? (settings[name] ?? [value]) : [value]));
@@ -548,9 +598,12 @@ function applyConditions(entries: ReadonlyArray<readonly [string, string[]]>): X
   return settings;
 }
 
-function isMetByRunDestination(condition: string): boolean {
+function isMetByRunDestination(
+  condition: string,
+  destination: { sdk: string; arch: string; config: string }
+): boolean {
   const [name, pattern = ''] = condition.split('=').map((part) => part.trim());
-  const actual = Object.entries(RUN_DESTINATION).find(([key]) => key === name)?.[1];
+  const actual = Object.entries(destination).find(([key]) => key === name)?.[1];
   return actual !== undefined && new Bun.Glob(pattern).match(actual);
 }
 
@@ -590,12 +643,12 @@ export function expandBuildSetting(
     if (variable === 'SRCROOT' || variable === 'PROJECT_DIR' || variable === 'SOURCE_ROOT') return rootDir;
     if (variable === 'PLATFORM_NAME') return RUN_DESTINATION.sdk;
     if (variable === 'EFFECTIVE_PLATFORM_NAME') return `-${RUN_DESTINATION.sdk}`;
-    if (variable === 'CONFIGURATION') return RUN_DESTINATION.config;
     if (resolving.has(variable)) return null;
     if (settings[variable]) {
       const nested = new Set([...resolving, variable]);
       return expandBuildSetting(settings, variable, rootDir, env, nested).join(' ');
     }
+    if (variable === 'CONFIGURATION') return env[variable] ?? RUN_DESTINATION.config;
     return env[variable] ?? null;
   };
   return (settings[name] ?? []).flatMap((value) => {

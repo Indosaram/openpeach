@@ -34,6 +34,7 @@ Options:
   --out <path>                          Output workflow file path (default: ${DEFAULT_INIT_CI_OUT})
   --release-ipa                         Add a gated workflow_dispatch/tag .ipa archive & export job
   --publish-preview                     Publish static preview to S3/R2 and update previews.json in Tier 1
+  --ai-pr-demo                          Generate AI PR demo recording & sticky PR comment on pull requests
   --project-dir <dir>                   Project directory for commands & default output (default: .)
   --force                               Overwrite an existing workflow file
   --dry-run                             Print generated YAML to stdout without writing to disk
@@ -56,6 +57,7 @@ export interface ParsedInitCiArgs {
   projectDir: string;
   releaseIpa: boolean;
   publishPreview: boolean;
+  aiPrDemo: boolean;
   force: boolean;
   dryRun: boolean;
 }
@@ -64,6 +66,7 @@ export interface GenerateWorkflowOptions {
   provider: InitCiProvider;
   releaseIpa?: boolean;
   publishPreview?: boolean;
+  aiPrDemo?: boolean;
   projectDir?: string;
 }
 
@@ -71,6 +74,7 @@ export interface ValidateWorkflowOptions {
   provider: InitCiProvider;
   releaseIpa?: boolean;
   publishPreview?: boolean;
+  aiPrDemo?: boolean;
 }
 
 export interface WorkflowValidationResult {
@@ -187,6 +191,7 @@ export function parseInitCiArgs(
   let projectDirArg = '.';
   let releaseIpa = false;
   let publishPreview = false;
+  let aiPrDemo = false;
   let force = false;
   let dryRun = false;
 
@@ -205,6 +210,11 @@ export function parseInitCiArgs(
 
     if (arg === '--publish-preview') {
       publishPreview = true;
+      continue;
+    }
+
+    if (arg === '--ai-pr-demo') {
+      aiPrDemo = true;
       continue;
     }
 
@@ -263,6 +273,7 @@ export function parseInitCiArgs(
     projectDir: resolvedProjectDir,
     releaseIpa,
     publishPreview,
+    aiPrDemo,
     force,
     dryRun,
   };
@@ -309,6 +320,23 @@ function resolvePreviewDistDir(targetDir: string): string {
     return 'dist-openpeach';
   }
   return `${normalized}/dist-openpeach`;
+}
+
+function buildAiPrDemoStepLines(targetDir: string): string[] {
+  return [
+    '',
+    '      - name: Generate AI PR demo recording and comment markdown',
+    "        if: ${{ github.event_name == 'pull_request' }}",
+    '        env:',
+    '          OPENPEACH_LLM_API_KEY: ${{ secrets.OPENPEACH_LLM_API_KEY }}',
+    '          OP_PR_PREVIEW_URL: ${{ env.OPENPEACH_PREVIEW_URL }}',
+    '          OP_BASE_REF: ${{ github.base_ref }}',
+    '        run: |',
+    '          mkdir -p .openpeach-artifacts/pr-demo',
+    '          git diff "origin/$OP_BASE_REF...HEAD" > .openpeach-artifacts/pr-demo/pr.diff || true',
+    `          bunx @openpeach/cli test pr-demo --diff-file .openpeach-artifacts/pr-demo/pr.diff --out-dir .openpeach-artifacts/pr-demo --comment-out .openpeach-artifacts/pr-demo/comment.md ${targetDir === '.' ? '' : `--project ${targetDir}`}`.trimEnd(),
+    '          cat .openpeach-artifacts/pr-demo/comment.md >> "$GITHUB_STEP_SUMMARY"',
+  ];
 }
 
 function buildPublishPreviewStepLines(targetDir: string): string[] {
@@ -505,7 +533,7 @@ function buildReleaseIpaJobLines(provider: InitCiProvider): string[] {
  * Generates a 2-tier GitHub Actions YAML workflow for an OpenPeach user project.
  */
 export function generateWorkflowYaml(options: GenerateWorkflowOptions): string {
-  const { provider, releaseIpa = false, publishPreview = false } = options;
+  const { provider, releaseIpa = false, publishPreview = false, aiPrDemo = false } = options;
   if (!isValidProvider(provider)) {
     throw new InitCiCommandError(
       `Invalid provider "${String(provider)}". Expected one of: ${VALID_INIT_CI_PROVIDERS.join(', ')}.`,
@@ -588,6 +616,7 @@ export function generateWorkflowYaml(options: GenerateWorkflowOptions): string {
     "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
     `        run: bunx @openpeach/cli build ${targetDir} --device "$OP_DEVICE"`,
     ...(publishPreview ? buildPublishPreviewStepLines(targetDir) : []),
+    ...(aiPrDemo ? buildAiPrDemoStepLines(targetDir) : []),
     '',
     ...buildTier2JobLines(provider, targetDir),
     ...(releaseIpa ? buildReleaseIpaJobLines(provider) : []),
@@ -902,6 +931,7 @@ export async function runInitCiCommand(
     provider: parsed.provider,
     releaseIpa: parsed.releaseIpa,
     publishPreview: parsed.publishPreview,
+    aiPrDemo: parsed.aiPrDemo,
     projectDir: relativeProjectDir === '' ? '.' : relativeProjectDir,
   });
 
@@ -909,6 +939,7 @@ export async function runInitCiCommand(
     provider: parsed.provider,
     releaseIpa: parsed.releaseIpa,
     publishPreview: parsed.publishPreview,
+    aiPrDemo: parsed.aiPrDemo,
   });
   if (!validation.valid) {
     stderr(`Error: Generated workflow failed validation:\n- ${validation.errors.join('\n- ')}`);

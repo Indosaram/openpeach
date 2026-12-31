@@ -664,6 +664,24 @@
     }
 
     /* Overlays inside Hardware Bezel */
+    .touch-indicator-overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      display: none;
+      z-index: 5;
+    }
+    .touch-indicator-overlay.visible { display: block; }
+    .stage[data-three-d="true"] {
+      transition: background 240ms ease;
+    }
+    .bezel[data-three-d="true"] {
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+      will-change: transform;
+    }
+
     .safe-area-overlay {
       position: absolute;
       inset: 0;
@@ -987,6 +1005,38 @@
       padding: 12px;
     }
     .inspector-drawer.visible { display: flex; }
+    .canvas-board-modal { position: fixed; inset: 48px 16px 16px 16px; z-index: 60; background: var(--surface-panel); border: 1px solid var(--border-default); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+    .canvas-board-modal[hidden] { display: none !important; }
+    .agent-devtool-root { display: flex; flex-direction: column; gap: 8px; }
+    .devtool-tabs { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--border-default); padding-bottom: 6px; }
+    .devtool-tab, .devtool-popout-btn { background: transparent; border: 1px solid transparent; color: var(--ink-secondary); font-size: 11px; padding: 3px 7px; border-radius: 5px; cursor: pointer; }
+    .devtool-tab.active { background: var(--surface-elevated); border-color: var(--border-default); color: var(--ink-primary); font-weight: 600; }
+    .devtool-popout-btn { margin-left: auto; border-color: var(--border-default); }
+    .devtool-pane { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; font-size: 12px; }
+    .devtool-pane[hidden] { display: none; }
+    .devtool-agent-bar { display: flex; gap: 6px; }
+    .devtool-select { flex: 1; background: var(--surface-elevated); border: 1px solid var(--border-default); color: var(--ink-primary); border-radius: 5px; font-size: 11px; padding: 4px 6px; }
+    .devtool-transcript { display: flex; flex-direction: column; gap: 8px; max-height: 220px; overflow-y: auto; }
+    .devtool-empty { color: var(--ink-secondary); font-size: 11px; padding: 8px 4px; }
+    .devtool-turn { border: 1px solid var(--border-default); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--surface-elevated); }
+    .devtool-turn-prompt { font-weight: 500; color: var(--ink-primary); }
+    .devtool-turn-ctx, .devtool-attached-row { display: flex; flex-wrap: wrap; gap: 4px; }
+    .devtool-ctx-pill, .devtool-ctx-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 999px; border: 1px solid var(--border-default); font-family: var(--font-mono); font-size: 10px; color: var(--ink-primary); background: var(--surface-panel); }
+    .devtool-ctx-thumb { width: 16px; height: 16px; border-radius: 3px; object-fit: cover; }
+    .devtool-ctx-remove { border: 0; background: transparent; color: var(--ink-secondary); cursor: pointer; padding: 0 2px; }
+    .devtool-evt { font-size: 11px; padding: 4px 6px; border-radius: 4px; border: 1px solid var(--border-default); background: var(--surface-panel); display: flex; flex-direction: column; gap: 3px; }
+    .devtool-diff-body { font-family: var(--font-mono); font-size: 10px; overflow-x: auto; }
+    .devtool-diff-add { background: rgba(34, 197, 94, 0.14); }
+    .devtool-diff-del { background: rgba(239, 68, 68, 0.14); }
+    .devtool-approval-actions { display: flex; gap: 6px; margin-top: 4px; }
+    .devtool-btn-approve, .devtool-btn-deny, .devtool-btn-copy, .devtool-send-btn { border: 1px solid var(--border-default); background: var(--surface-elevated); color: var(--ink-primary); border-radius: 5px; font-size: 11px; padding: 3px 8px; cursor: pointer; }
+    .devtool-turn-footer { display: flex; align-items: center; justify-content: space-between; font-size: 10px; color: var(--ink-secondary); }
+    .devtool-composer { display: flex; gap: 6px; }
+    .devtool-prompt-input { flex: 1; background: var(--surface-panel); border: 1px solid var(--border-default); color: var(--ink-primary); border-radius: 5px; font-size: 12px; padding: 6px 8px; }
+    .devtool-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid var(--border-default); border-radius: 4px; font-family: var(--font-mono); font-size: 10px; }
+    .devtool-badge { padding: 1px 4px; border-radius: 3px; background: var(--surface-elevated); border: 1px solid var(--border-default); }
+    .devtool-url { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .devtool-meta { color: var(--ink-secondary); flex-shrink: 0; }
     .inspector-drawer-header {
       display: flex;
       align-items: center;
@@ -2882,6 +2932,20 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           <span>Perf</span>
         </button>
+        <div id="stage-modes-group" class="stage-modes-group" style="display:inline-flex;align-items:center;gap:4px;">
+          <button id="btn-toggle-show-touches" type="button" class="toolbar-btn" aria-pressed="false" aria-label="Show Touches" title="Toggle OS Touch Indicators (mode show-touches)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>Touches</span>
+          </button>
+          <button id="btn-toggle-3d-stage" type="button" class="toolbar-btn" aria-pressed="false" aria-label="3D Device Stage" title="Toggle Interactive 3D Stage (mode three; Shift+drag to tilt)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3z"/><path d="M12 12 20 7.5"/><path d="M12 12v9"/><path d="M12 12 4 7.5"/></svg>
+            <span>3D</span>
+          </button>
+          <button id="btn-toggle-canvas-board" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="canvas-board-modal" aria-label="Multi-Sim Canvas" title="Open Multi-Sim Zoomable Canvas Board (/canvas)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>
+            <span>Canvas</span>
+          </button>
+        </div>
         <button id="btn-capture-png" type="button" class="toolbar-btn" aria-label="PNG screenshot" title="Download Canvas PNG Screenshot">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
           <span>PNG</span>
@@ -2970,6 +3034,7 @@
     </div>
   </header>
 
+  <div id="canvas-board-modal" class="canvas-board-modal" hidden></div>
   <div id="studio-take-over-pill" class="studio-take-over-pill" role="toolbar" aria-label="Full screen">
     <button id="btn-exit-take-over" type="button">Exit full screen</button>
     <button id="btn-take-over-undo" type="button" disabled>Undo</button>
@@ -3025,6 +3090,7 @@
         <div class="bezel-stage-wrap">
           <canvas id="sim-canvas" width="402" height="874"></canvas>
           <iframe id="tauri-webview-stage" title="Tauri WebView Stage" hidden sandbox="allow-scripts allow-same-origin allow-forms allow-modals"></iframe>
+          <svg id="touch-indicator-overlay" class="touch-indicator-overlay" aria-hidden="true"></svg>
           <div id="safe-area-overlay" class="safe-area-overlay" aria-hidden="true"></div>
           <div id="inspector-overlay" class="inspector-overlay" aria-hidden="true">
             <div id="inspector-highlight-box" class="inspector-highlight-box">
@@ -3127,6 +3193,7 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
+        <div id="agent-devtool-root" class="agent-devtool-root"></div>
         <div class="inspector-grid" id="inspector-props-grid">
           <div class="inspector-kv"><span>Type</span><strong id="insp-type">—</strong></div>
           <div class="inspector-kv"><span>Frame</span><strong id="insp-frame">—</strong></div>
@@ -5389,6 +5456,10 @@
           iosStudioPanel.controller.setControlOwner(msg.owner === 'ai' ? 'ai' : 'user', msg.action || null);
         } else if (msg.type === 'studio_preview_cmd') {
           runPreviewCommand(msg).catch((err) => console.warn('[openpeach] preview result was not delivered:', err));
+        } else if (msg.type === 'mode_update') {
+          if (typeof window.__OPENPEACH_APPLY_MODE__ === 'function') {
+            window.__OPENPEACH_APPLY_MODE__(msg.mode || msg);
+          }
         }
       };
     }
@@ -6285,6 +6356,35 @@
       if (!inspectorActive && inspectorHighlightEl) {
         inspectorHighlightEl.style.display = 'none';
       }
+      if (agentDevtoolCtrl && agentDevtoolCtrl.getState().open !== inspectorActive) {
+        if (inspectorActive) agentDevtoolCtrl.openPanel();
+        else agentDevtoolCtrl.closePanel();
+      }
+    }
+
+    const agentDevtoolRootEl = document.getElementById('agent-devtool-root');
+    const inspectorPropsGridEl = document.getElementById('inspector-props-grid');
+    const inspectorAncestorPathEl = document.getElementById('inspector-ancestor-path');
+    const rtDevtoolApi = window.OpenPeachBrowserRuntime || {};
+    const agentDevtoolCtrl =
+      typeof rtDevtoolApi.AgentDevtoolController === 'function'
+        ? new rtDevtoolApi.AgentDevtoolController({ initial: { open: false, activeTab: 'inspect' } })
+        : null;
+    if (agentDevtoolCtrl && agentDevtoolRootEl && typeof rtDevtoolApi.mountAgentDevtoolPanel === 'function') {
+      rtDevtoolApi.mountAgentDevtoolPanel({
+        controller: agentDevtoolCtrl,
+        root: agentDevtoolRootEl,
+        onVisibilityChange: (isOpen) => {
+          const st = agentDevtoolCtrl.getState();
+          const showLayoutProps = st.activeTab === 'inspect';
+          if (inspectorPropsGridEl) inspectorPropsGridEl.hidden = !showLayoutProps;
+          if (inspectorAncestorPathEl) inspectorAncestorPathEl.hidden = !showLayoutProps;
+          if (isOpen !== inspectorActive) {
+            setInspectorActive(isOpen);
+          }
+        },
+      });
+      window.__OPENPEACH_AGENT_DEVTOOL__ = agentDevtoolCtrl;
     }
 
     function inspectAtCanvasEvent(e, pinSelection) {
@@ -6298,6 +6398,15 @@
       const hit = rtApi.hitTestSceneTree(currentScene, x, y);
       if (pinSelection) {
         inspectorPinnedNode = hit;
+        if (hit && agentDevtoolCtrl && typeof rtApi.formatInspectedNodeContext === 'function') {
+          const crop =
+            typeof rtApi.captureCroppedNodeScreenshot === 'function'
+              ? rtApi.captureCroppedNodeScreenshot(canvas, hit.frame, LOGICAL_W, LOGICAL_H)
+              : null;
+          agentDevtoolCtrl.attachNodeContext(
+            rtApi.formatInspectedNodeContext(hit, { croppedScreenshotDataUrl: crop })
+          );
+        }
       }
       updateInspectorUI(hit || inspectorPinnedNode);
     }
@@ -6406,6 +6515,180 @@
           perfRafId = requestAnimationFrame(perfRafLoop);
         }
       });
+    }
+
+    // Visual Display Modes: OS Touch Indicators (mode show-touches) & 3D Device Stage (mode three)
+    const btnToggleShowTouches = document.getElementById('btn-toggle-show-touches');
+    const btnToggle3dStage = document.getElementById('btn-toggle-3d-stage');
+    const touchOverlayEl = document.getElementById('touch-indicator-overlay');
+    const rtVisualApi = window.OpenPeachBrowserRuntime || {};
+    const touchIndicatorCtrl =
+      typeof rtVisualApi.TouchIndicatorController === 'function'
+        ? new rtVisualApi.TouchIndicatorController({ enabled: false })
+        : null;
+    const threeDStageCtrl =
+      typeof rtVisualApi.ThreeDStageController === 'function'
+        ? new rtVisualApi.ThreeDStageController({ enabled: false, script: 'tilted-left' })
+        : null;
+    let threeDShadowsEnabled = true;
+    let touchOverlayRafId = 0;
+
+    function syncTouchOverlayFrame() {
+      touchOverlayRafId = 0;
+      if (!touchOverlayEl || !touchIndicatorCtrl) return;
+      const now = performance.now();
+      const sample = touchIndicatorCtrl.sample(now);
+      touchOverlayEl.setAttribute('viewBox', `0 0 ${LOGICAL_W} ${LOGICAL_H}`);
+      touchOverlayEl.classList.toggle('visible', sample.enabled);
+      touchOverlayEl.setAttribute('aria-hidden', String(!sample.enabled));
+      if (typeof rtVisualApi.renderTouchIndicatorsSvg === 'function') {
+        touchOverlayEl.innerHTML = rtVisualApi.renderTouchIndicatorsSvg(sample, {
+          width: LOGICAL_W,
+          height: LOGICAL_H,
+          fadeDurationMs: touchIndicatorCtrl.getFadeDurationMs(),
+          innerOnly: true,
+        });
+      }
+      if (sample.enabled && sample.fading.length > 0 && !touchOverlayRafId) {
+        touchOverlayRafId = requestAnimationFrame(syncTouchOverlayFrame);
+      }
+    }
+
+    function mapEventToLogicalCanvas(ev) {
+      const bounds = canvas.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return null;
+      return {
+        x: ((ev.clientX - bounds.left) / bounds.width) * LOGICAL_W,
+        y: ((ev.clientY - bounds.top) / bounds.height) * LOGICAL_H,
+      };
+    }
+
+    canvas.addEventListener('pointerdown', (ev) => {
+      if (!touchIndicatorCtrl || !touchIndicatorCtrl.isEnabled()) return;
+      const pt = mapEventToLogicalCanvas(ev);
+      if (!pt) return;
+      touchIndicatorCtrl.pointerDown(ev.pointerId, pt.x, pt.y, performance.now());
+      syncTouchOverlayFrame();
+    });
+    canvas.addEventListener('pointermove', (ev) => {
+      if (!touchIndicatorCtrl || !touchIndicatorCtrl.isEnabled()) return;
+      const pt = mapEventToLogicalCanvas(ev);
+      if (!pt) return;
+      touchIndicatorCtrl.pointerMove(ev.pointerId, pt.x, pt.y, performance.now());
+      syncTouchOverlayFrame();
+    });
+    const finishTouchIndicator = (ev) => {
+      if (!touchIndicatorCtrl || !touchIndicatorCtrl.isEnabled()) return;
+      const pt = mapEventToLogicalCanvas(ev);
+      touchIndicatorCtrl.pointerUp(ev.pointerId, pt ? pt.x : undefined, pt ? pt.y : undefined, performance.now());
+      syncTouchOverlayFrame();
+    };
+    canvas.addEventListener('pointerup', finishTouchIndicator);
+    canvas.addEventListener('pointercancel', finishTouchIndicator);
+
+    function applyVisualModes(patch) {
+      if (!patch || typeof patch !== 'object') return;
+      if (patch.showTouches !== undefined && touchIndicatorCtrl) {
+        const nextShow = Boolean(patch.showTouches);
+        touchIndicatorCtrl.setEnabled(nextShow);
+        if (btnToggleShowTouches) {
+          btnToggleShowTouches.classList.toggle('active', nextShow);
+          btnToggleShowTouches.setAttribute('aria-pressed', String(nextShow));
+        }
+        syncTouchOverlayFrame();
+      }
+      if (patch.three !== undefined && threeDStageCtrl && typeof rtVisualApi.applyThreeDStageModePatch === 'function') {
+        const threePatch = typeof patch.three === 'boolean' ? { enabled: patch.three } : patch.three;
+        if (threePatch && typeof threePatch === 'object') {
+          if (threePatch.shadows !== undefined) threeDShadowsEnabled = Boolean(threePatch.shadows);
+          const sample = rtVisualApi.applyThreeDStageModePatch(threeDStageCtrl, threePatch);
+          if (typeof rtVisualApi.applyThreeDStageToElement === 'function') {
+            rtVisualApi.applyThreeDStageToElement(bezelEl, stageEl, sample, { shadows: threeDShadowsEnabled });
+          }
+          if (btnToggle3dStage) {
+            btnToggle3dStage.classList.toggle('active', sample.enabled);
+            btnToggle3dStage.setAttribute('aria-pressed', String(sample.enabled));
+          }
+        }
+      }
+      window.__OPENPEACH_STATE__.mode = {
+        showTouches: touchIndicatorCtrl ? touchIndicatorCtrl.isEnabled() : false,
+        three: threeDStageCtrl ? threeDStageCtrl.sampleAt() : { enabled: false },
+      };
+    }
+
+    window.__OPENPEACH_APPLY_MODE__ = applyVisualModes;
+    window.__OPENPEACH_STATE__.mode = {
+      showTouches: false,
+      three: threeDStageCtrl ? threeDStageCtrl.sampleAt() : { enabled: false },
+    };
+
+    if (btnToggleShowTouches) {
+      btnToggleShowTouches.addEventListener('click', () => {
+        const next = !(touchIndicatorCtrl && touchIndicatorCtrl.isEnabled());
+        applyVisualModes({ showTouches: next });
+      });
+    }
+
+    if (btnToggle3dStage) {
+      btnToggle3dStage.addEventListener('click', () => {
+        const currentlyOn = Boolean(threeDStageCtrl && threeDStageCtrl.getState().enabled);
+        applyVisualModes({
+          three: currentlyOn
+            ? { enabled: false }
+            : { enabled: true, tiltX: 10, tiltY: -18, zoom: 0.94, environment: 'obsidian' },
+        });
+      });
+    }
+
+    const btnToggleCanvasBoard = document.getElementById('btn-toggle-canvas-board');
+    const canvasBoardModalEl = document.getElementById('canvas-board-modal');
+    let mountedCanvasBoard = null;
+    if (btnToggleCanvasBoard && canvasBoardModalEl) {
+      btnToggleCanvasBoard.addEventListener('click', () => {
+        const nextOpen = canvasBoardModalEl.hidden;
+        canvasBoardModalEl.hidden = !nextOpen;
+        btnToggleCanvasBoard.classList.toggle('active', nextOpen);
+        btnToggleCanvasBoard.setAttribute('aria-pressed', String(nextOpen));
+        if (nextOpen && !mountedCanvasBoard && typeof rtVisualApi.mountCanvasBoard === 'function') {
+          mountedCanvasBoard = rtVisualApi.mountCanvasBoard({ root: canvasBoardModalEl });
+          mountedCanvasBoard.syncTilesFromSources({
+            sims: [{
+              id: window.__OPENPEACH_STATE__.target || 'active',
+              appName: window.__OPENPEACH_STATE__.target || 'OpenPeach',
+              device: window.__OPENPEACH_STATE__.device || 'iphone-17-pro',
+              sceneSnapshot: currentScene || null,
+            }],
+          });
+          window.__OPENPEACH_CANVAS_BOARD__ = mountedCanvasBoard;
+        }
+      });
+    }
+
+    // Shift+drag on stage orbits the 3D device when mode three is active
+    if (stageEl) {
+      let orbiting3d = false;
+      let orbitStartX = 0;
+      let orbitStartY = 0;
+      let orbitBaseTiltX = 10;
+      let orbitBaseTiltY = -18;
+      stageEl.addEventListener('pointerdown', (ev) => {
+        if (!ev.shiftKey || !threeDStageCtrl || !threeDStageCtrl.getState().enabled) return;
+        const sample = threeDStageCtrl.sampleAt();
+        orbiting3d = true;
+        orbitStartX = ev.clientX;
+        orbitStartY = ev.clientY;
+        orbitBaseTiltX = sample.rotateX;
+        orbitBaseTiltY = sample.rotateY;
+      });
+      window.addEventListener('pointermove', (ev) => {
+        if (!orbiting3d || !threeDStageCtrl || !threeDStageCtrl.getState().enabled) return;
+        const nextTiltY = orbitBaseTiltY + (ev.clientX - orbitStartX) * 0.25;
+        const nextTiltX = orbitBaseTiltX - (ev.clientY - orbitStartY) * 0.25;
+        applyVisualModes({ three: { enabled: true, tiltX: nextTiltX, tiltY: nextTiltY } });
+      });
+      window.addEventListener('pointerup', () => { orbiting3d = false; });
+      window.addEventListener('pointercancel', () => { orbiting3d = false; });
     }
 
     window.__OPENPEACH_ON_CAPTURE_RESULT__ = (msg) => {

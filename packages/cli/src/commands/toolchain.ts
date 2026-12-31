@@ -873,3 +873,136 @@ export async function runVersionCommand(
   }
   return 0;
 }
+
+export interface UpgradeCommandDeps extends ToolchainCommandDeps {
+  fetchImpl?: (url: string, init?: RequestInit) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+  spawnFn?: (cmd: string[]) => { exitCode: number; stdout: string; stderr: string };
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('-')[0]!.split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, '').split('-')[0]!.split('.').map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export async function runUpgradeCommand(
+  args: string[],
+  deps: UpgradeCommandDeps = {}
+): Promise<number> {
+  const stdout = deps.stdout ?? ((line: string) => console.log(line));
+  const stderr = deps.stderr ?? ((line: string) => console.error(line));
+  const asJson = args.includes('--json');
+  const apply = args.includes('--apply') || args.includes('--yes');
+  const force = args.includes('--force');
+  const checkOnly = args.includes('--check') && !apply;
+  const registryUrl =
+    getFlag(args, '--registry-url') ?? 'https://registry.npmjs.org/@openpeach/cli/latest';
+
+  const info = collectDetailedVersionInfo({
+    appDir: getFlag(args, '--app') ?? deps.cwd,
+    stateDir: getFlag(args, '--state-dir') ?? deps.stateDir,
+    probeHost: deps.probeHost,
+  });
+
+  const fetchImpl = deps.fetchImpl ?? ((url: string, init?: RequestInit) => fetch(url, init));
+  let latestVersion: string | null = null;
+  let lookupError: string | null = null;
+  try {
+    const resp = await fetchImpl(registryUrl, {
+      headers: { Accept: 'application/json' },
+    });
+    if (resp.ok) {
+      const body = (await resp.json()) as { version?: unknown };
+      if (typeof body?.version === 'string' && body.version.trim()) {
+        latestVersion = body.version.trim();
+      }
+    } else {
+      lookupError = `registry HTTP ${resp.status}`;
+    }
+  } catch (err) {
+    lookupError = err instanceof Error ? err.message : String(err);
+  }
+
+  const updateAvailable =
+    latestVersion !== null && compareSemver(latestVersion, info.cliVersion) > 0;
+  const installCmd = ['bun', 'add', '-g', '@openpeach/cli@latest'];
+
+  let applied = false;
+  let applyExitCode: number | null = null;
+  let applyOutput = '';
+  if (apply && !checkOnly && (updateAvailable || force || latestVersion === null)) {
+    const runSpawn =
+      deps.spawnFn ??
+      ((cmd: string[]) => {
+        const proc = Bun.spawnSync(cmd, { stdout: 'pipe', stderr: 'pipe' });
+        return {
+          exitCode: proc.exitCode ?? 1,
+          stdout: proc.stdout ? Buffer.from(proc.stdout).toString('utf8') : '',
+          stderr: proc.stderr ? Buffer.from(proc.stderr).toString('utf8') : '',
+        };
+      });
+    const res = runSpawn(installCmd);
+    applyExitCode = res.exitCode;
+    applyOutput = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+    applied = res.exitCode === 0;
+    if (!applied) {
+      if (asJson) {
+        stdout(
+          JSON.stringify(
+            {
+              ok: false,
+              currentVersion: info.cliVersion,
+              latestVersion,
+              updateAvailable,
+              applied: false,
+              exitCode: applyExitCode,
+              output: applyOutput,
+              command: installCmd.join(' '),
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        stderr(`Upgrade failed (exit ${applyExitCode}): ${applyOutput}`);
+      }
+      return 1;
+    }
+  }
+
+  if (asJson) {
+    stdout(
+      JSON.stringify(
+        {
+          ok: true,
+          currentVersion: info.cliVersion,
+          latestVersion,
+          updateAvailable,
+          applied,
+          ...(lookupError ? { lookupError } : {}),
+          command: installCmd.join(' '),
+          versions: info,
+        },
+        null,
+        2
+      )
+    );
+  } else {
+    stdout(formatDetailedVersionInfo(info));
+    if (applied) {
+      stdout(`UPGRADED @openpeach/cli -> ${latestVersion ?? 'latest'}`);
+    } else if (updateAvailable) {
+      stdout(`Update available: v${info.cliVersion} -> v${latestVersion}`);
+      stdout(`Run \`openpeach upgrade --apply\` or \`${installCmd.join(' ')}\``);
+    } else if (latestVersion) {
+      stdout(`Up to date (v${info.cliVersion}, latest v${latestVersion}).`);
+    } else {
+      stdout(`Could not check latest version (${lookupError ?? 'offline'}). Run \`${installCmd.join(' ')}\` to upgrade.`);
+    }
+  }
+  return 0;
+}

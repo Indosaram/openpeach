@@ -67,6 +67,7 @@ import {
   SwiftProjectNotFoundError,
   type ScannedSwiftUIProject,
 } from '../../core/src/swiftui-project-scanner.ts';
+import { loadOpenPeachConfig } from '../../core/src/openpeach-config.ts';
 import {
   buildSplitSdkPack,
   createDeferredPackResponse,
@@ -293,7 +294,8 @@ Usage:
   openpeach compat [package|<project-dir>] [--app <dir>] [--verbose] [--json]           Deep native API compatibility scan & openpeach.config.ts stub generator
   openpeach project-report [--app <dir>] [--json]                                       Read-only workspace dependency & toolchain metadata report
   openpeach cleanup [--apply] [--aggressive] [--json]                                   Inspect and reclaim local OpenPeach cache disk usage
-  openpeach runtime | compiler | sdk | upgrade | version                                Manage local runtimes, compilers, SDKs, and inspect detailed versions
+  openpeach config [list|get|set|unset|reset|path] [<key> [value]] [--json]             Manage persistent local CLI preferences (~/.openpeach/config.json)
+  openpeach runtime | compiler | sdk | upgrade [--check|--apply] | version              Manage local runtimes, compilers, SDKs, check/apply upgrades, and inspect versions
   openpeach --version                                                                   Print terse CLI version
   openpeach --help                                                                      Show this help message`;
 
@@ -313,6 +315,9 @@ type RunProjectContext =
       swiftBuild: SwiftWasmBuildResult;
       hmr: boolean;
       embeddedMode?: EmbeddedSwiftMode;
+      scheme?: string;
+      xcodeTarget?: string;
+      configuration?: string;
     }
   | {
       kind: 'android' | 'tauri' | 'capacitor' | 'flutter';
@@ -1001,10 +1006,15 @@ if (cmd === '--version' || cmd === '-v') {
 } else if (cmd === 'sdk') {
   const { runSdkCommand } = await import('./commands/toolchain.ts');
   process.exit(await runSdkCommand(args));
+} else if (cmd === 'config') {
+  const { runConfigCommand } = await import('./commands/config.ts');
+  process.exit(await runConfigCommand(args));
 } else if (cmd === 'upgrade') {
-  const { runVersionCommand } = await import('./commands/toolchain.ts');
-  console.log('To upgrade @openpeach/cli: bun add -g @openpeach/cli@latest');
-  process.exit(await runVersionCommand(args));
+  const { runUpgradeCommand } = await import('./commands/toolchain.ts');
+  process.exit(await runUpgradeCommand(args));
+} else if (cmd === 'hub') {
+  const { runHubCommand } = await import('./commands/hub.ts');
+  process.exit(await runHubCommand(args));
 } else if (cmd === 'mcp') {
   const { runMcpCommand } = await import('./commands/mcp.ts');
   const exitCode = await runMcpCommand(args);
@@ -1067,7 +1077,7 @@ if (cmd === '--version' || cmd === '-v') {
   const { findIpaArg, runIpaOpenCommand } = await import('./commands/ipa.ts');
   const openPositionals = extractPositionals(
     args,
-    new Set(['--target', '--profile', '--sim', '--device', '--port', '--host', '--project-root'])
+    new Set(['--target', '--profile', '--sim', '--device', '--port', '--host', '--project-root', '--scheme', '--configuration'])
   );
   const firstPositional = openPositionals[0];
   const ipaPath = findIpaArg(args);
@@ -1080,8 +1090,6 @@ if (cmd === '--version' || cmd === '-v') {
   }
   const hasExplicitBridgeFlag = args.some(
     (a) =>
-      a === '--target' ||
-      a.startsWith('--target=') ||
       a === '--profile' ||
       a.startsWith('--profile=') ||
       a === '--ephemeral' ||
@@ -1089,6 +1097,7 @@ if (cmd === '--version' || cmd === '-v') {
       a === '--sim' ||
       a.startsWith('--sim=')
   );
+  const hasTargetFlag = args.some((a) => a === '--target' || a.startsWith('--target='));
   const hasDeviceFlag = args.some((a) => a === '--device' || a.startsWith('--device='));
   const isExplicitMetroOrBundle = Boolean(
     firstPositional &&
@@ -1099,7 +1108,7 @@ if (cmd === '--version' || cmd === '-v') {
   const isExistingDir = Boolean(
     firstPositional && fs.existsSync(firstPositional) && fs.statSync(firstPositional).isDirectory()
   );
-  if (hasExplicitBridgeFlag || (hasDeviceFlag && !isExplicitMetroOrBundle && !isExistingDir)) {
+  if (hasExplicitBridgeFlag || (hasTargetFlag && !isExistingDir) || (hasDeviceFlag && !isExplicitMetroOrBundle && !isExistingDir)) {
     const { runSimCommand } = await import('./commands/sim-commands.ts');
     process.exit(await runSimCommand('open', args));
   }
@@ -1117,6 +1126,9 @@ if (cmd === '--version' || cmd === '-v') {
       devicePreset,
       deviceExplicit: hasDeviceFlag,
       launchArguments: [],
+      scheme: parseFlagValue(args, '--scheme'),
+      xcodeTarget: parseFlagValue(args, '--target'),
+      configuration: parseFlagValue(args, '--configuration'),
     });
     process.exit(0);
   }
@@ -1125,13 +1137,25 @@ if (cmd === '--version' || cmd === '-v') {
   process.exit(await runSimCommand('open', args));
 } else if (cmd === 'run') {
   const { ownArgs, launchArguments } = splitLaunchArguments(args);
-  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(ownArgs);
+  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode, scheme, xcodeTarget, configuration } =
+    parseRunArgs(ownArgs);
   if (dirArg.toLowerCase().endsWith('.ipa') || dirArg.toLowerCase().endsWith('.app')) {
     refuseLaunchArguments(launchArguments);
     const { runIpaLiveServer } = await import('./commands/ipa.ts');
     await runIpaLiveServer(dirArg, { port, devicePreset });
   } else {
-    await runProject(dirArg, { port, host, hmr, devicePreset, deviceExplicit, embeddedMode, launchArguments });
+    await runProject(dirArg, {
+      port,
+      host,
+      hmr,
+      devicePreset,
+      deviceExplicit,
+      embeddedMode,
+      launchArguments,
+      scheme,
+      xcodeTarget,
+      configuration,
+    });
   }
 } else if (cmd === 'studio' && isStudioCommand(args[0])) {
   process.exit(await runStudioCommand(args[0], args.slice(1)));
@@ -1140,7 +1164,8 @@ if (cmd === '--version' || cmd === '-v') {
   process.exit(0);
 } else if (cmd === 'studio') {
   const { ownArgs, launchArguments } = splitLaunchArguments(args);
-  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseStudioArgs(ownArgs);
+  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode, scheme, xcodeTarget, configuration } =
+    parseStudioArgs(ownArgs);
   await runProject(dirArg, {
     port,
     host,
@@ -1150,6 +1175,9 @@ if (cmd === '--version' || cmd === '-v') {
     embeddedMode,
     studioMode: true,
     launchArguments,
+    scheme,
+    xcodeTarget,
+    configuration,
   });
 } else if (cmd === 'build') {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
@@ -1220,7 +1248,14 @@ if (cmd === '--version' || cmd === '-v') {
   const outWasm =
     parseFlagValue(remainingArgs, '--out') ?? path.join(WEB_PUBLIC_DIR, 'openpeach_landmarks.wasm');
   const forceRebuild = remainingArgs.includes('--force');
-  await runBuildSwiftWasm(projectDir, outWasm, forceRebuild, embeddedMode);
+  const scheme = parseFlagValue(remainingArgs, '--scheme');
+  const xcodeTarget = parseFlagValue(remainingArgs, '--target');
+  const configuration = parseFlagValue(remainingArgs, '--configuration');
+  await runBuildSwiftWasm(projectDir, outWasm, forceRebuild, embeddedMode, {
+    scheme,
+    target: xcodeTarget,
+    configuration,
+  });
 } else {
   console.error(`Unknown command "${cmd}".\n\n${CLI_USAGE}`);
   process.exit(1);
@@ -1234,10 +1269,13 @@ function parseRunArgs(cliArgs: string[]): {
   devicePreset: DevicePreset;
   deviceExplicit: boolean;
   embeddedMode?: EmbeddedSwiftMode;
+  scheme?: string;
+  xcodeTarget?: string;
+  configuration?: string;
 } {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(cliArgs);
   let dirArg: string | undefined;
-  const valueFlags = new Set(['--port', '--host', '--device']);
+  const valueFlags = new Set(['--port', '--host', '--device', '--scheme', '--target', '--configuration']);
   for (let i = 0; i < remainingArgs.length; i++) {
     const arg = remainingArgs[i]!;
     if (valueFlags.has(arg)) {
@@ -1248,6 +1286,9 @@ function parseRunArgs(cliArgs: string[]): {
       arg.startsWith('--port=') ||
       arg.startsWith('--host=') ||
       arg.startsWith('--device=') ||
+      arg.startsWith('--scheme=') ||
+      arg.startsWith('--target=') ||
+      arg.startsWith('--configuration=') ||
       arg === '--no-hmr'
     ) {
       continue;
@@ -1277,7 +1318,21 @@ function parseRunArgs(cliArgs: string[]): {
   const hmr = !remainingArgs.includes('--no-hmr');
   const deviceExplicit = remainingArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
   const devicePreset = parseDeviceArg(remainingArgs);
-  return { dirArg, port: parsedPort, host, hmr, devicePreset, deviceExplicit, embeddedMode };
+  const scheme = parseFlagValue(remainingArgs, '--scheme');
+  const xcodeTarget = parseFlagValue(remainingArgs, '--target');
+  const configuration = parseFlagValue(remainingArgs, '--configuration');
+  return {
+    dirArg,
+    port: parsedPort,
+    host,
+    hmr,
+    devicePreset,
+    deviceExplicit,
+    embeddedMode,
+    scheme,
+    xcodeTarget,
+    configuration,
+  };
 }
 
 function refuseLaunchArguments(launchArguments: readonly string[]): void {
@@ -1303,10 +1358,13 @@ function parseStudioArgs(cliArgs: string[]): {
   devicePreset: DevicePreset;
   deviceExplicit: boolean;
   embeddedMode?: EmbeddedSwiftMode;
+  scheme?: string;
+  xcodeTarget?: string;
+  configuration?: string;
 } {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(cliArgs);
   let dirArg: string | undefined;
-  const valueFlags = new Set(['--port', '--host', '--device']);
+  const valueFlags = new Set(['--port', '--host', '--device', '--scheme', '--target', '--configuration']);
   for (let i = 0; i < remainingArgs.length; i++) {
     const arg = remainingArgs[i]!;
     if (valueFlags.has(arg)) {
@@ -1317,6 +1375,9 @@ function parseStudioArgs(cliArgs: string[]): {
       arg.startsWith('--port=') ||
       arg.startsWith('--host=') ||
       arg.startsWith('--device=') ||
+      arg.startsWith('--scheme=') ||
+      arg.startsWith('--target=') ||
+      arg.startsWith('--configuration=') ||
       arg === '--no-hmr'
     ) {
       continue;
@@ -1347,7 +1408,21 @@ function parseStudioArgs(cliArgs: string[]): {
   const hmr = !remainingArgs.includes('--no-hmr');
   const deviceExplicit = remainingArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
   const devicePreset = parseDeviceArg(remainingArgs);
-  return { dirArg, port: parsedPort, host, hmr, devicePreset, deviceExplicit, embeddedMode };
+  const scheme = parseFlagValue(remainingArgs, '--scheme');
+  const xcodeTarget = parseFlagValue(remainingArgs, '--target');
+  const configuration = parseFlagValue(remainingArgs, '--configuration');
+  return {
+    dirArg,
+    port: parsedPort,
+    host,
+    hmr,
+    devicePreset,
+    deviceExplicit,
+    embeddedMode,
+    scheme,
+    xcodeTarget,
+    configuration,
+  };
 }
 
 function getMimeTypeForAsset(filePath: string): string {
@@ -1477,6 +1552,9 @@ async function runProject(
     embeddedMode?: EmbeddedSwiftMode;
     studioMode?: boolean;
     launchArguments: readonly string[];
+    scheme?: string;
+    xcodeTarget?: string;
+    configuration?: string;
   }
 ) {
   const serveOpts = {
@@ -1617,10 +1695,28 @@ async function runProject(
   }
 
   // 3. SwiftUI
+  const configLookupDir =
+    resolvedDir.endsWith('.xcworkspace') || resolvedDir.endsWith('.xcodeproj')
+      ? path.dirname(resolvedDir)
+      : resolvedDir;
+  let configOpen: { scheme?: string; target?: string; configuration?: string } | undefined;
+  try {
+    configOpen = (await loadOpenPeachConfig(configLookupDir))?.config.open;
+  } catch {
+    // Config validation errors are surfaced by dedicated config loaders/doctor
+  }
+  const effectiveScheme = options.scheme ?? configOpen?.scheme;
+  const effectiveXcodeTarget = options.xcodeTarget ?? configOpen?.target;
+  const effectiveConfiguration = options.configuration ?? configOpen?.configuration;
+
   let swiftScan: ScannedSwiftUIProject | null = null;
   let swiftErr: unknown = null;
   try {
-    swiftScan = scanSwiftUIProject(resolvedDir);
+    swiftScan = scanSwiftUIProject(resolvedDir, {
+      ...(effectiveScheme ? { scheme: effectiveScheme } : {}),
+      ...(effectiveXcodeTarget ? { target: effectiveXcodeTarget } : {}),
+      ...(effectiveConfiguration ? { configuration: effectiveConfiguration } : {}),
+    });
   } catch (err) {
     if (!(err instanceof SwiftProjectNotFoundError)) {
       console.error(
@@ -1637,6 +1733,9 @@ async function runProject(
       swiftBuild = await buildSwiftWasmProjectAsync(resolvedDir, {
         workspaceRoot: REPO_ROOT,
         embeddedMode: options.embeddedMode,
+        ...(effectiveScheme ? { scheme: effectiveScheme } : {}),
+        ...(effectiveXcodeTarget ? { target: effectiveXcodeTarget } : {}),
+        ...(effectiveConfiguration ? { configuration: effectiveConfiguration } : {}),
       });
     } catch (err) {
       if (err instanceof SwiftWasmBuildError) {
@@ -1658,6 +1757,10 @@ async function runProject(
       );
     }
 
+    const mergedLaunchArgs = [
+      ...(swiftScan.schemeLaunchArguments ?? []),
+      ...options.launchArguments,
+    ];
     await runServe(
       options.port,
       'demo',
@@ -1665,13 +1768,16 @@ async function runProject(
       undefined,
       {
         kind: 'swiftui',
-        projectDir: resolvedDir,
+        projectDir: swiftScan.rootDir,
         swiftScan,
         swiftBuild,
         hmr: options.hmr,
         embeddedMode: options.embeddedMode,
+        ...(effectiveScheme ? { scheme: effectiveScheme } : {}),
+        ...(effectiveXcodeTarget ? { xcodeTarget: effectiveXcodeTarget } : {}),
+        ...(effectiveConfiguration ? { configuration: effectiveConfiguration } : {}),
       },
-      serveOpts
+      { ...serveOpts, launchArguments: mergedLaunchArgs }
     );
     return;
   }
@@ -1725,14 +1831,31 @@ async function runBuildSwiftWasm(
   projectDir: string,
   outWasmPath: string,
   forceRebuild = false,
-  embeddedMode?: EmbeddedSwiftMode
+  embeddedMode?: EmbeddedSwiftMode,
+  xcodeOptions: { scheme?: string; target?: string; configuration?: string } = {}
 ) {
+  const configLookupDir =
+    projectDir.endsWith('.xcworkspace') || projectDir.endsWith('.xcodeproj')
+      ? path.dirname(path.resolve(projectDir))
+      : path.resolve(projectDir);
+  let configOpen: { scheme?: string; target?: string; configuration?: string } | undefined;
+  try {
+    configOpen = (await loadOpenPeachConfig(configLookupDir))?.config.open;
+  } catch {
+    // Ignore optional config parse errors during direct swiftwasm build
+  }
+  const scheme = xcodeOptions.scheme ?? configOpen?.scheme;
+  const target = xcodeOptions.target ?? configOpen?.target;
+  const configuration = xcodeOptions.configuration ?? configOpen?.configuration;
   try {
     const result = await buildSwiftWasmProjectAsync(projectDir, {
       workspaceRoot: REPO_ROOT,
       outWasmPath,
       forceRebuild,
       embeddedMode,
+      ...(scheme ? { scheme } : {}),
+      ...(target ? { target } : {}),
+      ...(configuration ? { configuration } : {}),
     });
     const rawBytes = fs.statSync(result.wasmPath).size;
     const gzipBytes = Bun.gzipSync(new Uint8Array(fs.readFileSync(result.wasmPath))).byteLength;
@@ -1967,6 +2090,9 @@ async function runServe(
     return buildSwiftWasmProjectAsync(context.projectDir, {
       workspaceRoot: REPO_ROOT,
       embeddedMode: context.embeddedMode,
+      ...(context.scheme ? { scheme: context.scheme } : {}),
+      ...(context.xcodeTarget ? { target: context.xcodeTarget } : {}),
+      ...(context.configuration ? { configuration: context.configuration } : {}),
     });
   }
 
@@ -2012,7 +2138,11 @@ async function runServe(
       builtSourceHash: context.swiftBuild.sourceSha256,
       readSourceHash() {
         try {
-          return scanSwiftUIProject(context.projectDir).sourceSha256;
+          return scanSwiftUIProject(context.projectDir, {
+            ...(context.scheme ? { scheme: context.scheme } : {}),
+            ...(context.xcodeTarget ? { target: context.xcodeTarget } : {}),
+            ...(context.configuration ? { configuration: context.configuration } : {}),
+          }).sourceSha256;
         } catch (err) {
           // The project has no Swift source left, or a file went away during the scan.
           console.warn(`[openpeach] Cannot read the project: ${err instanceof Error ? err.message : String(err)}`);

@@ -25,6 +25,13 @@ import {
   type MaestroSuiteResult,
 } from '../../../qa/src/maestro-runner.ts';
 import {
+  generateAndVerifyMaestroFlow,
+  slugifyGoal,
+  type AiFlowProvider,
+} from '../../../qa/src/ai-flow-generator.ts';
+import { runAiPrDemo } from '../../../qa/src/pr-demo-runner.ts';
+import { formatAiPrDemoMarkdown } from '../../../qa/src/pr-comment.ts';
+import {
   generateReportCard,
   loadSavedIosResults,
   type ReportCardSideInput,
@@ -118,6 +125,8 @@ export function isExtendedTestInvocation(args: readonly string[]): boolean {
   if (
     first === 'init' ||
     first === 'validate' ||
+    first === 'generate' ||
+    first === 'pr-demo' ||
     first === 'start' ||
     first === 'keep' ||
     first === 'end' ||
@@ -189,6 +198,32 @@ export function isExtendedTestInvocation(args: readonly string[]): boolean {
   return false;
 }
 
+function flattenA11yElements(
+  node: Record<string, any> | null | undefined,
+  out: Array<{
+    id?: string;
+    testID?: string;
+    type?: string;
+    text?: string;
+    label?: string;
+    interactive?: boolean;
+  }> = []
+) {
+  if (!node || typeof node !== 'object') return out;
+  const role = typeof node.role === 'string' ? node.role : typeof node.type === 'string' ? node.type : undefined;
+  const testID = typeof node.testID === 'string' ? node.testID : undefined;
+  const text = typeof node.text === 'string' ? node.text : undefined;
+  const label = typeof node.label === 'string' ? node.label : undefined;
+  const interactive = Boolean(node.interactive || role === 'button' || role === 'textbox' || role === 'switch');
+  if (testID || text || label || interactive) {
+    out.push({ id: testID, testID, type: role === 'button' ? 'Button' : role === 'textbox' ? 'TextInput' : role, text, label, interactive });
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) flattenA11yElements(child, out);
+  }
+  return out;
+}
+
 export async function runExtendedTestCommand(
   args: string[],
   devicePreset: DevicePreset,
@@ -211,6 +246,138 @@ export async function runExtendedTestCommand(
     const res = scaffoldMaestroStarter(cwd);
     console.log(`Scaffolded Maestro starter flow: ${res.flowPath}`);
     return 0;
+  }
+
+  if (first === 'generate') {
+    const genPos = collectPositionals(
+      args.slice(1),
+      new Set(['--provider', '--model', '--out', '--output', '-o', '--app', '--app-id', '--device', '--endpoint', '--recording'])
+    );
+    const goal = genPos.join(' ').trim();
+    if (!goal) {
+      console.error(
+        'Usage: openpeach test generate "<goal>" [--provider openai|anthropic|gemini|ollama|custom|local] [--out .maestro/gen.yaml]'
+      );
+      return 2;
+    }
+    const providerRaw = (getFlag(args, '--provider') ?? 'local').toLowerCase();
+    const provider: AiFlowProvider =
+      providerRaw === 'openai' ||
+      providerRaw === 'anthropic' ||
+      providerRaw === 'gemini' ||
+      providerRaw === 'ollama' ||
+      providerRaw === 'custom'
+        ? providerRaw
+        : 'local';
+    const outPath = path.resolve(
+      cwd,
+      getFlag(args, '--out', '--output', '-o') ?? path.join('.maestro', `${slugifyGoal(goal)}.yaml`)
+    );
+    const recordingOutPath = getFlag(args, '--recording')
+      ? path.resolve(cwd, getFlag(args, '--recording')!)
+      : path.resolve(cwd, '.openpeach-artifacts', `${slugifyGoal(goal)}.oprec.json`);
+
+    await installSkiaTextMeasurer();
+    const appTarget = getFlag(args, '--app', '--app-id') ?? 'demo';
+    const session = await createAgentSession({
+      target: appTarget === 'rn' ? 'rn' : 'demo',
+      device: devicePreset.id,
+    });
+    const desc = describeScene(session);
+    const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
+      platform: devicePreset.os === 'android' ? 'android' : 'ios',
+    });
+
+    const result = await generateAndVerifyMaestroFlow({
+      goal,
+      provider,
+      model: getFlag(args, '--model'),
+      endpoint: getFlag(args, '--endpoint'),
+      outPath,
+      recordingOutPath,
+      driver,
+      screen: {
+        appId: appTarget,
+        device: devicePreset.id,
+        describeText: JSON.stringify(desc, null, 2),
+        elements: flattenA11yElements(desc.tree as Record<string, any>),
+      },
+    });
+
+    if (args.includes('--json')) {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (result.passed) {
+      console.log(
+        `GENERATED & VERIFIED (${result.stepCount} steps, ${result.durationMs}ms)\n  flow:      ${result.outPath}\n  recording: ${result.recordingPath}\n  rationale: ${result.rationale}`
+      );
+    } else {
+      console.error(
+        `GENERATION VERIFICATION FAILED\n  partial flow:   ${result.partialFlowPath}\n  failure bundle: ${result.failureBundleDir}`
+      );
+    }
+    return result.passed ? 0 : 1;
+  }
+
+  if (first === 'pr-demo') {
+    const projectDir = getFlag(args, '--project') ? path.resolve(cwd, getFlag(args, '--project')!) : cwd;
+    const diffFile = getFlag(args, '--diff-file');
+    let diffText = '';
+    if (diffFile && fs.existsSync(path.resolve(cwd, diffFile))) {
+      diffText = fs.readFileSync(path.resolve(cwd, diffFile), 'utf8');
+    } else {
+      const proc = Bun.spawnSync(['git', 'diff', 'HEAD~1..HEAD'], { cwd: projectDir });
+      diffText = proc.exitCode === 0 ? proc.stdout.toString('utf8') : '';
+    }
+    const outDir = path.resolve(cwd, getFlag(args, '--out-dir', '--out') ?? '.openpeach-artifacts/pr-demo');
+    const previewUrl = getFlag(args, '--preview-url') ?? (process.env.OP_PR_PREVIEW_URL || undefined);
+    const providerRaw = (getFlag(args, '--provider') ?? 'local').toLowerCase();
+    const provider: AiFlowProvider =
+      providerRaw === 'openai' ||
+      providerRaw === 'anthropic' ||
+      providerRaw === 'gemini' ||
+      providerRaw === 'ollama' ||
+      providerRaw === 'custom'
+        ? providerRaw
+        : 'local';
+
+    await installSkiaTextMeasurer();
+    const appTarget = getFlag(args, '--app', '--app-id') ?? 'demo';
+    const session = await createAgentSession({
+      target: appTarget === 'rn' ? 'rn' : 'demo',
+      device: devicePreset.id,
+    });
+    const desc = describeScene(session);
+    const driver = createLocalMaestroDriver(createSessionQaProxy(session), {
+      platform: devicePreset.os === 'android' ? 'android' : 'ios',
+    });
+
+    const report = await runAiPrDemo({
+      diffText,
+      provider,
+      model: getFlag(args, '--model'),
+      outDir,
+      previewUrl,
+      driver,
+      screen: {
+        appId: appTarget,
+        device: devicePreset.id,
+        describeText: JSON.stringify(desc, null, 2),
+        elements: flattenA11yElements(desc.tree as Record<string, any>),
+      },
+    });
+    const markdown = formatAiPrDemoMarkdown(report);
+    const commentOut = getFlag(args, '--comment-out');
+    if (commentOut) {
+      const absComment = path.resolve(cwd, commentOut);
+      fs.mkdirSync(path.dirname(absComment), { recursive: true });
+      fs.writeFileSync(absComment, markdown);
+    }
+    if (args.includes('--json')) {
+      console.log(JSON.stringify({ report, markdown }, null, 2));
+    } else {
+      console.log(markdown);
+    }
+    return report.passed ? 0 : 1;
   }
 
   if (first === 'validate') {
