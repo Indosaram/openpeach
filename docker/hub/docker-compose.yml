@@ -1,0 +1,23 @@
+services:
+  openpeach-hub:
+    build:
+      context: ../..
+      dockerfile: docker/hub/Dockerfile
+    image: openpeach/hub:latest
+    container_name: openpeach-hub
+    ports:
+      - "4400:4400"
+    environment:
+      OPENPEACH_HUB_SECRET: "${OPENPEACH_HUB_SECRET:-change-me-before-production}"
+    volumes:
+      - openpeach-hub-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:4400/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  openpeach-hub-data:

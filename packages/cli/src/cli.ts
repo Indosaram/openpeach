@@ -287,7 +287,8 @@ Usage:
   openpeach list | use <id> | claim <id> [--force] | close [id|--all|--others]          Manage persistent multi-simulator sessions and exclusive leases
   openpeach what-happened | timeline | logs | network | perf | debug | state | reset    Inspect semantic events, logs, requests, FPS/hitches, snapshots, and state
   openpeach permissions | location | push | defaults | camera | storage | device | settings | shell | mode | agent Control simulated device state & agent inbox
-  openpeach mcp [--studio <url>] [--target demo|rn|swift|kotlin] [--project <rn-dir>] [--device <preset>]   Start MCP JSON-RPC 2.0 stdio server for AI agents
+  openpeach hub [start] [--port 4890] [--host 127.0.0.1] [--data-dir <dir>] [--secret <secret>] Start self-hosted Hub control plane (REST API, HTTP MCP, live /canvas, /embed.js)
+  openpeach mcp [install --client claude|codex|cursor|antigravity|all] [--dry-run] [--config-dir <dir>] [--mcpb-out <path>] Start MCP stdio server or auto-configure AI clients
   openpeach skill <install|show> [claude|codex|all] [name] [--target <dir>]             Install or inspect bundled agent skills
   openpeach setup [--app <dir>] [--yes] [--dry-run] [--json]                            Guided 2-stage project setup & readiness check
   openpeach doctor [--json]                                                             Check local environment readiness (Bun, CanvasKit, Skia, optional toolchains)

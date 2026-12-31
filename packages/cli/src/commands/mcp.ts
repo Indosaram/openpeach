@@ -12,6 +12,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   resolvePackageRoot,
@@ -60,6 +61,7 @@ const STUDIO_CHANGE_WAIT_MS = 45_000;
 
 export const MCP_USAGE = `Usage:
   openpeach mcp [--studio <url>] [--target demo|rn|swift|kotlin] [--project <rn-dir>] [--device <preset>] [--legacy-tools-only]
+  openpeach mcp install [--client claude|codex|cursor|antigravity|all] [--config-dir <dir>] [--command <cmd>] [--mcpb-out <path>] [--dry-run] [--json]
   openpeach mcp --emit-mcpb [out-dir]
 
   --studio <url>        Studio the openpeach_studio_* tools talk to (default: the one that is running)
@@ -1071,7 +1073,285 @@ function getFlagValue(args: string[], flag: string): string | undefined {
   return undefined;
 }
 
+export type McpInstallClient = 'claude' | 'codex' | 'cursor' | 'antigravity' | 'all';
+export type ConcreteMcpClient = Exclude<McpInstallClient, 'all'>;
+
+export interface InstallOpenPeachMcpOptions {
+  client?: McpInstallClient;
+  configDir?: string;
+  command?: string;
+  dryRun?: boolean;
+  mcpbOutPath?: string;
+}
+
+export interface InstalledMcpClientEntry {
+  client: ConcreteMcpClient;
+  configPath: string;
+  format: 'json' | 'toml';
+  action: 'created' | 'updated' | 'dry-run';
+  content: string;
+}
+
+export interface InstallOpenPeachMcpResult {
+  ok: true;
+  dryRun: boolean;
+  command: string;
+  args: string[];
+  entries: InstalledMcpClientEntry[];
+  mcpbManifestPath?: string;
+}
+
+const VALID_MCP_INSTALL_CLIENTS: readonly McpInstallClient[] = [
+  'claude',
+  'codex',
+  'cursor',
+  'antigravity',
+  'all',
+];
+
+function resolveMcpServerCommand(customCommand?: string): { command: string; args: string[] } {
+  const trimmed = customCommand?.trim();
+  if (!trimmed) {
+    return { command: 'bunx', args: ['-y', '@openpeach/cli', 'mcp'] };
+  }
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (parts.length > 1) {
+    return { command: parts[0]!, args: parts.slice(1) };
+  }
+  if (parts[0] === 'bunx') {
+    return { command: 'bunx', args: ['-y', '@openpeach/cli', 'mcp'] };
+  }
+  return { command: parts[0]!, args: ['mcp'] };
+}
+
+function resolveClientConfigPath(client: ConcreteMcpClient, configDir?: string): string {
+  if (configDir) {
+    const base = path.resolve(configDir);
+    switch (client) {
+      case 'claude':
+        return path.join(base, 'claude_desktop_config.json');
+      case 'cursor':
+        return path.join(base, 'mcp.json');
+      case 'antigravity':
+        return path.join(base, 'mcp_config.json');
+      case 'codex':
+        return path.join(base, 'config.toml');
+    }
+  }
+  const home = os.homedir();
+  switch (client) {
+    case 'claude':
+      if (process.platform === 'darwin') {
+        return path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
+      }
+      if (process.platform === 'win32') {
+        const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+        return path.join(appData, 'Claude', 'claude_desktop_config.json');
+      }
+      return path.join(home, '.config', 'Claude', 'claude_desktop_config.json');
+    case 'cursor':
+      return path.join(home, '.cursor', 'mcp.json');
+    case 'antigravity':
+      return path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
+    case 'codex':
+      return path.join(home, '.codex', 'config.toml');
+  }
+}
+
+function mergeJsonMcpConfig(
+  existingRaw: string | null,
+  server: { command: string; args: string[] }
+): string {
+  let root: Record<string, unknown> = {};
+  if (existingRaw !== null && existingRaw.trim().length > 0) {
+    const parsed: unknown = JSON.parse(existingRaw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error('Existing MCP JSON config root must be a JSON object');
+    }
+    root = { ...(parsed as Record<string, unknown>) };
+  }
+
+  const existingServers = root.mcpServers;
+  if (
+    existingServers !== undefined &&
+    (typeof existingServers !== 'object' || existingServers === null || Array.isArray(existingServers))
+  ) {
+    throw new Error('Existing MCP JSON config "mcpServers" field must be an object');
+  }
+
+  const mergedServers: Record<string, unknown> = {
+    ...((existingServers as Record<string, unknown> | undefined) ?? {}),
+    openpeach: {
+      command: server.command,
+      args: [...server.args],
+    },
+  };
+
+  return `${JSON.stringify({ ...root, mcpServers: mergedServers }, null, 2)}\n`;
+}
+
+function tomlEscapeString(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t');
+}
+
+function mergeCodexTomlMcpConfig(
+  existingRaw: string | null,
+  server: { command: string; args: string[] }
+): string {
+  const argsList = server.args.map((a) => `"${tomlEscapeString(a)}"`).join(', ');
+  const sectionLines = [
+    '[mcp_servers.openpeach]',
+    `command = "${tomlEscapeString(server.command)}"`,
+    `args = [${argsList}]`,
+  ];
+
+  if (existingRaw === null || existingRaw.trim().length === 0) {
+    return `${sectionLines.join('\n')}\n`;
+  }
+
+  const normalized = existingRaw.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const headerRe = /^\s*\[mcp_servers\.openpeach\]\s*(?:#.*)?$/;
+  const anyTableHeaderRe = /^\s*\[.+\]\s*(?:#.*)?$/;
+
+  const startIdx = lines.findIndex((line) => headerRe.test(line));
+  if (startIdx !== -1) {
+    let endIdx = lines.length;
+    for (let i = startIdx + 1; i < lines.length; i++) {
+      if (anyTableHeaderRe.test(lines[i]!)) {
+        endIdx = i;
+        break;
+      }
+    }
+    const before = lines.slice(0, startIdx);
+    const after = lines.slice(endIdx);
+    const replacement = after.length > 0 ? [...sectionLines, ''] : sectionLines;
+    const merged = [...before, ...replacement, ...after].join('\n').replace(/\n+$/, '');
+    return `${merged}\n`;
+  }
+
+  const trimmedEnd = normalized.replace(/\n+$/, '');
+  return `${trimmedEnd}\n\n${sectionLines.join('\n')}\n`;
+}
+
+function writeFileAtomic0600(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+  fs.chmodSync(tmpPath, 0o600);
+  fs.renameSync(tmpPath, targetPath);
+}
+
+export function installOpenPeachMcpConfig(
+  options: InstallOpenPeachMcpOptions = {}
+): InstallOpenPeachMcpResult {
+  const requestedClient = options.client ?? 'all';
+  if (!VALID_MCP_INSTALL_CLIENTS.includes(requestedClient)) {
+    throw new Error(
+      `Unsupported MCP client "${String(requestedClient)}". Expected one of: ${VALID_MCP_INSTALL_CLIENTS.join(', ')}`
+    );
+  }
+  const dryRun = Boolean(options.dryRun);
+  const server = resolveMcpServerCommand(options.command);
+  const targets: ConcreteMcpClient[] =
+    requestedClient === 'all'
+      ? ['claude', 'codex', 'cursor', 'antigravity']
+      : [requestedClient];
+
+  const entries: InstalledMcpClientEntry[] = [];
+
+  for (const client of targets) {
+    const configPath = resolveClientConfigPath(client, options.configDir);
+    const format: 'json' | 'toml' = client === 'codex' ? 'toml' : 'json';
+    const existed = fs.existsSync(configPath);
+    const existingRaw = existed ? fs.readFileSync(configPath, 'utf8') : null;
+    const content =
+      format === 'toml'
+        ? mergeCodexTomlMcpConfig(existingRaw, server)
+        : mergeJsonMcpConfig(existingRaw, server);
+
+    if (!dryRun) {
+      writeFileAtomic0600(configPath, content);
+    }
+
+    entries.push({
+      client,
+      configPath,
+      format,
+      action: dryRun ? 'dry-run' : existed ? 'updated' : 'created',
+      content,
+    });
+  }
+
+  let mcpbManifestPath: string | undefined;
+  if (options.mcpbOutPath) {
+    const resolvedOut = path.resolve(options.mcpbOutPath);
+    mcpbManifestPath = /\.(json|mcpb)$/i.test(resolvedOut)
+      ? resolvedOut
+      : path.join(resolvedOut, 'manifest.json');
+    const manifest = buildMcpbManifest({ command: server.command });
+    const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
+    if (!dryRun) {
+      writeFileAtomic0600(mcpbManifestPath, manifestJson);
+    }
+  }
+
+  return {
+    ok: true,
+    dryRun,
+    command: server.command,
+    args: server.args,
+    entries,
+    ...(mcpbManifestPath ? { mcpbManifestPath } : {}),
+  };
+}
+
 export async function runMcpCommand(args: string[]): Promise<number> {
+  if (args[0] === 'install') {
+    const subArgs = args.slice(1);
+    if (subArgs.includes('--help') || subArgs.includes('-h')) {
+      console.log(MCP_USAGE);
+      return 0;
+    }
+    const rawClient = (getFlagValue(subArgs, '--client') ?? 'all') as McpInstallClient;
+    const configDir = getFlagValue(subArgs, '--config-dir');
+    const command = getFlagValue(subArgs, '--command');
+    const mcpbOutPath = getFlagValue(subArgs, '--mcpb-out');
+    const dryRun = subArgs.includes('--dry-run');
+    const asJson = subArgs.includes('--json');
+
+    try {
+      const result = installOpenPeachMcpConfig({
+        client: rawClient,
+        configDir,
+        command,
+        dryRun,
+        mcpbOutPath,
+      });
+      if (asJson) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        const modeLabel = result.dryRun ? '[dry-run] ' : '';
+        for (const entry of result.entries) {
+          console.log(`${modeLabel}${entry.action.toUpperCase()} ${entry.client}: ${entry.configPath}`);
+        }
+        if (result.mcpbManifestPath) {
+          console.log(`${modeLabel}MCPB: ${result.mcpbManifestPath}`);
+        }
+      }
+      return 0;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 2;
+    }
+  }
+
   if (args.includes('--help') || args.includes('-h')) {
     console.log(MCP_USAGE);
     return 0;

@@ -275,8 +275,576 @@ function escapeHtmlAttr(str: string): string {
   return str
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+}
+
+export function buildHubCanvasHtml(hubUrl: string): string {
+  const safeHubUrl = escapeHtmlAttr(hubUrl);
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenPeach Multi-Sim Canvas</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0b0f;
+      --panel: #14151c;
+      --panel-2: #1c1e28;
+      --border: #2a2d3a;
+      --text: #f4f5f8;
+      --muted: #9aa0b4;
+      --accent: #ff8a5b;
+      --accent-2: #4fd1c5;
+      --danger: #f56565;
+      --ok: #48bb78;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: hidden; }
+    #openpeach-canvas-root { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+    .op-toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; z-index: 10; }
+    .op-brand { font-weight: 700; font-size: 14px; letter-spacing: 0.02em; color: var(--accent); margin-right: 8px; }
+    .op-btn { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer; font-weight: 500; }
+    .op-btn:hover { border-color: var(--accent); }
+    .op-btn.primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
+    .op-btn[aria-pressed="true"] { border-color: var(--accent-2); color: var(--accent-2); }
+    .op-select, .op-input { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+    .op-pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); }
+    .op-pill.ok { color: var(--ok); border-color: rgba(72,187,120,0.4); }
+    .op-spacer { flex: 1; }
+    .op-workspace { display: flex; flex: 1; min-height: 0; position: relative; }
+    .op-viewport { flex: 1; position: relative; overflow: hidden; cursor: grab; background-image: radial-gradient(rgba(255,255,255,0.08) 1px, transparent 1px); background-size: 24px 24px; user-select: none; }
+    .op-viewport.panning { cursor: grabbing; }
+    .op-stage { position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform; }
+    .op-card { position: absolute; width: 280px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 12px 28px rgba(0,0,0,0.45); overflow: hidden; cursor: pointer; }
+    .op-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(255,138,91,0.35); }
+    .op-card-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600; gap: 6px; }
+    .op-card-badge { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; padding: 2px 6px; border-radius: 4px; background: rgba(79,209,197,0.15); color: var(--accent-2); }
+    .op-card-body { padding: 12px; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }
+    .op-sim-screen { height: 150px; border-radius: 8px; background: linear-gradient(160deg, #1b1f2e 0%, #10121a 100%); border: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 10px; text-align: center; }
+    .op-sidebar { width: 340px; background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; overflow-y: auto; padding: 14px; gap: 14px; z-index: 5; }
+    .op-section { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+    .op-section h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .op-field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+    .op-code { margin: 0; padding: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--accent-2); white-space: pre-wrap; word-break: break-all; max-height: 120px; overflow-y: auto; }
+    .op-drawer { width: 250px; background: var(--panel); border-right: 1px solid var(--border); padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; z-index: 5; }
+    .op-drawer[hidden] { display: none; }
+    .op-symbol-btn { text-align: left; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }
+    .op-symbol-btn:hover { border-color: var(--accent-2); }
+    .op-symbol-meta { font-size: 11px; color: var(--muted); }
+    .op-list { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+    .op-list-item { padding: 6px 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; display: flex; justify-content: space-between; gap: 8px; }
+    .op-status-msg { font-size: 11px; color: var(--accent-2); min-height: 15px; }
+  </style>
+</head>
+<body>
+  <div id="openpeach-canvas-root" data-hub-url="${safeHubUrl}"></div>
+  <script src="/canvas-app.js" defer></script>
+</body>
+</html>`;
+}
+
+export function buildHubCanvasAppJs(): string {
+  return `(() => {
+  'use strict';
+
+  function escapeHtml(raw) {
+    return String(raw == null ? '' : raw)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function el(tag, attrs, text) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const key of Object.keys(attrs)) {
+        const val = attrs[key];
+        if (val === undefined || val === null) continue;
+        if (key === 'className') node.className = String(val);
+        else node.setAttribute(key, String(val));
+      }
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
+  }
+
+  const BUILTIN_SYMBOLS = [
+    { id: 'sym-cupertino-nav', name: 'Cupertino NavigationBar', library: 'cupertino', category: 'navigation' },
+    { id: 'sym-cupertino-sheet', name: 'Cupertino BottomSheet', library: 'cupertino', category: 'overlay' },
+    { id: 'sym-material-fab', name: 'Material 3 Extended FAB', library: 'material', category: 'action' },
+    { id: 'sym-material-card', name: 'Material 3 Filled Card', library: 'material', category: 'surface' },
+    { id: 'sym-team-checkout', name: 'Team Checkout Summary', library: 'team', category: 'flow' },
+    { id: 'sym-team-auth', name: 'Team Sign-In Gate', library: 'team', category: 'flow' },
+  ];
+
+  const root = document.getElementById('openpeach-canvas-root');
+  if (!root) return;
+
+  const hubUrl = (root.getAttribute('data-hub-url') || window.location.origin || '').replace(/\\/+$/, '');
+
+  const state = {
+    camera: { x: 40, y: 40, zoom: 1 },
+    cards: [],
+    selectedCardId: null,
+    symbolDrawerOpen: false,
+    health: null,
+    previews: [],
+    builds: [],
+    testRuns: [],
+    mintedTokens: {},
+    statusMessage: 'Ready',
+    simCounter: 0,
+  };
+
+  function buildEmbedSnippet(card) {
+    const simId = card ? card.simId || card.id : 'sim-1';
+    const device = card ? card.device || 'iphone-17-pro' : 'iphone-17-pro';
+    const token = card && state.mintedTokens[simId] ? state.mintedTokens[simId].token : '';
+    const safeHub = escapeHtml(hubUrl);
+    const safeSim = escapeHtml(simId);
+    const safeDev = escapeHtml(device);
+    const tokenAttr = token ? ' token="' + escapeHtml(token) + '"' : '';
+    return (
+      '<script src="' + safeHub + '/embed.js"></script>\\n' +
+      '<openpeach-simulator hub-url="' + safeHub + '" sim-id="' + safeSim + '" device="' + safeDev + '"' + tokenAttr + '></openpeach-simulator>'
+    );
+  }
+
+  function addSimulatorCard(device) {
+    state.simCounter += 1;
+    const id = 'sim-' + state.simCounter;
+    const col = state.cards.length % 4;
+    const row = Math.floor(state.cards.length / 4);
+    const card = {
+      id,
+      simId: id,
+      kind: 'simulator',
+      title: 'Simulator ' + state.simCounter,
+      device: device || 'iphone-17-pro',
+      project: 'live-canvas',
+      meta: 'Interactive simulator tile',
+      x: col * 310,
+      y: row * 280,
+    };
+    state.cards.push(card);
+    state.selectedCardId = card.id;
+    state.statusMessage = 'Added ' + card.title + ' (' + card.device + ')';
+    render();
+  }
+
+  function dropSymbolCard(sym) {
+    const id = sym.id + '-' + (state.cards.length + 1);
+    const col = state.cards.length % 4;
+    const row = Math.floor(state.cards.length / 4);
+    const card = {
+      id,
+      simId: id,
+      kind: 'symbol',
+      title: sym.name,
+      device: sym.library,
+      project: sym.category,
+      meta: 'Symbol (' + sym.library + ' / ' + sym.category + ')',
+      x: col * 310,
+      y: row * 280,
+    };
+    state.cards.push(card);
+    state.selectedCardId = card.id;
+    state.statusMessage = 'Dropped symbol: ' + sym.name;
+    render();
+  }
+
+  async function hydrateFromHub() {
+    try {
+      const [healthRes, previewsRes, buildsRes, runsRes] = await Promise.all([
+        fetch(hubUrl + '/health'),
+        fetch(hubUrl + '/api/v1/previews'),
+        fetch(hubUrl + '/api/v1/builds'),
+        fetch(hubUrl + '/api/v1/test-runs'),
+      ]);
+      const health = healthRes.ok ? await healthRes.json() : null;
+      const previewsData = previewsRes.ok ? await previewsRes.json() : { previews: [] };
+      const buildsData = buildsRes.ok ? await buildsRes.json() : { builds: [] };
+      const runsData = runsRes.ok ? await runsRes.json() : { testRuns: [] };
+
+      state.health = health;
+      state.previews = Array.isArray(previewsData.previews) ? previewsData.previews : [];
+      state.builds = Array.isArray(buildsData.builds) ? buildsData.builds : [];
+      state.testRuns = Array.isArray(runsData.testRuns) ? runsData.testRuns : [];
+
+      const existingIds = new Set(state.cards.map((c) => c.id));
+      for (const p of state.previews) {
+        const cardId = 'preview-' + String(p.id || state.cards.length + 1);
+        if (existingIds.has(cardId)) continue;
+        const col = state.cards.length % 4;
+        const row = Math.floor(state.cards.length / 4);
+        state.cards.push({
+          id: cardId,
+          simId: String(p.id || cardId),
+          kind: 'preview',
+          title: String(p.title || 'Preview'),
+          device: String(p.device || 'iphone-17-pro'),
+          project: String(p.project || 'default'),
+          meta: 'Author: ' + String(p.author || 'ci') + (p.branch ? ' · ' + String(p.branch) : ''),
+          x: col * 310,
+          y: row * 280,
+        });
+        existingIds.add(cardId);
+      }
+
+      if (state.cards.length === 0) {
+        addSimulatorCard('iphone-17-pro');
+        return;
+      }
+      if (!state.selectedCardId && state.cards.length > 0) {
+        state.selectedCardId = state.cards[0].id;
+      }
+      state.statusMessage = 'Synced with hub';
+      render();
+    } catch (err) {
+      state.statusMessage = 'Sync error: ' + (err && err.message ? err.message : String(err));
+      render();
+    }
+  }
+
+  async function mintTokenForSelected(origin, role) {
+    const selected = state.cards.find((c) => c.id === state.selectedCardId) || state.cards[0];
+    if (!selected) {
+      state.statusMessage = 'Select or add a simulator card first';
+      render();
+      return;
+    }
+    const simId = selected.simId || selected.id;
+    try {
+      const res = await fetch(hubUrl + '/api/v1/sims/' + encodeURIComponent(simId) + '/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          origin: origin && origin.trim() ? origin.trim() : window.location.origin || '*',
+          role: role === 'controller' ? 'controller' : 'viewer',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        state.statusMessage = 'Token mint failed: ' + String(data.error || res.status);
+      } else {
+        state.mintedTokens[simId] = data;
+        state.statusMessage = 'Minted ' + String(data.role) + ' token for ' + simId + ' (' + String(data.origin) + ')';
+      }
+    } catch (err) {
+      state.statusMessage = 'Token mint error: ' + (err && err.message ? err.message : String(err));
+    }
+    render();
+  }
+
+  async function copyEmbedSnippet(card) {
+    const snippet = buildEmbedSnippet(card);
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(snippet);
+        state.statusMessage = 'Copied <openpeach-simulator> snippet to clipboard';
+      } else {
+        state.statusMessage = 'Snippet ready in Inspector (clipboard API unavailable)';
+      }
+    } catch {
+      state.statusMessage = 'Snippet ready in Inspector (clipboard permission denied)';
+    }
+    render();
+  }
+
+  function setZoom(nextZoom) {
+    state.camera.zoom = Math.max(0.25, Math.min(2.5, Math.round(nextZoom * 100) / 100));
+    applyCameraTransform();
+    const readout = root.querySelector('[data-zoom-readout]');
+    if (readout) readout.textContent = Math.round(state.camera.zoom * 100) + '%';
+  }
+
+  function resetView() {
+    state.camera.x = 40;
+    state.camera.y = 40;
+    state.camera.zoom = 1;
+    applyCameraTransform();
+    const readout = root.querySelector('[data-zoom-readout]');
+    if (readout) readout.textContent = '100%';
+  }
+
+  function applyCameraTransform() {
+    const stage = root.querySelector('[data-canvas-stage]');
+    if (stage) {
+      stage.style.transform =
+        'translate(' + state.camera.x + 'px, ' + state.camera.y + 'px) scale(' + state.camera.zoom + ')';
+    }
+  }
+
+  let panning = false;
+  let panStartX = 0;
+  let panStartY = 0;
+  let camStartX = 0;
+  let camStartY = 0;
+
+  function render() {
+    const prevOriginInput = root.querySelector('[data-token-origin]');
+    const prevRoleSelect = root.querySelector('[data-token-role]');
+    const prevDeviceSelect = root.querySelector('[data-new-device]');
+    const savedOrigin = prevOriginInput ? prevOriginInput.value : (window.location.origin || '*');
+    const savedRole = prevRoleSelect ? prevRoleSelect.value : 'viewer';
+    const savedDevice = prevDeviceSelect ? prevDeviceSelect.value : 'iphone-17-pro';
+
+    root.textContent = '';
+
+    // Toolbar
+    const toolbar = el('header', { className: 'op-toolbar', role: 'toolbar' });
+    toolbar.appendChild(el('span', { className: 'op-brand' }, 'OpenPeach Hub Canvas'));
+
+    const deviceSelect = el('select', { className: 'op-select', 'data-new-device': 'true', 'aria-label': 'Simulator device preset' });
+    for (const preset of ['iphone-17-pro', 'pixel-9', 'ipad-pro-11', 'iphone-12-pro']) {
+      const opt = el('option', { value: preset }, preset);
+      if (preset === savedDevice) opt.selected = true;
+      deviceSelect.appendChild(opt);
+    }
+    toolbar.appendChild(deviceSelect);
+
+    const addBtn = el('button', { type: 'button', className: 'op-btn primary', 'data-action': 'add-sim' }, '+ Add Simulator Card');
+    addBtn.addEventListener('click', () => addSimulatorCard(deviceSelect.value));
+    toolbar.appendChild(addBtn);
+
+    const symBtn = el('button', {
+      type: 'button',
+      className: 'op-btn',
+      'data-action': 'toggle-symbols',
+      'aria-pressed': String(state.symbolDrawerOpen),
+    }, 'Symbols (S)');
+    symBtn.addEventListener('click', () => {
+      state.symbolDrawerOpen = !state.symbolDrawerOpen;
+      render();
+    });
+    toolbar.appendChild(symBtn);
+
+    const zoomOutBtn = el('button', { type: 'button', className: 'op-btn', 'data-action': 'zoom-out' }, '−');
+    zoomOutBtn.addEventListener('click', () => setZoom(state.camera.zoom - 0.15));
+    toolbar.appendChild(zoomOutBtn);
+
+    toolbar.appendChild(el('span', { className: 'op-pill', 'data-zoom-readout': 'true' }, Math.round(state.camera.zoom * 100) + '%'));
+
+    const zoomInBtn = el('button', { type: 'button', className: 'op-btn', 'data-action': 'zoom-in' }, '+');
+    zoomInBtn.addEventListener('click', () => setZoom(state.camera.zoom + 0.15));
+    toolbar.appendChild(zoomInBtn);
+
+    const fitBtn = el('button', { type: 'button', className: 'op-btn', 'data-action': 'reset-view' }, 'Reset View');
+    fitBtn.addEventListener('click', resetView);
+    toolbar.appendChild(fitBtn);
+
+    const refreshBtn = el('button', { type: 'button', className: 'op-btn', 'data-action': 'refresh' }, 'Refresh');
+    refreshBtn.addEventListener('click', () => { void hydrateFromHub(); });
+    toolbar.appendChild(refreshBtn);
+
+    toolbar.appendChild(el('span', { className: 'op-spacer' }));
+
+    const healthText = state.health && state.health.ok
+      ? 'Hub Healthy · ' + state.previews.length + ' previews · ' + state.builds.length + ' builds · ' + state.testRuns.length + ' runs'
+      : 'Connecting to Hub...';
+    toolbar.appendChild(el('span', { className: 'op-pill' + (state.health && state.health.ok ? ' ok' : ''), 'data-health-badge': 'true' }, healthText));
+
+    root.appendChild(toolbar);
+
+    // Workspace
+    const workspace = el('div', { className: 'op-workspace' });
+
+    // Symbol Library Drawer
+    const drawer = el('aside', { className: 'op-drawer', 'data-symbol-drawer': 'true' });
+    drawer.hidden = !state.symbolDrawerOpen;
+    drawer.appendChild(el('h3', { style: 'margin:0 0 4px;font-size:12px;text-transform:uppercase;color:var(--muted);' }, 'Symbol Library'));
+    for (const sym of BUILTIN_SYMBOLS) {
+      const btn = el('button', { type: 'button', className: 'op-symbol-btn', 'data-symbol-id': sym.id });
+      btn.appendChild(el('strong', null, sym.name));
+      btn.appendChild(el('span', { className: 'op-symbol-meta' }, sym.library + ' · ' + sym.category));
+      btn.addEventListener('click', () => dropSymbolCard(sym));
+      drawer.appendChild(btn);
+    }
+    workspace.appendChild(drawer);
+
+    // Zoom/Pan Viewport
+    const viewport = el('main', { className: 'op-viewport', 'data-canvas-viewport': 'true' });
+    const stage = el('div', { className: 'op-stage', 'data-canvas-stage': 'true' });
+    stage.style.transform =
+      'translate(' + state.camera.x + 'px, ' + state.camera.y + 'px) scale(' + state.camera.zoom + ')';
+
+    for (const card of state.cards) {
+      const isSelected = card.id === state.selectedCardId;
+      const cardEl = el('article', {
+        className: 'op-card' + (isSelected ? ' selected' : ''),
+        'data-card-id': card.id,
+        'data-card-kind': card.kind,
+      });
+      cardEl.style.left = card.x + 'px';
+      cardEl.style.top = card.y + 'px';
+
+      const head = el('div', { className: 'op-card-head' });
+      head.appendChild(el('span', null, card.title));
+      head.appendChild(el('span', { className: 'op-card-badge' }, card.kind));
+      cardEl.appendChild(head);
+
+      const body = el('div', { className: 'op-card-body' });
+      const screen = el('div', { className: 'op-sim-screen' });
+      screen.appendChild(el('strong', { style: 'color:var(--text);font-size:13px;' }, card.device));
+      screen.appendChild(el('span', null, card.project));
+      screen.appendChild(el('span', { style: 'font-size:11px;' }, card.meta));
+      body.appendChild(screen);
+      cardEl.appendChild(body);
+
+      cardEl.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        state.selectedCardId = card.id;
+        render();
+      });
+      stage.appendChild(cardEl);
+    }
+
+    viewport.appendChild(stage);
+    viewport.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      const delta = ev.deltaY < 0 ? 0.1 : -0.1;
+      setZoom(state.camera.zoom + delta);
+    }, { passive: false });
+
+    viewport.addEventListener('pointerdown', (ev) => {
+      if (ev.target !== viewport && ev.target !== stage) return;
+      panning = true;
+      panStartX = ev.clientX;
+      panStartY = ev.clientY;
+      camStartX = state.camera.x;
+      camStartY = state.camera.y;
+      viewport.classList.add('panning');
+    });
+
+    workspace.appendChild(viewport);
+
+    // Inspector Sidebar
+    const sidebar = el('aside', { className: 'op-sidebar' });
+    const selected = state.cards.find((c) => c.id === state.selectedCardId) || state.cards[0] || null;
+
+    // Token Minting & Embed Section
+    const tokenSection = el('section', { className: 'op-section' });
+    tokenSection.appendChild(el('h3', null, 'Origin-Locked Viewer Token & Embed'));
+    tokenSection.appendChild(el('div', { style: 'font-size:12px;' }, selected ? 'Selected: ' + selected.title + ' (' + (selected.simId || selected.id) + ')' : 'No card selected'));
+
+    const originField = el('label', { className: 'op-field' }, 'Allowed Origin');
+    const originInput = el('input', {
+      type: 'text',
+      className: 'op-input',
+      'data-token-origin': 'true',
+      value: savedOrigin,
+      placeholder: 'https://docs.example.com or *',
+    });
+    originField.appendChild(originInput);
+    tokenSection.appendChild(originField);
+
+    const roleField = el('label', { className: 'op-field' }, 'Token Role');
+    const roleSelect = el('select', { className: 'op-select', 'data-token-role': 'true' });
+    for (const r of ['viewer', 'controller']) {
+      const opt = el('option', { value: r }, r);
+      if (r === savedRole) opt.selected = true;
+      roleSelect.appendChild(opt);
+    }
+    roleField.appendChild(roleSelect);
+    tokenSection.appendChild(roleField);
+
+    const tokenActions = el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;' });
+    const mintBtn = el('button', { type: 'button', className: 'op-btn primary', 'data-action': 'mint-token' }, 'Mint Viewer Token');
+    mintBtn.addEventListener('click', () => { void mintTokenForSelected(originInput.value, roleSelect.value); });
+    tokenActions.appendChild(mintBtn);
+
+    const copyBtn = el('button', { type: 'button', className: 'op-btn', 'data-action': 'copy-embed' }, 'Copy <openpeach-simulator>');
+    copyBtn.addEventListener('click', () => { void copyEmbedSnippet(selected); });
+    tokenActions.appendChild(copyBtn);
+    tokenSection.appendChild(tokenActions);
+
+    const simIdForToken = selected ? (selected.simId || selected.id) : '';
+    if (simIdForToken && state.mintedTokens[simIdForToken]) {
+      tokenSection.appendChild(el('pre', { className: 'op-code', 'data-minted-token': 'true' }, state.mintedTokens[simIdForToken].token));
+    }
+
+    tokenSection.appendChild(el('pre', { className: 'op-code', 'data-embed-snippet': 'true' }, buildEmbedSnippet(selected)));
+    tokenSection.appendChild(el('div', { className: 'op-status-msg', 'data-status-msg': 'true' }, state.statusMessage));
+    sidebar.appendChild(tokenSection);
+
+    // Live Builds Section
+    const buildsSection = el('section', { className: 'op-section' });
+    buildsSection.appendChild(el('h3', null, 'Recent Builds (' + state.builds.length + ')'));
+    const buildsList = el('div', { className: 'op-list' });
+    if (state.builds.length === 0) {
+      buildsList.appendChild(el('div', { className: 'op-list-item' }, 'No builds reported yet'));
+    } else {
+      for (const b of state.builds.slice(-6).reverse()) {
+        const row = el('div', { className: 'op-list-item' });
+        row.appendChild(el('span', null, String(b.project || 'default') + ' (' + String(b.platform || 'ios') + ')'));
+        row.appendChild(el('strong', null, String(b.status || 'ready')));
+        buildsList.appendChild(row);
+      }
+    }
+    buildsSection.appendChild(buildsList);
+    sidebar.appendChild(buildsSection);
+
+    // Live Test Runs Section
+    const runsSection = el('section', { className: 'op-section' });
+    runsSection.appendChild(el('h3', null, 'Recent Test Runs (' + state.testRuns.length + ')'));
+    const runsList = el('div', { className: 'op-list' });
+    if (state.testRuns.length === 0) {
+      runsList.appendChild(el('div', { className: 'op-list-item' }, 'No test runs reported yet'));
+    } else {
+      for (const r of state.testRuns.slice(-6).reverse()) {
+        const row = el('div', { className: 'op-list-item' });
+        row.appendChild(el('span', null, String(r.suite || 'default') + ' · ' + String(r.passedCount || 0) + 'p/' + String(r.failedCount || 0) + 'f'));
+        row.appendChild(el('strong', null, String(r.status || 'passed')));
+        runsList.appendChild(row);
+      }
+    }
+    runsSection.appendChild(runsList);
+    sidebar.appendChild(runsSection);
+
+    workspace.appendChild(sidebar);
+    root.appendChild(workspace);
+  }
+
+  window.addEventListener('pointermove', (ev) => {
+    if (!panning) return;
+    state.camera.x = camStartX + (ev.clientX - panStartX);
+    state.camera.y = camStartY + (ev.clientY - panStartY);
+    applyCameraTransform();
+  });
+
+  window.addEventListener('pointerup', () => {
+    if (!panning) return;
+    panning = false;
+    const vp = root.querySelector('[data-canvas-viewport]');
+    if (vp) vp.classList.remove('panning');
+  });
+
+  window.addEventListener('keydown', (ev) => {
+    const tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (ev.key === 's' || ev.key === 'S') {
+      state.symbolDrawerOpen = !state.symbolDrawerOpen;
+      render();
+    } else if (ev.key === '+' || ev.key === '=') {
+      setZoom(state.camera.zoom + 0.15);
+    } else if (ev.key === '-') {
+      setZoom(state.camera.zoom - 0.15);
+    } else if (ev.key === '0') {
+      resetView();
+    }
+  });
+
+  render();
+  void hydrateFromHub();
+})();`;
 }
 
 function walkWorkspaceFiles(dir: string, rootDir: string, out: string[] = []): string[] {
@@ -708,11 +1276,21 @@ export function startHubServer(options: StartHubServerOptions = {}): HubServerHa
 
       // ---- Multi-Sim Canvas UI route ----
       if (req.method === 'GET' && url.pathname === '/canvas') {
-        const safeHost = escapeHtmlAttr(host);
-        return new Response(
-          `<!doctype html><html lang="en"><head><meta charset="utf-8"/><title>OpenPeach Multi-Sim Canvas</title></head><body style="margin:0;background:#0b0b0d;color:#f5f5f7;font-family:system-ui,sans-serif;"><div id="openpeach-canvas-root" data-hub-url="http://${safeHost}:${boundPort}"></div></body></html>`,
-          { headers: { 'content-type': 'text/html; charset=utf-8' } }
-        );
+        return new Response(buildHubCanvasHtml(`http://${host}:${boundPort}`), {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+          },
+        });
+      }
+
+      if (req.method === 'GET' && url.pathname === '/canvas-app.js') {
+        return new Response(buildHubCanvasAppJs(), {
+          headers: {
+            'content-type': 'application/javascript; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+          },
+        });
       }
 
       // ---- Embed Loader Script ----

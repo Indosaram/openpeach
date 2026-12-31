@@ -17,6 +17,12 @@ const distDir = path.join(repoRoot, 'dist');
 const browserEntry = path.join(repoRoot, 'packages/web/src/browser-runtime.ts');
 const webPublicDir = path.join(repoRoot, 'packages/web/public');
 
+const cliArgs = process.argv.slice(2);
+const wantSourcemap =
+  cliArgs.includes('--sourcemap') ||
+  process.env.OPENPEACH_SOURCEMAP === '1' ||
+  (!cliArgs.includes('--no-sourcemap') && process.env.OPENPEACH_SOURCEMAP !== '0');
+
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
 
@@ -25,7 +31,7 @@ const cliBuild = await Bun.build({
   target: 'bun',
   outdir: distDir,
   minify: true,
-  sourcemap: 'linked',
+  sourcemap: wantSourcemap ? 'linked' : 'none',
   external: ['canvaskit-wasm', 'react', 'react-reconciler'],
 });
 
@@ -52,7 +58,9 @@ fs.chmodSync(cliOutPath, 0o755);
 // Strip duplicated raw TypeScript `sourcesContent` from the linked CLI sourcemap while
 // keeping `sources`, `names`, and VLQ `mappings` intact for stack-trace symbolication.
 const cliMapPath = path.join(distDir, 'cli.js.map');
-if (fs.existsSync(cliMapPath)) {
+if (!wantSourcemap) {
+  fs.rmSync(cliMapPath, { force: true });
+} else if (fs.existsSync(cliMapPath)) {
   try {
     const parsedMap = JSON.parse(fs.readFileSync(cliMapPath, 'utf8')) as Record<string, unknown>;
     if ('sourcesContent' in parsedMap) {
