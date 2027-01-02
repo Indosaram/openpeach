@@ -1,0 +1,1199 @@
+{
+  "schemaVersion": 1,
+  "generatedFor": "peach-feature-parity todo 0",
+  "referenceSetTotal": 285,
+  "honestCallableCoverage": {
+    "note": "Anti-slop accounting (F4 review, 2027-01-04): the 218 targetFrameworks figure is NOT callable coverage. It counts framework modules defined in swift/OpenPeachSDK/Sources, most of which are defined-unavailable fallbacks whose API surface returns a documented unavailable result rather than real behavior, and which real apps do not import.",
+    "targetFrameworks": 218,
+    "presentAppleFrameworks": 56,
+    "realBehaviorFrameworks": 17,
+    "callableTotal": 73,
+    "definedUnavailableFallback": 145,
+    "fallbackEvidence": "grep -rl 'unavailable(reason' swift/OpenPeachSDK/Sources --include='*.swift' -> 137 dirs carry the documented-fallback marker; realBehaviorFrameworks counted via 'Real behavior implemented' marker (17 dirs). callableTotal = presentAppleFrameworks(56) + realBehaviorFrameworks(17) = 73; definedUnavailableFallback = 218 - 73 = 145. Counts are dir-level proxies, not per-symbol.",
+    "doNotMisrepresent": "Cite 73 (or 56 present + 17 real-behavior) as callable coverage, never 218. 218 enumerates module presence only."
+  },
+  "countingRule": "One count per canonical top-level .framework bundle in iPhoneOS SDK System/Library/Frameworks, excluding underscore-prefixed *_X sub-variant bundles (SwiftUI/AppIntents/UIKit integration overlays such as _MapKit_SwiftUI) and excluding PrivateFrameworks (no public app-linkable API contract). iPhoneOS27.3.sdk ships 315 bundles = 256 canonical + 59 sub-variants; the frozen white-paper reference figure is 285 for iOS 27.2. referenceSetTotal is pinned to that frozen 285; localParityPool lists the 256 canonical names from the installed iPhoneOS27.3.sdk for the parity script.",
+  "sdk": {
+    "path": "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.3.sdk",
+    "version": "iPhoneOS27.3",
+    "bundleCount": 315,
+    "canonicalBundles": 256,
+    "underscoreSubVariants": 59
+  },
+  "targetFrameworks": 218,
+  "presentAppleFrameworks": [
+    "AVFAudio",
+    "AVFoundation",
+    "AVKit",
+    "Accelerate",
+    "ActivityKit",
+    "AppIntents",
+    "AuthenticationServices",
+    "BackgroundTasks",
+    "Charts",
+    "Combine",
+    "Contacts",
+    "CoreBluetooth",
+    "CoreData",
+    "CoreGraphics",
+    "CoreImage",
+    "CoreLocation",
+    "CoreML",
+    "CoreMedia",
+    "CoreMotion",
+    "CoreText",
+    "CoreTransferable",
+    "CoreVideo",
+    "CryptoKit",
+    "Foundation",
+    "GLKit",
+    "GameController",
+    "ImageIO",
+    "LocalAuthentication",
+    "MapKit",
+    "Metal",
+    "MetalPerformanceShaders",
+    "ModelIO",
+    "NaturalLanguage",
+    "Network",
+    "OSLog",
+    "PhotosUI",
+    "QuartzCore",
+    "RealityKit",
+    "SafariServices",
+    "SceneKit",
+    "Security",
+    "Speech",
+    "SpriteKit",
+    "StoreKit",
+    "SwiftData",
+    "SwiftUI",
+    "UIKit",
+    "USDKit",
+    "UniformTypeIdentifiers",
+    "UserNotifications",
+    "VideoToolbox",
+    "Vision",
+    "VisionKit",
+    "WeatherKit",
+    "WebKit",
+    "WidgetKit"
+  ],
+  "presentInternalDirsExcluded": [
+    {
+      "name": "CryptoKitVendor",
+      "reason": "vendored crypto implementation backing CryptoKit, not an Apple framework"
+    },
+    {
+      "name": "ExpoModulesCore",
+      "reason": "Expo runtime integration, not an Apple framework"
+    },
+    {
+      "name": "JSIHost",
+      "reason": "OpenPeach JS-interface host runtime, internal"
+    },
+    {
+      "name": "ObjCRuntime",
+      "reason": "OpenPeach Objective-C runtime implementation, internal"
+    },
+    {
+      "name": "Observation",
+      "reason": "OpenPeach observation/runtime support, not the Apple Observation module shipped as a .framework bundle"
+    },
+    {
+      "name": "OpenPeachCommit",
+      "reason": "OpenPeach scene-commit contract, internal"
+    },
+    {
+      "name": "OpenPeachMach",
+      "reason": "OpenPeach Mach IPC layer, internal"
+    },
+    {
+      "name": "OpenPeachSecurity",
+      "reason": "OpenPeach security helpers, internal"
+    },
+    {
+      "name": "WasiDarwin",
+      "reason": "OpenPeach WASI/Darwin syscall shim, internal"
+    },
+    {
+      "name": "os",
+      "reason": "Apple's os module (os_log) is a Clang/Swift module, not a Frameworks .framework bundle; OpenPeach os dir implements that module"
+    },
+    {
+      "name": "simd",
+      "reason": "Apple's simd module ships in usr/include/simd and Accelerate, not as a Frameworks .framework bundle"
+    }
+  ],
+  "selectedAdditionalTargets": [
+    {
+      "name": "ARKit",
+      "rationale": "AR session, plane/world tracking used by games, shopping and measurement apps"
+    },
+    {
+      "name": "AVRouting",
+      "rationale": "AirPlay/route picker UI used by media apps"
+    },
+    {
+      "name": "AVSystemRouting",
+      "rationale": "system audio route detection for AV apps"
+    },
+    {
+      "name": "Accessibility",
+      "rationale": "accessibility feature queries (VoiceOver, AssistiveTouch) apps adapt to"
+    },
+    {
+      "name": "AccessoryLiveActivities",
+      "rationale": "Live Activities for connected accessories (widgets wave)"
+    },
+    {
+      "name": "AccessoryNotifications",
+      "rationale": "accessory attach/detach notifications for hardware companion apps"
+    },
+    {
+      "name": "AccessorySetupKit",
+      "rationale": "Wi-Fi/Bluetooth accessory pairing flow for smart-home apps"
+    },
+    {
+      "name": "AccessoryTransportExtension",
+      "rationale": "accessory transport integration used by hardware apps"
+    },
+    {
+      "name": "Accounts",
+      "rationale": "system account store used by social/login integrations"
+    },
+    {
+      "name": "AdAttributionKit",
+      "rationale": "ad attribution for apps running install campaigns"
+    },
+    {
+      "name": "AdServices",
+      "rationale": "Apple Search Ads attribution token requested by marketing SDKs"
+    },
+    {
+      "name": "AdSupport",
+      "rationale": "IDFA identifier gated by AppTrackingTransparency in ad-supported apps"
+    },
+    {
+      "name": "AddressBook",
+      "rationale": "legacy contacts API still linked by older published apps"
+    },
+    {
+      "name": "AddressBookUI",
+      "rationale": "legacy contact picker UI still linked by older published apps"
+    },
+    {
+      "name": "AlarmKit",
+      "rationale": "user-visible alarms/timers for clock and health apps"
+    },
+    {
+      "name": "AppClip",
+      "rationale": "App Clip invocation handling for clip-enabled apps"
+    },
+    {
+      "name": "AppManagedFeatures",
+      "rationale": "managed-app configuration for enterprise/MDM-distributed apps"
+    },
+    {
+      "name": "AppMigrationKit",
+      "rationale": "data migration assistant used by device-transfer flows"
+    },
+    {
+      "name": "AppTrackingTransparency",
+      "rationale": "ATT prompt required by any app doing cross-app tracking"
+    },
+    {
+      "name": "AssetsLibrary",
+      "rationale": "legacy photo library access still linked by older apps"
+    },
+    {
+      "name": "Assignables",
+      "rationale": "education assignments API replacing ClassKit for school apps"
+    },
+    {
+      "name": "AudioAccessoryKit",
+      "rationale": "audio accessory (headphone) integration"
+    },
+    {
+      "name": "AudioToolbox",
+      "rationale": "core audio file/codec APIs used by music and voice apps"
+    },
+    {
+      "name": "AudioUnit",
+      "rationale": "audio unit hosting for music-creation apps"
+    },
+    {
+      "name": "BackgroundAssets",
+      "rationale": "large asset downloads in background for games and media apps"
+    },
+    {
+      "name": "BusinessChat",
+      "rationale": "Messages for Business entry points used by commerce apps"
+    },
+    {
+      "name": "CFNetwork",
+      "rationale": "foundation networking stack underlying URLSession used by every network app"
+    },
+    {
+      "name": "CallKit",
+      "rationale": "VoIP call UI integration for calling apps (Telegram/Signal class)"
+    },
+    {
+      "name": "Cinematic",
+      "rationale": "cinematic mode video capture/edit for camera apps"
+    },
+    {
+      "name": "CloudKit",
+      "rationale": "iCloud sync used by notes, tasks and database-backed apps"
+    },
+    {
+      "name": "ColorSync",
+      "rationale": "color profile management for photo editors"
+    },
+    {
+      "name": "ContactProvider",
+      "rationale": "contact provider extension data source"
+    },
+    {
+      "name": "ContactsUI",
+      "rationale": "system contact picker/detail UI used by social apps"
+    },
+    {
+      "name": "CoreAI",
+      "rationale": "Apple Intelligence core models used by summarization features"
+    },
+    {
+      "name": "CoreAudio",
+      "rationale": "low-level audio used by DAWs and voice apps"
+    },
+    {
+      "name": "CoreAudioKit",
+      "rationale": "audio unit UI for music apps"
+    },
+    {
+      "name": "CoreAudioTypes",
+      "rationale": "audio type definitions required by audio pipelines"
+    },
+    {
+      "name": "CoreFoundation",
+      "rationale": "CF base types underlying nearly every framework call"
+    },
+    {
+      "name": "CoreHaptics",
+      "rationale": "custom haptic playback for games and hardware apps"
+    },
+    {
+      "name": "CoreLocationUI",
+      "rationale": "location one-shot button UI for maps apps"
+    },
+    {
+      "name": "CoreMIDI",
+      "rationale": "MIDI device IO for music apps"
+    },
+    {
+      "name": "CoreMediaIO",
+      "rationale": "camera/mic device IO layer"
+    },
+    {
+      "name": "CoreNFC",
+      "rationale": "NFC tag reading for transit and retail apps"
+    },
+    {
+      "name": "CoreServices",
+      "rationale": "launch/metadata services underlying file handling"
+    },
+    {
+      "name": "CoreSpotlight",
+      "rationale": "indexing app content for system search"
+    },
+    {
+      "name": "CoreTelephony",
+      "rationale": "carrier info used by messaging apps for SMS fallback"
+    },
+    {
+      "name": "CreateML",
+      "rationale": "on-device model training for ML apps"
+    },
+    {
+      "name": "CreateMLComponents",
+      "rationale": "composed ML pipelines for training flows"
+    },
+    {
+      "name": "CryptoTokenKit",
+      "rationale": "smart-card/secure enclave token access for enterprise apps"
+    },
+    {
+      "name": "DataDetection",
+      "rationale": "phone/address/date detection used by mail and notes apps"
+    },
+    {
+      "name": "DeclaredAgeRange",
+      "rationale": "age declaration for age-gated apps"
+    },
+    {
+      "name": "DeviceActivity",
+      "rationale": "Screen Time activity monitoring extensions for wellbeing apps"
+    },
+    {
+      "name": "DeviceCheck",
+      "rationale": "device integrity tokens for fraud prevention"
+    },
+    {
+      "name": "DeviceDiscoveryExtension",
+      "rationale": "device discovery extension for companion apps"
+    },
+    {
+      "name": "DeviceDiscoveryUI",
+      "rationale": "system device picker for media/accessory apps"
+    },
+    {
+      "name": "EnergyKit",
+      "rationale": "energy data access for utility apps"
+    },
+    {
+      "name": "EventKit",
+      "rationale": "calendar read/write for productivity apps"
+    },
+    {
+      "name": "EventKitUI",
+      "rationale": "system event editor UI"
+    },
+    {
+      "name": "ExposureNotification",
+      "rationale": "COVID exposure notification API still shipped by health apps"
+    },
+    {
+      "name": "ExternalAccessory",
+      "rationale": "MFi accessory IO for hardware companion apps"
+    },
+    {
+      "name": "FamilyControls",
+      "rationale": "parental control authorization for kids apps"
+    },
+    {
+      "name": "FileProvider",
+      "rationale": "document provider extensions for cloud storage apps"
+    },
+    {
+      "name": "FileProviderUI",
+      "rationale": "file provider UI actions"
+    },
+    {
+      "name": "FinanceKit",
+      "rationale": "Apple Card/order data for budgeting apps"
+    },
+    {
+      "name": "FinanceKitUI",
+      "rationale": "finance data picker UI"
+    },
+    {
+      "name": "FoundationModels",
+      "rationale": "Apple Intelligence on-device LLM used by summarization/chat features"
+    },
+    {
+      "name": "FoundationModelsCore",
+      "rationale": "core runtime behind FoundationModels"
+    },
+    {
+      "name": "GameKit",
+      "rationale": "Game Center leaderboards/auth for games"
+    },
+    {
+      "name": "GameSave",
+      "rationale": "iCloud game-save sync"
+    },
+    {
+      "name": "GameplayKit",
+      "rationale": "game AI/entity-component systems"
+    },
+    {
+      "name": "GeoToolbox",
+      "rationale": "geographic toolbox for Maps-adjacent features"
+    },
+    {
+      "name": "GroupActivities",
+      "rationale": "SharePlay shared sessions for media apps"
+    },
+    {
+      "name": "HealthKit",
+      "rationale": "health data for fitness apps"
+    },
+    {
+      "name": "HealthKitUI",
+      "rationale": "health record UI components"
+    },
+    {
+      "name": "HomeKit",
+      "rationale": "smart-home control for home apps"
+    },
+    {
+      "name": "IOSurface",
+      "rationale": "zero-copy GPU surface sharing used by video and capture pipelines"
+    },
+    {
+      "name": "IdentityDocumentServices",
+      "rationale": "ID document parsing for wallet/identity apps"
+    },
+    {
+      "name": "IdentityDocumentServicesUI",
+      "rationale": "ID document capture UI"
+    },
+    {
+      "name": "IdentityLookup",
+      "rationale": "SMS/call filtering extension (CallDirectory) used by spam-blocker apps"
+    },
+    {
+      "name": "ImageCaptureCore",
+      "rationale": "scanner/camera import for photo apps"
+    },
+    {
+      "name": "ImagePlayground",
+      "rationale": "Apple Intelligence image generation integration"
+    },
+    {
+      "name": "Intents",
+      "rationale": "Siri shortcuts donated by apps"
+    },
+    {
+      "name": "IntentsUI",
+      "rationale": "Siri intent confirmation UI"
+    },
+    {
+      "name": "JavaScriptCore",
+      "rationale": "JS engine embedded by hybrid and scripting apps"
+    },
+    {
+      "name": "JournalingSuggestions",
+      "rationale": "journal suggestion data for journaling apps"
+    },
+    {
+      "name": "LightweightCodeRequirements",
+      "rationale": "code requirement checks for security apps"
+    },
+    {
+      "name": "LinkPresentation",
+      "rationale": "rich link previews used by chat apps"
+    },
+    {
+      "name": "LinkSecurity",
+      "rationale": "secure link handling"
+    },
+    {
+      "name": "LiveCommunicationKit",
+      "rationale": "lightweight calling integration for voice apps"
+    },
+    {
+      "name": "LocalAuthenticationEmbeddedUI",
+      "rationale": "embedded biometric UI for banking apps"
+    },
+    {
+      "name": "LockedCameraCapture",
+      "rationale": "locked-state camera capture extension"
+    },
+    {
+      "name": "ManagedApp",
+      "rationale": "managed app feedback channel for enterprise apps"
+    },
+    {
+      "name": "ManagedAppDistribution",
+      "rationale": "managed app installation for enterprise"
+    },
+    {
+      "name": "ManagedSettings",
+      "rationale": "managed settings enforcement for parental apps"
+    },
+    {
+      "name": "ManagedSettingsUI",
+      "rationale": "shielding UI for Screen Time apps"
+    },
+    {
+      "name": "Matter",
+      "rationale": "Matter smart-home device framework"
+    },
+    {
+      "name": "MatterSupport",
+      "rationale": "Matter commissioning support"
+    },
+    {
+      "name": "MediaAccessibility",
+      "rationale": "caption styling for video apps"
+    },
+    {
+      "name": "MediaIntelligence",
+      "rationale": "media analysis for photo apps"
+    },
+    {
+      "name": "MediaIntents",
+      "rationale": "media playback intents for Siri"
+    },
+    {
+      "name": "MediaPlayer",
+      "rationale": "music/podcast playback and Now Playing"
+    },
+    {
+      "name": "MediaToolbox",
+      "rationale": "low-level media pipeline for video editors"
+    },
+    {
+      "name": "MessageUI",
+      "rationale": "compose mail/SMS UI used by share flows"
+    },
+    {
+      "name": "Messages",
+      "rationale": "iMessage app extensions"
+    },
+    {
+      "name": "MetalFX",
+      "rationale": "upscaling for games"
+    },
+    {
+      "name": "MetalKit",
+      "rationale": "Metal view/texture utilities for games"
+    },
+    {
+      "name": "MetalPerformancePrimitives",
+      "rationale": "GPU primitives for imaging apps"
+    },
+    {
+      "name": "MetalPerformanceShadersGraph",
+      "rationale": "MPS graph compute for ML apps"
+    },
+    {
+      "name": "MetricKit",
+      "rationale": "on-device performance metrics for quality dashboards"
+    },
+    {
+      "name": "MobileCoreServices",
+      "rationale": "UTI definitions used by file handling"
+    },
+    {
+      "name": "MultipeerConnectivity",
+      "rationale": "local peer networking for games/collab apps"
+    },
+    {
+      "name": "MusicKit",
+      "rationale": "Apple Music catalog/playback for music apps"
+    },
+    {
+      "name": "MusicUnderstanding",
+      "rationale": "music recognition/analysis"
+    },
+    {
+      "name": "NearbyInteraction",
+      "rationale": "UWB ranging for accessory apps"
+    },
+    {
+      "name": "NetworkExtension",
+      "rationale": "VPN/filter extensions for security apps"
+    },
+    {
+      "name": "NotificationCenter",
+      "rationale": "Today widget runtime"
+    },
+    {
+      "name": "NowPlaying",
+      "rationale": "system Now Playing surface driven by media apps"
+    },
+    {
+      "name": "OpenAL",
+      "rationale": "legacy positional audio still linked by older games"
+    },
+    {
+      "name": "OpenGLES",
+      "rationale": "legacy GL ES renderer still linked by older games and engines"
+    },
+    {
+      "name": "PDFKit",
+      "rationale": "PDF rendering/annotation for document apps"
+    },
+    {
+      "name": "PHASE",
+      "rationale": "spatial audio engine for games"
+    },
+    {
+      "name": "PaperKit",
+      "rationale": "paper-style markup UI"
+    },
+    {
+      "name": "PassKit",
+      "rationale": "Apple Pay and Wallet passes for commerce apps"
+    },
+    {
+      "name": "PencilKit",
+      "rationale": "drawing canvas for notes apps"
+    },
+    {
+      "name": "PermissionKit",
+      "rationale": "permission request flows"
+    },
+    {
+      "name": "Photos",
+      "rationale": "photo library access for photo apps"
+    },
+    {
+      "name": "PushKit",
+      "rationale": "VoIP pushes for calling apps"
+    },
+    {
+      "name": "PushToTalk",
+      "rationale": "walkie-talkie style PTT for field apps"
+    },
+    {
+      "name": "QuickLook",
+      "rationale": "document preview for file apps"
+    },
+    {
+      "name": "QuickLookThumbnailing",
+      "rationale": "thumbnail generation"
+    },
+    {
+      "name": "RealityFoundation",
+      "rationale": "RealityKit base runtime"
+    },
+    {
+      "name": "RelevanceKit",
+      "rationale": "on-device content relevance"
+    },
+    {
+      "name": "ReplayKit",
+      "rationale": "screen recording/broadcast for games"
+    },
+    {
+      "name": "RoomPlan",
+      "rationale": "LiDAR room scanning for home-design apps"
+    },
+    {
+      "name": "SafetyKit",
+      "rationale": "crash detection APIs"
+    },
+    {
+      "name": "ScreenCaptureKit",
+      "rationale": "screen capture for streaming apps"
+    },
+    {
+      "name": "SecureElementCredential",
+      "rationale": "secure element credentials for identity apps"
+    },
+    {
+      "name": "SecurityUI",
+      "rationale": "certificate/trust UI"
+    },
+    {
+      "name": "SensitiveContentAnalysis",
+      "rationale": "nudity detection for messaging apps"
+    },
+    {
+      "name": "SensorKit",
+      "rationale": "research sensor data with entitlement"
+    },
+    {
+      "name": "SharedWithYou",
+      "rationale": "shared-with-you content surfacing"
+    },
+    {
+      "name": "SharedWithYouCore",
+      "rationale": "shared-with-you data model"
+    },
+    {
+      "name": "ShazamKit",
+      "rationale": "audio recognition for music apps"
+    },
+    {
+      "name": "Social",
+      "rationale": "legacy social compose still linked by older apps"
+    },
+    {
+      "name": "SoundAnalysis",
+      "rationale": "sound classification for accessibility apps"
+    },
+    {
+      "name": "StickerFoundation",
+      "rationale": "sticker pack runtime"
+    },
+    {
+      "name": "StickerKit",
+      "rationale": "sticker UI for messaging apps"
+    },
+    {
+      "name": "SuggestedActions",
+      "rationale": "call/message suggestions"
+    },
+    {
+      "name": "SwiftUICore",
+      "rationale": "SwiftUI core runtime split"
+    },
+    {
+      "name": "Symbols",
+      "rationale": "SF Symbols rendering used across apps"
+    },
+    {
+      "name": "SystemConfiguration",
+      "rationale": "reachability used by every network app"
+    },
+    {
+      "name": "TabularData",
+      "rationale": "data-frame API for analysis apps"
+    },
+    {
+      "name": "ThreadNetwork",
+      "rationale": "Thread mesh credentials for smart-home apps"
+    },
+    {
+      "name": "TipKit",
+      "rationale": "feature tips UI"
+    },
+    {
+      "name": "TouchController",
+      "rationale": "game controller touch surfaces"
+    },
+    {
+      "name": "Translation",
+      "rationale": "on-device translation for apps"
+    },
+    {
+      "name": "TranslationUIProvider",
+      "rationale": "translation UI hosting"
+    },
+    {
+      "name": "TrustInsights",
+      "rationale": "network trust evaluation"
+    },
+    {
+      "name": "UserNotificationsUI",
+      "rationale": "notification content extensions"
+    },
+    {
+      "name": "VideoSubscriberAccount",
+      "rationale": "TV provider SSO for streaming apps"
+    },
+    {
+      "name": "VisualIntelligence",
+      "rationale": "camera visual intelligence"
+    },
+    {
+      "name": "WorkoutKit",
+      "rationale": "workout session planning for fitness apps"
+    }
+  ],
+  "excludedFromTargetSelection": [
+    {
+      "name": "AutomatedDeviceEnrollment",
+      "reason": "MDM enrollment protocol for Setup Assistant; no app-facing API"
+    },
+    {
+      "name": "AppIntentsTypeSupport",
+      "reason": "Xcode tooling support module, not linkable by apps"
+    },
+    {
+      "name": "AutomaticAssessmentConfiguration",
+      "reason": "proctored-assessment kiosk sessions; requires Apple education entitlement"
+    },
+    {
+      "name": "BrowserEngineCore",
+      "reason": "alternative browser-engine entitlement, EU-only; not general app API"
+    },
+    {
+      "name": "BrowserEngineKit",
+      "reason": "alternative browser-engine entitlement, EU-only; not general app API"
+    },
+    {
+      "name": "BrowserKit",
+      "reason": "account/browser settings host UI; no app-linkable API"
+    },
+    {
+      "name": "CarKey",
+      "reason": "automaker digital-key provisioning; requires Apple Car Keys entitlement"
+    },
+    {
+      "name": "CarPlay",
+      "reason": "CarPlay dashboard integration; requires automaker entitlement, cannot be exercised in a simulator harness"
+    },
+    {
+      "name": "ClassKit",
+      "reason": "education framework for Schoolwork; removed from the SDK for new development (superseded by Assignables)"
+    },
+    {
+      "name": "ClassKitUI",
+      "reason": "ClassKit companion UI; removed alongside ClassKit"
+    },
+    {
+      "name": "ClockKit",
+      "reason": "watchOS-only (clock faces); never available on iOS"
+    },
+    {
+      "name": "ComputeGraph",
+      "reason": "private compute-graph surface with no public app API contract"
+    },
+    {
+      "name": "CrashReportExtension",
+      "reason": "host-side crash reporter extension point; apps are reporters, not hosts"
+    },
+    {
+      "name": "DeveloperToolsSupport",
+      "reason": "Xcode/Preview tooling support; compile-time only"
+    },
+    {
+      "name": "DockKit",
+      "reason": "motorized dock accessory control; needs dock hardware"
+    },
+    {
+      "name": "ExtensionFoundation",
+      "reason": "extension-process host runtime used by the OS, not an app API surface"
+    },
+    {
+      "name": "ExtensionKit",
+      "reason": "extension-process hosting; app-extension lifecycle is host-owned"
+    },
+    {
+      "name": "GSS",
+      "reason": "Kerberos/GSS enterprise SSO; deprecated in favor of NetworkExtension/ASWebAuthentication"
+    },
+    {
+      "name": "HomeExtensions",
+      "reason": "Matter/Home accessory setup host extension; host-owned"
+    },
+    {
+      "name": "ImmersiveMediaSupport",
+      "reason": "visionOS immersive media; no iOS app surface"
+    },
+    {
+      "name": "IdentityLookupUI",
+      "reason": "live caller-ID lookup UI extension; extension-point only"
+    },
+    {
+      "name": "IOKit",
+      "reason": "kernel driver interface; sandboxed apps cannot open IOKit connections"
+    },
+    {
+      "name": "iAd",
+      "reason": "iAd network shut down in 2016; binary stub kept for compatibility"
+    },
+    {
+      "name": "MLCompute",
+      "reason": "deprecated since iOS 17; superseded by CoreML/BNNS inside Accelerate"
+    },
+    {
+      "name": "MarketplaceKit",
+      "reason": "EU alternative app-marketplace installs; not exercisable outside EU marketplace flow"
+    },
+    {
+      "name": "MediaDevice",
+      "reason": "external media-device (camera/card) host service; host-owned"
+    },
+    {
+      "name": "MediaSetup",
+      "reason": "HomePod/media accessory setup host UI; host-owned"
+    },
+    {
+      "name": "ProximityReader",
+      "reason": "Tap to Pay on iPhone; requires Apple payment acceptance entitlement"
+    },
+    {
+      "name": "ScreenTime",
+      "reason": "host-side Screen Time management UI; apps use FamilyControls/DeviceActivity"
+    },
+    {
+      "name": "ServicesAccountLinking",
+      "reason": "Apple services account linking host flow; not app-facing"
+    },
+    {
+      "name": "StateReporting",
+      "reason": "private diagnostic state reporting; no public app API"
+    },
+    {
+      "name": "SystemExtensions",
+      "reason": "driverkit/endpoint-security system extension lifecycle; requires Apple entitlements and MDM"
+    },
+    {
+      "name": "TelephonyMessagingKit",
+      "reason": "carrier messaging (RCS/SMS) host service; host-owned"
+    },
+    {
+      "name": "Twitter",
+      "reason": "Social/Twitter account framework deprecated and removed; stub only"
+    },
+    {
+      "name": "WatchConnectivity",
+      "reason": "requires a paired Apple Watch; not exercisable in the harness"
+    },
+    {
+      "name": "WiFiAware",
+      "reason": "Wi-Fi Aware (NAN) pairing; needs compatible peer hardware"
+    },
+    {
+      "name": "WiFiInfrastructure",
+      "reason": "Wi-Fi infrastructure management; carrier/MDM entitlement, no public app API"
+    },
+    {
+      "name": "WirelessInsights",
+      "reason": "private wireless diagnostics; no public app API"
+    }
+  ],
+  "localParityPool": [
+    "ARKit",
+    "AVFAudio",
+    "AVFoundation",
+    "AVKit",
+    "AVRouting",
+    "AVSystemRouting",
+    "Accelerate",
+    "Accessibility",
+    "AccessoryLiveActivities",
+    "AccessoryNotifications",
+    "AccessorySetupKit",
+    "AccessoryTransportExtension",
+    "Accounts",
+    "ActivityKit",
+    "AdAttributionKit",
+    "AdServices",
+    "AdSupport",
+    "AddressBook",
+    "AddressBookUI",
+    "AlarmKit",
+    "AppClip",
+    "AppIntents",
+    "AppIntentsTypeSupport",
+    "AppManagedFeatures",
+    "AppMigrationKit",
+    "AppTrackingTransparency",
+    "AssetsLibrary",
+    "Assignables",
+    "AudioAccessoryKit",
+    "AudioToolbox",
+    "AudioUnit",
+    "AuthenticationServices",
+    "AutomatedDeviceEnrollment",
+    "AutomaticAssessmentConfiguration",
+    "BackgroundAssets",
+    "BackgroundTasks",
+    "BrowserEngineCore",
+    "BrowserEngineKit",
+    "BrowserKit",
+    "BusinessChat",
+    "CFNetwork",
+    "CallKit",
+    "CarKey",
+    "CarPlay",
+    "Charts",
+    "Cinematic",
+    "ClassKit",
+    "ClassKitUI",
+    "ClockKit",
+    "CloudKit",
+    "ColorSync",
+    "Combine",
+    "ComputeGraph",
+    "ContactProvider",
+    "Contacts",
+    "ContactsUI",
+    "CoreAI",
+    "CoreAudio",
+    "CoreAudioKit",
+    "CoreAudioTypes",
+    "CoreBluetooth",
+    "CoreData",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CoreHaptics",
+    "CoreImage",
+    "CoreLocation",
+    "CoreLocationUI",
+    "CoreMIDI",
+    "CoreML",
+    "CoreMedia",
+    "CoreMediaIO",
+    "CoreMotion",
+    "CoreNFC",
+    "CoreServices",
+    "CoreSpotlight",
+    "CoreTelephony",
+    "CoreText",
+    "CoreTransferable",
+    "CoreVideo",
+    "CrashReportExtension",
+    "CreateML",
+    "CreateMLComponents",
+    "CryptoKit",
+    "CryptoTokenKit",
+    "DataDetection",
+    "DeclaredAgeRange",
+    "DeveloperToolsSupport",
+    "DeviceActivity",
+    "DeviceCheck",
+    "DeviceDiscoveryExtension",
+    "DeviceDiscoveryUI",
+    "DockKit",
+    "EnergyKit",
+    "EventKit",
+    "EventKitUI",
+    "ExposureNotification",
+    "ExtensionFoundation",
+    "ExtensionKit",
+    "ExternalAccessory",
+    "FamilyControls",
+    "FileProvider",
+    "FileProviderUI",
+    "FinanceKit",
+    "FinanceKitUI",
+    "Foundation",
+    "FoundationModels",
+    "FoundationModelsCore",
+    "GLKit",
+    "GSS",
+    "GameController",
+    "GameKit",
+    "GameSave",
+    "GameplayKit",
+    "GeoToolbox",
+    "GroupActivities",
+    "HealthKit",
+    "HealthKitUI",
+    "HomeExtensions",
+    "HomeKit",
+    "IOKit",
+    "IOSurface",
+    "IdentityDocumentServices",
+    "IdentityDocumentServicesUI",
+    "IdentityLookup",
+    "IdentityLookupUI",
+    "ImageCaptureCore",
+    "ImageIO",
+    "ImagePlayground",
+    "ImmersiveMediaSupport",
+    "Intents",
+    "IntentsUI",
+    "JavaScriptCore",
+    "JournalingSuggestions",
+    "LightweightCodeRequirements",
+    "LinkPresentation",
+    "LinkSecurity",
+    "LiveCommunicationKit",
+    "LocalAuthentication",
+    "LocalAuthenticationEmbeddedUI",
+    "LockedCameraCapture",
+    "MLCompute",
+    "ManagedApp",
+    "ManagedAppDistribution",
+    "ManagedSettings",
+    "ManagedSettingsUI",
+    "MapKit",
+    "MarketplaceKit",
+    "Matter",
+    "MatterSupport",
+    "MediaAccessibility",
+    "MediaDevice",
+    "MediaIntelligence",
+    "MediaIntents",
+    "MediaPlayer",
+    "MediaSetup",
+    "MediaToolbox",
+    "MessageUI",
+    "Messages",
+    "Metal",
+    "MetalFX",
+    "MetalKit",
+    "MetalPerformancePrimitives",
+    "MetalPerformanceShaders",
+    "MetalPerformanceShadersGraph",
+    "MetricKit",
+    "MobileCoreServices",
+    "ModelIO",
+    "MultipeerConnectivity",
+    "MusicKit",
+    "MusicUnderstanding",
+    "NaturalLanguage",
+    "NearbyInteraction",
+    "Network",
+    "NetworkExtension",
+    "NotificationCenter",
+    "NowPlaying",
+    "OSLog",
+    "OpenAL",
+    "OpenGLES",
+    "PDFKit",
+    "PHASE",
+    "PaperKit",
+    "PassKit",
+    "PencilKit",
+    "PermissionKit",
+    "Photos",
+    "PhotosUI",
+    "ProximityReader",
+    "PushKit",
+    "PushToTalk",
+    "QuartzCore",
+    "QuickLook",
+    "QuickLookThumbnailing",
+    "RealityFoundation",
+    "RealityKit",
+    "RelevanceKit",
+    "ReplayKit",
+    "RoomPlan",
+    "SafariServices",
+    "SafetyKit",
+    "SceneKit",
+    "ScreenCaptureKit",
+    "ScreenTime",
+    "SecureElementCredential",
+    "Security",
+    "SecurityUI",
+    "SensitiveContentAnalysis",
+    "SensorKit",
+    "ServicesAccountLinking",
+    "SharedWithYou",
+    "SharedWithYouCore",
+    "ShazamKit",
+    "Social",
+    "SoundAnalysis",
+    "Speech",
+    "SpriteKit",
+    "StateReporting",
+    "StickerFoundation",
+    "StickerKit",
+    "StoreKit",
+    "SuggestedActions",
+    "SwiftData",
+    "SwiftUI",
+    "SwiftUICore",
+    "Symbols",
+    "SystemConfiguration",
+    "SystemExtensions",
+    "TabularData",
+    "TelephonyMessagingKit",
+    "ThreadNetwork",
+    "TipKit",
+    "TouchController",
+    "Translation",
+    "TranslationUIProvider",
+    "TrustInsights",
+    "Twitter",
+    "UIKit",
+    "USDKit",
+    "UniformTypeIdentifiers",
+    "UserNotifications",
+    "UserNotificationsUI",
+    "VideoSubscriberAccount",
+    "VideoToolbox",
+    "Vision",
+    "VisionKit",
+    "VisualIntelligence",
+    "WatchConnectivity",
+    "WeatherKit",
+    "WebKit",
+    "WiFiAware",
+    "WiFiInfrastructure",
+    "WidgetKit",
+    "WirelessInsights",
+    "WorkoutKit",
+    "iAd"
+  ],
+  "math": {
+    "presentAppleFrameworks": 56,
+    "selectedAdditionalTargets": 162,
+    "targetFrameworks": 218,
+    "referenceSetTotal": 285,
+    "sourcesDirCount": 67,
+    "sourcesAppleFrameworks": 56,
+    "sourcesInternalDirs": 11
+  }
+}

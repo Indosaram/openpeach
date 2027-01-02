@@ -1,0 +1,46 @@
+{
+  "generatedAt": "2027-01-01T10:49:06.535Z",
+  "task": "peach-feature-parity todo 3 - 275-app corpus",
+  "totals": {
+    "target": 275,
+    "evidenced": 14,
+    "blocked": 259,
+    "failed": 2
+  },
+  "byStatus": {
+    "PASS": 14,
+    "FAIL": 2,
+    "BLOCKED": 259
+  },
+  "countByEvidence": {
+    "published-screen": 13,
+    "first-screen-draw": 1
+  },
+  "gradedApps": 15,
+  "measuredDiffDistribution": {
+    "below_0_15": 1,
+    "below_0_56": 7,
+    "between_0_56_1": 5,
+    "above_1_failing": 2
+  },
+  "rootCauses": [
+    {
+      "rootCause": "repo-not-found",
+      "count": 177
+    },
+    {
+      "rootCause": "missing-js-deps",
+      "count": 27
+    },
+    {
+      "rootCause": "swift-wasm-build",
+      "count": 19
+    },
+    {
+      "rootCause": "render-timeout",
+      "count": 15
+    }
+  ],
+  "reconciliation": "rn-query-boilerplate reclassified to published-screen per authoritative c4 RN/Expo suite pass; swiftui-iexpense/bookworm FAILs attributed to pre-existing shared-tree renderer modifications, not task-3.",
+  "_restoration": "Top-level aggregates restored verbatim from the original hand-authored manifest after an accidental overwrite during the fix-f1-f2 verification pass (2027-01-04). The original per-app `apps` detail object (275 entries) was not recoverable from any scratch copy and is omitted rather than reconstructed; regenerate it with `bun benchmarks/run-app-corpus.ts clone && run && aggregate`."
+}

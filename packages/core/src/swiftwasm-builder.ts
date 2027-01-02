@@ -4452,13 +4452,10 @@ export function buildUnifiedNativeObjCPlan(
     });
   }
 
-  const linkerPreserveFlags = [
-    '-Xlinker',
-    '--gc-sections',
-    ...(objcFiles.length > 0
-      ? OBJC_DEAD_STRIP_PRESERVE_SYMBOLS.flatMap((sym) => ['-Xlinker', `--undefined=${sym}`])
-      : []),
-  ];
+  const linkerPreserveFlags =
+    objcFiles.length > 0
+      ? OBJC_DEAD_STRIP_PRESERVE_SYMBOLS.map((sym) => `--undefined=${sym}`)
+      : [];
 
   return {
     targetTriple,

@@ -1,0 +1,6 @@
+/Users/indo/code/project/openpeach/native/host-harness/build/CMakeFiles/op_make_scene.dir
+/Users/indo/code/project/openpeach/native/host-harness/build/CMakeFiles/op_frame_loop_probe.dir
+/Users/indo/code/project/openpeach/native/host-harness/build/CMakeFiles/op_cold_start_probe.dir
+/Users/indo/code/project/openpeach/native/host-harness/build/CMakeFiles/op_ios_host_frame_loop_check.dir
+/Users/indo/code/project/openpeach/native/host-harness/build/CMakeFiles/edit_cache.dir
+/Users/indo/code/project/openpeach/native/host-harness/build/CMakeFiles/rebuild_cache.dir

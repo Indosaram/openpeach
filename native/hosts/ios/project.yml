@@ -19,6 +19,7 @@ targets:
           - "OP_FRAME_LOOP_STANDALONE=1"
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/../../compositor"
+          - "$(SRCROOT)/../../../swift/OpenPeachSDK/Sources/OpenPeachCommit/include"
         OTHER_LDFLAGS:
           - "-framework Metal"
           - "-framework MetalKit"

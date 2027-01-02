@@ -63,7 +63,15 @@ describe('Epic 3.2: wasm64 Pointer Marshalling, Unified Swift+ObjC+C++, CocoaPod
 
       const runtimeInv = plan.compileInvocations.find((i) => i.source.endsWith('objc_runtime.c'));
       expect(runtimeInv).toBeDefined();
-      expect(plan.linkerPreserveFlags).toContain('--gc-sections');
+      // Dead-strip is driven by the -ffunction-sections/-fdata-sections compile flags plus the
+      // --gc-sections linker flag in the compiler/linker flag arrays; linkerPreserveFlags carries
+      // only the bare `--undefined=<sym>` exports that keep the ObjC runtime entry points alive
+      // (todo 4 corrected these from the double `-Xlinker`-wrapped form).
+      expect(plan.linkerPreserveFlags.length).toBeGreaterThan(0);
+      for (const flag of plan.linkerPreserveFlags) {
+        expect(flag).toMatch(/^--undefined=/);
+        expect(flag).not.toContain('-Xlinker');
+      }
       for (const sym of OBJC_DEAD_STRIP_PRESERVE_SYMBOLS.slice(0, 3)) {
         expect(plan.linkerPreserveFlags).toContain(`--undefined=${sym}`);
       }

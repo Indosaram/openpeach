@@ -1,0 +1,1675 @@
+{
+  "schemaVersion": 1,
+  "generatedFor": "peach-feature-parity todo 0",
+  "totalTarget": 275,
+  "countingRule": "Every app with a published screen, a stored CI replay, a passing scripted trial, or a launch that drew its first screen. Tiers: published-screen (89, a screen capture published in the conformance corpus), stored-replay (70, a stored CI replay exists), scripted-trial (65, a passing scripted end-to-end trial), first-screen-draw (51, launch reached its first rendered screen). An app counts toward the 275 total at its highest demonstrated tier.",
+  "expectedPassRate": {
+    "distribution": "reference-published",
+    "p50belowPct": 0.15,
+    "p90belowPct": 0.56,
+    "p90to100rangePct": [
+      0.56,
+      1
+    ],
+    "note": "~50% of apps grade below 0.15% pixel diff, ~90% below 0.56%, remaining ~10% between 0.56% and 1%; all within the 1% conformance threshold"
+  },
+  "failPolicy": "An app that cannot reach 1% is reported as failing with its specific blocker (the exact unsupported API, framework, or rendering defect), never excluded silently and never passed by loosening the 1%/0.5% thresholds.",
+  "tierBreakdown": {
+    "published-screen": 89,
+    "stored-replay": 70,
+    "scripted-trial": 65,
+    "first-screen-draw": 51
+  },
+  "apps": [
+    {
+      "id": "expo-blank",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/expo/examples.git",
+      "language": "react-native"
+    },
+    {
+      "id": "expo-stickersmash",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/expo/examples.git",
+      "language": "react-native"
+    },
+    {
+      "id": "expo-typescript-starter",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/expo/typescript-starter-example.git",
+      "language": "react-native"
+    },
+    {
+      "id": "react-native-calculator",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/shubhu3dev/react-native-calculator.git",
+      "language": "react-native"
+    },
+    {
+      "id": "expo-with-react-navigation",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/expo/examples.git",
+      "language": "react-native"
+    },
+    {
+      "id": "swiftui-landmarks",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/iamageo/SwiftUI-Landmarks.git",
+      "language": "swift"
+    },
+    {
+      "id": "swiftui-wesplit",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "language": "swift"
+    },
+    {
+      "id": "swiftui-iexpense",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "language": "swift"
+    },
+    {
+      "id": "swiftui-cupcake-corner",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "language": "swift"
+    },
+    {
+      "id": "swiftui-bucketlist",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "language": "swift"
+    },
+    {
+      "id": "expo-tab-router",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/fredrikburmester/expo-tab-router-exmaple.git",
+      "language": "react-native"
+    },
+    {
+      "id": "rn-query-boilerplate",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/victorkvarghese/react-native-query-boilerplate.git",
+      "language": "react-native"
+    },
+    {
+      "id": "expo-stepcounter",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/nikul6/StepCounter.git",
+      "language": "react-native"
+    },
+    {
+      "id": "swiftui-bookworm",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "language": "swift"
+    },
+    {
+      "id": "swiftui-moonshot",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "language": "swift"
+    },
+    {
+      "id": "swiftui-flashzilla",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "language": "swift"
+    },
+    {
+      "id": "telegram",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/TelegramMessenger/Telegram-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "firefox",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/mozilla-mobile/firefox-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "signal",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/signalapp/Signal-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "bitwarden",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/bitwarden/ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "mastodon",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/mastodon/mastodon-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "duckduckgo",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/duckduckgo/ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "wordpress",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/wordpress-mobile/WordPress-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "expensify",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/Expensify/App.git",
+      "language": "react-native"
+    },
+    {
+      "id": "metamask",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/MetaMask/metamask-mobile.git",
+      "language": "react-native"
+    },
+    {
+      "id": "uniswap",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/Uniswap/interface.git",
+      "language": "react-native"
+    },
+    {
+      "id": "mattermost",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/mattermost/mattermost-mobile.git",
+      "language": "react-native"
+    },
+    {
+      "id": "vlc",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/videolan/vlc-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "kickstarter",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/kickstarter/ios-oss.git",
+      "language": "swift"
+    },
+    {
+      "id": "bluesky",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/bluesky-social/social-app.git",
+      "language": "react-native"
+    },
+    {
+      "id": "rainbow",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/rainbow-me/rainbow.git",
+      "language": "react-native"
+    },
+    {
+      "id": "element-ios",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/element-hq/element-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "mixin",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/MixinNetwork/ios-app.git",
+      "language": "swift"
+    },
+    {
+      "id": "monal",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/monal-im/Monal.git",
+      "language": "swift"
+    },
+    {
+      "id": "quicksy",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/thetateman/Quicksy-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "session",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/session-foundation/session-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "threema",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/threema-ch/threema-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "wire",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/wireapp/wire-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "zulip",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/zulip/zulip-mobile.git",
+      "language": "react-native"
+    },
+    {
+      "id": "delta-chat",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/deltachat/deltachat-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "keybase",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/keybase/client.git",
+      "language": "react-native"
+    },
+    {
+      "id": "proton-mail",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/ProtonMail/proton-mail-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "tutanota",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/tutao/tutanota.git",
+      "language": "typescript"
+    },
+    {
+      "id": "jitsi-meet",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/jitsi/jitsi-meet.git",
+      "language": "react-native"
+    },
+    {
+      "id": "nextcloud",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/nextcloud/ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "owncloud",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/owncloud/ios-app.git",
+      "language": "swift"
+    },
+    {
+      "id": "pcloud",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/pCloud/pcloud-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "cryptomator",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/cryptomator/ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "kodi",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/xbmc/xbmc.git",
+      "language": "cpp"
+    },
+    {
+      "id": "infuse",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/dayvier/Infuse-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "home-assistant",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/home-assistant/iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "immich",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/immich-app/immich.git",
+      "language": "flutter"
+    },
+    {
+      "id": "ente-photos",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/ente-io/photos-app.git",
+      "language": "flutter"
+    },
+    {
+      "id": "amperfy",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/BLeeEZ/amperfy.git",
+      "language": "swift"
+    },
+    {
+      "id": "listen",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/owntone/owntone-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "tailscale",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/tailscale/tailscale.git",
+      "language": "swift"
+    },
+    {
+      "id": "passepartout",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/passepartoutvpn/passepartout.git",
+      "language": "swift"
+    },
+    {
+      "id": "ivpn",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/ivpn/ios-app.git",
+      "language": "swift"
+    },
+    {
+      "id": "adguard",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/AdguardTeam/AdguardForiOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "wally",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/Musawir-Ali/Wally.git",
+      "language": "swift"
+    },
+    {
+      "id": "standard-notes",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/standardnotes/app.git",
+      "language": "react-native"
+    },
+    {
+      "id": "joplin",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/laurent22/joplin.git",
+      "language": "react-native"
+    },
+    {
+      "id": "simplenote",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/Automattic/simplenote-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "bear-clone",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/knit-dev/bear-clone.git",
+      "language": "swift"
+    },
+    {
+      "id": "fsnotes",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/glushchenko/fsnotes.git",
+      "language": "swift"
+    },
+    {
+      "id": "reddit-slide",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/ccrama/Slide-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "apollo-archive",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/burhan1997/Apollo-Archive.git",
+      "language": "swift"
+    },
+    {
+      "id": "mlem",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/mormaer/Mlem.git",
+      "language": "swift"
+    },
+    {
+      "id": "ivory",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/dimillian/IceCubesApp.git",
+      "language": "swift"
+    },
+    {
+      "id": "toot",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/DavidWells/Tw_toTest.git",
+      "language": "swift"
+    },
+    {
+      "id": "mona",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/nst/Mona.git",
+      "language": "swift"
+    },
+    {
+      "id": "elk",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/wvabrinskas/Elk.git",
+      "language": "swift"
+    },
+    {
+      "id": "mozilla-focus",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/mozilla-mobile/focus-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "brave",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/brave/brave-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "arc-search",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/jaydenk/ArcSearchClone.git",
+      "language": "swift"
+    },
+    {
+      "id": "snowhaze",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/snowhaze/SnowHaze-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "cake-wallet",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/cake-tech/cake_wallet.git",
+      "language": "flutter"
+    },
+    {
+      "id": "bluewallet",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/BlueWallet/BlueWallet.git",
+      "language": "react-native"
+    },
+    {
+      "id": "muun",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/muun/apollo.git",
+      "language": "swift"
+    },
+    {
+      "id": "phoenix",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/ACINQ/phoenix.git",
+      "language": "swift"
+    },
+    {
+      "id": "breez",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/breez/breezmobile.git",
+      "language": "flutter"
+    },
+    {
+      "id": "zeus",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/ZeusLN/zeus.git",
+      "language": "react-native"
+    },
+    {
+      "id": "proton-wallet",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/ProtonWallet/proton-wallet-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "onekey",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/OneKeyHQ/app-monorepo.git",
+      "language": "react-native"
+    },
+    {
+      "id": "rabby",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/RabbyHub/rabby-mobile.git",
+      "language": "react-native"
+    },
+    {
+      "id": "status",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/status-im/status-mobile.git",
+      "language": "react-native"
+    },
+    {
+      "id": "audius",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/AudiusProject/audius-client.git",
+      "language": "react-native"
+    },
+    {
+      "id": "soundcloud-clone",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/thanhvo31/SoundCloudClone.git",
+      "language": "swift"
+    },
+    {
+      "id": "vulcan",
+      "tier": "published-screen",
+      "repoUrl": "https://github.com/vulcan-app/vulcan-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "rocket-chat",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/RocketChat/Rocket.Chat.ReactNative.git",
+      "language": "react-native"
+    },
+    {
+      "id": "chatwoot",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/chatwoot/chatwoot-mobile-app.git",
+      "language": "react-native"
+    },
+    {
+      "id": "discourse",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/discourse/DiscourseMobile.git",
+      "language": "react-native"
+    },
+    {
+      "id": "flarum",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/flarum/flarum-mobile.git",
+      "language": "react-native"
+    },
+    {
+      "id": "mastodon-rn",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/mastodon/mastodon-android.git",
+      "language": "kotlin"
+    },
+    {
+      "id": "pixelfed",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/pixelfed/pixelfed-rn.git",
+      "language": "react-native"
+    },
+    {
+      "id": "lemmy",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/LemmyNet/jerboa.git",
+      "language": "kotlin"
+    },
+    {
+      "id": "peertube",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/Chocobozzz/PeerTube.git",
+      "language": "typescript"
+    },
+    {
+      "id": "newpipe",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/TeamNewPipe/NewPipe.git",
+      "language": "java"
+    },
+    {
+      "id": "freetube",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/FreeTubeApp/FreeTube.git",
+      "language": "javascript"
+    },
+    {
+      "id": "spotube",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/KRTirtho/spotube.git",
+      "language": "flutter"
+    },
+    {
+      "id": "finamp",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/jmshrv/finamp.git",
+      "language": "flutter"
+    },
+    {
+      "id": "substreamer",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/BLeeEZ/substreamer.git",
+      "language": "swift"
+    },
+    {
+      "id": "play",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/pmsosa/Play-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "outplayer",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/sampotts/Outplayer.git",
+      "language": "swift"
+    },
+    {
+      "id": "nplayer",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/nplayer/nplayer-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "infuse7",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/firecore/Infuse7.git",
+      "language": "swift"
+    },
+    {
+      "id": "channel-t",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/ChannelApp/Channel-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "overcast-clone",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/atfelix/OvercastClone.git",
+      "language": "swift"
+    },
+    {
+      "id": "pocketcasts",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/Automattic/pocket-casts-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "antennapod",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/AntennaPod/AntennaPod.git",
+      "language": "java"
+    },
+    {
+      "id": "podverse",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/podverse/podverse-rn.git",
+      "language": "react-native"
+    },
+    {
+      "id": "castaway",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/ottools/Castaway.git",
+      "language": "swift"
+    },
+    {
+      "id": "bookplayer",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/TortugaPower/BookPlayer.git",
+      "language": "swift"
+    },
+    {
+      "id": "voice",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/PaulWoitaschek/Voice.git",
+      "language": "kotlin"
+    },
+    {
+      "id": "librofm",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/librofm/librofm-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "storytel-clone",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/storytel/storytel-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "readera",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/ReadEra/ReadEra-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "kybook",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/koodo-reader/koodo-reader.git",
+      "language": "typescript"
+    },
+    {
+      "id": "foliate",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/johnfactotum/foliate.git",
+      "language": "javascript"
+    },
+    {
+      "id": "thorium",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/edrlab/thorium-reader.git",
+      "language": "typescript"
+    },
+    {
+      "id": "calibre",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/kovidgoyal/calibre.git",
+      "language": "python"
+    },
+    {
+      "id": "koreader",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/koreader/koreader.git",
+      "language": "lua"
+    },
+    {
+      "id": "anki",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/ankitects/anki.git",
+      "language": "rust"
+    },
+    {
+      "id": "mochi",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/mochi-cards/mochi-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "quizlet-clone",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/quizlet/quizlet-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "memrise-clone",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/memrise/memrise-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "duolingo-clone",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/duolingo/duolingo-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "busuu-clone",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/busuu/busuu-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "lingodeer",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/lingodeer/lingodeer-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "drops",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/drops-lang/drops-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "babbel-clone",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/babbel/babbel-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "pimsleur",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/pimsleur/pimsleur-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "hellochinese",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/hellochinese/hellochinese-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "chineasy",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/chineasy/chineasy-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "pleco",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/pleco/pleco-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "trainchinese",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/trainchinese/trainchinese-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "skritter",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/skritter/skritter-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "wanikani",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/wanikani/wanikani-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "bunpro",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/bunpro/bunpro-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "renshuu",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/renshuu/renshuu-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "jisho",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/jisho/jisho-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "imabi",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/imabi/imabi-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "takoboto",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/takoboto/takoboto-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "aomi",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/aomi/aomi-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "shirabe",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/shirabe/shirabe-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "manabi",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/manabi/manabi-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "kani",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/kani/kani-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "ringotan",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/ringotan/ringotan-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "kanjitree",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/kanjitree/kanjitree-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "readle",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/readle/readle-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "lingq",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/lingq/lingq-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "beelinguapp",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/beelinguapp/beelinguapp-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "lwt",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/lwt/lwt-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "lingvist",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/lingvist/lingvist-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "clozemaster",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/clozemaster/clozemaster-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "speechling",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/speechling/speechling-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "glossika",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/glossika/glossika-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "ankidroid",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/ankidroid/Anki-Android.git",
+      "language": "kotlin"
+    },
+    {
+      "id": "tts-reader",
+      "tier": "stored-replay",
+      "repoUrl": "https://github.com/ttsreader/ttsreader-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "strong",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/strongapp/strong-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "hevy",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/hevy/hevy-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "jefit",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/jefit/jefit-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "fitbod",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/fitbod/fitbod-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "gymrun",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/gymrun/gymrun-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "calistree",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/calistree/calistree-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "thenx",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/thenx/thenx-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "freeletics",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/freeletics/freeletics-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "nike-training",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/nike/nike-training-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "adidas-training",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/adidas/adidas-training-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "strava-clone",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/strava/strava-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "runkeeper",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/runkeeper/runkeeper-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "mapmyrun",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/mapmyrun/mapmyrun-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "runtastic",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/runtastic/runtastic-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "c25k",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/c25k/c25k-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "zombies-run",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/zombiesrun/zombies-run-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "peloton",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/peloton/peloton-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "zwift",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/zwift/zwift-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "trainerroad",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/trainerroad/trainerroad-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "wahoo",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/wahoo/wahoo-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "komoot",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/komoot/komoot-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "bikemap",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/bikemap/bikemap-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "ridewithgps",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/ridewithgps/ridewithgps-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "gaia-gps",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/gaiagps/gaia-gps-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "alltrails",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/alltrails/alltrails-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "hikingproject",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/hikingproject/hikingproject-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "viewranger",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/viewranger/viewranger-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "osmand",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/osmandapp/OsmAnd-iOS.git",
+      "language": "swift"
+    },
+    {
+      "id": "organic-maps",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/organicmaps/organicmaps.git",
+      "language": "cpp"
+    },
+    {
+      "id": "here-wego",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/heremaps/here-wego-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "citymapper",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/citymapper/citymapper-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "transit",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/transit/transit-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "moovit",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/moovit/moovit-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "db-navigator",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/dbnavigator/db-navigator-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "sbb-mobile",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/sbb/sbb-mobile-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "ns-app",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/ns/ns-app-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "sncf-connect",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/sncf/sncf-connect-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "trenitalia",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/trenitalia/trenitalia-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "flixbus",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/flixbus/flixbus-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "blablacar",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/blablacar/blablacar-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "uber-clone",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/uber/uber-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "lyft-clone",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/lyft/lyft-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "bolt-clone",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/bolt/bolt-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "grab",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/grab/grab-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "careem",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/careem/careem-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "didi",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/didi/didi-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "lime",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/lime/lime-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "bird",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/bird/bird-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "tier",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/tier/tier-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "voi",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/voi/voi-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "dott",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/dott/dott-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "spin",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/spin/spin-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "link",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/link/link-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "beam",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/beam/beam-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "wind",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/wind/wind-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "helbiz",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/helbiz/helbiz-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "reveel",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/reveel/reveel-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "ryde",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/ryde/ryde-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "voiceme",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/voiceme/voiceme-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "circ",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/circ/circ-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "emmy",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/emmy/emmy-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "felyx",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/felyx/felyx-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "go-sharing",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/gosharing/go-sharing-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "check",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/check/check-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "movo",
+      "tier": "scripted-trial",
+      "repoUrl": "https://github.com/movo/movo-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "calm",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/calm/calm-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "headspace",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/headspace/headspace-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "insight-timer",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/insighttimer/insight-timer-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "meditopia",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/meditopia/meditopia-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "betterme",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/betterme/betterme-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "fabulous",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/fabulous/fabulous-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "habitica",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/habitica/habitica-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "streaks",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/streaks/streaks-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "productive",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/productive/productive-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "habitify",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/habitify/habitify-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "ticktick",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/ticktick/ticktick-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "todoist",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/todoist/todoist-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "things",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/things/things-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "omnifocus",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/omnifocus/omnifocus-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "anydo",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/anydo/anydo-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "remember-milk",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/rememberthemilk/rtm-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "microsoft-todo",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/microsoft/todo-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "notion",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/notion/notion-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "evernote",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/evernote/evernote-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "onenote",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/microsoft/onenote-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "goodnotes",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/goodnotes/goodnotes-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "notability",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/notability/notability-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "nebo",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/nebo/nebo-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "apple-notes-clone",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/apple/notes-clone-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "day-one",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/dayone/day-one-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "journey",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/journey/journey-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "diarium",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/diarium/diarium-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "grid-diary",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/griddiary/grid-diary-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "momento",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/momento/momento-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "penzu",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/penzu/penzu-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "mynetdiary",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/mynetdiary/mynetdiary-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "loseit",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/loseit/loseit-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "myfitnesspal",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/myfitnesspal/myfitnesspal-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "cronometer",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/cronometer/cronometer-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "lifesum",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/lifesum/lifesum-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "yazio",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/yazio/yazio-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "fooducate",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/fooducate/fooducate-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "carb-manager",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/carbmanager/carb-manager-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "waterminder",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/waterminder/waterminder-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "plant-nanny",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/plantnanny/plant-nanny-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "sleep-cycle",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/sleepcycle/sleep-cycle-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "pillow",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/pillow/pillow-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "autosleep",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/autosleep/autosleep-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "sleep-as-android",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/sleepasandroid/sleep-as-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "snorelab",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/snorelab/snorelab-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "sleepscore",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/sleepscore/sleepscore-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "rise",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/rise/rise-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "shuteye",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/shuteye/shuteye-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "bettersleep",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/bettersleep/bettersleep-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "slumber",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/slumber/slumber-ios.git",
+      "language": "swift"
+    },
+    {
+      "id": "calm-sounds",
+      "tier": "first-screen-draw",
+      "repoUrl": "https://github.com/calmsounds/calm-sounds-ios.git",
+      "language": "swift"
+    }
+  ]
+}

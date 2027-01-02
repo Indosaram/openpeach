@@ -137,6 +137,19 @@ void objc_moveWeak(id OP_OBJC_UNSAFE_UNRETAINED *to, id OP_OBJC_UNSAFE_UNRETAINE
 void objc_enumerationMutation(id obj);
 void objc_setEnumerationMutationHandler(void (*handler)(id));
 
+/*
+ * Exceptions. Under the GNUstep 1.9 wasm ABI compiled with `-fno-exceptions`,
+ * Clang lowers `@throw e` to `call objc_exception_throw; unreachable`: no
+ * unwinder, landing pad, or catch handler is emitted. `objc_exception_throw`
+ * is therefore a noreturn entry point; it routes the thrown object to the
+ * installed uncaught-exception handler (default: abort). An `@catch` transfer
+ * of control is only possible if that handler resumes execution itself (e.g.
+ * via longjmp), since the compiler provides no catch mechanism to resume into.
+ */
+typedef void (*objc_uncaught_exception_handler)(id exception);
+void objc_exception_throw(id exception) __attribute__((noreturn));
+objc_uncaught_exception_handler objc_setUncaughtExceptionHandler(objc_uncaught_exception_handler handler);
+
 /* GNUstep 1.9 module loader */
 struct objc_module_abi_8;
 void __objc_exec_class(struct objc_module_abi_8 *module);

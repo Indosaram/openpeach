@@ -14,6 +14,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Hidden visibility keeps the runtime's objc_ and class_ symbols from interposing the host's
+ * libobjc when this file is linked into a host binary that also loads Apple's Objective-C runtime
+ * (e.g. an XCTest bundle). Without it, Apple's runtime resolves objc_retain/objc_release to these
+ * definitions, and op_is_immortal_object dereferences a tagged Apple isa in strcmp and crashes.
+ * On wasm32-unknown-wasip1 (the runtime's real target) the attribute is a no-op: there is no
+ * second Objective-C runtime to conflict with, and the linker keeps the symbols reachable.
+ */
+#if defined(__GNUC__)
+#pragma GCC visibility push(hidden)
+#endif
+
 /* ============================================================================
  * 1. GNUstep 1.9 ABI Structures (verified against Clang 21 wasm32 IR)
  * ============================================================================ */
@@ -1899,6 +1911,46 @@ void objc_enumerationMutation(id obj) {
 }
 
 /* ============================================================================
+ * 8b. Exceptions
+ *
+ * Under the GNUstep 1.9 wasm ABI built with `-fno-exceptions`, Clang lowers
+ * `@throw e` to `call objc_exception_throw; unreachable` and emits no unwinder,
+ * landing pad, or catch handler (verified against Clang 21 wasm32 IR: only
+ * `objc_exception_throw` plus ARC helpers appear as undefined symbols; the
+ * instruction after the call is `unreachable`). The runtime entry is therefore
+ * noreturn. It routes the thrown object to the installed uncaught-exception
+ * handler, defaulting to abort. A `@catch` transfer of control is possible only
+ * when the handler itself resumes execution (e.g. via longjmp): the handler is
+ * invoked with the thrown object before the abort, which is the only hook the
+ * public ABI offers for exception propagation.
+ * ============================================================================ */
+
+static void op_default_uncaught_exception_handler(id exception) {
+    (void)exception;
+    abort();
+}
+
+static objc_uncaught_exception_handler g_uncaught_exception_handler =
+    op_default_uncaught_exception_handler;
+
+objc_uncaught_exception_handler objc_setUncaughtExceptionHandler(
+    objc_uncaught_exception_handler handler
+) {
+    objc_uncaught_exception_handler prev = g_uncaught_exception_handler;
+    g_uncaught_exception_handler = handler ? handler : op_default_uncaught_exception_handler;
+    return prev;
+}
+
+void objc_exception_throw(id exception) {
+    objc_uncaught_exception_handler handler = g_uncaught_exception_handler;
+    if (handler) {
+        handler(exception);
+    }
+    /* A handler that returns is a contract violation: @throw never returns. */
+    abort();
+}
+
+/* ============================================================================
  * 9. Built-in NSConstantString / NXConstantString Support
  * ============================================================================ */
 
@@ -2251,3 +2303,7 @@ void op_objc_notify_keypath(id object, const char *keypath, id old_value, id new
     objc_release(object);
     free(snaps);
 }
+
+#if defined(__GNUC__)
+#pragma GCC visibility pop
+#endif

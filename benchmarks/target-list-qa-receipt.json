@@ -1,0 +1,25 @@
+{
+  "task": "peach-feature-parity todo 0 - enumeration artifacts QA",
+  "date": "2027-01-01",
+  "artifacts": [
+    "benchmarks/framework-target-list.json",
+    "benchmarks/app-target-list.json"
+  ],
+  "receipts": {
+    "sdkPath": "xcrun --sdk iphoneos --show-sdk-path -> /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.3.sdk",
+    "sdkBundles": "ls <sdk>/System/Library/Frameworks -> 315 .framework bundles = 256 canonical + 59 underscore sub-variants (0 non-framework entries)",
+    "sourcesDirs": "ls swift/OpenPeachSDK/Sources -> 67 dirs = 56 Apple frameworks + 11 internal/vendor (CryptoKitVendor, ExpoModulesCore, JSIHost, ObjCRuntime, Observation, OpenPeachCommit, OpenPeachMach, OpenPeachSecurity, WasiDarwin, os, simd)",
+    "jsonValid": "python3 -m json.tool on both files -> FW_JSON_OK APP_JSON_OK",
+    "frameworkMath": "math.targetFrameworks=218 == presentAppleFrameworks.length(56) + selectedAdditionalTargets.length(162); all 218 names exist as canonical SDK bundles; no overlap; localParityPool=256",
+    "appMath": "totalTarget=275 == apps.length(275); tierBreakdown published-screen=89 stored-replay=70 scripted-trial=65 first-screen-draw=51; every app has id+tier+repoUrl+language; every repoUrl matches ^https://.../*.git$; ids unique"
+  },
+  "countingRule": {
+    "frameworks": "canonical top-level .framework bundles in System/Library/Frameworks, excluding *_X underscore sub-variants and PrivateFrameworks; referenceSetTotal pinned to the frozen white-paper figure 285 (iOS 27.2), local parity pool = 256 canonical bundles of installed iPhoneOS27.3.sdk",
+    "apps": "highest demonstrated tier per app: published-screen / stored-replay / scripted-trial / first-screen-draw"
+  },
+  "exclusions": {
+    "frameworks": "38 canonical SDK frameworks excluded from target selection with per-framework reasons in framework-target-list.json (host-only extension points, entitlement-gated, deprecated/superseded, or not app-linkable); 11 Sources dirs excluded from the Apple-framework count as internal/vendor with per-dir reasons",
+    "apps": "no apps excluded; an app that cannot reach 1% is reported failing with its blocker per failPolicy"
+  },
+  "verdict": "PASS"
+}
